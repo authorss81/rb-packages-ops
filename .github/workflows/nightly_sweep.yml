@@ -1,0 +1,120 @@
+name: Nightly Resumable Ecosystem Sweep
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+    inputs:
+      resume_cursor:
+        description: "Target cursor to resume from (optional)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  sweep:
+    name: 6-Hour Checkpointed Ecosystem Sweep (authorss81/rb-packages-ops)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout Ops Repository
+        uses: actions/checkout@v4
+
+      - name: Checkout Target Repository (authorss81/rb-packages)
+        uses: actions/checkout@v4
+        with:
+          repository: authorss81/rb-packages
+          path: target-repo
+
+      - name: Install Prebuilt Redblue Compiler (`rb`)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sudo mkdir -p /usr/local/bin
+          if gh release download --repo authorss81/redblue --pattern "rb" --dir /tmp --clobber 2>/dev/null; then
+            sudo mv /tmp/rb /usr/local/bin/rb
+            sudo chmod +x /usr/local/bin/rb
+            rb version
+          else
+            git clone --depth 1 https://github.com/authorss81/redblue.git /tmp/redblue-src
+            cargo build --release --manifest-path /tmp/redblue-src/Cargo.toml --bin rb
+            sudo cp /tmp/redblue-src/target/release/rb /usr/local/bin/rb
+            sudo chmod +x /usr/local/bin/rb
+          fi
+
+      - name: Run Resumable Sweep with Checkpoint
+        env:
+          CURSOR: ${{ github.event.inputs.resume_cursor }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x ops-core/verify.sh
+          START_TIME=$(date +%s)
+          MAX_DURATION=19800
+          mkdir -p state
+          STATUS_FILE="state/sweep_status.json"
+          echo "=== Starting Nightly Sweep for authorss81/rb-packages at $(date) ==="
+          TARGETS=$(find target-repo/packages -mindepth 1 -maxdepth 1 -type d | sort || true)
+          TOTAL=$(echo "$TARGETS" | grep -c . || true)
+          echo "Found $TOTAL targets to verify under target-repo/packages."
+          COMPLETED=0
+          FAILED=()
+          SKIP=true
+          [ -n "$CURSOR" ] || SKIP=false
+
+          for TDIR in $TARGETS; do
+            NAME=$(basename "$TDIR")
+            if [ "$SKIP" = true ]; then
+              [ "$NAME" = "$CURSOR" ] && SKIP=false || continue
+            fi
+
+            CURRENT_TIME=$(date +%s)
+            if [ $((CURRENT_TIME - START_TIME)) -ge "$MAX_DURATION" ]; then
+              echo "=== 5h 30m Cutoff Reached: Checkpointing cursor at $NAME ==="
+              cat <<EOF > "$STATUS_FILE"
+          {
+            "status": "in_progress",
+            "cursor": "$NAME",
+            "completed": $COMPLETED,
+            "total": $TOTAL,
+            "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+              git config user.name "rbops-bot"
+              git config user.email "rbops-bot@users.noreply.github.com"
+              git add "$STATUS_FILE"
+              git commit -m "chore(sweep): checkpoint cursor at $NAME [skip ci]" || true
+              git push origin main || true
+              gh workflow run nightly_sweep.yml -f resume_cursor="$NAME" || true
+              exit 0
+            fi
+
+            if [ -n "$(find "$TDIR/tests" -maxdepth 1 -name '*.rb' 2>/dev/null)" ]; then
+              echo "--- Verifying $NAME ---"
+              if ! ops-core/verify.sh "$NAME" target-repo; then
+                FAILED+=("$NAME")
+                gh workflow run triage_evaluator.yml -f failed_target="$NAME" || true
+              fi
+            else
+              echo "--- Skipping unimplemented scaffold: $NAME ---"
+            fi
+            COMPLETED=$((COMPLETED + 1))
+          done
+          cat <<EOF > "$STATUS_FILE"
+          {
+            "status": "completed",
+            "cursor": "",
+            "completed": $COMPLETED,
+            "failed_count": ${#FAILED[@]},
+            "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          git config user.name "rbops-bot"
+          git config user.email "rbops-bot@users.noreply.github.com"
+          git add "$STATUS_FILE"
+          git commit -m "chore(sweep): complete nightly verification sweep [skip ci]" || true
+          git push origin main || true
+          [ "${#FAILED[@]}" -eq 0 ] || { echo "Failures: ${FAILED[*]}"; exit 1; }

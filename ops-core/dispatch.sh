@@ -1,0 +1,409 @@
+#!/usr/bin/env bash
+# =============================================================================
+# ops-core/dispatch.sh — Autonomous Dispatcher & Multi-Round Review/Fix Loop
+# Track: pkg
+# =============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OPS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TRACK="pkg"
+TARGET_REPO="${TARGET_REPO:-$OPS_ROOT/target-repo}"
+RB_PKG_DIR="${RB_PKG_DIR:-$OPS_ROOT/rb-pkg}"
+LOG_DIR="$OPS_ROOT/logs"
+mkdir -p "$LOG_DIR" "$OPS_ROOT/phases"
+
+MODE="${1:-tick}"
+WORKER_ID="${WORKER_ID:-worker-1}"
+WORKER_INDEX="${WORKER_INDEX:-0}"
+
+IMPL_MODELS="${OPENCODE_IMPL_MODELS:-opencode/deepseek-v4.1-flash-free,opencode/big-pickle,opencode/glm-5.3-flash-free,opencode/beam-free}"
+REVIEW_MODELS="${OPENCODE_REVIEW_MODELS:-opencode/deepseek-v4.1-flash-free,opencode/big-pickle,opencode/beam-free}"
+
+log() {
+    printf '[%s][%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$WORKER_ID" "$*" >&2
+}
+
+toolchain_ok() {
+    command -v opencode >/dev/null 2>&1 || { log "opencode CLI not on PATH"; return 3; }
+    [ -n "${OPENCODE_API_KEY:-}" ] || [ -n "${OPENCODE_KEY_1:-}" ] || { log "OPENCODE_API_KEY is not set"; return 3; }
+    return 0
+}
+
+run_agent() {
+    local models="$1"
+    local logfile="$2"
+    local msg="$3"
+    shift 3
+
+    local role="${RBOPS_AGENT_ROLE:-build}"
+    local m code pre post growth
+
+    for m in $(echo "$models" | tr ',' ' '); do
+        m="$(echo "$m" | tr -d ' \r')"
+        [ -n "$m" ] || continue
+        log "invoking model -> $m (role: $role)"
+
+        pre=$(wc -c < "$logfile" 2>/dev/null || echo 0)
+        code=0
+        if [ -n "$msg" ]; then
+            timeout "${MODEL_TIMEOUT:-1800}" opencode run --model "$m" "$@" "$msg" >>"$logfile" 2>&1 || code=$?
+        else
+            timeout "${MODEL_TIMEOUT:-1800}" opencode run --model "$m" "$@" >>"$logfile" 2>&1 || code=$?
+        fi
+
+        post=$(wc -c < "$logfile" 2>/dev/null || echo 0)
+        growth=$((post - pre))
+
+        if [ "$code" -eq 0 ] && [ "$growth" -ge 80 ]; then
+            log "model $m completed turn cleanly (+$growth bytes)."
+            return 0
+        else
+            log "model $m exited $code (growth: $growth bytes). Trying next fallback..."
+        fi
+    done
+
+    log "ERROR: all models in chain exhausted."
+    return 1
+}
+
+select_phase() {
+    local phases_file="$OPS_ROOT/phases.json"
+    if [ ! -f "$phases_file" ]; then
+        log "phases.json missing"
+        return 1
+    fi
+
+    python3 - "$phases_file" "$WORKER_INDEX" <<'PY'
+import json, sys
+
+phases_path = sys.argv[1]
+worker_idx = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+
+with open(phases_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+if data.get("locked", False):
+    print("LOCKED:" + str(data.get("lock_reason", "Staging lock active")))
+    sys.exit(2)
+
+phases = data.get("phases", [])
+completed_ids = {p["id"] for p in phases if p.get("status") == "completed"}
+
+eligible = []
+for p in phases:
+    if p.get("status") != "pending":
+        continue
+    deps = p.get("depends_on") or []
+    if all(d in completed_ids for d in deps):
+        eligible.append(p["id"])
+
+if not eligible:
+    sys.exit(3)
+
+chosen = eligible[worker_idx] if worker_idx < len(eligible) else eligible[0]
+print(chosen)
+PY
+}
+
+mark_phase_status() {
+    local phase_id="$1"
+    local new_status="$2"
+    local outcome_file="$LOG_DIR/${WORKER_ID}.outcome.json"
+    python3 - "$OPS_ROOT/phases.json" "$phase_id" "$new_status" "$outcome_file" "${3:-}" "${4:-}" "${5:-}" <<'PY'
+import json, sys
+from pathlib import Path
+
+path, pid, status, out_path, issue_num, issue_url, inc_attempt = sys.argv[1:8]
+pfile = Path(path)
+data = json.loads(pfile.read_text(encoding="utf-8"))
+
+reopened = 0
+attempts = 0
+target_name = ""
+concept_id = ""
+phase_title = ""
+for p in data.get("phases", []):
+    if p.get("id") == pid:
+        reopened = int(p.get("reopened_count") or 0)
+        attempts = int(p.get("attempts") or 0)
+        target_name = p.get("package") or p.get("app") or p.get("component") or pid
+        concept_id = p.get("concept_id") or ""
+        phase_title = p.get("title") or ""
+        if inc_attempt == "inc_attempt":
+            attempts += 1
+            if attempts >= 3 and status == "pending":
+                status = "needs_human"
+        p["attempts"] = attempts
+        p["status"] = status
+        if issue_num:
+            p["upstream_issue_number"] = int(issue_num)
+        if issue_url:
+            p["upstream_issue_url"] = issue_url
+        break
+
+data["pending"] = sum(1 for p in data.get("phases", []) if p.get("status") == "pending")
+data["completed"] = sum(1 for p in data.get("phases", []) if p.get("status") == "completed")
+
+pfile.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+outcome = {
+    "phase_id": pid,
+    "status": status,
+    "attempts": attempts,
+    "reopened_count": reopened,
+    "target_name": target_name,
+    "concept_id": concept_id,
+    "title": phase_title,
+}
+if issue_num:
+    outcome["upstream_issue_number"] = int(issue_num)
+if issue_url:
+    outcome["upstream_issue_url"] = issue_url
+Path(out_path).write_text(json.dumps(outcome, indent=2) + "\n", encoding="utf-8")
+PY
+}
+
+detect_core_blocker() {
+    local target_name="$1"
+    local phase_log="$2"
+    local ledger="$TARGET_REPO/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md"
+    if git -C "$TARGET_REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        if git -C "$TARGET_REPO" diff -U0 -- "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md" 2>/dev/null | grep -E "^\+" | grep -q "\[BLOCKED_BY_CORE\]"; then
+            return 0
+        fi
+    fi
+    if [ -f "$ledger" ] && grep -F "[BLOCKED_BY_CORE]" "$ledger" | grep -qF "$target_name"; then
+        return 0
+    fi
+    if grep -qE "BLOCKED_BY_CORE|\[BLOCKED_BY_CORE\]" "$phase_log" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+file_upstream_blocker_issue() {
+    local phase_id="$1"
+    local target_name="$2"
+    local phase_title="$3"
+    local phase_log="$4"
+    local ops_slug="${OPS_REPO_SLUG:-authorss81/ops}"
+    local tag_key="${ops_slug}:${phase_id}"
+    local ledger="$TARGET_REPO/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md"
+
+    local snippet
+    snippet="$(grep -F "[BLOCKED_BY_CORE]" "$ledger" 2>/dev/null | grep -F "$target_name" | tail -n 3 || true)"
+    [ -n "$snippet" ] || snippet="$(tail -n 30 "$phase_log" 2>/dev/null || echo 'See downstream worker logs.')"
+
+    local token="${UPSTREAM_ISSUE_TOKEN:-${GH_PAT:-${GITHUB_TOKEN:-}}}"
+    if ! command -v gh >/dev/null 2>&1 || [ -z "$token" ]; then
+        log "WARN: Unable to query/create authorss81/rbops issue (missing gh or token)."
+        return 0
+    fi
+
+    local existing_json existing_num existing_url
+    existing_json=$(GH_TOKEN="$token" gh issue list -R "authorss81/rbops" --state open --search "${tag_key} in:title" --limit 5 --json number,url 2>/dev/null || echo '[]')
+    existing_num=$(printf '%s' "$existing_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d[0]['number'] if d else '')" 2>/dev/null || true)
+    existing_url=$(printf '%s' "$existing_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d[0]['url'] if d else '')" 2>/dev/null || true)
+    if [ -n "$existing_num" ]; then
+        printf '%s|%s\n' "$existing_num" "$existing_url"
+        return 0
+    fi
+
+    local issue_title issue_body created_url created_num
+    issue_title="[BLOCKED_BY_CORE] ${tag_key} (${target_name}) — ${phase_title}"
+    issue_title="${issue_title:0:180}"
+    issue_body=$(cat <<EOF_ISSUE
+Automated upstream blocker filed by ${ops_slug}.
+
+- Downstream Ops: ${ops_slug}
+- Downstream Phase: ${phase_id}
+- Target Component: ${target_name}
+- Title: ${phase_title}
+
+### Ledger / Minimal Reproduction Snippet
+\`\`\`
+${snippet}
+\`\`\`
+EOF_ISSUE
+)
+    created_url=$(GH_TOKEN="$token" gh issue create -R "authorss81/rbops" --title "$issue_title" --body "$issue_body" 2>/dev/null || true)
+    if [ -n "$created_url" ]; then
+        created_num="${created_url##*/}"
+        printf '%s|%s\n' "$created_num" "$created_url"
+    fi
+}
+
+build_prompt() {
+    local phase_id="$1"
+    python3 - "$OPS_ROOT/phases.json" "$phase_id" "$TRACK" <<'PY'
+import json, sys
+
+path, pid, track = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+phase = next(p for p in data.get("phases", []) if p.get("id") == pid)
+target = phase.get("package") or phase.get("app") or phase.get("component") or pid
+title = phase.get("title", "")
+goal = phase.get("goal", title)
+accept = "\n".join("- " + a for a in phase.get("accept", []))
+
+if track == "pkg":
+    print(f'''Implement pure-Redblue package '{target}' ({pid}): {title}.
+Goal: {goal}
+Layout in current repo:
+- packages/{target}/package.json (name, version, description, author, license, main)
+- packages/{target}/rb.toml ([package] name, version, description, license, concept_id = '{phase.get("concept_id", "")}')
+- packages/{target}/README.md
+- packages/{target}/src/{target}.rb (or modular files imported cleanly)
+- packages/{target}/tests/{target}_test.rb (nominal + edge/failure assertions using Redblue `test ... expect ... to be ... end`)
+Acceptance criteria:
+{accept}
+Rules:
+1. Pure Redblue syntax only. Zero C/Rust FFI shims, zero placeholders/TODOs.
+2. Run `rb test` on packages/{target}/tests/{target}_test.rb and verify exit code 0.
+3. If blocked by missing Redblue compiler/stdlib support, log `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md and stop.''')
+elif track == "app":
+    print(f'''Implement Redblue application '{target}' ({pid}): {title}.
+Goal: {goal}
+Layout in current repo:
+- apps/{target}/package.json or rb.toml
+- apps/{target}/README.md
+- apps/{target}/src/{target}.rb (plus helper modules)
+- apps/{target}/tests/{target}_test.rb (thorough unit & integration assertions)
+Acceptance criteria:
+{accept}
+Rules:
+1. Write clean, idiomatic pure Redblue code without stubs or placeholders.
+2. Verify all tests pass using `rb test`.
+3. If blocked by missing core language/stdlib functionality, record `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.''')
+elif track == "rbos":
+    tier = phase.get("tier", 1)
+    layer = phase.get("layer", 1)
+    print(f'''Implement Redblue Sovereign OS phase '{pid}' (component: {target}, Tier {tier}, Layer {layer}): {title}.
+Goal: {goal}
+Acceptance criteria:
+{accept}
+Tier Guidelines:
+- Tier 1 phases live in `sim/src/` and `sim/tests/` written in pure Redblue and executed via `rb test` / `rb run`.
+- Tier 2 phases implement Layer {layer} in `kernel/`, `fs/`, `userland/`, `desktop/`, `Makefile`, and `tests/headless_qemu/` with headless QEMU serial assertions (`qemu-system-x86_64 -cdrom rbos.iso -serial stdio -display none -no-reboot`).
+Rules:
+1. No stubs, placeholders, or fake assertions.
+2. If blocked by missing compiler/runtime capability needed for Tier 2, document `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md with a minimal reproduction.''')
+else:
+    print(f'''Implement component '{target}' ({pid}): {title}.
+Goal: {goal}
+Acceptance criteria:
+{accept}
+Verify tests pass with `rb test` / `rb run run_tests.rb` without stubs or placeholders.''')
+PY
+}
+
+run_phase() {
+    local phase_id="$1"
+    local target_name
+    target_name=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); p=next(x for x in d['phases'] if x['id']==sys.argv[2]); print(p.get('package') or p.get('app') or p.get('component') or sys.argv[2])" "$OPS_ROOT/phases.json" "$phase_id")
+
+    log "=== Starting Phase $phase_id ($target_name) in $TARGET_REPO ==="
+    local phase_log="$LOG_DIR/$phase_id.log"
+    : > "$phase_log"
+
+    # Package track CAS lease reservation if writable rb-pkg checkout exists
+    if [ "$TRACK" = "pkg" ] && [ -x "$RB_PKG_DIR/scripts/claim_lease.sh" ] && git -C "$RB_PKG_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        "$RB_PKG_DIR/scripts/claim_lease.sh" "$target_name" "${ORG_NAME:-unknown}" "$WORKER_ID" || {
+            log "WARN: CAS lease reservation did not succeed (may be read-only clone or already claimed)."
+        }
+    fi
+
+    local prompt_msg
+    prompt_msg="$(build_prompt "$phase_id")"
+
+    if toolchain_ok; then
+        RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$prompt_msg" --dir "$TARGET_REPO" || {
+            log "Synthesis turn ended with non-zero status; checking verification gate."
+        }
+    else
+        log "[DRY-RUN] Toolchain not authenticated; skipping live LLM synthesis."
+    fi
+
+    log "[GATE 1] Running delta verification gate for $target_name..."
+    if ! "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
+        local round=1
+        local max_rounds=3
+        while [ "$round" -le "$max_rounds" ]; do
+            log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
+            local rlog="$LOG_DIR/$phase_id.review.$round.log"
+            : > "$rlog"
+            local review_req="Review '$target_name' ($phase_id) in repository: verify pure Redblue idioms, real assertions in tests/, valid manifest, and zero placeholders. End with 'VERDICT: CLEAN' or list [BLOCKER]/[MAJOR] findings."
+            if toolchain_ok; then
+                RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
+            fi
+            if grep -q "VERDICT: CLEAN" "$rlog" 2>/dev/null && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
+                break
+            fi
+            local gate_out
+            gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
+            local fix_msg="Fix review and verification gate findings for '$target_name' ($phase_id):
+$gate_out
+$(tail -n 40 "$rlog" 2>/dev/null || true)
+Ensure ops-core/verify.sh $target_name exits 0 cleanly."
+            if toolchain_ok; then
+                RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$fix_msg" --dir "$TARGET_REPO" || true
+            fi
+            round=$((round + 1))
+        done
+    fi
+
+    if detect_core_blocker "$target_name" "$phase_log"; then
+        local reopened_now issue_info issue_num issue_url
+        reopened_now=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); p=next(x for x in d['phases'] if x['id']==sys.argv[2]); print(int(p.get('reopened_count') or 0))" "$OPS_ROOT/phases.json" "$phase_id")
+        if [ "$reopened_now" -ge 2 ]; then
+            log "BLOCKED_PERMANENT: Phase $phase_id ($target_name) still blocked after $reopened_now upstream resolutions."
+            mark_phase_status "$phase_id" "blocked_permanent"
+            return 0
+        fi
+        issue_info="$(file_upstream_blocker_issue "$phase_id" "$target_name" "$phase_title" "$phase_log" || true)"
+        issue_num="${issue_info%%|*}"
+        issue_url="${issue_info#*|}"
+        [ "$issue_url" != "$issue_info" ] || issue_url=""
+        log "DEFERRED_UPSTREAM: Phase $phase_id skipped pending upstream fix ($issue_num). Other packages will continue."
+        mark_phase_status "$phase_id" "deferred_upstream" "$issue_num" "$issue_url"
+        return 0
+    fi
+
+    if "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
+        log "SUCCESS: Phase $phase_id ($target_name) passed verification gate!"
+        mark_phase_status "$phase_id" "completed"
+        return 0
+    else
+        log "FAILURE: Phase $phase_id ($target_name) failed verification gate; recording attempt."
+        mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
+        return 1
+    fi
+}
+
+case "$MODE" in
+    select)
+        select_phase
+        ;;
+    run)
+        PHASE="${2:-}"
+        [ -n "$PHASE" ] || { echo "Usage: $0 run <phase-id>" >&2; exit 1; }
+        run_phase "$PHASE"
+        ;;
+    tick)
+        rc=0
+        PHASE=$(select_phase) || rc=$?
+        if [ "$rc" -eq 0 ] && [ -n "$PHASE" ]; then
+            run_phase "$PHASE"
+        else
+            log "Tick completed without eligible phase (rc=$rc)."
+        fi
+        ;;
+    *)
+        echo "Usage: $0 {select|run <phase-id>|tick}" >&2
+        exit 1
+        ;;
+esac

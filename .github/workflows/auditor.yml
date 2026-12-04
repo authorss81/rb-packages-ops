@@ -1,0 +1,223 @@
+name: Autonomous Gap Auditor & Phase Synthesizer
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  repository_dispatch:
+    types: [audit_tick, core_resolved]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Run gap synthesis even if pending > 0"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  audit:
+    name: Gap Audit & Phase Synthesis (authorss81/rb-packages-ops)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout Ops Repository
+        uses: actions/checkout@v4
+
+      - name: Checkout Target Repository (authorss81/rb-packages)
+        uses: actions/checkout@v4
+        with:
+          repository: authorss81/rb-packages
+          path: target-repo
+
+      - name: Checkout Global Registry (authorss81/rb-pkg)
+        if: true
+        uses: actions/checkout@v4
+        with:
+          repository: authorss81/rb-pkg
+          path: rb-pkg
+
+      - name: Unblock Resolved & Synthesize Missing Phases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_AUDIT: ${{ github.event.inputs.force || 'false' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+
+          with open("phases.json", "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          if data.get("locked", False):
+              print("Track locked; auditor standing by.")
+              raise SystemExit(0)
+
+          phases = data.get("phases", [])
+          for p in phases:
+              if p.get("status") != "deferred_upstream":
+                  continue
+              inum = p.get("upstream_issue_number")
+              if not inum:
+                  continue
+              proc = subprocess.run(
+                  ["gh", "api", f"repos/authorss81/rbops/issues/{inum}", "--jq", ".state"],
+                  capture_output=True, text=True
+              )
+              if proc.returncode == 0 and proc.stdout.strip() == "closed":
+                  reopened = int(p.get("reopened_count") or 0)
+                  p["status"] = "blocked_permanent" if reopened >= 2 else "pending"
+                  if p["status"] == "pending":
+                      p["attempts"] = 0
+                      p["reopened_count"] = reopened + 1
+
+          pending = [p for p in phases if p.get("status") == "pending"]
+          force = os.environ.get("FORCE_AUDIT", "false").lower() == "true"
+
+          if pending and not force:
+              print(f"Queue healthy with {len(pending)} pending phases; no audit synthesis needed.")
+              raise SystemExit(0)
+
+          track = "pkg"
+          domain = "all"
+          existing_targets = {
+              p.get("package") or p.get("app") or p.get("component") or p.get("id")
+              for p in phases
+          }
+
+          added = []
+          if track == "pkg":
+              pkg_dir = Path("target-repo/packages")
+              existing_dirs = {p.name for p in pkg_dir.iterdir() if p.is_dir()} if pkg_dir.exists() else set()
+              tax_root = Path("rb-pkg/taxonomy") if domain == "all" else Path(f"rb-pkg/taxonomy/{domain}")
+              idx = len(phases) + 1
+              indexed_names = {p.stem for p in Path("rb-pkg/index").rglob("*.json")} if Path("rb-pkg/index").exists() else set()
+              leased_names = {p.stem for p in Path("rb-pkg/leases").glob("*.json")} if Path("rb-pkg/leases").exists() else set()
+              if tax_root.exists():
+                  for tf in sorted(tax_root.rglob("*.json")):
+                      tax = json.loads(tf.read_text(encoding="utf-8"))
+                      dom_tag = tax.get("domain", domain)
+                      for concept in tax.get("concepts", []):
+                          cname = concept["canonical_name"]
+                          cid = concept["id"]
+                          if cname in existing_targets or cname in existing_dirs or cname in indexed_names or cname in leased_names:
+                              continue
+                          if Path(f"rb-pkg/capabilities/{cid}.json").exists():
+                              continue
+                          phases.append({
+                              "id": f"pkg-{dom_tag}-{idx:03d}",
+                              "package": cname,
+                              "concept_id": cid,
+                              "title": concept["title"],
+                              "goal": f"Implement pure-Redblue package '{cname}' ({cid})",
+                              "accept": [
+                                  f"ops-core/verify.sh {cname} exits 0",
+                                  "Required functions implemented: " + ", ".join(concept.get("required_functions", []))
+                              ],
+                              "status": "pending",
+                              "timeout_min": 90
+                          })
+                          existing_targets.add(cname)
+                          added.append(cname)
+                          idx += 1
+                          if len(added) >= 5:
+                              break
+                      if len(added) >= 5:
+                          break
+          elif track == "rbos":
+              candidates = [
+                  ("nvme-disk", 2, 4, "Tier 2 Driver: NVMe PCIe block queue driver & QEMU verification"),
+                  ("usb-hid-mouse", 2, 4, "Tier 2 Driver: USB xHCI mouse & tablet HID event driver"),
+                  ("acpi-power", 2, 4, "Tier 2 Driver: ACPI FADT parser & soft-poweroff S5 controller"),
+                  ("virtio-snd", 2, 4, "Tier 2 Driver: VirtIO-Sound PCM audio stream queue driver"),
+                  ("sim-ipc-pipes", 1, 5, "Tier 1 OS Simulator: POSIX pipes, ring buffers & signals test suite"),
+              ]
+              idx = len(phases) + 1
+              for comp, tier, layer, title in candidates:
+                  if comp in existing_targets:
+                      continue
+                  phases.append({
+                      "id": f"rbos-{idx:03d}",
+                      "tier": tier,
+                      "layer": layer,
+                      "component": comp,
+                      "title": title,
+                      "goal": title,
+                      "accept": [f"ops-core/verify.sh {comp} exits 0"],
+                      "depends_on": [phases[-1]["id"]] if phases else [],
+                      "status": "pending",
+                      "timeout_min": 120,
+                  })
+                  added.append(comp)
+                  idx += 1
+                  if len(added) >= 3:
+                      break
+          elif track == "app":
+              candidates = [
+                  ("rb-redis", "rb-redis Slice 2: Concurrent TCP listener & multi-client event loop"),
+                  ("rb-express", "rb-express Slice 2: Streaming body parser, CORS & structured error middleware"),
+                  ("rb-proxy", "rb-proxy Slice 2: Round-robin health checks & WebSocket upgrade tunnel"),
+                  ("rb-auth", "rb-auth Slice 2: Argon2/HMAC key rotation & refresh token revocation store"),
+                  ("btop-rb", "btop-rb: Multi-panel CPU/Memory sparkline resource monitor TUI"),
+              ]
+              idx = len(phases) + 1
+              for app_name, title in candidates:
+                  if title in {p.get("title") for p in phases}:
+                      continue
+                  phases.append({
+                      "id": f"app-{idx:03d}",
+                      "app": app_name,
+                      "title": title,
+                      "status": "pending",
+                      "timeout_min": 120,
+                  })
+                  added.append(f"{app_name}:{idx:03d}")
+                  idx += 1
+                  if len(added) >= 3:
+                      break
+          elif track == "rean":
+              candidates = [
+                  ("binomial_theorem", "Translate & Soundness-Audit Theorem: Binomial Expansion Identity"),
+                  ("cauchy_schwarz", "Translate & Soundness-Audit Theorem: Cauchy-Schwarz Inequality"),
+                  ("chinese_remainder", "Translate & Soundness-Audit Theorem: Chinese Remainder Theorem"),
+                  ("lagrange_theorem", "Translate & Soundness-Audit Theorem: Lagrange Subgroup Index Theorem"),
+              ]
+              idx = len(phases) + 1
+              for comp, title in candidates:
+                  if comp in existing_targets:
+                      continue
+                  phases.append({
+                      "id": f"rean-{idx:03d}",
+                      "component": comp,
+                      "title": title,
+                      "goal": f"Add theorems/{comp}.rb and modules/ entry passing verifier invariants",
+                      "accept": [f"ops-core/verify.sh {comp} exits 0"],
+                      "status": "pending",
+                      "timeout_min": 90,
+                  })
+                  added.append(comp)
+                  idx += 1
+                  if len(added) >= 3:
+                      break
+
+          data["phases"] = phases
+          data["pending"] = sum(1 for p in phases if p.get("status") == "pending")
+          data["completed"] = sum(1 for p in phases if p.get("status") == "completed")
+
+          with open("phases.json", "w", encoding="utf-8", newline="\n") as fh:
+              json.dump(data, fh, indent=2)
+              fh.write("\n")
+
+          print(f"Auditor complete: synthesized {len(added)} new phase(s): {added}")
+          PY
+
+          jq empty phases.json
+          git add phases.json
+          if ! git diff --cached --quiet; then
+            git config user.name "rbops-auditor"
+            git config user.email "rbops-bot@users.noreply.github.com"
+            git commit -m "chore(auditor): synthesize domain phases [skip ci]"
+            git push origin main
+          fi
