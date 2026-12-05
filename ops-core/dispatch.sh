@@ -263,8 +263,9 @@ Acceptance criteria:
 {accept}
 Rules:
 1. Pure Redblue syntax only. Zero C/Rust FFI shims, zero placeholders/TODOs.
-2. Run `rb test` on packages/{target}/tests/{target}_test.rb and verify exit code 0.
-3. If blocked by missing Redblue compiler/stdlib support, log `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md and stop.''')
+2. Prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages (crates.io, PyPI, Go, npm, C) with attribution in rb.toml.
+3. Write fast: flush implementation and tests to disk within 10 minutes, then run `rb test` on packages/{target}/tests/{target}_test.rb (must exit 0).
+4. If blocked by missing Redblue compiler/stdlib support, log `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md and stop.''')
 elif track == "app":
     print(f'''Implement Redblue application '{target}' ({pid}): {title}.
 Goal: {goal}
@@ -276,8 +277,8 @@ Layout in current repo:
 Acceptance criteria:
 {accept}
 Rules:
-1. Write clean, idiomatic pure Redblue code without stubs or placeholders.
-2. Verify all tests pass using `rb test`.
+1. Write clean, idiomatic pure Redblue code without stubs or placeholders; prefer porting proven MIT/Apache-2.0/BSD/ISC designs.
+2. Write fast and flush code + tests to disk at least every 10 minutes; verify all tests pass using `rb test`.
 3. If blocked by missing core language/stdlib functionality, record `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.''')
 elif track == "rbos":
     tier = phase.get("tier", 1)
@@ -290,7 +291,7 @@ Tier Guidelines:
 - Tier 1 phases live in `sim/src/` and `sim/tests/` written in pure Redblue and executed via `rb test` / `rb run`.
 - Tier 2 phases implement Layer {layer} in `kernel/`, `fs/`, `userland/`, `desktop/`, `Makefile`, and `tests/headless_qemu/` with headless QEMU serial assertions (`qemu-system-x86_64 -cdrom rbos.iso -serial stdio -display none -no-reboot`).
 Rules:
-1. No stubs, placeholders, or fake assertions.
+1. No stubs, placeholders, or fake assertions. Flush working code & tests to disk at least every 10 minutes.
 2. If blocked by missing compiler/runtime capability needed for Tier 2, document `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md with a minimal reproduction.''')
 else:
     print(f'''Implement component '{target}' ({pid}): {title}.
