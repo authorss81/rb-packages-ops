@@ -264,8 +264,9 @@ Acceptance criteria:
 Rules:
 1. Pure Redblue syntax only. Zero C/Rust FFI shims, zero placeholders/TODOs.
 2. Prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages (crates.io, PyPI, Go, npm, C) with attribution in rb.toml.
-3. Run `rb test` on packages/{target}/tests/{target}_test.rb and verify exit code 0.
-4. If blocked by missing Redblue compiler/stdlib support, log `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md and stop.''')
+3. If packages/{target}/src/ already exists, preserve all existing working code/tests (never delete) and extend/harden with real-world edge cases.
+4. Run `rb test` on packages/{target}/tests/{target}_test.rb and verify exit code 0.
+5. If blocked by missing Redblue compiler/stdlib support, log `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md and stop.''')
 elif track == "app":
     print(f'''Implement Redblue application '{target}' ({pid}): {title}.
 Goal: {goal}
@@ -278,8 +279,9 @@ Acceptance criteria:
 {accept}
 Rules:
 1. Write clean, idiomatic pure Redblue code without stubs or placeholders; prefer porting proven MIT/Apache-2.0/BSD/ISC designs.
-2. Verify all tests pass using `rb test`.
-3. If blocked by missing core language/stdlib functionality, record `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.''')
+2. If apps/{target}/src/ already exists, READ its existing implementation first, preserve all working features/tests (never delete), and add the new production-hardening features + edge-case tests.
+3. Verify all tests pass using `rb test`.
+4. If blocked by missing core language/stdlib functionality, record `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.''')
 elif track == "rbos":
     tier = phase.get("tier", 1)
     layer = phase.get("layer", 1)
@@ -294,11 +296,14 @@ Rules:
 1. No stubs, placeholders, or fake assertions.
 2. If blocked by missing compiler/runtime capability needed for Tier 2, document `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md with a minimal reproduction.''')
 else:
-    print(f'''Implement component '{target}' ({pid}): {title}.
+    print(f'''Implement verified Lean 4 + Redblue component '{target}' ({pid}): {title}.
 Goal: {goal}
+Requirements:
+1. Write a real, sorry-free Lean 4 proof in `lean/{target}.lean` verified by `lean` (no `sorry` or `admit`).
+2. Translate/integrate it in `theorems/{target}.rb`, `modules/`, and `tests/{target}_test.rb` (and wire into `run_tests.rb` / `tests/run.rb`).
 Acceptance criteria:
 {accept}
-Verify tests pass with `rb test` / `rb run run_tests.rb` without stubs or placeholders.''')
+Verify both `lean lean/{target}.lean` and `rb run run_tests.rb` pass without stubs or placeholders.''')
 PY
 }
 
@@ -331,32 +336,39 @@ run_phase() {
     fi
 
     log "[GATE 1] Running delta verification gate for $target_name..."
-    if ! "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
-        local round=1
-        local max_rounds=3
-        while [ "$round" -le "$max_rounds" ]; do
-            log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
-            local rlog="$LOG_DIR/$phase_id.review.$round.log"
-            : > "$rlog"
-            local review_req="Review '$target_name' ($phase_id) in repository: verify pure Redblue idioms, real assertions in tests/, valid manifest, and zero placeholders. End with 'VERDICT: CLEAN' or list [BLOCKER]/[MAJOR] findings."
-            if toolchain_ok; then
-                RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
-            fi
-            if grep -q "VERDICT: CLEAN" "$rlog" 2>/dev/null && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
-                break
-            fi
-            local gate_out
-            gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
-            local fix_msg="Fix review and verification gate findings for '$target_name' ($phase_id):
+    local gate_ok=0
+    "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" && gate_ok=1 || gate_ok=0
+
+    # Always run adversarial review (just like rbops) even when Gate 1 passes,
+    # to catch shallow code, missing edge cases, and production-readiness gaps.
+    local round=1
+    local max_rounds=3
+    while [ "$round" -le "$max_rounds" ]; do
+        log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
+        local rlog="$LOG_DIR/$phase_id.review.$round.log"
+        : > "$rlog"
+        local review_req="Adversarial review round $round for '$target_name' ($phase_id): inspect source and tests, check real-world usability, missing edge cases (boundary, empty, malformed, error paths), pure Redblue idioms, and zero placeholders. If edge cases or real-world robustness are missing, list concrete [BLOCKER]/[MAJOR] fixes for tests/ and src/; otherwise end with 'VERDICT: CLEAN'."
+        if toolchain_ok; then
+            RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
+        fi
+        if grep -q "VERDICT: CLEAN" "$rlog" 2>/dev/null && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
+            break
+        fi
+        # If Gate 1 was already green and reviewer couldn't run (offline/empty), don't loop needlessly
+        if [ "$gate_ok" -eq 1 ] && [ ! -s "$rlog" ]; then
+            break
+        fi
+        local gate_out
+        gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
+        local fix_msg="Fix all review findings and add missing edge-case tests/hardening for '$target_name' ($phase_id) without deleting existing working functionality:
 $gate_out
 $(tail -n 40 "$rlog" 2>/dev/null || true)
 Ensure ops-core/verify.sh $target_name exits 0 cleanly."
-            if toolchain_ok; then
-                RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$fix_msg" --dir "$TARGET_REPO" || true
-            fi
-            round=$((round + 1))
-        done
-    fi
+        if toolchain_ok; then
+            RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$fix_msg" --dir "$TARGET_REPO" || true
+        fi
+        round=$((round + 1))
+    done
 
     if "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
         log "SUCCESS: Phase $phase_id ($target_name) passed verification gate!"
