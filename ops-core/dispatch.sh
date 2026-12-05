@@ -318,7 +318,7 @@ run_phase() {
     : > "$phase_log"
 
     # Package track CAS lease reservation if writable rb-pkg checkout exists
-    if [ "$TRACK" = "pkg" ] && [ -x "$RB_PKG_DIR/scripts/claim_lease.sh" ] && git -C "$RB_PKG_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if [ "$TRACK" = "pkg" ] && [ ! -d "$TARGET_REPO/packages/$target_name/src" ] && [ -x "$RB_PKG_DIR/scripts/claim_lease.sh" ] && git -C "$RB_PKG_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         "$RB_PKG_DIR/scripts/claim_lease.sh" "$target_name" "${ORG_NAME:-unknown}" "$WORKER_ID" || {
             log "WARN: CAS lease reservation did not succeed (may be read-only clone or already claimed)."
         }
