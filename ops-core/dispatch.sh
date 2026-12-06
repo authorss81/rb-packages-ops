@@ -350,7 +350,7 @@ run_phase() {
         log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
         local rlog="$LOG_DIR/$phase_id.review.$round.log"
         : > "$rlog"
-        local review_req="Adversarial review round $round for '$target_name' ($phase_id): inspect source and tests, check real-world usability, missing edge cases (boundary, empty, malformed, error paths), pure Redblue idioms, and zero placeholders. If edge cases or real-world robustness are missing, list concrete [BLOCKER]/[MAJOR] fixes for tests/ and src/; otherwise end with 'VERDICT: CLEAN'."
+        local review_req="Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps."
         if toolchain_ok; then
             RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
         fi
