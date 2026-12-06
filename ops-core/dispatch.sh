@@ -346,32 +346,46 @@ run_phase() {
     # to catch shallow code, missing edge cases, and production-readiness gaps.
     local round=1
     local max_rounds=3
+    local review_clean=0
+    local last_rlog=""
     while [ "$round" -le "$max_rounds" ]; do
         log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
         local rlog="$LOG_DIR/$phase_id.review.$round.log"
+        last_rlog="$rlog"
         : > "$rlog"
         local review_req="Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps."
         if toolchain_ok; then
             RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
+        else
+            review_clean=1
+            break
         fi
         if grep -q "VERDICT: CLEAN" "$rlog" 2>/dev/null && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
+            review_clean=1
             break
         fi
-        # If Gate 1 was already green and reviewer couldn't run (offline/empty), don't loop needlessly
-        if [ "$gate_ok" -eq 1 ] && [ ! -s "$rlog" ]; then
-            break
-        fi
+        local before_fp after_fp
+        before_fp="$(git -C "$TARGET_REPO" status --porcelain; git -C "$TARGET_REPO" diff --stat 2>/dev/null || true)"
         local gate_out
         gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
         local fix_msg="Fix all review findings and add missing edge-case tests/hardening for '$target_name' ($phase_id) without deleting existing working functionality:
 $gate_out
 $(tail -n 40 "$rlog" 2>/dev/null || true)
 Ensure ops-core/verify.sh $target_name exits 0 cleanly."
-        if toolchain_ok; then
-            RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$fix_msg" --dir "$TARGET_REPO" || true
+        RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$fix_msg" --dir "$TARGET_REPO" || true
+        after_fp="$(git -C "$TARGET_REPO" status --porcelain; git -C "$TARGET_REPO" diff --stat 2>/dev/null || true)"
+        if [ "$before_fp" = "$after_fp" ]; then
+            log "REVIEW_NOOP: Fix round $round did not modify any files in $TARGET_REPO — refusing silent pass."
+            break
         fi
         round=$((round + 1))
     done
+
+    if [ "$review_clean" -ne 1 ] && grep -qE '\[(BLOCKER|CRITICAL)\]' "${last_rlog:-/dev/null}" 2>/dev/null; then
+        log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL] review findings; refusing to ship."
+        mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
+        return 1
+    fi
 
     if "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
         log "SUCCESS: Phase $phase_id ($target_name) passed verification gate!"
