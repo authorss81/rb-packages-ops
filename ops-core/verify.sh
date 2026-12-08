@@ -31,7 +31,7 @@ RB_BIN="$(command -v rb || true)"
 [ -n "$RB_BIN" ] || { echo "[FAIL] 'rb' compiler binary not found on PATH" >&2; exit 7; }
 
 RAN=0
-for tf in "$PKG_DIR/tests/"*.rb; do
+for tf in "$PKG_DIR/tests/"*.rbl "$PKG_DIR/tests/"*.redblue "$PKG_DIR/tests/"*.rb; do
     [ -f "$tf" ] || continue
     RAN=$((RAN + 1))
     if grep -qE '^[[:space:]]*test[[:space:]]+"' "$tf"; then
@@ -41,5 +41,5 @@ for tf in "$PKG_DIR/tests/"*.rb; do
     fi
 done
 
-[ "$RAN" -gt 0 ] || { echo "[FAIL] No .rb test files found in $PKG_DIR/tests" >&2; exit 8; }
+[ "$RAN" -gt 0 ] || { echo "[FAIL] No .rbl/.redblue/.rb test files found in $PKG_DIR/tests" >&2; exit 8; }
 echo "[PASS] Package '$PKG' passed delta verification ($RAN test file(s))."

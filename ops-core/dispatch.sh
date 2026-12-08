@@ -329,28 +329,28 @@ if sim_cands:
 if track == "pkg":
     print(f'''Implement pure-Redblue package '{target}' ({pid}): {title}.
 Goal: {goal}
-{sim_block}Layout in current repo:
+{sim_block}Layout in current repo (use canonical `.rbl` for new files; `.rb` remains supported for existing packages):
 - packages/{target}/package.json (name, version, description, author, license, main)
 - packages/{target}/rb.toml ([package] name, version, description, license, concept_id = '{phase.get("concept_id", "")}')
 - packages/{target}/README.md
-- packages/{target}/src/{target}.rb (or modular files imported cleanly)
-- packages/{target}/tests/{target}_test.rb (nominal + edge/failure assertions using Redblue `test ... expect ... to be ... end`)
+- packages/{target}/src/{target}.rbl (or modular files imported cleanly)
+- packages/{target}/tests/{target}_test.rbl (nominal + edge/failure assertions using Redblue `test ... expect ... to be ... end`)
 Acceptance criteria:
 {accept}
 Rules:
 1. Pure Redblue syntax only. Zero C/Rust FFI shims, zero placeholders/TODOs.
 2. Prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages (crates.io, PyPI, Go, npm, C) with attribution in rb.toml.
 3. If packages/{target}/src/ already exists, preserve all existing working code/tests (never delete) and extend/harden with real-world edge cases.
-4. Run `rb test` on packages/{target}/tests/{target}_test.rb and verify exit code 0.
+4. Run `rb test` on packages/{target}/tests/ and verify exit code 0.
 5. If blocked by missing Redblue compiler/stdlib support, log `[BLOCKED_BY_CORE]` in docs/ledger/{target}.md (do not edit shared OUT_OF_SCOPE_FINDINGS_LEDGER.md) and stop.''')
 elif track == "app":
     print(f'''Implement Redblue application '{target}' ({pid}): {title}.
 Goal: {goal}
-Layout in current repo:
+Layout in current repo (use canonical `.rbl` for new files; `.rb` remains supported for existing apps):
 - apps/{target}/package.json or rb.toml
 - apps/{target}/README.md
-- apps/{target}/src/{target}.rb (plus helper modules)
-- apps/{target}/tests/{target}_test.rb (thorough unit & integration assertions)
+- apps/{target}/src/{target}.rbl (plus helper modules)
+- apps/{target}/tests/{target}_test.rbl (thorough unit & integration assertions)
 Acceptance criteria:
 {accept}
 Rules:
