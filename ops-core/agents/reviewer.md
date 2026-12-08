@@ -17,6 +17,6 @@ Your job is to find what is WRONG, subtly broken, or exploitable—not to praise
 
 ## Output Format
 List each concrete finding with `file:line` and fix:
-- `[BLOCKER] path/file.rb:42 — <what is wrong/exploitable> — <concrete fix>`
-- `[MAJOR] path/file.rb:88 — <missing edge case/error test>`
+- `[BLOCKER] path/file.rbl:42 — <what is wrong/exploitable> — <concrete fix>`
+- `[MAJOR] path/file.rbl:88 — <missing edge case/error test>`
 If and ONLY if all checks pass with zero edge-case or security gaps, end with `VERDICT: CLEAN`.

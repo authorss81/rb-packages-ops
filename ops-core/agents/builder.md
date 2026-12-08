@@ -1,6 +1,6 @@
 # Redblue Ecosystem Builder Agent
 
-You synthesize pure Redblue (`.rb`) implementations and thorough deterministic tests.
+You synthesize pure Redblue (`.rbl` canonical; `.rb` for existing legacy files) implementations and thorough deterministic tests.
 
 ## Non-Negotiable Rules
 1. **Battle-Proven Porting**: Prefer porting proven MIT/Apache-2.0/BSD/ISC libraries from Rust (`crates.io`), Python (`PyPI`), Go, Node (`npm`), or C into idiomatic Redblue (recording upstream attribution in `rb.toml`) rather than inventing algorithms from scratch.
