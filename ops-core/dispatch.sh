@@ -161,6 +161,9 @@ if issue_num:
     outcome["upstream_issue_number"] = int(issue_num)
 if issue_url:
     outcome["upstream_issue_url"] = issue_url
+if os.environ.get("RBOPS_ADD_SLICE") == "1":
+    outcome["add_slice"] = True
+    outcome["next_slice_goal"] = os.environ.get("RBOPS_NEXT_SLICE_GOAL", "")
 Path(out_path).write_text(json.dumps(outcome, indent=2) + "\n", encoding="utf-8")
 PY
 }
@@ -353,7 +356,7 @@ run_phase() {
         local rlog="$LOG_DIR/$phase_id.review.$round.log"
         last_rlog="$rlog"
         : > "$rlog"
-        local review_req="Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps."
+        local review_req="Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps. If after your audit this target still needs another dedicated hardening slice to reach world-class production quality (even at slice 3+), include a line 'NEEDS_MORE_SLICES: <concise goal for next slice>'."
         if toolchain_ok; then
             RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
         else
@@ -389,7 +392,13 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
 
     if "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
         log "SUCCESS: Phase $phase_id ($target_name) passed verification gate!"
-        mark_phase_status "$phase_id" "completed"
+        local add_slice_flag="0" next_slice_goal=""
+        if [ -n "${last_rlog:-}" ] && grep -qi 'NEEDS_MORE_SLICES:' "$last_rlog" 2>/dev/null; then
+            add_slice_flag="1"
+            next_slice_goal="$(grep -i 'NEEDS_MORE_SLICES:' "$last_rlog" | tail -n 1 | sed 's/.*NEEDS_MORE_SLICES:[[:space:]]*//I' | head -c 300)"
+            log "Reviewer requested follow-up slice for $target_name: $next_slice_goal"
+        fi
+        RBOPS_ADD_SLICE="$add_slice_flag" RBOPS_NEXT_SLICE_GOAL="$next_slice_goal" mark_phase_status "$phase_id" "completed"
         return 0
     elif detect_core_blocker "$target_name" "$phase_log"; then
         local reopened_now issue_info issue_num issue_url
