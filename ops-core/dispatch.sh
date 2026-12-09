@@ -65,7 +65,7 @@ rev = (d.get("agent") or {}).get("reviewer") or {}
 if rev.get("mode") != "primary":
     sys.exit(1)
 perm = rev.get("permission") or {}
-for k in ("edit", "write", "bash"):
+for k in ("edit", "write", "bash", "task", "webfetch", "websearch", "external_directory", "todowrite", "skill", "lsp", "question", "doom_loop"):
     if perm.get(k) != "deny":
         sys.exit(1)
 PY
@@ -91,7 +91,8 @@ run_agent() {
         if assert_reviewer_read_only; then
             extra_args+=(--agent reviewer)
         else
-            log "WARN: reviewer config missing strict read-only permissions; running default agent"
+            log "REVIEW REFUSED: reviewer config missing strict read-only deny permissions"
+            return 1
         fi
     fi
 
@@ -105,11 +106,18 @@ run_agent() {
         call_msg="Read and execute the full task instructions stored in ${pfile}."
     fi
 
-    local m code pre post growth cur_bytes last_bytes last_act_ts now_ts idle_for eff_idle stalled tree_before cur_tree ag_pid
+    local nowork_count=0 nowork_note=""
+    local m code pre post growth cur_bytes last_bytes last_act_ts now_ts idle_for eff_idle stalled tree_before tree_after cur_tree ag_pid
     for m in $(echo "$models" | tr ',' ' '); do
         m="$(echo "$m" | tr -d ' \r')"
         [ -n "$m" ] || continue
         log "invoking model -> $m (role: $role)"
+
+        local eff_msg="$call_msg"
+        if [ -n "$eff_msg" ] && [ -n "$nowork_note" ]; then
+            eff_msg="${nowork_note}
+${eff_msg}"
+        fi
 
         pre=$(wc -c < "$logfile" 2>/dev/null || echo 0)
         tree_before="$(tree_fingerprint)"
@@ -118,12 +126,18 @@ run_agent() {
         stalled=0
         code=0
 
-        if [ -n "$call_msg" ]; then
-            timeout "$call_timeout" opencode run --model "$m" "${extra_args[@]}" "$@" "$call_msg" >>"$logfile" 2>&1 &
+        if [ -n "$eff_msg" ]; then
+            timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "$@" "$eff_msg" >>"$logfile" 2>&1 &
         else
-            timeout "$call_timeout" opencode run --model "$m" "${extra_args[@]}" "$@" >>"$logfile" 2>&1 &
+            timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "$@" >>"$logfile" 2>&1 &
         fi
         ag_pid=$!
+
+        local _q=0
+        while [ "$_q" -lt 5 ] && kill -0 "$ag_pid" 2>/dev/null; do
+            sleep 0.5
+            _q=$((_q + 1))
+        done
 
         while kill -0 "$ag_pid" 2>/dev/null; do
             sleep 15
@@ -157,6 +171,19 @@ run_agent() {
 
         post=$(wc -c < "$logfile" 2>/dev/null || echo 0)
         growth=$((post - pre))
+        tree_after="$(tree_fingerprint)"
+
+        if [ "$role" = "build" ] && [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && [ "$tree_after" = "$tree_before" ] && [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" != "1" ]; then
+            nowork_count=$((nowork_count + 1))
+            log "model $m exited 0 (+$growth bytes) but made zero workspace edits (no_work=$nowork_count)"
+            nowork_note="NOTE: Prior model '$m' exited without editing any files. You MUST inspect the workspace and write/edit the required source and test files."
+            if [ "$nowork_count" -ge 2 ]; then
+                [ -z "$pfile" ] || rm -f "$pfile"
+                log "ERROR: 2 consecutive build models made zero workspace edits."
+                return 76
+            fi
+            continue
+        fi
 
         if [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && { [ "$growth" -ge "$min_output" ] || [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" = "1" ]; }; then
             [ -z "$pfile" ] || rm -f "$pfile"
@@ -688,15 +715,20 @@ PY
     local round=1
     local max_rounds=3
     local review_clean=0
+    local review_failed=0
     local last_rlog=""
-    while [ "$round" -le "$max_rounds" ]; do
+    while [ "$round" -le "$((max_rounds + 1))" ]; do
         log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
         local rlog="$LOG_DIR/$phase_id.review.$round.log"
         last_rlog="$rlog"
         : > "$rlog"
         local review_req="Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps. If after your audit this target still needs another dedicated hardening slice to reach world-class production quality (even at slice 3+), include a line 'NEEDS_MORE_SLICES: <concise goal for next slice>'."
         if toolchain_ok; then
-            RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
+            if ! RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO"; then
+                log "REVIEW_FAILED: Review round $round failed across all models."
+                review_failed=1
+                break
+            fi
         else
             review_clean=1
             break
@@ -705,8 +737,17 @@ PY
             review_clean=1
             break
         fi
+        if ! grep -qE '\[(BLOCKER|CRITICAL|MAJOR)\]' "$rlog" 2>/dev/null; then
+            log "REVIEW_INVALID: Review round $round produced neither VERDICT: CLEAN nor [BLOCKER]/[CRITICAL]/[MAJOR] findings."
+            review_failed=1
+            break
+        fi
+        if [ "$round" -gt "$max_rounds" ]; then
+            log "REVIEW_MAX_ROUNDS: Verification-only round $((max_rounds + 1)) still found issues."
+            break
+        fi
         local before_fp after_fp
-        before_fp="$(git -C "$TARGET_REPO" status --porcelain; git -C "$TARGET_REPO" diff --stat 2>/dev/null || true)"
+        before_fp="$(tree_fingerprint)"
         local gate_out
         gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
         local fix_msg="Fix all review findings and add missing edge-case tests/hardening for '$target_name' ($phase_id) without deleting existing working functionality:
@@ -714,7 +755,7 @@ $gate_out
 $(tail -n 40 "$rlog" 2>/dev/null || true)
 Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$fix_msg" --dir "$TARGET_REPO" || true
-        after_fp="$(git -C "$TARGET_REPO" status --porcelain; git -C "$TARGET_REPO" diff --stat 2>/dev/null || true)"
+        after_fp="$(tree_fingerprint)"
         if [ "$before_fp" = "$after_fp" ]; then
             log "REVIEW_NOOP: Fix round $round did not modify any files in $TARGET_REPO — refusing silent pass."
             break
@@ -722,8 +763,8 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         round=$((round + 1))
     done
 
-    if [ "$review_clean" -ne 1 ] && grep -qE '\[(BLOCKER|CRITICAL)\]' "${last_rlog:-/dev/null}" 2>/dev/null; then
-        log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL] review findings; refusing to ship."
+    if [ "$review_clean" -ne 1 ] && { [ "$review_failed" -eq 1 ] || grep -qE '\[(BLOCKER|CRITICAL|MAJOR)\]' "${last_rlog:-/dev/null}" 2>/dev/null; }; then
+        log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL]/[MAJOR] or failed review; refusing to ship."
         mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
         stop_checkpoint_loop 1
         trap - EXIT INT TERM

@@ -1,6 +1,6 @@
 # authorss81/rb-packages-ops
 
-Autonomous orchestrator for [`authorss81/rb-packages`](https://github.com/authorss81/rb-packages) (Redblue Consolidated Packages (<=8 Workers, CAS Synced to rb-pkg)).
+Autonomous orchestrator for [`authorss81/rb-packages`](https://github.com/authorss81/rb-packages) (Redblue Consolidated Packages (<=12 Workers, CAS Synced to rb-pkg)).
 
 ## Workflows
 - `.github/workflows/worker.yml`: Up to 18 parallel OpenCode workers (2 reserved CI slots), executing `ops-core/dispatch.sh`.
