@@ -31,6 +31,46 @@ toolchain_ok() {
     return 0
 }
 
+infra_failure() {
+    local logfile="$1"
+    local pre="${2:-0}"
+    tail -c "+$((pre + 1))" "$logfile" 2>/dev/null | grep -qiE         '(ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|429 Too Many Requests|rate limit|quota exceeded|service unavailable|bad gateway|502|503|504|HTTP[/ ]5[0-9]{2}|Model not found|ProviderModelNotFoundError|unknown model|invalid model|no such model|free usage limit|FreeTierError|insufficient quota|overloaded|unexpected server error|Upstream request failed|UnknownError|stream stalled)'
+}
+
+tree_fingerprint() {
+    [ -d "$TARGET_REPO/.git" ] || { printf 'none'; return 0; }
+    {
+        git -C "$TARGET_REPO" rev-parse HEAD 2>/dev/null || true
+        git -C "$TARGET_REPO" status --porcelain 2>/dev/null || true
+        git -C "$TARGET_REPO" diff HEAD 2>/dev/null || true
+        git -C "$TARGET_REPO" ls-files --others --exclude-standard -z 2>/dev/null | xargs -0 sha256sum 2>/dev/null || true
+    } | sha256sum | cut -d' ' -f1
+}
+
+assert_reviewer_read_only() {
+    local cfg=""
+    if [ -f "$TARGET_REPO/opencode.json" ]; then
+        cfg="$TARGET_REPO/opencode.json"
+    elif [ -f "$HOME/.config/opencode/opencode.json" ]; then
+        cfg="$HOME/.config/opencode/opencode.json"
+    fi
+    [ -n "$cfg" ] || return 1
+    python3 - "$cfg" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+rev = (d.get("agent") or {}).get("reviewer") or {}
+if rev.get("mode") != "primary":
+    sys.exit(1)
+perm = rev.get("permission") or {}
+for k in ("edit", "write", "bash"):
+    if perm.get(k) != "deny":
+        sys.exit(1)
+PY
+}
+
 run_agent() {
     local models="$1"
     local logfile="$2"
@@ -38,37 +78,109 @@ run_agent() {
     shift 3
 
     local role="${RBOPS_AGENT_ROLE:-build}"
-    local m code pre post growth
+    local call_timeout="${MODEL_TIMEOUT:-1800}"
+    local idle_cap="${RBOPS_IDLE_TIMEOUT:-1200}"
+    local first_byte_idle="${RBOPS_FIRST_BYTE_IDLE:-600}"
+    local min_output="${RBOPS_MIN_OUTPUT:-500}"
+    local extra_args=()
 
+    if [ "$role" = "review" ]; then
+        local review_cap="${RBOPS_REVIEW_TIMEOUT:-1800}"
+        idle_cap="${RBOPS_REVIEW_IDLE_TIMEOUT:-720}"
+        [ "$call_timeout" -gt "$review_cap" ] && call_timeout="$review_cap"
+        if assert_reviewer_read_only; then
+            extra_args+=(--agent reviewer)
+        else
+            log "WARN: reviewer config missing strict read-only permissions; running default agent"
+        fi
+    fi
+
+    local call_msg="$msg"
+    local pfile=""
+    local msg_bytes
+    msg_bytes=$(printf '%s' "$call_msg" | wc -c)
+    if [ "$msg_bytes" -gt 95000 ]; then
+        pfile="$TARGET_REPO/.rbops_prompt.${WORKER_ID}.$$.txt"
+        printf '%s' "$call_msg" > "$pfile"
+        call_msg="Read and execute the full task instructions stored in ${pfile}."
+    fi
+
+    local m code pre post growth cur_bytes last_bytes last_act_ts now_ts idle_for eff_idle stalled tree_before cur_tree ag_pid
     for m in $(echo "$models" | tr ',' ' '); do
         m="$(echo "$m" | tr -d ' \r')"
         [ -n "$m" ] || continue
         log "invoking model -> $m (role: $role)"
 
         pre=$(wc -c < "$logfile" 2>/dev/null || echo 0)
+        tree_before="$(tree_fingerprint)"
+        last_bytes="$pre"
+        last_act_ts=$(date +%s)
+        stalled=0
         code=0
-        if [ -n "$msg" ]; then
-            timeout "${MODEL_TIMEOUT:-1800}" opencode run --model "$m" "$@" "$msg" >>"$logfile" 2>&1 || code=$?
+
+        if [ -n "$call_msg" ]; then
+            timeout "$call_timeout" opencode run --model "$m" "${extra_args[@]}" "$@" "$call_msg" >>"$logfile" 2>&1 &
         else
-            timeout "${MODEL_TIMEOUT:-1800}" opencode run --model "$m" "$@" >>"$logfile" 2>&1 || code=$?
+            timeout "$call_timeout" opencode run --model "$m" "${extra_args[@]}" "$@" >>"$logfile" 2>&1 &
         fi
+        ag_pid=$!
+
+        while kill -0 "$ag_pid" 2>/dev/null; do
+            sleep 15
+            kill -0 "$ag_pid" 2>/dev/null || break
+            [ "$idle_cap" -gt 0 ] || continue
+            now_ts=$(date +%s)
+            cur_bytes=$(wc -c < "$logfile" 2>/dev/null || echo 0)
+            cur_tree="$(tree_fingerprint)"
+            if [ "$cur_bytes" -gt "$last_bytes" ] || [ "$cur_tree" != "$tree_before" ]; then
+                last_bytes="$cur_bytes"
+                tree_before="$cur_tree"
+                last_act_ts="$now_ts"
+            else
+                idle_for=$((now_ts - last_act_ts))
+                eff_idle="$idle_cap"
+                if [ "$((cur_bytes - pre))" -le 128 ] && [ "$first_byte_idle" -lt "$eff_idle" ]; then
+                    eff_idle="$first_byte_idle"
+                fi
+                if [ "$idle_for" -ge "$eff_idle" ]; then
+                    stalled=1
+                    log "model $m stalled (no log/tree growth for ${idle_for}s >= ${eff_idle}s) — terminating early"
+                    kill -TERM "$ag_pid" 2>/dev/null || true
+                    sleep 2
+                    kill -KILL "$ag_pid" 2>/dev/null || true
+                    break
+                fi
+            fi
+        done
+        wait "$ag_pid" 2>/dev/null || code=$?
+        [ "$stalled" -eq 1 ] && [ "$code" -eq 0 ] && code=124
 
         post=$(wc -c < "$logfile" 2>/dev/null || echo 0)
         growth=$((post - pre))
 
-        if [ "$code" -eq 0 ] && [ "$growth" -ge 80 ]; then
+        if [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && { [ "$growth" -ge "$min_output" ] || [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" = "1" ]; }; then
+            [ -z "$pfile" ] || rm -f "$pfile"
             log "model $m completed turn cleanly (+$growth bytes)."
             return 0
         else
-            log "model $m exited $code (growth: $growth bytes). Trying next fallback..."
+            if infra_failure "$logfile" "$pre"; then
+                log "model $m hit transient infra/rate error (exit=$code, growth=$growth bytes). Trying next fallback..."
+            else
+                log "model $m exited $code (growth: $growth bytes). Trying next fallback..."
+            fi
         fi
     done
 
+    [ -z "$pfile" ] || rm -f "$pfile"
     log "ERROR: all models in chain exhausted."
     return 1
 }
 
 select_phase() {
+    if [ -f "$OPS_ROOT/phases/.stop" ]; then
+        log "phases/.stop present — pipeline halted"
+        return 3
+    fi
     local phases_file="$OPS_ROOT/phases.json"
     if [ ! -f "$phases_file" ]; then
         log "phases.json missing"
@@ -91,14 +203,19 @@ if data.get("locked", False):
 phases = data.get("phases", [])
 completed_ids = {p["id"] for p in phases if p.get("status") == "completed"}
 
-eligible = []
+eligible_fresh = []
+eligible_yielded = []
 for p in phases:
     if p.get("status") != "pending":
         continue
     deps = p.get("depends_on") or []
     if all(d in completed_ids for d in deps):
-        eligible.append(p["id"])
+        if int(p.get("deferred_attempts") or 0) >= 3:
+            eligible_yielded.append(p["id"])
+        else:
+            eligible_fresh.append(p["id"])
 
+eligible = eligible_fresh + eligible_yielded
 if not eligible:
     sys.exit(3)
 
@@ -115,9 +232,7 @@ LAST_WIP_TREE=""
 push_wip_checkpoint() {
     local phase_id="$1"
     [ -d "$TARGET_REPO/.git" ] || return 0
-    local ops_url dirty tmp_idx tree commit
-    ops_url="$(git -C "$OPS_ROOT" remote get-url origin 2>/dev/null || true)"
-    [ -n "$ops_url" ] || return 0
+    local dirty tmp_idx tree commit
     dirty="$(git -C "$TARGET_REPO" status --porcelain 2>/dev/null || true)"
     [ -n "$dirty" ] || return 0
     tmp_idx="$(mktemp)"
@@ -131,9 +246,9 @@ push_wip_checkpoint() {
     rm -f "$tmp_idx"
     [ -n "$tree" ] || return 0
     [ "$tree" != "${LAST_WIP_TREE:-}" ] || return 0
-    commit="$(git -C "$TARGET_REPO" commit-tree "$tree" -m "wip: $phase_id $(date -u +%s)" 2>/dev/null || true)"
+    commit="$(git -C "$TARGET_REPO" commit-tree "$tree" -p HEAD -m "wip: $phase_id $(date -u +%s)" 2>/dev/null || true)"
     [ -n "$commit" ] || return 0
-    if git -C "$TARGET_REPO" push -f "$ops_url" "$commit:refs/heads/wip/$phase_id" >/dev/null 2>&1; then
+    if git -C "$OPS_ROOT" fetch "$TARGET_REPO" "$commit" >/dev/null 2>&1 && git -C "$OPS_ROOT" push -f origin "FETCH_HEAD:refs/heads/wip/$phase_id" >/dev/null 2>&1; then
         LAST_WIP_TREE="$tree"
     fi
 }
@@ -164,12 +279,10 @@ stop_checkpoint_loop() {
 resume_wip_checkpoint() {
     local phase_id="$1"
     [ -d "$TARGET_REPO/.git" ] || return 1
-    local ops_url
-    ops_url="$(git -C "$OPS_ROOT" remote get-url origin 2>/dev/null || true)"
-    [ -n "$ops_url" ] || return 1
     if git -C "$OPS_ROOT" ls-remote --exit-code --heads origin "wip/$phase_id" >/dev/null 2>&1; then
-        if git -C "$TARGET_REPO" fetch "$ops_url" "refs/heads/wip/$phase_id" >/dev/null 2>&1; then
-            if git -C "$TARGET_REPO" checkout FETCH_HEAD -- . >/dev/null 2>&1; then
+        if git -C "$OPS_ROOT" fetch origin "refs/heads/wip/$phase_id" >/dev/null 2>&1 && git -C "$TARGET_REPO" fetch "$OPS_ROOT" FETCH_HEAD >/dev/null 2>&1; then
+            if git -C "$TARGET_REPO" merge --squash --no-edit -X theirs FETCH_HEAD >/dev/null 2>&1; then
+                git -C "$TARGET_REPO" reset >/dev/null 2>&1 || true
                 log "RESUMED: Restored interrupted WIP checkpoint from origin/wip/$phase_id"
                 return 0
             fi
@@ -206,6 +319,11 @@ for p in data.get("phases", []):
             attempts += 1
             if attempts >= 3 and status == "pending":
                 status = "needs_human"
+        elif inc_attempt == "inc_defer":
+            defers = int(p.get("deferred_attempts") or 0) + 1
+            p["deferred_attempts"] = defers
+            if defers >= 5 and status == "pending":
+                status = "blocked_infra"
         p["attempts"] = attempts
         p["status"] = status
         if issue_num:
@@ -223,6 +341,7 @@ outcome = {
     "phase_id": pid,
     "status": status,
     "attempts": attempts,
+    "deferred_attempts": int(next((x.get("deferred_attempts") or 0 for x in data.get("phases", []) if x.get("id") == pid), 0)),
     "reopened_count": reopened,
     "target_name": target_name,
     "concept_id": concept_id,
@@ -472,8 +591,15 @@ run_phase() {
     fi
 
     local resumed_wip="0"
+    local skip_build="0"
+    local is_harden
+    is_harden=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); p=next(x for x in d['phases'] if x['id']==sys.argv[2]); print('1' if p.get('is_hardening') else '0')" "$OPS_ROOT/phases.json" "$phase_id" 2>/dev/null || echo 0)
     if resume_wip_checkpoint "$phase_id"; then
         resumed_wip="1"
+        if [ "$is_harden" != "1" ] && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" >/dev/null 2>&1; then
+            skip_build="1"
+            log "RESUMED: WIP checkpoint already passes verify.sh — skipping build turn and entering review/fix!"
+        fi
     fi
 
     local prompt_msg
@@ -487,8 +613,14 @@ ${prompt_msg}"
     trap 'stop_checkpoint_loop 1' EXIT INT TERM
     start_checkpoint_loop "$phase_id"
 
-    if toolchain_ok; then
+    local build_rc=0
+    local start_fp
+    start_fp="$(tree_fingerprint)"
+    if [ "$skip_build" = "1" ]; then
+        log "RESUMED: entering adversarial review/fix directly."
+    elif toolchain_ok; then
         RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$prompt_msg" --dir "$TARGET_REPO" || {
+            build_rc=$?
             log "Synthesis turn ended with non-zero status; checking verification gate."
         }
     else
@@ -630,8 +762,15 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         trap - EXIT INT TERM
         return 0
     else
-        log "FAILURE: Phase $phase_id ($target_name) failed verification gate; recording attempt."
-        mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
+        local end_fp
+        end_fp="$(tree_fingerprint)"
+        if [ "${build_rc:-0}" -ne 0 ] && [ "$gate_ok" -eq 0 ] && [ "$end_fp" = "${start_fp:-}" ]; then
+            log "DEFERRED_INFRA: All models exhausted with no workspace changes; recording infra deferral."
+            mark_phase_status "$phase_id" "pending" "" "" "inc_defer"
+        else
+            log "FAILURE: Phase $phase_id ($target_name) failed verification gate; recording attempt."
+            mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
+        fi
         stop_checkpoint_loop 1
         trap - EXIT INT TERM
         return 1
