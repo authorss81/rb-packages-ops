@@ -112,7 +112,7 @@ mark_phase_status() {
     local new_status="$2"
     local outcome_file="$LOG_DIR/${WORKER_ID}.outcome.json"
     python3 - "$OPS_ROOT/phases.json" "$phase_id" "$new_status" "$outcome_file" "${3:-}" "${4:-}" "${5:-}" <<'PY'
-import json, sys
+import json, os, sys
 from pathlib import Path
 
 path, pid, status, out_path, issue_num, issue_url, inc_attempt = sys.argv[1:8]
@@ -376,7 +376,7 @@ else:
 Goal: {goal}
 Requirements:
 1. Write a real, sorry-free Lean 4 proof in `lean/{target}.lean` verified by `lean` (no `sorry` or `admit`).
-2. Translate/integrate it in `theorems/{target}.rb`, `modules/`, and `tests/{target}_test.rb` (and wire into `run_tests.rb` / `tests/run.rb`).
+2. Translate/integrate it in `theorems/{target}.rbl`, `modules/`, and `tests/{target}_test.rbl` (and wire into `run_tests.rb` / `tests/run.rb`, or `.rbl` equivalents). Use `.rbl` for all new Redblue files.
 Acceptance criteria:
 {accept}
 Verify both `lean lean/{target}.lean` and `rb run run_tests.rb` pass without stubs or placeholders.''')
