@@ -47,6 +47,39 @@ tree_fingerprint() {
     } | sha256sum | cut -d' ' -f1
 }
 
+# Cumulative CPU ticks for a process and all of its descendants.
+# A model that is thinking/streaming keeps consuming CPU even when its stdout
+# is block-buffered and no bytes reach the log yet, so CPU activity is a far
+# better liveness signal than "did the log file grow".
+proc_tree_cpu_ticks() {
+    python3 - "$1" <<'PY' 2>/dev/null || echo 0
+import os, sys
+root = int(sys.argv[1])
+parents, cpu = {}, {}
+for d in os.listdir('/proc'):
+    if not d.isdigit():
+        continue
+    try:
+        with open(f'/proc/{d}/stat', 'r') as fh:
+            raw = fh.read()
+        close = raw.rfind(')')
+        fields = raw[close + 2:].split()
+        pid = int(d)
+        parents[pid] = int(fields[1])
+        cpu[pid] = int(fields[11]) + int(fields[12])
+    except Exception:
+        continue
+members, stack = {root}, [root]
+while stack:
+    cur = stack.pop()
+    for pid, ppid in parents.items():
+        if ppid == cur and pid not in members:
+            members.add(pid)
+            stack.append(pid)
+print(sum(cpu.get(p, 0) for p in members))
+PY
+}
+
 assert_reviewer_read_only() {
     local cfg=""
     if [ -f "$TARGET_REPO/opencode.json" ]; then
@@ -71,6 +104,18 @@ for k in ("edit", "write", "bash", "task", "webfetch", "websearch", "external_di
 PY
 }
 
+rotate_key() {
+    local pool="${RBOPS_KEY_POOL:-}"
+    [ -n "$pool" ] || return 1
+    local pick
+    pick=$(printf '%s
+' $pool | grep -vxF "${OPENCODE_API_KEY:-}" | shuf -n 1 2>/dev/null || true)
+    [ -n "$pick" ] || return 1
+    export OPENCODE_API_KEY="$pick"
+    log "rotated OPENCODE_API_KEY after quota/rate failure"
+    return 0
+}
+
 run_agent() {
     local models="$1"
     local logfile="$2"
@@ -78,15 +123,14 @@ run_agent() {
     shift 3
 
     local role="${RBOPS_AGENT_ROLE:-build}"
-    local call_timeout="${MODEL_TIMEOUT:-1800}"
-    local idle_cap="${RBOPS_IDLE_TIMEOUT:-1200}"
-    local first_byte_idle="${RBOPS_FIRST_BYTE_IDLE:-600}"
+    local call_timeout="${MODEL_TIMEOUT:-3600}"
+    local idle_cap="${RBOPS_IDLE_TIMEOUT:-3600}"
     local min_output="${RBOPS_MIN_OUTPUT:-500}"
     local extra_args=()
 
     if [ "$role" = "review" ]; then
         local review_cap="${RBOPS_REVIEW_TIMEOUT:-1800}"
-        idle_cap="${RBOPS_REVIEW_IDLE_TIMEOUT:-720}"
+        idle_cap="${RBOPS_REVIEW_IDLE_TIMEOUT:-1800}"
         [ "$call_timeout" -gt "$review_cap" ] && call_timeout="$review_cap"
         if assert_reviewer_read_only; then
             extra_args+=(--agent reviewer)
@@ -107,10 +151,18 @@ run_agent() {
     fi
 
     local nowork_count=0 nowork_note=""
-    local m code pre post growth cur_bytes last_bytes last_act_ts now_ts idle_for eff_idle stalled tree_before tree_after cur_tree ag_pid
+    local m code pre post growth cur_bytes last_bytes last_act_ts now_ts idle_for eff_idle stalled tree_before tree_after cur_tree cur_cpu last_cpu ag_pid
     for m in $(echo "$models" | tr ',' ' '); do
         m="$(echo "$m" | tr -d ' \r')"
         [ -n "$m" ] || continue
+        if [ "$role" = "build" ]; then
+            nw_hits=$(grep -cxF "$m" "$LOG_DIR/zero_work_models" 2>/dev/null || true)
+            [ -n "$nw_hits" ] || nw_hits=0
+            if [ "$nw_hits" -ge 2 ]; then
+                log "skipping model $m: $nw_hits zero-edit turns earlier in this job"
+                continue
+            fi
+        fi
         log "invoking model -> $m (role: $role)"
 
         local eff_msg="$call_msg"
@@ -120,9 +172,11 @@ ${eff_msg}"
         fi
 
         pre=$(wc -c < "$logfile" 2>/dev/null || echo 0)
-        tree_before="$(tree_fingerprint)"
+        tree_start="$(tree_fingerprint)"
+        tree_before="$tree_start"
         last_bytes="$pre"
         last_act_ts=$(date +%s)
+        last_cpu=""
         stalled=0
         code=0
 
@@ -146,19 +200,18 @@ ${eff_msg}"
             now_ts=$(date +%s)
             cur_bytes=$(wc -c < "$logfile" 2>/dev/null || echo 0)
             cur_tree="$(tree_fingerprint)"
-            if [ "$cur_bytes" -gt "$last_bytes" ] || [ "$cur_tree" != "$tree_before" ]; then
+            cur_cpu="$(proc_tree_cpu_ticks "$ag_pid")"
+            if [ "$cur_bytes" -gt "$last_bytes" ] || [ "$cur_tree" != "$tree_before" ] || { [ -n "$cur_cpu" ] && [ "$cur_cpu" != "$last_cpu" ]; }; then
                 last_bytes="$cur_bytes"
                 tree_before="$cur_tree"
+                last_cpu="$cur_cpu"
                 last_act_ts="$now_ts"
             else
                 idle_for=$((now_ts - last_act_ts))
                 eff_idle="$idle_cap"
-                if [ "$((cur_bytes - pre))" -le 128 ] && [ "$first_byte_idle" -lt "$eff_idle" ]; then
-                    eff_idle="$first_byte_idle"
-                fi
                 if [ "$idle_for" -ge "$eff_idle" ]; then
                     stalled=1
-                    log "model $m stalled (no log/tree growth for ${idle_for}s >= ${eff_idle}s) — terminating early"
+                    log "model $m stalled (no log/tree/CPU activity for ${idle_for}s >= ${eff_idle}s) — terminating early"
                     kill -TERM "$ag_pid" 2>/dev/null || true
                     sleep 2
                     kill -KILL "$ag_pid" 2>/dev/null || true
@@ -173,9 +226,12 @@ ${eff_msg}"
         growth=$((post - pre))
         tree_after="$(tree_fingerprint)"
 
-        if [ "$role" = "build" ] && [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && [ "$tree_after" = "$tree_before" ] && [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" != "1" ]; then
+        if [ "$role" = "build" ] && [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && [ "$tree_after" = "$tree_start" ] && [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" != "1" ]; then
             nowork_count=$((nowork_count + 1))
             log "model $m exited 0 (+$growth bytes) but made zero workspace edits (no_work=$nowork_count)"
+            mkdir -p "$LOG_DIR" 2>/dev/null || true
+            printf '%s
+' "$m" >> "$LOG_DIR/zero_work_models" 2>/dev/null || true
             nowork_note="NOTE: Prior model '$m' exited without editing any files. You MUST inspect the workspace and write/edit the required source and test files."
             if [ "$nowork_count" -ge 2 ]; then
                 [ -z "$pfile" ] || rm -f "$pfile"
@@ -192,6 +248,7 @@ ${eff_msg}"
         else
             if infra_failure "$logfile" "$pre"; then
                 log "model $m hit transient infra/rate error (exit=$code, growth=$growth bytes). Trying next fallback..."
+                rotate_key || true
             else
                 log "model $m exited $code (growth: $growth bytes). Trying next fallback..."
             fi
@@ -630,7 +687,9 @@ run_phase() {
     fi
 
     local prompt_msg
-    prompt_msg="$(build_prompt "$phase_id")"
+    prompt_msg="Be fast: inspect each file at most once, then write the implementation and tests with the edit/write tools. Do not narrate, do not restate this prompt, and finish well inside the phase budget.
+
+$(build_prompt "$phase_id")"
     if [ "$resumed_wip" = "1" ]; then
         prompt_msg="RESUMED WORK from wip/${phase_id}: Existing files from an interrupted attempt are already in the workspace. Inspect them, preserve valid passing code/tests, and finish any remaining requirements and review fixes.
 
@@ -722,7 +781,7 @@ PY
         local rlog="$LOG_DIR/$phase_id.review.$round.log"
         last_rlog="$rlog"
         : > "$rlog"
-        local review_req="Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps. If after your audit this target still needs another dedicated hardening slice to reach world-class production quality (even at slice 3+), include a line 'NEEDS_MORE_SLICES: <concise goal for next slice>'."
+        local review_req="Be fast: inspect only the target's src/ and tests/, make at most 10 tool calls, and reply with findings immediately (no narration). Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps. If after your audit this target still needs another dedicated hardening slice to reach world-class production quality (even at slice 3+), include a line 'NEEDS_MORE_SLICES: <concise goal for next slice>'."
         if toolchain_ok; then
             if ! RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO"; then
                 log "REVIEW_FAILED: Review round $round failed across all models."
@@ -750,7 +809,7 @@ PY
         before_fp="$(tree_fingerprint)"
         local gate_out
         gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
-        local fix_msg="Fix all review findings and add missing edge-case tests/hardening for '$target_name' ($phase_id) without deleting existing working functionality:
+        local fix_msg="Be fast: apply every fix and write files immediately; do not narrate or re-read unchanged files. Fix all review findings and add missing edge-case tests/hardening for '$target_name' ($phase_id) without deleting existing working functionality:
 $gate_out
 $(tail -n 40 "$rlog" 2>/dev/null || true)
 Ensure ops-core/verify.sh $target_name exits 0 cleanly."

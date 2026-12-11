@@ -271,6 +271,7 @@ jobs:
           K19: ${{ secrets.OPENCODE_KEY_19 }}
           K20: ${{ secrets.OPENCODE_KEY_20 }}
           MATRIX_WORKER_ID: ${{ matrix.worker_id }}
+          WORKER_MATRIX: ${{ needs.prepare.outputs.worker_matrix }}
           JOB_START_EPOCH: ${{ steps.job_timer.outputs.start_epoch }}
           FORCED_PHASE: ${{ github.event.inputs.phase_id }}
           OPS_REPO_SLUG: ${{ github.repository }}
@@ -283,6 +284,17 @@ jobs:
           VAR="K${MATRIX_WORKER_ID}"
           export OPENCODE_API_KEY="$(printf '%s' "${!VAR:-}" | tr -dc '\041-\176')"
           [ -n "$OPENCODE_API_KEY" ] || { echo "No API key bound for slot ${MATRIX_WORKER_ID}"; exit 1; }
+          # Mid-run failover may only use keys whose slot is NOT in this run's
+          # matrix. Two live workers must never share an OPENCODE key.
+          export RBOPS_KEY_POOL=""
+          MATRIX_CSV="$(printf '%s' "${WORKER_MATRIX:-}" | tr -d '[] ')"
+          for _k in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            case ",$MATRIX_CSV," in *",$_k,"*) continue;; esac
+            _v="K${_k}"
+            [ -n "${!_v:-}" ] && RBOPS_KEY_POOL="${RBOPS_KEY_POOL}${!_v},"
+          done
+          mkdir -p logs
+          rm -f logs/zero_work_models 2>/dev/null || true
           export WORKER_ID="worker-${MATRIX_WORKER_ID}"
           export WORKER_INDEX=$(( MATRIX_WORKER_ID - 1 ))
           export ORG_NAME="authorss81"
@@ -464,12 +476,15 @@ jobs:
                       p["upstream_issue_url"] = out["upstream_issue_url"]
                   if out.get("duplicate_of"):
                       p["duplicate_of"] = out["duplicate_of"]
-                  # Continuous slicing: immediately queue slice+1 if slice < 3 or reviewer requested more slices (4+)
+                  # Hardening is scheduled by the auditor's O(1) harden_cursor at a
+                  # capped rate, never automatically after every delivery. Queueing
+                  # slice 2 and 3 for every package filled the queue with rework and
+                  # starved new-package synthesis (4 new packages in 20 hours).
                   if forced_st == "completed" and "pkg" in ("pkg", "app") and not out.get("duplicate_of"):
                       tkey = "package" if "pkg" == "pkg" else "app"
                       tgt = p.get(tkey)
                       cur_sl = int(p.get("slice") or 1)
-                      want_next = (cur_sl < 3) or bool(out.get("add_slice"))
+                      want_next = bool(out.get("add_slice")) and cur_sl < 6
                       if tgt and want_next:
                           next_sl = cur_sl + 1
                           already = any(
@@ -568,6 +583,18 @@ jobs:
               return p.get("package") or p.get("app") or p.get("component") or p.get("id")
 
           busy = {target_of(p) for p in phases if p.get("status") == "in_progress"}
+          MIN_TAIL_MIN = 20
+
+          def _fits(p):
+              t = int(p.get("timeout_min") or 90)
+              return elapsed + t * 60 + 600 <= job_limit
+
+          def _tail_possible(p):
+              # Near the end of the job budget a 90/120-minute phase no longer
+              # fits, which used to leave the worker idle for the last hour.
+              # Allow a shortened claim when at least MIN_TAIL_MIN remains.
+              return elapsed + MIN_TAIL_MIN * 60 + 600 <= job_limit
+
           pick = None
           if forced and wid == "1":
               for p in phases:
@@ -581,7 +608,7 @@ jobs:
                   and p.get("id") not in attempted
                   and target_of(p) not in busy
                   and all(d in completed for d in (p.get("depends_on") or []))
-                  and elapsed + int(p.get("timeout_min") or 90) * 60 + 600 <= job_limit
+                  and (_fits(p) or _tail_possible(p))
               ]
               if elig:
                   cont_elig = [p for p in elig if p.get("priority") == "continuous"]
@@ -597,6 +624,10 @@ jobs:
                       seen.add(t)
                       unique.append(p)
                   pick = unique[(int(wid) - 1) % len(unique)]
+          if pick is not None and not _fits(pick):
+              _eff = max(MIN_TAIL_MIN, (job_limit - elapsed - 600) // 60)
+              print(f"clamping {pick.get('id')} timeout {pick.get('timeout_min')} -> {_eff} min to use the remaining job budget", file=__import__("sys").stderr)
+              pick["timeout_min"] = _eff
           if pick is None:
               print("")
               sys.exit(0)
@@ -627,8 +658,13 @@ jobs:
 
             PENDING_LEFT=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
             PENDING_LEFT=$(printf '%s' "$PENDING_LEFT" | tr -cd '0-9')
-            if [ "$PENDING_LEFT" -le 12 ] && [ -z "$CLAIMED" ]; then
-              gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+            if [ -z "$CLAIMED" ] && [ "$MATRIX_WORKER_ID" = "1" ]; then
+              if [ "$PENDING_LEFT" -gt 0 ]; then
+                echo "No claimable phase while $PENDING_LEFT pending (deps/busy/time budget); forcing auditor synthesis."
+                gh workflow run auditor.yml -f force=true -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+              elif [ "$PENDING_LEFT" -le 12 ]; then
+                gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+              fi
             fi
             if [ -z "$CLAIMED" ]; then
               echo "No claimable phase remains; stopping drain."
@@ -678,12 +714,25 @@ jobs:
           [ ! -f phases/.stop ] || { echo "phases/.stop present; skipping retrigger."; exit 0; }
           PENDING=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
           IN_PROGRESS=$(jq '[.phases[] | select(.status == "in_progress")] | length' phases.json 2>/dev/null || echo 0)
+          CLAIMABLE=$(python3 - <<'PY'
+import json
+data = json.load(open("phases.json", encoding="utf-8"))
+ph = data.get("phases", [])
+comp = {p["id"] for p in ph if p.get("status") == "completed"}
+def tgt(p):
+    return p.get("package") or p.get("app") or p.get("component") or p.get("id")
+busy = {tgt(p) for p in ph if p.get("status") == "in_progress"}
+print(sum(1 for p in ph if p.get("status") == "pending"
+          and tgt(p) not in busy
+          and all(d in comp for d in (p.get("depends_on") or []))))
+PY
+)
           REMAINING=$((PENDING + IN_PROGRESS))
           LOW_WATERMARK=12
           [ "$LOW_WATERMARK" -lt 2 ] && LOW_WATERMARK=2
-          echo "Pending phases remaining: $PENDING, in_progress: $IN_PROGRESS (low_watermark=$LOW_WATERMARK, execute=${{ needs.execute.result }})"
-          if [ "$PENDING" -le "$LOW_WATERMARK" ]; then
-            echo "Queue at/below watermark ($PENDING <= $LOW_WATERMARK); triggering auditor.yml to prefetch next batch."
+          echo "Pending phases: $PENDING (claimable: $CLAIMABLE), in_progress: $IN_PROGRESS (low_watermark=$LOW_WATERMARK, execute=${{ needs.execute.result }})"
+          if [ "$CLAIMABLE" -le "$LOW_WATERMARK" ]; then
+            echo "Claimable queue at/below watermark ($CLAIMABLE <= $LOW_WATERMARK); triggering auditor.yml to prefetch next batch."
             gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Auditor dispatch failed."
           fi
           if [ "$REMAINING" -gt 0 ] && [ "${{ needs.prepare.outputs.worker_count }}" != "0" ]; then
