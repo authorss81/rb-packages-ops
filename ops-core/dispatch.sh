@@ -361,8 +361,16 @@ push_wip_checkpoint() {
     [ "$tree" != "${LAST_WIP_TREE:-}" ] || return 0
     commit="$(git -C "$TARGET_REPO" commit-tree "$tree" -p HEAD -m "wip: $phase_id $(date -u +%s)" 2>/dev/null || true)"
     [ -n "$commit" ] || return 0
-    if git -C "$OPS_ROOT" fetch "$TARGET_REPO" "$commit" >/dev/null 2>&1 && git -C "$OPS_ROOT" push -f origin "FETCH_HEAD:refs/heads/wip/$phase_id" >/dev/null 2>&1; then
+    # `fetch <path> <sha>` fails for a dangling commit-tree object unless the
+    # source repo allows arbitrary SHA wants, so publish a real ref in the
+    # target clone first and fetch that ref by name. Without this the loop ran
+    # every 30s and never produced a single wip/<phase> branch.
+    local ref="refs/redblue-wip/$phase_id"
+    if git -C "$TARGET_REPO" update-ref "$ref" "$commit" 2>/dev/null         && git -C "$OPS_ROOT" fetch -f "$TARGET_REPO" "$ref" >/dev/null 2>&1         && git -C "$OPS_ROOT" push -f origin "FETCH_HEAD:refs/heads/wip/$phase_id" >/dev/null 2>&1; then
         LAST_WIP_TREE="$tree"
+        log "WIP checkpoint saved to origin/wip/$phase_id"
+    else
+        log "WIP checkpoint push failed for wip/$phase_id; work remains in the runner workspace"
     fi
 }
 
@@ -373,7 +381,7 @@ start_checkpoint_loop() {
         while sleep "$CHECKPOINT_SECS"; do
             push_wip_checkpoint "$phase_id" || true
         done
-    ) >/dev/null 2>&1 &
+    ) >>"${LOG_DIR:-/tmp}/wip_checkpoint.log" 2>&1 &
     WIP_PID="$!"
 }
 
