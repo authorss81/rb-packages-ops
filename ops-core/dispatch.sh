@@ -824,7 +824,17 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
 
     if [ "$review_clean" -ne 1 ] && { [ "$review_failed" -eq 1 ] || grep -qE '\[(BLOCKER|CRITICAL|MAJOR)\]' "${last_rlog:-/dev/null}" 2>/dev/null; }; then
         log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL]/[MAJOR] or failed review; refusing to ship."
-        mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
+        local end_fp
+        end_fp="$(tree_fingerprint)"
+        if [ "$review_failed" -eq 1 ] || [ "$end_fp" = "${start_fp:-}" ]; then
+            # A reviewer that failed to run (or a turn that wrote nothing) is an
+            # infrastructure signal, not a defect in the target. Counting it as an
+            # attempt retired whole packages after three model hiccups.
+            log "DEFERRED_INFRA: review did not run cleanly or the turn wrote nothing; recording infra deferral instead of a failed attempt."
+            mark_phase_status "$phase_id" "pending" "" "" "inc_defer"
+        else
+            mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
+        fi
         stop_checkpoint_loop 1
         trap - EXIT INT TERM
         return 1
