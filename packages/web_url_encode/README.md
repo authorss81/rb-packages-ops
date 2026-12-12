@@ -1,0 +1,133 @@
+# web_url_encode
+
+A pure Redblue URL component and `application/x-www-form-urlencoded` codec.
+It percent-encodes and decodes individual URL components, parses form bodies or
+query strings, and builds form-encoded strings without host-language calls,
+filesystem access, or network access.
+
+## Import
+
+```redblue
+import web_url_encode as F
+```
+
+## API
+
+### `url_encode_component(value)`
+
+Percent-encodes a URL component using RFC 3986 rules. The unreserved bytes
+`A-Z a-z 0-9 - . _ ~` are kept, every other byte is written as an uppercase
+hexadecimal `%XX` escape, and a space becomes `%20`. Non-text values are
+converted with `to_text`. A literal `+` becomes `%2B`.
+
+```redblue
+F.url_encode_component("a b/c?d=e&f")
+// "a%20b%2Fc%3Fd%3De%26f"
+```
+
+### `url_decode_component(value)`
+
+Decodes `%XX` escapes into text. A `+` is preserved because it is a literal
+plus in a generic URL component. Invalid or truncated escapes raise a catchable
+Redblue runtime error. Percent escapes must also form valid UTF-8; lone
+continuation bytes, overlong forms, surrogate encodings, and truncated
+multibyte sequences raise a catchable error instead of being replaced.
+
+```redblue
+F.url_decode_component("caf%C3%A9%20a+b")
+// "café a+b"
+```
+
+### `form_urlencoded_parse(query)`
+
+Parses an `application/x-www-form-urlencoded` string into a record whose fields
+are the decoded names. A leading `?` is optional, a missing `=` means an empty
+value, `+` becomes a space, empty `&` segments are ignored, and duplicate names
+keep the last value. Empty or `nothing` input returns an empty record. Invalid
+percent escapes raise a catchable error.
+
+```redblue
+set form to F.form_urlencoded_parse("?q=hello+world&name=caf%C3%A9")
+// form.q    -> "hello world"
+// form.name -> "café"
+```
+
+### `form_urlencoded_parse_pairs(query)`
+
+Like `form_urlencoded_parse`, but returns an ordered list of `[key, value]`
+pairs and preserves duplicate names in their original order. This is useful
+when order or repeated keys matter.
+
+```redblue
+F.form_urlencoded_parse_pairs("tag=red&tag=blue")
+// [["tag", "red"], ["tag", "blue"]]
+```
+
+### `form_urlencoded_build(input)`
+
+Encodes a record, a list of `[key, value]` pairs, or a list of
+`{key: ..., value: ...}` records. The result is `key=value` pairs joined by
+`&`. Spaces become `+`, unreserved bytes are kept, every other byte is
+percent-encoded as uppercase hexadecimal, a list value expands into one pair
+per item, and a `nothing` value becomes an empty value. `nothing` input returns
+an empty string. Malformed builder input raises a catchable error: a pair must
+have exactly two elements, a record item must have a non-`nothing` key, and
+keys and values may not be nested lists or records.
+
+```redblue
+F.form_urlencoded_build({q: "hello world", tag: ["red", "blue"]})
+// "q=hello+world&tag=red&tag=blue"
+```
+
+### `form_encode_component(value)` / `form_decode_component(value)`
+
+Form-style codec for a single key or value. A space becomes `+` when encoding,
+and `+` becomes a space when decoding. Other bytes follow the same
+percent-encoding rules as `url_encode_component`.
+
+```redblue
+F.form_encode_component("hello world")
+// "hello+world"
+F.form_decode_component("hello+world")
+// "hello world"
+```
+
+## Errors
+
+Invalid input raises a catchable Redblue runtime error: non-text form strings,
+invalid percent escapes, percent escapes that decode to invalid UTF-8,
+malformed builder input, pair items without exactly a key and a value, keys
+that are not text, a number, or `nothing`, and values that are not text, a
+number, a boolean, a scalar list, or `nothing`. Nested list or record keys and
+values are rejected. Use `try`/`catch` when the input is untrusted.
+
+## Attribution
+
+RFC 3986 percent-encoding and `application/x-www-form-urlencoded` semantics
+modeled on Python `urllib.parse` (PSF-2.0), Go `net/url` (BSD-3-Clause), the
+Rust `url` crate `form_urlencoded` module (MIT/Apache-2.0), Node.js `querystring`
+(MIT), and the WHATWG URL Standard. The implementation is original pure
+Redblue.
+
+## Tests
+
+The canonical source is `src/web_url_encode.rbl`; `src/web_url_encode.rb` is a
+byte-for-byte mirror for existing callers. The original `.rb` suites are
+preserved, mirrored to `.rbl`, and extended by Slice 3 edge-case, malformed
+input, specification-compliance, deterministic stress, and exhaustive
+two-byte UTF-8 suites.
+
+```sh
+rb test packages/web_url_encode/tests/web_url_encode_test.rbl
+rb test packages/web_url_encode/tests/web_url_encode_hardening_test.rbl
+rb test packages/web_url_encode/tests/web_url_encode_stress_test.rbl
+rb test packages/web_url_encode/tests/web_url_encode_slice3_additional_edge_test.rbl
+rb test packages/web_url_encode/tests/web_url_encode_slice3_edge_cases_test.rbl
+rb test packages/web_url_encode/tests/web_url_encode_slice3_exhaustive_edge_test.rbl
+rb test packages/web_url_encode/tests/web_url_encode_slice3_extra_hardening_test.rbl
+rb test packages/web_url_encode/tests/web_url_encode_slice3_final_hardening_test.rbl
+rb test packages/web_url_encode/tests/web_url_encode_slice3_malformed_test.rbl
+rb test packages/web_url_encode/tests/web_url_encode_slice3_spec_compliance_test.rbl
+rb test packages/web_url_encode/tests/web_url_encode_slice3_stress_test.rbl
+rb test packages/web_url_encode/tests/web_url_encode_requeue_edge_test.rbl
+```

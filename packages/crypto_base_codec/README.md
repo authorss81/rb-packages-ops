@@ -1,0 +1,255 @@
+# crypto_base_codec
+
+RFC 4648 base codecs written in pure Redblue. The package encodes and decodes
+URL-safe Base64url, standard Base64, Base32, Base32hex, and hexadecimal without
+native extensions, FFI bindings, or external processes.
+
+## Install and import
+
+The package publishes its module from `src/crypto_base_codec.rb`;
+`modules/crypto_base_codec.rb` is the import path used by `rb test` and
+`rb run` from the package directory.
+
+```redblue
+import crypto_base_codec to C
+```
+
+Every encoder accepts either text, which is encoded as its UTF-8 bytes, or a
+list of whole-number byte values from `0` to `255`. Every decoder takes text.
+
+## Required API
+
+### `encode_b64url(data, pad)`
+
+Returns the URL-safe Base64url encoding of `data`. The alphabet is
+`A-Z a-z 0-9 - _`, and padding is omitted by default, matching the JWT and
+`base64url` conventions. Pass `yes`, `"pad"`, or `"padded"` as the optional
+second argument to keep `=` padding.
+
+```redblue
+expect C.encode_b64url("f") to be "Zg"
+expect C.encode_b64url("fo") to be "Zm8"
+expect C.encode_b64url("foobar") to be "Zm9vYmFy"
+expect C.encode_b64url("f", yes) to be "Zg=="
+expect C.encode_b64url([251, 255]) to be "-_8"
+```
+
+`encode_b64url_padded(data)` always includes canonical padding.
+
+### `decode_b64url(value, mode)`
+
+Decodes padded or unpadded Base64url text. The result is text when the decoded
+bytes are valid UTF-8, otherwise a list of byte values. Pass `"text"` or
+`"bytes"` as the optional second argument to require one exact output kind.
+
+```redblue
+expect C.decode_b64url("Zg") to be "f"
+expect C.decode_b64url("Zg==") to be "f"
+expect C.decode_b64url("Zm9vYmFy") to be "foobar"
+expect C.decode_b64url("__4") to be [255, 254]
+expect C.decode_b64url("aGVsbG8", "bytes") to be [104, 101, 108, 108, 111]
+```
+
+`decode_b64url_bytes(value)` always returns a byte list.
+
+### `encode_hex(data, style)`
+
+Returns lowercase hexadecimal text. Pass `yes`, `"upper"`, or `"uppercase"` as
+the optional second argument for uppercase output.
+
+```redblue
+expect C.encode_hex("abc") to be "616263"
+expect C.encode_hex([0, 15, 255]) to be "000fff"
+expect C.encode_hex([0, 15, 255], "upper") to be "000FFF"
+expect C.encode_hex("café") to be "636166c3a9"
+```
+
+### `decode_hex(value, mode)`
+
+Decodes an even number of hexadecimal digits, accepting either letter case.
+The result is text for valid UTF-8 bytes, otherwise a byte list. Pass `"text"`
+or `"bytes"` to require one exact output kind.
+
+```redblue
+expect C.decode_hex("616263") to be "abc"
+expect C.decode_hex("DEADBEEF") to be [222, 173, 190, 239]
+expect C.decode_hex("616263", "bytes") to be [97, 98, 99]
+expect C.decode_hex_bytes("616263") to be [97, 98, 99]
+```
+
+### `is_valid_hex(value)`
+
+Answers `yes` when `value` is text made of an even number of hexadecimal
+digits, otherwise `no`. The empty string is valid and decodes to no bytes.
+Prefixes, spaces, odd lengths, and non-text values are invalid.
+
+```redblue
+expect C.is_valid_hex("DEADbeef") to be yes
+expect C.is_valid_hex("") to be yes
+expect C.is_valid_hex("abc") to be no
+expect C.is_valid_hex("0x12") to be no
+expect C.is_valid_hex(42) to be no
+```
+
+## Additional RFC 4648 codecs
+
+### `encode_b64(data, pad)` / `decode_b64(value, mode)`
+
+Standard Base64 with the `+` and `/` alphabet. Padding is included by default;
+pass `no` or `"unpadded"` to omit it. `decode_b64` accepts padded or unpadded
+input, and `decode_b64_bytes(value)` always returns bytes.
+
+```redblue
+expect C.encode_b64([251, 255]) to be "+/8="
+expect C.decode_b64("+/8=") to be [251, 255]
+```
+
+### `encode_b32(data, pad)` / `decode_b32(value, mode)`
+
+RFC 4648 Base32 with the `A-Z 2-7` alphabet. Padding is included by default;
+pass `no` or `"unpadded"` to omit it. Decoding is case-insensitive and accepts
+padded or unpadded input. `decode_b32_bytes(value)` always returns bytes.
+
+```redblue
+expect C.encode_b32("foobar") to be "MZXW6YTBOI======"
+expect C.decode_b32("mzxw6ytboi") to be "foobar"
+```
+
+### `encode_b32hex(data, pad)` / `decode_b32hex(value, mode)`
+
+RFC 4648 Base32hex with the `0-9 A-V` alphabet. Padding defaults to on, and
+decoding is case-insensitive. `decode_b32hex_bytes(value)` always returns bytes.
+
+```redblue
+expect C.encode_b32hex("foobar") to be "CPNMUOJ1E8======"
+expect C.decode_b32hex("cpnmuoj1e8") to be "foobar"
+```
+
+### Validators
+
+`is_valid_hex`, `is_valid_b64url`, `is_valid_b64`, `is_valid_b32`, and
+`is_valid_b32hex` answer `yes` or `no` without raising for bad input. The
+aliases `is_valid_base16`, `is_valid_base64url`, `is_valid_base64`,
+`is_valid_base32`, and `is_valid_base32hex` behave identically.
+
+## Aliases
+
+`encode_b16`, `decode_b16`, `decode_b16_bytes`, and `is_valid_b16` are the
+RFC 4648 Base 16 spellings of the hexadecimal functions. `encode_base16`,
+`decode_base16`, `decode_base16_bytes`, and `is_valid_base16` are the long-form
+aliases.
+
+`encode_base64url`, `decode_base64url`, `encode_base64`, `decode_base64`,
+`encode_base32`, `decode_base32`, `encode_base32hex`, and `decode_base32hex`
+are aliases for the matching short names. The matching `is_valid_base*`
+validators are aliases too. The always-padded `encode_base64url_padded`,
+`encode_base64_padded`, `encode_base32_padded`, and
+`encode_base32hex_padded` helpers alias the short padded encoders, and
+`decode_base64url_bytes`, `decode_base64_bytes`, `decode_base32_bytes`, and
+`decode_base32hex_bytes` always return byte lists.
+
+## Padding and style options
+
+The optional `pad` argument accepts `yes`/`no`, `"true"`/`"false"`,
+`"on"`/`"off"`, `"pad"`/`"padded"`, `"standard"`, `"raw"`, `"unpadded"`,
+`"nopad"`, `"nopadding"`, `"none"`, and `"without"`. Unknown values raise a
+catchable error. The optional hex `style` argument accepts `yes`/`no`,
+`"upper"`/`"uppercase"`, `"lower"`/`"lowercase"`, `"true"`/`"false"`, and
+`"on"`/`"off"`.
+
+## Behaviour and edge cases
+
+- URL-safe encoding emits `-` and `_`; standard Base64 emits `+` and `/`.
+- Base64url and Base64 decoders reject the other codec's alphabet characters.
+- Base32 and Base32hex decoding is case-insensitive.
+- Decoding and validation are ASCII-strict. Case folding is applied only to
+  ASCII letters, so non-ASCII lookalikes such as U+212A KELVIN SIGN or
+  fullwidth letters are rejected instead of being folded to an ASCII symbol.
+- Encoders accept at most 1,000,000 input bytes. Decoders accept at most
+  3,000,000 encoded characters and produce at most 1,000,000 decoded bytes.
+  Oversized input is rejected: validators answer `no`, decoders raise.
+- Padded and unpadded input is accepted, but padding must sit at the end and
+  must be exactly the amount the final group needs.
+- Canonical trailing bits are enforced: a non-zero pad bit, such as `"Zh"` in
+  Base64url, is refused instead of silently discarded.
+- Invalid lengths, invalid characters, malformed padding, unknown output modes,
+  and non-text decoder input raise a catchable Redblue runtime error.
+- Encoders reject byte lists containing negative, fractional, out-of-range, or
+  non-number values.
+- Binary output is preserved: decoders return a byte list when the bytes are
+  not valid UTF-8, and the `bytes` mode always does.
+- All arithmetic and bit packing are pure Redblue. No bitwise operators are
+  required; division, modulo, and powers of two are used instead.
+
+## Attribution
+
+Alphabets, padding rules, and test vectors follow RFC 4648. API shape is
+modeled on Go `encoding/base64` and `encoding/base32` (BSD-3-Clause), Python
+`base64` (PSF-2.0), and the Rust `base64` crate (MIT/Apache-2.0). The
+implementation is original pure Redblue.
+
+## Tests
+
+```sh
+rb test packages/crypto_base_codec/tests/crypto_base_codec_test.rb
+rb test packages/crypto_base_codec/tests/crypto_base_codec_test.rbl
+rb test packages/crypto_base_codec/tests/crypto_base_codec_hardening_test.rbl
+rb test packages/crypto_base_codec/tests/crypto_base_codec_stress_test.rbl
+rb test packages/crypto_base_codec/tests/crypto_base_codec_edge_test.rbl
+rb test packages/crypto_base_codec/tests/crypto_base_codec_alignment_test.rbl
+rb test packages/crypto_base_codec/tests/crypto_base_codec_aliases_test.rbl
+rb test packages/crypto_base_codec/tests/crypto_base_codec_longform_aliases_test.rbl
+rb test packages/crypto_base_codec/tests/crypto_base_codec_limits_test.rbl
+rb test packages/crypto_base_codec/tests/crypto_base_codec_slice3_extra_test.rbl
+rb test packages/crypto_base_codec/tests/crypto_base_codec_slice3_matrix_test.rbl
+rb test packages/crypto_base_codec/tests/crypto_base_codec_slice3_ascii_test.rbl
+rb test packages/crypto_base_codec/tests/crypto_base_codec_trailing_bits_test.rbl
+rb test packages/crypto_base_codec/tests/crypto_base_codec_slice3_requeue_test.rbl
+```
+
+The original test file covers the public API and RFC 4648 vectors. The
+canonical `.rbl` file adds the nominal surface plus compact edge/failure
+assertions. The hardening file adds full vector coverage for both padding
+modes, exact and terminal padding rules, non-canonical trailing bits, foreign
+alphabets and non-ASCII lookalikes, whitespace/control/NUL rejection, malformed
+byte lists, output-mode contracts, UTF-8 classification, validator totality, and
+per-byte round trips. The stress file exercises an 8 KiB payload, a 32 KiB
+round trip, 200,000-character canonical runs, long zero runs, canonical
+repeated-byte encodings, explicit encoded/decoded size limits, and rejection of
+long malformed inputs. The edge file cross-checks every codec against
+independently generated Python `base64` reference vectors at length boundaries
+and exercises control/NUL byte preservation. The alignment file exhaustively
+checks unpadded length classes, exact and off-by-one padding counts, hexadecimal
+parity, option-length limits, and trimmed option spellings. The aliases file
+pins the Base16/hex aliases and `decode_hex_bytes` to the canonical
+implementations, including their malformed-input failures. The limits file
+checks the encoder byte ceiling for text and list input, the decoder
+decoded-size ceiling for every codec with encoded lengths still under the
+encoded-character cap, the encoded-character ceiling for every decoder, and a
+deterministic length sweep that verifies canonical re-encoding stability and
+case-folded Base32 canonicalization. The long-form alias file pins the padded
+encoders, byte decoders, and Base16 byte decoder to the canonical short-name
+implementations across empty, binary, UTF-8, and malformed inputs, and checks
+canonical re-encoding across representative lengths. The slice3 extra file
+covers byte-value boundaries with out-of-range/fractional/non-finite rejection,
+oversized option strings, whitespace and case variants for modes and padding,
+invalid mode types on every decoder, byte-helper failure paths, validator
+rejection of foreign alphabets, and NUL/control/UTF-8 round trips. The slice3
+matrix file pins explicit `nothing` defaults, mixed-case and padded option
+spellings, mixed-case Base32/Base32hex canonical re-encoding, validator and
+decoder agreement over malformed Base64/Base32/hex corpora, invalid UTF-8
+text-mode failures against byte-mode success, and whitespace-only option
+rejection. The trailing-bits file checks every possible final-symbol value in
+every valid partial Base64, Base64url, Base32, and Base32hex group, in both
+padded and unpadded form, proving that non-zero trailing bits are never
+accepted, and pins the 64-character option-length boundary. The slice3 ASCII
+file enumerates every ASCII character as a single-character input, as a
+substitution inside a valid-length body, and as a control/whitespace option
+value, and pins all 256 hexadecimal byte encodings to their exact pairs. The
+slice3 requeue file adds empty-input contracts for every public encoder,
+decoder, byte helper, and validator, trimmed/case-folded output-mode aliases,
+padding-only and misplaced-padding rejection across all codecs, validator
+totality on non-text values, malformed elements for every padded encoder and
+long-form alias, trimming and type failures for hexadecimal styles, canonical
+trailing-bit checks through aliases, single-byte non-UTF-8 round trips, Base32
+case folding, and Unicode-lookalike/NUL rejection.
