@@ -108,8 +108,10 @@ rotate_key() {
     local pool="${RBOPS_KEY_POOL:-}"
     [ -n "$pool" ] || return 1
     local pick
-    pick=$(printf '%s
-' $pool | grep -vxF "${OPENCODE_API_KEY:-}" | shuf -n 1 2>/dev/null || true)
+    # RBOPS_KEY_POOL is comma-joined, so it must be split into lines before the
+    # pick. The old `printf '%s\n' $pool` word-split on whitespace only and
+    # handed the whole "k1,k2,k3," string to the CLI as one invalid key.
+    pick=$(printf '%s' "$pool" | tr ',' '\n' | sed '/^[[:space:]]*$/d'         | grep -vxF "${OPENCODE_API_KEY:-}" | shuf -n 1 2>/dev/null || true)
     [ -n "$pick" ] || return 1
     export OPENCODE_API_KEY="$pick"
     log "rotated OPENCODE_API_KEY after quota/rate failure"
@@ -152,8 +154,19 @@ run_agent() {
 
     local nowork_count=0 nowork_note=""
     local m code pre post growth cur_bytes last_bytes last_act_ts now_ts idle_for eff_idle stalled tree_before tree_after cur_tree cur_cpu last_cpu ag_pid
-    for m in $(echo "$models" | tr ',' ' '); do
-        m="$(echo "$m" | tr -d ' \r')"
+    # A mutable model queue: on a rate/quota error we rotate to a spare key
+    # and retry the SAME model, because capacity lives in the key, not in
+    # another model name. The old loop only moved to the next model, so a
+    # spent key took the whole phase down with it.
+    local model_queue rotations turn_start turn_budget
+    model_queue="$(echo "$models" | tr ',' ' ')"
+    rotations=0
+    turn_budget="${RBOPS_TURN_BUDGET:-5400}"
+    turn_start=$(date +%s)
+    while [ -n "$(echo "$model_queue" | tr -d ' ')" ]; do
+        model_queue="$(echo $model_queue)"
+        m="${model_queue%% *}"
+        model_queue="${model_queue#"$m"}"
         [ -n "$m" ] || continue
         if [ "$role" = "build" ]; then
             nw_hits=$(grep -cxF "$m" "$LOG_DIR/zero_work_models" 2>/dev/null || true)
@@ -162,6 +175,16 @@ run_agent() {
                 log "skipping model $m: $nw_hits zero-edit turns earlier in this job"
                 continue
             fi
+        fi
+        turn_used=$(( $(date +%s) - turn_start ))
+        if [ "$turn_used" -ge "$turn_budget" ]; then
+            log "turn budget ${turn_budget}s spent on this phase; stopping the model chain instead of burning another hour."
+            break
+        fi
+        local _remaining=$(( turn_budget - turn_used ))
+        if [ "$_remaining" -lt "$call_timeout" ]; then
+            [ "$_remaining" -lt 60 ] && _remaining=60
+            call_timeout="$_remaining"
         fi
         log "invoking model -> $m (role: $role)"
 
@@ -247,8 +270,14 @@ ${eff_msg}"
             return 0
         else
             if infra_failure "$logfile" "$pre"; then
-                log "model $m hit transient infra/rate error (exit=$code, growth=$growth bytes). Trying next fallback..."
-                rotate_key || true
+                log "model $m hit transient infra/rate error (exit=$code, growth=$growth bytes)."
+                if [ "$rotations" -lt 3 ] && rotate_key; then
+                    rotations=$((rotations + 1))
+                    model_queue="$m $model_queue"
+                    log "rotated OPENCODE_API_KEY and retrying $m with the fresh key (rotation $rotations/3)."
+                else
+                    log "no spare key to rotate to; trying the next fallback model."
+                fi
             else
                 log "model $m exited $code (growth: $growth bytes). Trying next fallback..."
             fi
@@ -404,10 +433,11 @@ for p in data.get("phases", []):
             if attempts >= 3 and status == "pending":
                 status = "needs_human"
         elif inc_attempt == "inc_defer":
-            defers = int(p.get("deferred_attempts") or 0) + 1
-            p["deferred_attempts"] = defers
-            if defers >= 5 and status == "pending":
-                status = "blocked_infra"
+            # An infra deferral is a model/provider problem, not a defect in the
+            # target. It must never retire the phase: the old escalation to
+            # blocked_infra removed 165 packages and 35 apps from the queue even
+            # though their turn had simply hit a rate limit.
+            p["deferred_attempts"] = int(p.get("deferred_attempts") or 0) + 1
         p["attempts"] = attempts
         p["status"] = status
         if issue_num:
@@ -424,6 +454,7 @@ pfile.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 outcome = {
     "phase_id": pid,
     "status": status,
+    "inc": inc_attempt,
     "attempts": attempts,
     "deferred_attempts": int(next((x.get("deferred_attempts") or 0 for x in data.get("phases", []) if x.get("id") == pid), 0)),
     "reopened_count": reopened,
@@ -440,6 +471,12 @@ if os.environ.get("RBOPS_ADD_SLICE") == "1":
     outcome["next_slice_goal"] = os.environ.get("RBOPS_NEXT_SLICE_GOAL", "")
 if os.environ.get("RBOPS_DUPLICATE_OF"):
     outcome["duplicate_of"] = os.environ.get("RBOPS_DUPLICATE_OF")
+if os.environ.get("RBOPS_LAND_PARTIAL") == "1":
+    # Gate-green work whose adversarial review could not run because of provider
+    # rate limits. Landing it keeps the work; the phase stays pending until a
+    # review actually passes.
+    outcome["land_partial"] = True
+    outcome.pop("inc", None)
 if os.environ.get("RBOPS_HARDENED_EXISTING"):
     outcome["hardened_existing"] = os.environ.get("RBOPS_HARDENED_EXISTING")
 Path(out_path).write_text(json.dumps(outcome, indent=2) + "\n", encoding="utf-8")
@@ -830,8 +867,13 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
             # A reviewer that failed to run (or a turn that wrote nothing) is an
             # infrastructure signal, not a defect in the target. Counting it as an
             # attempt retired whole packages after three model hiccups.
-            log "DEFERRED_INFRA: review did not run cleanly or the turn wrote nothing; recording infra deferral instead of a failed attempt."
-            mark_phase_status "$phase_id" "pending" "" "" "inc_defer"
+            if [ "$review_failed" -eq 1 ] && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" >/dev/null 2>&1; then
+                log "REVIEW_UNAVAILABLE: the gate is green but no reviewer model could run (rate/quota). Landing the verified work and keeping the phase pending for the review."
+                RBOPS_LAND_PARTIAL=1 mark_phase_status "$phase_id" "pending" "" "" "inc_defer"
+            else
+                log "DEFERRED_INFRA: review did not run cleanly or the turn wrote nothing; recording infra deferral instead of a failed attempt."
+                mark_phase_status "$phase_id" "pending" "" "" "inc_defer"
+            fi
         else
             mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
         fi
