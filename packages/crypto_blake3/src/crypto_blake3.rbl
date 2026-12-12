@@ -1,0 +1,551 @@
+module crypto_blake3
+    // BLAKE3 tree hashing, following the BLAKE3 specification and the
+    // reference implementation in BLAKE3-team/BLAKE3 (CC0-1.0 / Apache-2.0).
+    // The API is modeled on the Rust blake3 crate and the BLAKE3 C API.
+
+    constant B3_CHUNK_LEN to 1024
+    constant B3_BLOCK_LEN to 64
+    constant B3_OUT_LEN to 32
+    constant B3_CHUNK_START to 1
+    constant B3_CHUNK_END to 2
+    constant B3_PARENT to 4
+    constant B3_ROOT to 8
+    constant B3_MAX_OUTPUT_BYTES to 1048576
+    constant B3_U32_MAX to 4294967295
+    constant B3_U32_SPAN to 4294967296
+
+    set B3_IV to [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+    set B3_POW2 to [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648, 4294967296]
+    set B3_MSG_SCHEDULE to [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8], [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1], [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6], [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4], [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7], [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13]]
+    set _b3_xor4_cache to []
+
+    to _b3_fail(kind, detail)
+        assert(no, "crypto_blake3: " + kind + ": " + detail)
+        give back nothing
+    end
+
+    to _b3_ok(bytes)
+        give back {ok: yes, kind: "ok", detail: "", bytes: bytes}
+    end
+
+    to _b3_err(kind, detail)
+        give back {ok: no, kind: kind, detail: detail, bytes: []}
+    end
+
+    to _b3_is_byte(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not math.floor(value) then
+            give back no
+        end
+        if value < 0 or value > 255 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _b3_to_bytes(value, label)
+        if is_text(value) then
+            give back bytes.from_text(value)
+        end
+        if not is_list(value) then
+            _b3_fail("invalid_data", label + " must be text or a list of byte values")
+        end
+        set b3_tb_out to []
+        set b3_tb_index to 0
+        while b3_tb_index < length(value)
+            set b3_tb_item to value[b3_tb_index]
+            if not _b3_is_byte(b3_tb_item) then
+                _b3_fail("invalid_byte", label + " byte at index " + to_text(b3_tb_index) + " must be a whole number between 0 and 255")
+            end
+            set b3_tb_out to push(b3_tb_out, b3_tb_item)
+            set b3_tb_index to b3_tb_index + 1
+        end
+        give back b3_tb_out
+    end
+
+    to _b3_xor4(left, right)
+        set b3_x4_left to left
+        set b3_x4_right to right
+        set b3_x4_result to 0
+        set b3_x4_place to 1
+        set b3_x4_step to 0
+        while b3_x4_step < 4
+            if b3_x4_left % 2 is not b3_x4_right % 2 then
+                set b3_x4_result to b3_x4_result + b3_x4_place
+            end
+            set b3_x4_left to math.floor(b3_x4_left / 2)
+            set b3_x4_right to math.floor(b3_x4_right / 2)
+            set b3_x4_place to b3_x4_place * 2
+            set b3_x4_step to b3_x4_step + 1
+        end
+        give back b3_x4_result
+    end
+
+    to _b3_xor_table()
+        if length(_b3_xor4_cache) is 0 then
+            set b3_xt_table to []
+            set b3_xt_left to 0
+            while b3_xt_left < 16
+                set b3_xt_right to 0
+                while b3_xt_right < 16
+                    set b3_xt_table to push(b3_xt_table, _b3_xor4(b3_xt_left, b3_xt_right))
+                    set b3_xt_right to b3_xt_right + 1
+                end
+                set b3_xt_left to b3_xt_left + 1
+            end
+            set _b3_xor4_cache to b3_xt_table
+        end
+        give back _b3_xor4_cache
+    end
+
+    to _b3_xor8(left, right)
+        set b3_x8_table to _b3_xor_table()
+        set b3_x8_high to b3_x8_table[math.floor(left / 16) * 16 + math.floor(right / 16)]
+        set b3_x8_low to b3_x8_table[left % 16 * 16 + right % 16]
+        give back b3_x8_high * 16 + b3_x8_low
+    end
+
+    to _b3_xor32(left, right)
+        set b3_x32_left to left
+        set b3_x32_right to right
+        set b3_x32_result to 0
+        set b3_x32_place to 1
+        set b3_x32_step to 0
+        while b3_x32_step < 4
+            set b3_x32_result to b3_x32_result + _b3_xor8(b3_x32_left % 256, b3_x32_right % 256) * b3_x32_place
+            set b3_x32_left to math.floor(b3_x32_left / 256)
+            set b3_x32_right to math.floor(b3_x32_right / 256)
+            set b3_x32_place to b3_x32_place * 256
+            set b3_x32_step to b3_x32_step + 1
+        end
+        give back b3_x32_result
+    end
+
+    to _b3_add32(left, right)
+        give back (left + right) % B3_U32_SPAN
+    end
+
+    to _b3_rotr(value, count)
+        if count is 0 then
+            give back value
+        end
+        give back math.floor(value / B3_POW2[count]) + value % B3_POW2[count] * B3_POW2[32 - count]
+    end
+
+    to _b3_g(a, b, c, d, mx, my)
+        set b3_g_a to _b3_add32(_b3_add32(a, b), mx)
+        set b3_g_d to _b3_rotr(_b3_xor32(d, b3_g_a), 16)
+        set b3_g_c to _b3_add32(c, b3_g_d)
+        set b3_g_b to _b3_rotr(_b3_xor32(b, b3_g_c), 12)
+        set b3_g_a to _b3_add32(_b3_add32(b3_g_a, b3_g_b), my)
+        set b3_g_d to _b3_rotr(_b3_xor32(b3_g_d, b3_g_a), 8)
+        set b3_g_c to _b3_add32(b3_g_c, b3_g_d)
+        set b3_g_b to _b3_rotr(_b3_xor32(b3_g_b, b3_g_c), 7)
+        give back [b3_g_a, b3_g_b, b3_g_c, b3_g_d]
+    end
+
+    to _b3_round(s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, block, schedule)
+        set b3_r_g to _b3_g(s0, s4, s8, s12, block[schedule[0]], block[schedule[1]])
+        set s0 to b3_r_g[0]
+        set s4 to b3_r_g[1]
+        set s8 to b3_r_g[2]
+        set s12 to b3_r_g[3]
+        set b3_r_g to _b3_g(s1, s5, s9, s13, block[schedule[2]], block[schedule[3]])
+        set s1 to b3_r_g[0]
+        set s5 to b3_r_g[1]
+        set s9 to b3_r_g[2]
+        set s13 to b3_r_g[3]
+        set b3_r_g to _b3_g(s2, s6, s10, s14, block[schedule[4]], block[schedule[5]])
+        set s2 to b3_r_g[0]
+        set s6 to b3_r_g[1]
+        set s10 to b3_r_g[2]
+        set s14 to b3_r_g[3]
+        set b3_r_g to _b3_g(s3, s7, s11, s15, block[schedule[6]], block[schedule[7]])
+        set s3 to b3_r_g[0]
+        set s7 to b3_r_g[1]
+        set s11 to b3_r_g[2]
+        set s15 to b3_r_g[3]
+        set b3_r_g to _b3_g(s0, s5, s10, s15, block[schedule[8]], block[schedule[9]])
+        set s0 to b3_r_g[0]
+        set s5 to b3_r_g[1]
+        set s10 to b3_r_g[2]
+        set s15 to b3_r_g[3]
+        set b3_r_g to _b3_g(s1, s6, s11, s12, block[schedule[10]], block[schedule[11]])
+        set s1 to b3_r_g[0]
+        set s6 to b3_r_g[1]
+        set s11 to b3_r_g[2]
+        set s12 to b3_r_g[3]
+        set b3_r_g to _b3_g(s2, s7, s8, s13, block[schedule[12]], block[schedule[13]])
+        set s2 to b3_r_g[0]
+        set s7 to b3_r_g[1]
+        set s8 to b3_r_g[2]
+        set s13 to b3_r_g[3]
+        set b3_r_g to _b3_g(s3, s4, s9, s14, block[schedule[14]], block[schedule[15]])
+        set s3 to b3_r_g[0]
+        set s4 to b3_r_g[1]
+        set s9 to b3_r_g[2]
+        set s14 to b3_r_g[3]
+        give back [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15]
+    end
+
+    to _b3_compress(cv, block, counter_low, counter_high, block_len, flags)
+        set b3_c_state to [cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7], B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3], counter_low, counter_high, block_len, flags]
+        set b3_c_round to 0
+        while b3_c_round < 7
+            set b3_c_state to _b3_round(b3_c_state[0], b3_c_state[1], b3_c_state[2], b3_c_state[3], b3_c_state[4], b3_c_state[5], b3_c_state[6], b3_c_state[7], b3_c_state[8], b3_c_state[9], b3_c_state[10], b3_c_state[11], b3_c_state[12], b3_c_state[13], b3_c_state[14], b3_c_state[15], block, B3_MSG_SCHEDULE[b3_c_round])
+            set b3_c_round to b3_c_round + 1
+        end
+        set b3_c_out to []
+        set b3_c_index to 0
+        while b3_c_index < 8
+            set b3_c_out to push(b3_c_out, _b3_xor32(b3_c_state[b3_c_index], b3_c_state[b3_c_index + 8]))
+            set b3_c_index to b3_c_index + 1
+        end
+        set b3_c_index to 0
+        while b3_c_index < 8
+            set b3_c_out to push(b3_c_out, _b3_xor32(b3_c_state[b3_c_index + 8], cv[b3_c_index]))
+            set b3_c_index to b3_c_index + 1
+        end
+        give back b3_c_out
+    end
+
+    to _b3_block_words(data, offset, block_len)
+        set b3_bw_words to []
+        set b3_bw_index to 0
+        while b3_bw_index < 16
+            set b3_bw_base to b3_bw_index * 4
+            set b3_bw_word to 0
+            set b3_bw_byte to 0
+            while b3_bw_byte < 4
+                set b3_bw_pos to b3_bw_base + b3_bw_byte
+                if b3_bw_pos < block_len then
+                    set b3_bw_word to b3_bw_word + data[offset + b3_bw_pos] * B3_POW2[b3_bw_byte * 8]
+                end
+                set b3_bw_byte to b3_bw_byte + 1
+            end
+            set b3_bw_words to push(b3_bw_words, b3_bw_word)
+            set b3_bw_index to b3_bw_index + 1
+        end
+        give back b3_bw_words
+    end
+
+    to _b3_first8(words)
+        give back [words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]]
+    end
+
+    to _b3_chunk_output(chunk_bytes, counter_low, counter_high)
+        set b3_co_total to length(chunk_bytes)
+        set b3_co_blocks to 1
+        if b3_co_total > 0 then
+            set b3_co_blocks to math.floor((b3_co_total - 1) / B3_BLOCK_LEN) + 1
+        end
+        set b3_co_cv to B3_IV
+        set b3_co_index to 0
+        while b3_co_index < b3_co_blocks
+            set b3_co_start to b3_co_index * B3_BLOCK_LEN
+            set b3_co_block_len to b3_co_total - b3_co_start
+            if b3_co_block_len > B3_BLOCK_LEN then
+                set b3_co_block_len to B3_BLOCK_LEN
+            end
+            set b3_co_words to _b3_block_words(chunk_bytes, b3_co_start, b3_co_block_len)
+            set b3_co_flags to 0
+            if b3_co_index is 0 then
+                set b3_co_flags to b3_co_flags + B3_CHUNK_START
+            end
+            if b3_co_index is b3_co_blocks - 1 then
+                give back {input_cv: b3_co_cv, block_words: b3_co_words, counter_low: counter_low, counter_high: counter_high, block_len: b3_co_block_len, flags: b3_co_flags + B3_CHUNK_END}
+            end
+            set b3_co_compressed to _b3_compress(b3_co_cv, b3_co_words, counter_low, counter_high, b3_co_block_len, b3_co_flags)
+            set b3_co_cv to _b3_first8(b3_co_compressed)
+            set b3_co_index to b3_co_index + 1
+        end
+        give back {input_cv: b3_co_cv, block_words: _b3_block_words(chunk_bytes, 0, 0), counter_low: counter_low, counter_high: counter_high, block_len: 0, flags: B3_CHUNK_START + B3_CHUNK_END}
+    end
+
+    to _b3_output_cv(output)
+        set b3_oc_words to _b3_compress(output.input_cv, output.block_words, output.counter_low, output.counter_high, output.block_len, output.flags)
+        give back _b3_first8(b3_oc_words)
+    end
+
+    to _b3_parent_output(left_cv, right_cv)
+        set b3_po_words to []
+        set b3_po_index to 0
+        while b3_po_index < 8
+            set b3_po_words to push(b3_po_words, left_cv[b3_po_index])
+            set b3_po_index to b3_po_index + 1
+        end
+        set b3_po_index to 0
+        while b3_po_index < 8
+            set b3_po_words to push(b3_po_words, right_cv[b3_po_index])
+            set b3_po_index to b3_po_index + 1
+        end
+        give back {input_cv: B3_IV, block_words: b3_po_words, counter_low: 0, counter_high: 0, block_len: B3_BLOCK_LEN, flags: B3_PARENT}
+    end
+
+    to _b3_increment_counter(low, high, kind)
+        if low >= B3_U32_MAX and high >= B3_U32_MAX then
+            _b3_fail(kind, "64-bit counter would overflow")
+        end
+        if low >= B3_U32_MAX then
+            give back [0, high + 1]
+        end
+        give back [low + 1, high]
+    end
+
+    to _b3_halve_counter(low, high)
+        give back [math.floor(low / 2) + (high % 2) * 2147483648, math.floor(high / 2)]
+    end
+
+    to _b3_push_stack(stack, cv)
+        give back push(stack, cv)
+    end
+
+    to _b3_pop_stack(stack)
+        if length(stack) is 0 then
+            _b3_fail("internal_state", "cannot pop an empty chaining-value stack")
+        end
+        set b3_ps_out to []
+        set b3_ps_index to 0
+        while b3_ps_index < length(stack) - 1
+            set b3_ps_out to push(b3_ps_out, stack[b3_ps_index])
+            set b3_ps_index to b3_ps_index + 1
+        end
+        give back {stack: b3_ps_out, value: stack[length(stack) - 1]}
+    end
+
+    to _b3_add_chunk_cv(stack, new_cv, total_low, total_high)
+        set b3_ac_stack to stack
+        set b3_ac_cv to new_cv
+        set b3_ac_low to total_low
+        set b3_ac_high to total_high
+        while b3_ac_low % 2 is 0
+            set b3_ac_popped to _b3_pop_stack(b3_ac_stack)
+            set b3_ac_stack to b3_ac_popped.stack
+            set b3_ac_cv to _b3_output_cv(_b3_parent_output(b3_ac_popped.value, b3_ac_cv))
+            set b3_ac_halved to _b3_halve_counter(b3_ac_low, b3_ac_high)
+            set b3_ac_low to b3_ac_halved[0]
+            set b3_ac_high to b3_ac_halved[1]
+        end
+        give back _b3_push_stack(b3_ac_stack, b3_ac_cv)
+    end
+
+    to _b3_make_state()
+        give back {kind: "blake3_state", key: B3_IV, chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [], buffer: []}
+    end
+
+    to _b3_state_guard(state)
+        if state is nothing then
+            give back _b3_make_state()
+        end
+        if not is_record(state) then
+            _b3_fail("invalid_state", "state must be a record returned by blake3_init or blake3_update")
+        end
+        if not ("kind" is in keys(state)) or not ("buffer" is in keys(state)) or not ("cv_stack" is in keys(state)) or not ("chunk_counter_low" is in keys(state)) or not ("chunk_counter_high" is in keys(state)) then
+            _b3_fail("invalid_state", "state is missing required fields")
+        end
+        if state.kind is not "blake3_state" then
+            _b3_fail("invalid_state", "state is not a live blake3 hasher")
+        end
+        if not is_list(state.buffer) or not is_list(state.cv_stack) then
+            _b3_fail("invalid_state", "state buffers must be lists")
+        end
+        if length(state.buffer) > B3_CHUNK_LEN then
+            _b3_fail("invalid_state", "state buffer exceeds one chunk")
+        end
+        if not is_number(state.chunk_counter_low) or not is_number(state.chunk_counter_high) then
+            _b3_fail("invalid_state", "state counter must be numeric")
+        end
+        if state.chunk_counter_low < 0 or state.chunk_counter_low > B3_U32_MAX then
+            _b3_fail("invalid_state", "state counter low word is out of range")
+        end
+        if state.chunk_counter_high < 0 or state.chunk_counter_high > B3_U32_MAX then
+            _b3_fail("invalid_state", "state counter high word is out of range")
+        end
+        give back state
+    end
+
+    to blake3_init()
+        give back _b3_make_state()
+    end
+
+    to blake3_reset(state)
+        if state is not nothing then
+            _b3_state_guard(state)
+        end
+        give back _b3_make_state()
+    end
+
+    to blake3_zeroize(state)
+        if state is not nothing then
+            _b3_state_guard(state)
+        end
+        give back {kind: "blake3_zeroized", key: [0, 0, 0, 0, 0, 0, 0, 0], chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [], buffer: []}
+    end
+
+    to blake3_update(state, data)
+        set b3_u_state to _b3_state_guard(state)
+        set b3_u_incoming to _b3_to_bytes(data, "data")
+        set b3_u_buffer to b3_u_state.buffer
+        set b3_u_stack to b3_u_state.cv_stack
+        set b3_u_low to b3_u_state.chunk_counter_low
+        set b3_u_high to b3_u_state.chunk_counter_high
+        set b3_u_pos to 0
+        while b3_u_pos < length(b3_u_incoming)
+            if length(b3_u_buffer) is B3_CHUNK_LEN then
+                if b3_u_low >= B3_U32_MAX and b3_u_high >= B3_U32_MAX then
+                    _b3_fail("counter_overflow", "chunk counter cannot advance past 2^64 - 1")
+                end
+                set b3_u_chunk_output to _b3_chunk_output(b3_u_buffer, b3_u_low, b3_u_high)
+                set b3_u_chunk_cv to _b3_output_cv(b3_u_chunk_output)
+                set b3_u_next to _b3_increment_counter(b3_u_low, b3_u_high, "counter_overflow")
+                set b3_u_stack to _b3_add_chunk_cv(b3_u_stack, b3_u_chunk_cv, b3_u_next[0], b3_u_next[1])
+                set b3_u_low to b3_u_next[0]
+                set b3_u_high to b3_u_next[1]
+                set b3_u_buffer to []
+            end
+            set b3_u_room to B3_CHUNK_LEN - length(b3_u_buffer)
+            set b3_u_left to length(b3_u_incoming) - b3_u_pos
+            set b3_u_take to b3_u_room
+            if b3_u_left < b3_u_take then
+                set b3_u_take to b3_u_left
+            end
+            set b3_u_index to 0
+            while b3_u_index < b3_u_take
+                set b3_u_buffer to push(b3_u_buffer, b3_u_incoming[b3_u_pos + b3_u_index])
+                set b3_u_index to b3_u_index + 1
+            end
+            set b3_u_pos to b3_u_pos + b3_u_take
+        end
+        give back {kind: "blake3_state", key: b3_u_state.key, chunk_counter_low: b3_u_low, chunk_counter_high: b3_u_high, cv_stack: b3_u_stack, buffer: b3_u_buffer}
+    end
+
+    to _b3_root_bytes(output, output_length, seek)
+        set b3_rb_bytes to []
+        set b3_rb_skip to seek % B3_BLOCK_LEN
+        set b3_rb_block to math.floor(seek / B3_BLOCK_LEN)
+        set b3_rb_block_low to b3_rb_block % B3_U32_SPAN
+        set b3_rb_block_high to math.floor(b3_rb_block / B3_U32_SPAN)
+        while length(b3_rb_bytes) < output_length
+            set b3_rb_words to _b3_compress(output.input_cv, output.block_words, b3_rb_block_low, b3_rb_block_high, output.block_len, output.flags + B3_ROOT)
+            set b3_rb_index to b3_rb_skip
+            while b3_rb_index < 64 and length(b3_rb_bytes) < output_length
+                set b3_rb_word to b3_rb_words[math.floor(b3_rb_index / 4)]
+                set b3_rb_byte to b3_rb_index % 4
+                set b3_rb_bytes to push(b3_rb_bytes, math.floor(b3_rb_word / B3_POW2[b3_rb_byte * 8]) % 256)
+                set b3_rb_index to b3_rb_index + 1
+            end
+            set b3_rb_skip to 0
+            set b3_rb_next to _b3_increment_counter(b3_rb_block_low, b3_rb_block_high, "output_counter_overflow")
+            set b3_rb_block_low to b3_rb_next[0]
+            set b3_rb_block_high to b3_rb_next[1]
+        end
+        give back b3_rb_bytes
+    end
+
+    to _b3_final_output(state)
+        set b3_fo_state to _b3_state_guard(state)
+        set b3_fo_output to _b3_chunk_output(b3_fo_state.buffer, b3_fo_state.chunk_counter_low, b3_fo_state.chunk_counter_high)
+        set b3_fo_index to length(b3_fo_state.cv_stack) - 1
+        while b3_fo_index >= 0
+            set b3_fo_output to _b3_parent_output(b3_fo_state.cv_stack[b3_fo_index], _b3_output_cv(b3_fo_output))
+            set b3_fo_index to b3_fo_index - 1
+        end
+        give back b3_fo_output
+    end
+
+    to _b3_output_length_error(output_length, seek)
+        if not is_number(output_length) then
+            give back _b3_err("invalid_output_length", "output length must be a number")
+        end
+        if output_length is not math.floor(output_length) then
+            give back _b3_err("invalid_output_length", "output length must be a whole number")
+        end
+        if output_length is 0 then
+            give back _b3_err("invalid_output_length", "output length must be at least one byte")
+        end
+        if output_length < 0 then
+            give back _b3_err("invalid_output_length", "output length must not be negative")
+        end
+        if output_length > B3_MAX_OUTPUT_BYTES then
+            give back _b3_err("output_length_overflow", "output length exceeds the supported byte limit")
+        end
+        if not is_number(seek) then
+            give back _b3_err("invalid_output_length", "output seek must be a number")
+        end
+        if seek is not math.floor(seek) or seek < 0 then
+            give back _b3_err("invalid_output_length", "output seek must be a non-negative whole number")
+        end
+        if seek > B3_MAX_OUTPUT_BYTES - output_length then
+            give back _b3_err("output_length_overflow", "output seek plus length exceeds the supported byte limit")
+        end
+        give back _b3_ok([])
+    end
+
+    to _b3_prepare_xof(state_or_data)
+        if state_or_data is nothing then
+            give back _b3_make_state()
+        end
+        if is_record(state_or_data) then
+            give back _b3_state_guard(state_or_data)
+        end
+        give back blake3_update(_b3_make_state(), state_or_data)
+    end
+
+    to blake3_xof_result(state_or_data, output_length, seek)
+        set b3_xr_seek to seek
+        if seek is nothing then
+            set b3_xr_seek to 0
+        end
+        set b3_xr_checked to _b3_output_length_error(output_length, b3_xr_seek)
+        if b3_xr_checked.ok is no then
+            give back b3_xr_checked
+        end
+        set b3_xr_state to _b3_prepare_xof(state_or_data)
+        set b3_xr_output to _b3_final_output(b3_xr_state)
+        give back _b3_ok(_b3_root_bytes(b3_xr_output, output_length, b3_xr_seek))
+    end
+
+    to blake3_xof(state_or_data, output_length, seek)
+        set b3_x_seek to seek
+        if seek is nothing then
+            set b3_x_seek to 0
+        end
+        set b3_x_checked to _b3_output_length_error(output_length, b3_x_seek)
+        if b3_x_checked.ok is no then
+            _b3_fail(b3_x_checked.kind, b3_x_checked.detail)
+        end
+        set b3_x_state to _b3_prepare_xof(state_or_data)
+        set b3_x_output to _b3_final_output(b3_x_state)
+        give back _b3_root_bytes(b3_x_output, output_length, b3_x_seek)
+    end
+
+    to blake3_finalize(state)
+        if not is_record(state) and state is not nothing then
+            set b3_f_state to blake3_update(_b3_make_state(), state)
+        else
+            set b3_f_state to _b3_state_guard(state)
+        end
+        set b3_f_output to _b3_final_output(b3_f_state)
+        give back _b3_root_bytes(b3_f_output, B3_OUT_LEN, 0)
+    end
+
+    to blake3_hash(data)
+        give back blake3_finalize(blake3_update(_b3_make_state(), data))
+    end
+
+    to blake3_digest(data)
+        give back blake3_hash(data)
+    end
+
+    to blake3_hex(data)
+        give back hex.encode(blake3_hash(data))
+    end
+
+    to blake3_xof_hex(state_or_data, output_length, seek)
+        give back hex.encode(blake3_xof(state_or_data, output_length, seek))
+    end
+
+    export all
+end

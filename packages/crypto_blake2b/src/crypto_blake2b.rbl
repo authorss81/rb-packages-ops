@@ -1,0 +1,1577 @@
+// crypto_blake2b - pure Redblue BLAKE2b (RFC 7693).
+//
+// Implements BLAKE2b with digest lengths from 1 to 64 bytes and optional keys
+// up to 64 bytes. 64-bit words are represented as exact pairs of 32-bit limbs,
+// matching the approach already used by the pure-Redblue Argon2 package so that
+// no arithmetic exceeds the exact integer range of the Redblue number type.
+//
+// The compression function, IV, and little-endian word handling are ported from
+// the package-local crypto_argon2 BLAKE2b implementation. The algorithm follows
+// RFC 7693 and the reference implementation by the BLAKE2 team.
+module crypto_blake2b
+
+    set _bb_pow2s to [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648, 4294967296]
+    set _bb_b2_iv_data to [
+        [4089235720, 1779033703],
+        [2227873595, 3144134277],
+        [4271175723, 1013904242],
+        [1595750129, 2773480762],
+        [2917565137, 1359893119],
+        [725511199, 2600822924],
+        [4215389547, 528734635],
+        [327033209, 1541459225],
+    ]
+    set _bb_xor4_table_cache to [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11, 5, 4, 7, 6, 1, 0, 3, 2, 13, 12, 15, 14, 9, 8, 11, 10, 6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6, 10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3, 13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2, 14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+
+    to _bb_pow2(exponent)
+        give back _bb_pow2s[exponent]
+    end
+
+    to _bb_xor32(left, right)
+        set b2_x32_left to left
+        set b2_x32_right to right
+        set b2_x32_result to 0
+        set b2_x32_place to 1
+        set b2_x32_step to 0
+        while b2_x32_step < 8
+            set b2_x32_result to b2_x32_result + _bb_xor4_table_cache[(b2_x32_left % 16) * 16 + b2_x32_right % 16] * b2_x32_place
+            set b2_x32_left to math.floor(b2_x32_left / 16)
+            set b2_x32_right to math.floor(b2_x32_right / 16)
+            set b2_x32_place to b2_x32_place * 16
+            set b2_x32_step to b2_x32_step + 1
+        end
+        give back b2_x32_result
+    end
+
+    to _bb_xor64(alo, ahi, blo, bhi)
+        give back [_bb_xor32(alo, blo), _bb_xor32(ahi, bhi)]
+    end
+
+    to _bb_shl32(value, count)
+        if count <= 0 then
+            give back value
+        end
+        if count >= 32 then
+            give back 0
+        end
+        give back (value % _bb_pow2(32 - count)) * _bb_pow2(count)
+    end
+
+    to _bb_shr32(value, count)
+        if count <= 0 then
+            give back value
+        end
+        if count >= 32 then
+            give back 0
+        end
+        give back math.floor(value / _bb_pow2(count))
+    end
+
+    to _bb_rotr64(alo, ahi, count)
+        set b2_r_count to count % 64
+        if b2_r_count is 0 then
+            give back [alo, ahi]
+        end
+        if b2_r_count is 32 then
+            give back [ahi, alo]
+        end
+        if b2_r_count < 32 then
+            set b2_r_div to _bb_pow2s[b2_r_count]
+            set b2_r_mul to _bb_pow2s[32 - b2_r_count]
+            set b2_r_lo to (math.floor(alo / b2_r_div) + (ahi % b2_r_div) * b2_r_mul) % 4294967296
+            set b2_r_hi to (math.floor(ahi / b2_r_div) + (alo % b2_r_div) * b2_r_mul) % 4294967296
+            give back [b2_r_lo, b2_r_hi]
+        end
+        set b2_r_left to 64 - b2_r_count
+        set b2_r_mul to _bb_pow2s[b2_r_left]
+        set b2_r_div to _bb_pow2s[32 - b2_r_left]
+        set b2_r_lo to ((alo % b2_r_div) * b2_r_mul + math.floor(ahi / b2_r_div)) % 4294967296
+        set b2_r_hi to ((ahi % b2_r_div) * b2_r_mul + math.floor(alo / b2_r_div)) % 4294967296
+        give back [b2_r_lo, b2_r_hi]
+    end
+
+    to _bb_add64(alo, ahi, blo, bhi)
+        set b2_ad_lo to alo + blo
+        set b2_ad_carry to math.floor(b2_ad_lo / 4294967296)
+        set b2_ad_lo to b2_ad_lo % 4294967296
+        set b2_ad_hi to (ahi + bhi + b2_ad_carry) % 4294967296
+        give back [b2_ad_lo, b2_ad_hi]
+    end
+
+    to _bb_add3(alo, ahi, blo, bhi, clo, chi)
+        set b2_a3_first to _bb_add64(alo, ahi, blo, bhi)
+        give back _bb_add64(b2_a3_first[0], b2_a3_first[1], clo, chi)
+    end
+
+    to _bb_read64le(data, offset)
+        set b2_rd_lo to data[offset] + data[offset + 1] * 256 + data[offset + 2] * 65536 + data[offset + 3] * 16777216
+        set b2_rd_hi to data[offset + 4] + data[offset + 5] * 256 + data[offset + 6] * 65536 + data[offset + 7] * 16777216
+        give back [b2_rd_lo, b2_rd_hi]
+    end
+
+    to _bb_write64le(out, value)
+        set b2_wr_lo to value[0]
+        set b2_wr_hi to value[1]
+        set b2_wr_out to push(out, b2_wr_lo % 256)
+        set b2_wr_out to push(b2_wr_out, math.floor(b2_wr_lo / 256) % 256)
+        set b2_wr_out to push(b2_wr_out, math.floor(b2_wr_lo / 65536) % 256)
+        set b2_wr_out to push(b2_wr_out, math.floor(b2_wr_lo / 16777216) % 256)
+        set b2_wr_out to push(b2_wr_out, b2_wr_hi % 256)
+        set b2_wr_out to push(b2_wr_out, math.floor(b2_wr_hi / 256) % 256)
+        set b2_wr_out to push(b2_wr_out, math.floor(b2_wr_hi / 65536) % 256)
+        set b2_wr_out to push(b2_wr_out, math.floor(b2_wr_hi / 16777216) % 256)
+        give back b2_wr_out
+    end
+
+    to _bb_le32(value)
+        give back [value % 256, math.floor(value / 256) % 256, math.floor(value / 65536) % 256, math.floor(value / 16777216) % 256]
+    end
+
+    to _bb_list_set(values, index, value)
+        set b2_ls_out to []
+        set b2_ls_i to 0
+        while b2_ls_i < length(values)
+            if b2_ls_i is index then
+                set b2_ls_out to push(b2_ls_out, value)
+            else
+                set b2_ls_out to push(b2_ls_out, values[b2_ls_i])
+            end
+            set b2_ls_i to b2_ls_i + 1
+        end
+        give back b2_ls_out
+    end
+
+    to _bb_b2_g(alo, ahi, blo, bhi, clo, chi, dlo, dhi, mlo, mhi, nlo, nhi)
+        set b2_bg_t to _bb_add3(alo, ahi, blo, bhi, mlo, mhi)
+        set alo to b2_bg_t[0]
+        set ahi to b2_bg_t[1]
+        set b2_bg_t to _bb_xor64(dlo, dhi, alo, ahi)
+        set b2_bg_t to _bb_rotr64(b2_bg_t[0], b2_bg_t[1], 32)
+        set dlo to b2_bg_t[0]
+        set dhi to b2_bg_t[1]
+        set b2_bg_t to _bb_add64(clo, chi, dlo, dhi)
+        set clo to b2_bg_t[0]
+        set chi to b2_bg_t[1]
+        set b2_bg_t to _bb_xor64(blo, bhi, clo, chi)
+        set b2_bg_t to _bb_rotr64(b2_bg_t[0], b2_bg_t[1], 24)
+        set blo to b2_bg_t[0]
+        set bhi to b2_bg_t[1]
+        set b2_bg_t to _bb_add3(alo, ahi, blo, bhi, nlo, nhi)
+        set alo to b2_bg_t[0]
+        set ahi to b2_bg_t[1]
+        set b2_bg_t to _bb_xor64(dlo, dhi, alo, ahi)
+        set b2_bg_t to _bb_rotr64(b2_bg_t[0], b2_bg_t[1], 16)
+        set dlo to b2_bg_t[0]
+        set dhi to b2_bg_t[1]
+        set b2_bg_t to _bb_add64(clo, chi, dlo, dhi)
+        set clo to b2_bg_t[0]
+        set chi to b2_bg_t[1]
+        set b2_bg_t to _bb_xor64(blo, bhi, clo, chi)
+        set b2_bg_t to _bb_rotr64(b2_bg_t[0], b2_bg_t[1], 63)
+        set blo to b2_bg_t[0]
+        set bhi to b2_bg_t[1]
+        give back [alo, ahi, blo, bhi, clo, chi, dlo, dhi]
+    end
+
+    to _bb_b2_compress(hash, data, tlo, thi, last)
+        set b2_bc_m to []
+        set b2_bc_i to 0
+        while b2_bc_i < 16
+            set b2_bc_word to _bb_read64le(data, b2_bc_i * 8)
+            set b2_bc_m to push(b2_bc_m, b2_bc_word[0])
+            set b2_bc_m to push(b2_bc_m, b2_bc_word[1])
+            set b2_bc_i to b2_bc_i + 1
+        end
+        set b2_bc_v0l to hash[0]
+        set b2_bc_v0h to hash[1]
+        set b2_bc_v1l to hash[2]
+        set b2_bc_v1h to hash[3]
+        set b2_bc_v2l to hash[4]
+        set b2_bc_v2h to hash[5]
+        set b2_bc_v3l to hash[6]
+        set b2_bc_v3h to hash[7]
+        set b2_bc_v4l to hash[8]
+        set b2_bc_v4h to hash[9]
+        set b2_bc_v5l to hash[10]
+        set b2_bc_v5h to hash[11]
+        set b2_bc_v6l to hash[12]
+        set b2_bc_v6h to hash[13]
+        set b2_bc_v7l to hash[14]
+        set b2_bc_v7h to hash[15]
+        set b2_bc_v8l to 4089235720
+        set b2_bc_v8h to 1779033703
+        set b2_bc_v9l to 2227873595
+        set b2_bc_v9h to 3144134277
+        set b2_bc_v10l to 4271175723
+        set b2_bc_v10h to 1013904242
+        set b2_bc_v11l to 1595750129
+        set b2_bc_v11h to 2773480762
+        set b2_bc_v12l to 2917565137
+        set b2_bc_v12h to 1359893119
+        set b2_bc_v13l to 725511199
+        set b2_bc_v13h to 2600822924
+        set b2_bc_v14l to 4215389547
+        set b2_bc_v14h to 528734635
+        set b2_bc_v15l to 327033209
+        set b2_bc_v15h to 1541459225
+        set b2_bc_v12l to _bb_xor32(b2_bc_v12l, tlo)
+        set b2_bc_v12h to _bb_xor32(b2_bc_v12h, thi)
+        if last then
+            set b2_bc_v14l to _bb_xor32(b2_bc_v14l, 4294967295)
+            set b2_bc_v14h to _bb_xor32(b2_bc_v14h, 4294967295)
+        end
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v4l, b2_bc_v4h, b2_bc_v8l, b2_bc_v8h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[0], b2_bc_m[1], b2_bc_m[2], b2_bc_m[3])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v5l, b2_bc_v5h, b2_bc_v9l, b2_bc_v9h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[4], b2_bc_m[5], b2_bc_m[6], b2_bc_m[7])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v6l, b2_bc_v6h, b2_bc_v10l, b2_bc_v10h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[8], b2_bc_m[9], b2_bc_m[10], b2_bc_m[11])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v7l, b2_bc_v7h, b2_bc_v11l, b2_bc_v11h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[12], b2_bc_m[13], b2_bc_m[14], b2_bc_m[15])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v5l, b2_bc_v5h, b2_bc_v10l, b2_bc_v10h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[16], b2_bc_m[17], b2_bc_m[18], b2_bc_m[19])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v6l, b2_bc_v6h, b2_bc_v11l, b2_bc_v11h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[20], b2_bc_m[21], b2_bc_m[22], b2_bc_m[23])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v7l, b2_bc_v7h, b2_bc_v8l, b2_bc_v8h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[24], b2_bc_m[25], b2_bc_m[26], b2_bc_m[27])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v4l, b2_bc_v4h, b2_bc_v9l, b2_bc_v9h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[28], b2_bc_m[29], b2_bc_m[30], b2_bc_m[31])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v4l, b2_bc_v4h, b2_bc_v8l, b2_bc_v8h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[28], b2_bc_m[29], b2_bc_m[20], b2_bc_m[21])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v5l, b2_bc_v5h, b2_bc_v9l, b2_bc_v9h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[8], b2_bc_m[9], b2_bc_m[16], b2_bc_m[17])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v6l, b2_bc_v6h, b2_bc_v10l, b2_bc_v10h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[18], b2_bc_m[19], b2_bc_m[30], b2_bc_m[31])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v7l, b2_bc_v7h, b2_bc_v11l, b2_bc_v11h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[26], b2_bc_m[27], b2_bc_m[12], b2_bc_m[13])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v5l, b2_bc_v5h, b2_bc_v10l, b2_bc_v10h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[2], b2_bc_m[3], b2_bc_m[24], b2_bc_m[25])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v6l, b2_bc_v6h, b2_bc_v11l, b2_bc_v11h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[0], b2_bc_m[1], b2_bc_m[4], b2_bc_m[5])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v7l, b2_bc_v7h, b2_bc_v8l, b2_bc_v8h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[22], b2_bc_m[23], b2_bc_m[14], b2_bc_m[15])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v4l, b2_bc_v4h, b2_bc_v9l, b2_bc_v9h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[10], b2_bc_m[11], b2_bc_m[6], b2_bc_m[7])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v4l, b2_bc_v4h, b2_bc_v8l, b2_bc_v8h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[22], b2_bc_m[23], b2_bc_m[16], b2_bc_m[17])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v5l, b2_bc_v5h, b2_bc_v9l, b2_bc_v9h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[24], b2_bc_m[25], b2_bc_m[0], b2_bc_m[1])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v6l, b2_bc_v6h, b2_bc_v10l, b2_bc_v10h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[10], b2_bc_m[11], b2_bc_m[4], b2_bc_m[5])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v7l, b2_bc_v7h, b2_bc_v11l, b2_bc_v11h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[30], b2_bc_m[31], b2_bc_m[26], b2_bc_m[27])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v5l, b2_bc_v5h, b2_bc_v10l, b2_bc_v10h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[20], b2_bc_m[21], b2_bc_m[28], b2_bc_m[29])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v6l, b2_bc_v6h, b2_bc_v11l, b2_bc_v11h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[6], b2_bc_m[7], b2_bc_m[12], b2_bc_m[13])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v7l, b2_bc_v7h, b2_bc_v8l, b2_bc_v8h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[14], b2_bc_m[15], b2_bc_m[2], b2_bc_m[3])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v4l, b2_bc_v4h, b2_bc_v9l, b2_bc_v9h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[18], b2_bc_m[19], b2_bc_m[8], b2_bc_m[9])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v4l, b2_bc_v4h, b2_bc_v8l, b2_bc_v8h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[14], b2_bc_m[15], b2_bc_m[18], b2_bc_m[19])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v5l, b2_bc_v5h, b2_bc_v9l, b2_bc_v9h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[6], b2_bc_m[7], b2_bc_m[2], b2_bc_m[3])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v6l, b2_bc_v6h, b2_bc_v10l, b2_bc_v10h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[26], b2_bc_m[27], b2_bc_m[24], b2_bc_m[25])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v7l, b2_bc_v7h, b2_bc_v11l, b2_bc_v11h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[22], b2_bc_m[23], b2_bc_m[28], b2_bc_m[29])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v5l, b2_bc_v5h, b2_bc_v10l, b2_bc_v10h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[4], b2_bc_m[5], b2_bc_m[12], b2_bc_m[13])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v6l, b2_bc_v6h, b2_bc_v11l, b2_bc_v11h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[10], b2_bc_m[11], b2_bc_m[20], b2_bc_m[21])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v7l, b2_bc_v7h, b2_bc_v8l, b2_bc_v8h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[8], b2_bc_m[9], b2_bc_m[0], b2_bc_m[1])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v4l, b2_bc_v4h, b2_bc_v9l, b2_bc_v9h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[30], b2_bc_m[31], b2_bc_m[16], b2_bc_m[17])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v4l, b2_bc_v4h, b2_bc_v8l, b2_bc_v8h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[18], b2_bc_m[19], b2_bc_m[0], b2_bc_m[1])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v5l, b2_bc_v5h, b2_bc_v9l, b2_bc_v9h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[10], b2_bc_m[11], b2_bc_m[14], b2_bc_m[15])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v6l, b2_bc_v6h, b2_bc_v10l, b2_bc_v10h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[4], b2_bc_m[5], b2_bc_m[8], b2_bc_m[9])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v7l, b2_bc_v7h, b2_bc_v11l, b2_bc_v11h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[20], b2_bc_m[21], b2_bc_m[30], b2_bc_m[31])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v5l, b2_bc_v5h, b2_bc_v10l, b2_bc_v10h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[28], b2_bc_m[29], b2_bc_m[2], b2_bc_m[3])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v6l, b2_bc_v6h, b2_bc_v11l, b2_bc_v11h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[22], b2_bc_m[23], b2_bc_m[24], b2_bc_m[25])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v7l, b2_bc_v7h, b2_bc_v8l, b2_bc_v8h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[12], b2_bc_m[13], b2_bc_m[16], b2_bc_m[17])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v4l, b2_bc_v4h, b2_bc_v9l, b2_bc_v9h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[6], b2_bc_m[7], b2_bc_m[26], b2_bc_m[27])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v4l, b2_bc_v4h, b2_bc_v8l, b2_bc_v8h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[4], b2_bc_m[5], b2_bc_m[24], b2_bc_m[25])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v5l, b2_bc_v5h, b2_bc_v9l, b2_bc_v9h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[12], b2_bc_m[13], b2_bc_m[20], b2_bc_m[21])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v6l, b2_bc_v6h, b2_bc_v10l, b2_bc_v10h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[0], b2_bc_m[1], b2_bc_m[22], b2_bc_m[23])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v7l, b2_bc_v7h, b2_bc_v11l, b2_bc_v11h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[16], b2_bc_m[17], b2_bc_m[6], b2_bc_m[7])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v5l, b2_bc_v5h, b2_bc_v10l, b2_bc_v10h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[8], b2_bc_m[9], b2_bc_m[26], b2_bc_m[27])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v6l, b2_bc_v6h, b2_bc_v11l, b2_bc_v11h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[14], b2_bc_m[15], b2_bc_m[10], b2_bc_m[11])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v7l, b2_bc_v7h, b2_bc_v8l, b2_bc_v8h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[30], b2_bc_m[31], b2_bc_m[28], b2_bc_m[29])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v4l, b2_bc_v4h, b2_bc_v9l, b2_bc_v9h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[2], b2_bc_m[3], b2_bc_m[18], b2_bc_m[19])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v4l, b2_bc_v4h, b2_bc_v8l, b2_bc_v8h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[24], b2_bc_m[25], b2_bc_m[10], b2_bc_m[11])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v5l, b2_bc_v5h, b2_bc_v9l, b2_bc_v9h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[2], b2_bc_m[3], b2_bc_m[30], b2_bc_m[31])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v6l, b2_bc_v6h, b2_bc_v10l, b2_bc_v10h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[28], b2_bc_m[29], b2_bc_m[26], b2_bc_m[27])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v7l, b2_bc_v7h, b2_bc_v11l, b2_bc_v11h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[8], b2_bc_m[9], b2_bc_m[20], b2_bc_m[21])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v5l, b2_bc_v5h, b2_bc_v10l, b2_bc_v10h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[0], b2_bc_m[1], b2_bc_m[14], b2_bc_m[15])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v6l, b2_bc_v6h, b2_bc_v11l, b2_bc_v11h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[12], b2_bc_m[13], b2_bc_m[6], b2_bc_m[7])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v7l, b2_bc_v7h, b2_bc_v8l, b2_bc_v8h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[18], b2_bc_m[19], b2_bc_m[4], b2_bc_m[5])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v4l, b2_bc_v4h, b2_bc_v9l, b2_bc_v9h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[16], b2_bc_m[17], b2_bc_m[22], b2_bc_m[23])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v4l, b2_bc_v4h, b2_bc_v8l, b2_bc_v8h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[26], b2_bc_m[27], b2_bc_m[22], b2_bc_m[23])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v5l, b2_bc_v5h, b2_bc_v9l, b2_bc_v9h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[14], b2_bc_m[15], b2_bc_m[28], b2_bc_m[29])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v6l, b2_bc_v6h, b2_bc_v10l, b2_bc_v10h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[24], b2_bc_m[25], b2_bc_m[2], b2_bc_m[3])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v7l, b2_bc_v7h, b2_bc_v11l, b2_bc_v11h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[6], b2_bc_m[7], b2_bc_m[18], b2_bc_m[19])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v5l, b2_bc_v5h, b2_bc_v10l, b2_bc_v10h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[10], b2_bc_m[11], b2_bc_m[0], b2_bc_m[1])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v6l, b2_bc_v6h, b2_bc_v11l, b2_bc_v11h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[30], b2_bc_m[31], b2_bc_m[8], b2_bc_m[9])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v7l, b2_bc_v7h, b2_bc_v8l, b2_bc_v8h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[16], b2_bc_m[17], b2_bc_m[12], b2_bc_m[13])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v4l, b2_bc_v4h, b2_bc_v9l, b2_bc_v9h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[4], b2_bc_m[5], b2_bc_m[20], b2_bc_m[21])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v4l, b2_bc_v4h, b2_bc_v8l, b2_bc_v8h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[12], b2_bc_m[13], b2_bc_m[30], b2_bc_m[31])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v5l, b2_bc_v5h, b2_bc_v9l, b2_bc_v9h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[28], b2_bc_m[29], b2_bc_m[18], b2_bc_m[19])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v6l, b2_bc_v6h, b2_bc_v10l, b2_bc_v10h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[22], b2_bc_m[23], b2_bc_m[6], b2_bc_m[7])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v7l, b2_bc_v7h, b2_bc_v11l, b2_bc_v11h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[0], b2_bc_m[1], b2_bc_m[16], b2_bc_m[17])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v5l, b2_bc_v5h, b2_bc_v10l, b2_bc_v10h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[24], b2_bc_m[25], b2_bc_m[4], b2_bc_m[5])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v6l, b2_bc_v6h, b2_bc_v11l, b2_bc_v11h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[26], b2_bc_m[27], b2_bc_m[14], b2_bc_m[15])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v7l, b2_bc_v7h, b2_bc_v8l, b2_bc_v8h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[2], b2_bc_m[3], b2_bc_m[8], b2_bc_m[9])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v4l, b2_bc_v4h, b2_bc_v9l, b2_bc_v9h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[20], b2_bc_m[21], b2_bc_m[10], b2_bc_m[11])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v4l, b2_bc_v4h, b2_bc_v8l, b2_bc_v8h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[20], b2_bc_m[21], b2_bc_m[4], b2_bc_m[5])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v5l, b2_bc_v5h, b2_bc_v9l, b2_bc_v9h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[16], b2_bc_m[17], b2_bc_m[8], b2_bc_m[9])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v6l, b2_bc_v6h, b2_bc_v10l, b2_bc_v10h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[14], b2_bc_m[15], b2_bc_m[12], b2_bc_m[13])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v7l, b2_bc_v7h, b2_bc_v11l, b2_bc_v11h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[2], b2_bc_m[3], b2_bc_m[10], b2_bc_m[11])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v5l, b2_bc_v5h, b2_bc_v10l, b2_bc_v10h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[30], b2_bc_m[31], b2_bc_m[22], b2_bc_m[23])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v6l, b2_bc_v6h, b2_bc_v11l, b2_bc_v11h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[18], b2_bc_m[19], b2_bc_m[28], b2_bc_m[29])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v7l, b2_bc_v7h, b2_bc_v8l, b2_bc_v8h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[6], b2_bc_m[7], b2_bc_m[24], b2_bc_m[25])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v4l, b2_bc_v4h, b2_bc_v9l, b2_bc_v9h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[26], b2_bc_m[27], b2_bc_m[0], b2_bc_m[1])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v4l, b2_bc_v4h, b2_bc_v8l, b2_bc_v8h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[0], b2_bc_m[1], b2_bc_m[2], b2_bc_m[3])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v5l, b2_bc_v5h, b2_bc_v9l, b2_bc_v9h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[4], b2_bc_m[5], b2_bc_m[6], b2_bc_m[7])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v6l, b2_bc_v6h, b2_bc_v10l, b2_bc_v10h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[8], b2_bc_m[9], b2_bc_m[10], b2_bc_m[11])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v7l, b2_bc_v7h, b2_bc_v11l, b2_bc_v11h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[12], b2_bc_m[13], b2_bc_m[14], b2_bc_m[15])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v5l, b2_bc_v5h, b2_bc_v10l, b2_bc_v10h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[16], b2_bc_m[17], b2_bc_m[18], b2_bc_m[19])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v6l, b2_bc_v6h, b2_bc_v11l, b2_bc_v11h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[20], b2_bc_m[21], b2_bc_m[22], b2_bc_m[23])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v7l, b2_bc_v7h, b2_bc_v8l, b2_bc_v8h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[24], b2_bc_m[25], b2_bc_m[26], b2_bc_m[27])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v4l, b2_bc_v4h, b2_bc_v9l, b2_bc_v9h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[28], b2_bc_m[29], b2_bc_m[30], b2_bc_m[31])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v4l, b2_bc_v4h, b2_bc_v8l, b2_bc_v8h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[28], b2_bc_m[29], b2_bc_m[20], b2_bc_m[21])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v5l, b2_bc_v5h, b2_bc_v9l, b2_bc_v9h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[8], b2_bc_m[9], b2_bc_m[16], b2_bc_m[17])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v6l, b2_bc_v6h, b2_bc_v10l, b2_bc_v10h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[18], b2_bc_m[19], b2_bc_m[30], b2_bc_m[31])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v7l, b2_bc_v7h, b2_bc_v11l, b2_bc_v11h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[26], b2_bc_m[27], b2_bc_m[12], b2_bc_m[13])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v0l, b2_bc_v0h, b2_bc_v5l, b2_bc_v5h, b2_bc_v10l, b2_bc_v10h, b2_bc_v15l, b2_bc_v15h, b2_bc_m[2], b2_bc_m[3], b2_bc_m[24], b2_bc_m[25])
+        set b2_bc_v0l to b2_bc_g[0]
+        set b2_bc_v0h to b2_bc_g[1]
+        set b2_bc_v5l to b2_bc_g[2]
+        set b2_bc_v5h to b2_bc_g[3]
+        set b2_bc_v10l to b2_bc_g[4]
+        set b2_bc_v10h to b2_bc_g[5]
+        set b2_bc_v15l to b2_bc_g[6]
+        set b2_bc_v15h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v1l, b2_bc_v1h, b2_bc_v6l, b2_bc_v6h, b2_bc_v11l, b2_bc_v11h, b2_bc_v12l, b2_bc_v12h, b2_bc_m[0], b2_bc_m[1], b2_bc_m[4], b2_bc_m[5])
+        set b2_bc_v1l to b2_bc_g[0]
+        set b2_bc_v1h to b2_bc_g[1]
+        set b2_bc_v6l to b2_bc_g[2]
+        set b2_bc_v6h to b2_bc_g[3]
+        set b2_bc_v11l to b2_bc_g[4]
+        set b2_bc_v11h to b2_bc_g[5]
+        set b2_bc_v12l to b2_bc_g[6]
+        set b2_bc_v12h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v2l, b2_bc_v2h, b2_bc_v7l, b2_bc_v7h, b2_bc_v8l, b2_bc_v8h, b2_bc_v13l, b2_bc_v13h, b2_bc_m[22], b2_bc_m[23], b2_bc_m[14], b2_bc_m[15])
+        set b2_bc_v2l to b2_bc_g[0]
+        set b2_bc_v2h to b2_bc_g[1]
+        set b2_bc_v7l to b2_bc_g[2]
+        set b2_bc_v7h to b2_bc_g[3]
+        set b2_bc_v8l to b2_bc_g[4]
+        set b2_bc_v8h to b2_bc_g[5]
+        set b2_bc_v13l to b2_bc_g[6]
+        set b2_bc_v13h to b2_bc_g[7]
+        set b2_bc_g to _bb_b2_g(b2_bc_v3l, b2_bc_v3h, b2_bc_v4l, b2_bc_v4h, b2_bc_v9l, b2_bc_v9h, b2_bc_v14l, b2_bc_v14h, b2_bc_m[10], b2_bc_m[11], b2_bc_m[6], b2_bc_m[7])
+        set b2_bc_v3l to b2_bc_g[0]
+        set b2_bc_v3h to b2_bc_g[1]
+        set b2_bc_v4l to b2_bc_g[2]
+        set b2_bc_v4h to b2_bc_g[3]
+        set b2_bc_v9l to b2_bc_g[4]
+        set b2_bc_v9h to b2_bc_g[5]
+        set b2_bc_v14l to b2_bc_g[6]
+        set b2_bc_v14h to b2_bc_g[7]
+        set b2_bc_out to []
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[0], _bb_xor32(b2_bc_v0l, b2_bc_v8l)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[1], _bb_xor32(b2_bc_v0h, b2_bc_v8h)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[2], _bb_xor32(b2_bc_v1l, b2_bc_v9l)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[3], _bb_xor32(b2_bc_v1h, b2_bc_v9h)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[4], _bb_xor32(b2_bc_v2l, b2_bc_v10l)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[5], _bb_xor32(b2_bc_v2h, b2_bc_v10h)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[6], _bb_xor32(b2_bc_v3l, b2_bc_v11l)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[7], _bb_xor32(b2_bc_v3h, b2_bc_v11h)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[8], _bb_xor32(b2_bc_v4l, b2_bc_v12l)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[9], _bb_xor32(b2_bc_v4h, b2_bc_v12h)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[10], _bb_xor32(b2_bc_v5l, b2_bc_v13l)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[11], _bb_xor32(b2_bc_v5h, b2_bc_v13h)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[12], _bb_xor32(b2_bc_v6l, b2_bc_v14l)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[13], _bb_xor32(b2_bc_v6h, b2_bc_v14h)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[14], _bb_xor32(b2_bc_v7l, b2_bc_v15l)))
+        set b2_bc_out to push(b2_bc_out, _bb_xor32(hash[15], _bb_xor32(b2_bc_v7h, b2_bc_v15h)))
+        give back b2_bc_out
+    end
+
+    to _bb_b2_init(outlen)
+        set b2_bi_h to []
+        set b2_bi_i to 0
+        while b2_bi_i < 8
+            set b2_bi_h to push(b2_bi_h, _bb_b2_iv_data[b2_bi_i][0])
+            set b2_bi_h to push(b2_bi_h, _bb_b2_iv_data[b2_bi_i][1])
+            set b2_bi_i to b2_bi_i + 1
+        end
+        set b2_bi_h to _bb_list_set(b2_bi_h, 0, _bb_xor32(b2_bi_h[0], 16842752 + outlen))
+        give back b2_bi_h
+    end
+
+    to _bb_b2_bytes(hash, count)
+        set b2_bb_out to []
+        set b2_bb_i to 0
+        while b2_bb_i < 8 and length(b2_bb_out) < count
+            set b2_bb_out to _bb_write64le(b2_bb_out, [hash[b2_bb_i * 2], hash[b2_bb_i * 2 + 1]])
+            set b2_bb_i to b2_bb_i + 1
+        end
+        set b2_bb_trim to []
+        set b2_bb_j to 0
+        while b2_bb_j < count and b2_bb_j < length(b2_bb_out)
+            set b2_bb_trim to push(b2_bb_trim, b2_bb_out[b2_bb_j])
+            set b2_bb_j to b2_bb_j + 1
+        end
+        give back b2_bb_trim
+    end
+
+    to _bb_zero_bytes(count)
+        set b2_zbts_out to []
+        set b2_zbts_i to 0
+        while b2_zbts_i < count
+            set b2_zbts_out to push(b2_zbts_out, 0)
+            set b2_zbts_i to b2_zbts_i + 1
+        end
+        give back b2_zbts_out
+    end
+
+    to _bb_fail(kind, detail)
+        assert(no, "crypto_blake2b: " + kind + ": " + detail)
+        give back nothing
+    end
+
+    to _bb_ok(bytes)
+        give back {ok: yes, kind: "ok", detail: "", bytes: bytes}
+    end
+
+    to _bb_err(kind, detail)
+        give back {ok: no, kind: kind, detail: detail, bytes: []}
+    end
+
+    to _bb_is_byte(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not math.floor(value) then
+            give back no
+        end
+        if value < 0 or value > 255 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _bb_to_bytes(value, label)
+        if is_text(value) then
+            give back bytes.from_text(value)
+        end
+        if not is_list(value) then
+            _bb_fail("InvalidData", label + " must be text or a list of byte values")
+        end
+        set b2_tb_out to []
+        set b2_tb_index to 0
+        while b2_tb_index < length(value)
+            set b2_tb_item to value[b2_tb_index]
+            if not _bb_is_byte(b2_tb_item) then
+                _bb_fail("InvalidData", label + " byte at index " + to_text(b2_tb_index) + " must be a whole number between 0 and 255")
+            end
+            set b2_tb_out to push(b2_tb_out, b2_tb_item)
+            set b2_tb_index to b2_tb_index + 1
+        end
+        give back b2_tb_out
+    end
+
+    to _bb_slice(values, start, count)
+        set b2_sl_out to []
+        set b2_sl_index to start
+        while b2_sl_index < start + count and b2_sl_index < length(values)
+            set b2_sl_out to push(b2_sl_out, values[b2_sl_index])
+            set b2_sl_index to b2_sl_index + 1
+        end
+        give back b2_sl_out
+    end
+
+    to _bb_pad_block(data)
+        set b2_pb_out to []
+        set b2_pb_index to 0
+        while b2_pb_index < 128
+            if b2_pb_index < length(data) then
+                set b2_pb_out to push(b2_pb_out, data[b2_pb_index])
+            else
+                set b2_pb_out to push(b2_pb_out, 0)
+            end
+            set b2_pb_index to b2_pb_index + 1
+        end
+        give back b2_pb_out
+    end
+
+    to _bb_outlen_value(outlen)
+        if outlen is nothing then
+            give back 64
+        end
+        if not is_number(outlen) then
+            _bb_fail("InvalidLength", "output length must be a whole number between 1 and 64")
+        end
+        if outlen is not math.floor(outlen) then
+            _bb_fail("InvalidLength", "output length must be a whole number between 1 and 64")
+        end
+        if outlen < 1 or outlen > 64 then
+            _bb_fail("InvalidLength", "output length must be between 1 and 64 bytes")
+        end
+        give back outlen
+    end
+
+    to _bb_outlen_check(outlen)
+        if outlen is nothing then
+            give back _bb_ok([])
+        end
+        if not is_number(outlen) then
+            give back _bb_err("InvalidLength", "output length must be a whole number between 1 and 64")
+        end
+        if outlen is not math.floor(outlen) then
+            give back _bb_err("InvalidLength", "output length must be a whole number between 1 and 64")
+        end
+        if outlen < 1 or outlen > 64 then
+            give back _bb_err("InvalidLength", "output length must be between 1 and 64 bytes")
+        end
+        give back _bb_ok([])
+    end
+
+    to _bb_is_container(value)
+        give back is_list(value) or is_text(value)
+    end
+
+    to _bb_length_hint(value)
+        if is_list(value) or is_text(value) then
+            give back length(value)
+        end
+        give back -1
+    end
+
+    to _bb_key_bytes(key)
+        if key is nothing then
+            give back []
+        end
+        set b2_kb_bytes to _bb_to_bytes(key, "key")
+        if length(b2_kb_bytes) > 64 then
+            _bb_fail("InvalidKeyLength", "key must be at most 64 bytes")
+        end
+        give back b2_kb_bytes
+    end
+
+    to _bb_key_check(key)
+        if key is nothing then
+            give back _bb_ok([])
+        end
+        if _bb_is_container(key) then
+            set b2_kc_len to length(key)
+            if b2_kc_len > 64 then
+                give back _bb_err("InvalidKeyLength", "key must be at most 64 bytes")
+            end
+            if is_list(key) then
+                set b2_kc_index to 0
+                while b2_kc_index < b2_kc_len
+                    if not _bb_is_byte(key[b2_kc_index]) then
+                        give back _bb_err("InvalidData", "key contains a value that is not a byte")
+                    end
+                    set b2_kc_index to b2_kc_index + 1
+                end
+            end
+            give back _bb_ok([])
+        end
+        if key is nothing then
+            give back _bb_ok([])
+        end
+        give back _bb_err("InvalidData", "key must be text or a list of byte values")
+    end
+
+    to _bb_normalize(outlen, key)
+        give back [outlen, key]
+    end
+
+    to _bb_final_pair(outlen, key)
+        set b2_fp_normalized to _bb_normalize(outlen, key)
+        set b2_fp_outlen to _bb_outlen_value(b2_fp_normalized[0])
+        set b2_fp_key to _bb_key_bytes(b2_fp_normalized[1])
+        give back [b2_fp_outlen, b2_fp_key]
+    end
+
+    to _bb_make_state(outlen, key_bytes)
+        set b2_ms_h to []
+        set b2_ms_index to 0
+        while b2_ms_index < 8
+            set b2_ms_h to push(b2_ms_h, _bb_b2_iv_data[b2_ms_index][0])
+            set b2_ms_h to push(b2_ms_h, _bb_b2_iv_data[b2_ms_index][1])
+            set b2_ms_index to b2_ms_index + 1
+        end
+        set b2_ms_param to 16842752 + length(key_bytes) * 256 + outlen
+        set b2_ms_h to _bb_list_set(b2_ms_h, 0, _bb_xor32(b2_ms_h[0], b2_ms_param))
+        set b2_ms_buffer to []
+        if length(key_bytes) > 0 then
+            set b2_ms_buffer to _bb_pad_block(key_bytes)
+        end
+        give back {kind: "blake2b_state", h: b2_ms_h, tlo: 0, thi: 0, buffer: b2_ms_buffer, outlen: outlen, keylen: length(key_bytes)}
+    end
+
+    to _bb_state_guard(state)
+        if not is_record(state) then
+            _bb_fail("InvalidState", "state must be a record returned by blake2b_init or blake2b_update")
+        end
+        if not ("kind" is in keys(state)) or not ("h" is in keys(state)) or not ("tlo" is in keys(state)) or not ("thi" is in keys(state)) or not ("buffer" is in keys(state)) or not ("outlen" is in keys(state)) or not ("keylen" is in keys(state)) then
+            _bb_fail("InvalidState", "state is missing required fields")
+        end
+        if state.kind is not "blake2b_state" then
+            _bb_fail("InvalidState", "state is not a live blake2b hasher")
+        end
+        if not is_list(state.h) or length(state.h) is not 16 then
+            _bb_fail("InvalidState", "state chaining value must contain 16 limbs")
+        end
+        if not is_list(state.buffer) or length(state.buffer) > 128 then
+            _bb_fail("InvalidState", "state buffer must be a list of at most 128 bytes")
+        end
+        if not is_number(state.tlo) or not is_number(state.thi) or state.tlo < 0 or state.thi < 0 then
+            _bb_fail("InvalidState", "state counter must be non-negative numbers")
+        end
+        if not is_number(state.outlen) or state.outlen < 1 or state.outlen > 64 then
+            _bb_fail("InvalidLength", "state output length is not between 1 and 64 bytes")
+        end
+        if not is_number(state.keylen) or state.keylen < 0 or state.keylen > 64 then
+            _bb_fail("InvalidKeyLength", "state key length is not between 0 and 64 bytes")
+        end
+        set b2_sg_index to 0
+        while b2_sg_index < length(state.buffer)
+            if not _bb_is_byte(state.buffer[b2_sg_index]) then
+                _bb_fail("InvalidState", "state buffer contains a value that is not a byte")
+            end
+            set b2_sg_index to b2_sg_index + 1
+        end
+        give back state
+    end
+
+    to _bb_add_counter(tlo, thi, amount)
+        set b2_ac_lo to tlo + amount
+        set b2_ac_carry to math.floor(b2_ac_lo / 4294967296)
+        set b2_ac_lo to b2_ac_lo % 4294967296
+        set b2_ac_hi to (thi + b2_ac_carry) % 4294967296
+        give back [b2_ac_lo, b2_ac_hi]
+    end
+
+    to _bb_update(state, data)
+        set b2_u_state to _bb_state_guard(state)
+        set b2_u_incoming to _bb_to_bytes(data, "data")
+        set b2_u_buffer to chain(b2_u_state.buffer, b2_u_incoming)
+        set b2_u_h to b2_u_state.h
+        set b2_u_tlo to b2_u_state.tlo
+        set b2_u_thi to b2_u_state.thi
+        while length(b2_u_buffer) > 128
+            set b2_u_block to _bb_slice(b2_u_buffer, 0, 128)
+            set b2_u_next to _bb_add_counter(b2_u_tlo, b2_u_thi, 128)
+            set b2_u_h to _bb_b2_compress(b2_u_h, b2_u_block, b2_u_next[0], b2_u_next[1], no)
+            set b2_u_tlo to b2_u_next[0]
+            set b2_u_thi to b2_u_next[1]
+            set b2_u_buffer to _bb_slice(b2_u_buffer, 128, length(b2_u_buffer) - 128)
+        end
+        give back {kind: "blake2b_state", h: b2_u_h, tlo: b2_u_tlo, thi: b2_u_thi, buffer: b2_u_buffer, outlen: b2_u_state.outlen, keylen: b2_u_state.keylen}
+    end
+
+    to _bb_final(state)
+        set b2_f_state to _bb_state_guard(state)
+        set b2_f_block to _bb_pad_block(b2_f_state.buffer)
+        set b2_f_next to _bb_add_counter(b2_f_state.tlo, b2_f_state.thi, length(b2_f_state.buffer))
+        set b2_f_h to _bb_b2_compress(b2_f_state.h, b2_f_block, b2_f_next[0], b2_f_next[1], yes)
+        give back _bb_b2_bytes(b2_f_h, b2_f_state.outlen)
+    end
+
+    to _bb_hash(data, outlen, key)
+        set b2_h_normalized to _bb_normalize(outlen, key)
+        set b2_h_outlen to _bb_outlen_value(b2_h_normalized[0])
+        set b2_h_key to _bb_key_bytes(b2_h_normalized[1])
+        set b2_h_state to _bb_make_state(b2_h_outlen, b2_h_key)
+        set b2_h_state to _bb_update(b2_h_state, data)
+        give back _bb_final(b2_h_state)
+    end
+
+    to _bb_hash_safe(data, outlen, key)
+        set b2_hs_normalized to _bb_normalize(outlen, key)
+        set b2_hs_checked to _bb_outlen_check(b2_hs_normalized[0])
+        if b2_hs_checked.ok is no then
+            give back b2_hs_checked
+        end
+        set b2_hs_key_checked to _bb_key_check(b2_hs_normalized[1])
+        if b2_hs_key_checked.ok is no then
+            give back b2_hs_key_checked
+        end
+        set b2_hs_caught to no
+        set b2_hs_bytes to []
+        try
+            set b2_hs_bytes to _bb_hash(data, b2_hs_normalized[0], b2_hs_normalized[1])
+        catch problem
+            set b2_hs_caught to yes
+        end
+        if b2_hs_caught then
+            give back _bb_err("InvalidData", "data must be text or a list of byte values")
+        end
+        give back _bb_ok(b2_hs_bytes)
+    end
+
+    to _bb_keyed_pair(first, second)
+        set b2_kp_flen to _bb_length_hint(first)
+        set b2_kp_slen to _bb_length_hint(second)
+        if b2_kp_slen is 64 and b2_kp_flen is not 64 then
+            give back [second, first]
+        end
+        give back [first, second]
+    end
+
+    to _bb_const_eq(first, second)
+        if length(first) is not length(second) then
+            give back no
+        end
+        set b2_ce_diff to 0
+        set b2_ce_index to 0
+        while b2_ce_index < length(first)
+            set b2_ce_delta to first[b2_ce_index] - second[b2_ce_index]
+            set b2_ce_diff to b2_ce_diff + b2_ce_delta * b2_ce_delta
+            set b2_ce_index to b2_ce_index + 1
+        end
+        if b2_ce_diff is 0 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _bb_is_hex_text(value)
+        if not is_text(value) then
+            give back no
+        end
+        if length(value) % 2 is not 0 then
+            give back no
+        end
+        set b2_ih_index to 0
+        while b2_ih_index < length(value)
+            set b2_ih_char to lowercase(text.slice(value, b2_ih_index, 1))
+            if text.index_of("0123456789abcdef", b2_ih_char) is nothing then
+                give back no
+            end
+            set b2_ih_index to b2_ih_index + 1
+        end
+        give back yes
+    end
+
+    to _bb_digest_bytes(value, outlen)
+        if is_text(value) and _bb_is_hex_text(value) and length(value) is outlen * 2 then
+            give back hex.decode(value)
+        end
+        give back _bb_to_bytes(value, "digest")
+    end
+
+    to _bb_verify(data, expected, outlen, key)
+        set b2_v_pair to _bb_final_pair(outlen, key)
+        set b2_v_outlen to b2_v_pair[0]
+        set b2_v_key to b2_v_pair[1]
+        set b2_v_expected to _bb_digest_bytes(expected, b2_v_outlen)
+        set b2_v_actual to _bb_hash(data, b2_v_outlen, b2_v_key)
+        give back _bb_const_eq(b2_v_actual, b2_v_expected)
+    end
+
+    to blake2b_init(outlen, key)
+        set b2_i_pair to _bb_final_pair(outlen, key)
+        give back _bb_make_state(b2_i_pair[0], b2_i_pair[1])
+    end
+
+    to blake2b_update(state, data)
+        if state is nothing then
+            set b2_u_state to _bb_make_state(64, [])
+        else
+            set b2_u_state to _bb_state_guard(state)
+        end
+        give back _bb_update(b2_u_state, data)
+    end
+
+    to blake2b_final(state)
+        if state is nothing then
+            give back _bb_final(_bb_make_state(64, []))
+        end
+        if not is_record(state) then
+            give back _bb_final(_bb_update(_bb_make_state(64, []), state))
+        end
+        give back _bb_final(state)
+    end
+
+    to blake2b_hash(data, outlen, key)
+        set b2_h_pair to _bb_final_pair(outlen, key)
+        give back _bb_hash(data, b2_h_pair[0], b2_h_pair[1])
+    end
+
+    to blake2b_hash_hex(data, outlen, key)
+        give back hex.encode(blake2b_hash(data, outlen, key))
+    end
+
+    to blake2b_digest(data, outlen, key)
+        set b2_d_pair to _bb_final_pair(outlen, key)
+        give back _bb_hash(data, b2_d_pair[0], b2_d_pair[1])
+    end
+
+    to blake2b_hash_result(data, outlen, key)
+        give back _bb_hash_safe(data, outlen, key)
+    end
+
+    to blake2b_keyed_hash(first, second, outlen)
+        set b2_kh_pair to _bb_keyed_pair(first, second)
+        set b2_kh_outlen to outlen
+        if outlen is nothing then
+            set b2_kh_outlen to 64
+        end
+        set b2_kh_final to _bb_final_pair(b2_kh_outlen, b2_kh_pair[0])
+        give back _bb_hash(b2_kh_pair[1], b2_kh_final[0], b2_kh_final[1])
+    end
+
+    to blake2b_keyed_hash_hex(first, second, outlen)
+        give back hex.encode(blake2b_keyed_hash(first, second, outlen))
+    end
+
+    to blake2b_keyed_hash_result(first, second, outlen)
+        set b2_khr_pair to _bb_keyed_pair(first, second)
+        set b2_khr_outlen to outlen
+        if outlen is nothing then
+            set b2_khr_outlen to 64
+        end
+        give back _bb_hash_safe(b2_khr_pair[1], b2_khr_outlen, b2_khr_pair[0])
+    end
+
+    to blake2b_verify(data, expected, outlen, key)
+        set b2_v_pair to _bb_normalize(outlen, key)
+        set b2_v_checked to _bb_outlen_check(b2_v_pair[0])
+        if b2_v_checked.ok is no then
+            _bb_fail(b2_v_checked.kind, b2_v_checked.detail)
+        end
+        set b2_v_key_checked to _bb_key_check(b2_v_pair[1])
+        if b2_v_key_checked.ok is no then
+            _bb_fail(b2_v_key_checked.kind, b2_v_key_checked.detail)
+        end
+        set b2_v_caught to no
+        set b2_v_result to no
+        try
+            set b2_v_result to _bb_verify(data, expected, b2_v_pair[0], b2_v_pair[1])
+        catch problem
+            set b2_v_caught to yes
+        end
+        if b2_v_caught then
+            give back no
+        end
+        give back b2_v_result
+    end
+
+    to blake2b_verify_hex(data, expected, outlen, key)
+        give back blake2b_verify(data, expected, outlen, key)
+    end
+
+    export all
+end

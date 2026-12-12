@@ -1,0 +1,805 @@
+// sys_shellexpand - pure Redblue tilde and environment expansion.
+//
+// The package expands a leading tilde (~, ~+, ~-, ~user) and $NAME or ${NAME}
+// references using only the caller-supplied environment map. It never invokes a
+// shell, never reads the real process environment, and never touches the file
+// system. Values inserted by a single-pass call are not rescanned; full mode
+// resolves nested references with a cycle guard and a bounded depth.
+//
+// Public surface:
+//   expand_tilde(value, environment, options)
+//   expand_env(value, environment, options)
+//   expand_full(value, environment, options)
+//   expand_str(value, environment, options)
+//   lookup_var(name, environment, options)
+//
+// The optional third argument may be absent, a yes/no strict flag, a policy
+// name ("strict", "lenient", "full", "single"), or an options record with
+// strict, recursive, full, max_depth and on_missing fields. Missing variables
+// stay literal by default and become structured records in strict mode.
+module sys_shellexpand
+    constant VERSION to "0.1.0"
+    constant SSE_MAX_TEXT to 1048576
+    constant SSE_MAX_DEPTH to 8
+    constant SSE_MAX_ENV_ENTRIES to 100000
+    constant SSE_NAME_START to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+    constant SSE_NAME_CONTINUE to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789"
+    constant SSE_NUL to "\u0000"
+
+    to _sse_fail(reason)
+        assert(no, "sys_shellexpand: " + reason)
+        give back nothing
+    end
+
+    to _sse_require_text(value, label)
+        if not is_text(value) then
+            _sse_fail(label + " must be text")
+        end
+        if length(value) > SSE_MAX_TEXT then
+            _sse_fail(label + " must be at most " + to_text(SSE_MAX_TEXT) + " characters")
+        end
+        if text.index_of(value, SSE_NUL) is not nothing then
+            _sse_fail(label + " must not contain NUL")
+        end
+        give back value
+    end
+
+    to _sse_field_or(source, name, fallback)
+        if is_record(source) then
+            if name is in keys(source) then
+                set sse_fo_value to collections.field(source, name)
+                if sse_fo_value is not nothing then
+                    give back sse_fo_value
+                end
+            end
+        end
+        give back fallback
+    end
+
+    to _sse_error(code, message, extra)
+        set sse_err_name to _sse_field_or(extra, "name", "")
+        set sse_err_user to _sse_field_or(extra, "user", "")
+        set sse_err_position to _sse_field_or(extra, "position", 0)
+        set sse_err_input to _sse_field_or(extra, "input", "")
+        set sse_err_value to _sse_field_or(extra, "value", "")
+        give back {ok: no, found: no, kind: code, code: code, error_code: code,
+            message: message, error: message, detail: message,
+            name: sse_err_name, variable: sse_err_name, user: sse_err_user,
+            position: sse_err_position, index: sse_err_position,
+            input: sse_err_input, value: sse_err_value,
+            details: {code: code, message: message, name: sse_err_name,
+                user: sse_err_user, position: sse_err_position, input: sse_err_input}}
+    end
+
+    to _sse_yes_no(value, label, fallback)
+        if value is nothing then
+            give back fallback
+        end
+        if value is yes then
+            give back yes
+        end
+        if value is no then
+            give back no
+        end
+        if is_text(value) then
+            set sse_yn_text to text.lowercase(text.trim(value))
+            if sse_yn_text is "yes" or sse_yn_text is "true" or sse_yn_text is "strict" or sse_yn_text is "error" then
+                give back yes
+            end
+            if sse_yn_text is "no" or sse_yn_text is "false" or sse_yn_text is "lenient" or sse_yn_text is "keep" then
+                give back no
+            end
+        end
+        _sse_fail(label + " must be yes, no, or a recognized policy name")
+        give back fallback
+    end
+
+    to _sse_options(value, default_recursive, default_full)
+        set sse_op_strict to no
+        set sse_op_recursive to default_recursive
+        set sse_op_full to default_full
+        set sse_op_depth to SSE_MAX_DEPTH
+        if value is nothing then
+            give back {strict: sse_op_strict, recursive: sse_op_recursive,
+                full: sse_op_full, max_depth: sse_op_depth}
+        end
+        if value is yes or value is no then
+            set sse_op_strict to value
+            give back {strict: sse_op_strict, recursive: sse_op_recursive,
+                full: sse_op_full, max_depth: sse_op_depth}
+        end
+        if is_text(value) then
+            set sse_op_word to text.lowercase(text.trim(value))
+            if sse_op_word is "strict" or sse_op_word is "error" then
+                set sse_op_strict to yes
+            else if sse_op_word is "full" then
+                set sse_op_recursive to yes
+                set sse_op_full to yes
+            else if sse_op_word is "single" or sse_op_word is "single-pass" then
+                set sse_op_recursive to no
+                set sse_op_full to no
+            else if sse_op_word is "default" or sse_op_word is "lenient" or sse_op_word is "keep" then
+                set sse_op_strict to no
+            else
+                _sse_fail("unknown expansion policy '" + value + "'")
+            end
+            give back {strict: sse_op_strict, recursive: sse_op_recursive,
+                full: sse_op_full, max_depth: sse_op_depth}
+        end
+        if not is_record(value) then
+            _sse_fail("options must be a record, text, yes/no, or nothing")
+        end
+        set sse_op_keys to keys(value)
+        if "strict" is in sse_op_keys then
+            set sse_op_strict to _sse_yes_no(collections.field(value, "strict"), "strict", sse_op_strict)
+        end
+        if "error_on_missing" is in sse_op_keys then
+            set sse_op_strict to _sse_yes_no(collections.field(value, "error_on_missing"), "error_on_missing", sse_op_strict)
+        end
+        if "recursive" is in sse_op_keys then
+            set sse_op_recursive to _sse_yes_no(collections.field(value, "recursive"), "recursive", sse_op_recursive)
+        end
+        if "full" is in sse_op_keys then
+            set sse_op_full to _sse_yes_no(collections.field(value, "full"), "full", sse_op_full)
+            if sse_op_full is yes then
+                set sse_op_recursive to yes
+            end
+        end
+        if "mode" is in sse_op_keys then
+            set sse_op_mode to text.lowercase(text.trim(to_text(collections.field(value, "mode"))))
+            if sse_op_mode is "strict" then
+                set sse_op_strict to yes
+            else if sse_op_mode is "full" then
+                set sse_op_recursive to yes
+                set sse_op_full to yes
+            else if sse_op_mode is "single" then
+                set sse_op_recursive to no
+                set sse_op_full to no
+            end
+        end
+        if "policy" is in sse_op_keys then
+            set sse_op_policy to text.lowercase(text.trim(to_text(collections.field(value, "policy"))))
+            if sse_op_policy is "strict" or sse_op_policy is "error" then
+                set sse_op_strict to yes
+            else if sse_op_policy is "lenient" or sse_op_policy is "keep" or sse_op_policy is "default" then
+                set sse_op_strict to no
+            end
+        end
+        if "on_missing" is in sse_op_keys then
+            set sse_op_missing to text.lowercase(text.trim(to_text(collections.field(value, "on_missing"))))
+            if sse_op_missing is "error" or sse_op_missing is "strict" then
+                set sse_op_strict to yes
+            else if sse_op_missing is "keep" or sse_op_missing is "literal" or sse_op_missing is "default" then
+                set sse_op_strict to no
+            end
+        end
+        if "max_depth" is in sse_op_keys then
+            set sse_op_raw_depth to collections.field(value, "max_depth")
+            if not is_number(sse_op_raw_depth) then
+                _sse_fail("max_depth must be a number")
+            end
+            if sse_op_raw_depth < 1 or sse_op_raw_depth > SSE_MAX_DEPTH then
+                _sse_fail("max_depth must be between 1 and " + to_text(SSE_MAX_DEPTH))
+            end
+            set sse_op_depth to sse_op_raw_depth
+        end
+        give back {strict: sse_op_strict, recursive: sse_op_recursive,
+            full: sse_op_full, max_depth: sse_op_depth}
+    end
+
+    to _sse_value_text(value, label)
+        if is_text(value) then
+            _sse_require_text(value, label)
+            give back value
+        end
+        if is_number(value) then
+            give back to_text(value)
+        end
+        if is_record(value) or is_list(value) then
+            _sse_fail(label + " must be text or a number")
+        end
+        give back to_text(value)
+    end
+
+    to _sse_validate_environment(environment)
+        if environment is nothing then
+            give back nothing
+        end
+        if is_record(environment) then
+            set sse_ve_keys to keys(environment)
+            if length(sse_ve_keys) > SSE_MAX_ENV_ENTRIES then
+                _sse_fail("environment must have at most " + to_text(SSE_MAX_ENV_ENTRIES) + " entries")
+            end
+            for each sse_ve_name in sse_ve_keys
+                if not is_text(sse_ve_name) then
+                    _sse_fail("environment keys must be text")
+                end
+                set sse_ve_raw to collections.field(environment, sse_ve_name)
+                if is_text(sse_ve_raw) then
+                    _sse_require_text(sse_ve_raw, "environment value for '" + sse_ve_name + "'")
+                else if is_number(sse_ve_raw) then
+                    skip
+                else if is_record(sse_ve_raw) then
+                    if sse_ve_name is in ["users", "USERS", "homes", "HOMES"] then
+                        set sse_ve_subkeys to keys(sse_ve_raw)
+                        if length(sse_ve_subkeys) > SSE_MAX_ENV_ENTRIES then
+                            _sse_fail("environment must have at most " + to_text(SSE_MAX_ENV_ENTRIES) + " entries")
+                        end
+                        for each sse_ve_subname in sse_ve_subkeys
+                            set sse_ve_subraw to collections.field(sse_ve_raw, sse_ve_subname)
+                            if is_text(sse_ve_subraw) then
+                                _sse_require_text(sse_ve_subraw, "environment value for '" + sse_ve_name + "." + to_text(sse_ve_subname) + "'")
+                            else if not is_number(sse_ve_subraw) then
+                                _sse_fail("environment value for '" + sse_ve_name + "." + to_text(sse_ve_subname) + "' must be text or a number")
+                            end
+                        end
+                    else
+                        _sse_fail("environment value for '" + sse_ve_name + "' must be text or a number")
+                    end
+                else
+                    _sse_fail("environment value for '" + sse_ve_name + "' must be text or a number")
+                end
+            end
+            give back nothing
+        end
+        if is_list(environment) then
+            if length(environment) > SSE_MAX_ENV_ENTRIES then
+                _sse_fail("environment must have at most " + to_text(SSE_MAX_ENV_ENTRIES) + " entries")
+            end
+            for each sse_ve_entry in environment
+                _sse_require_text(sse_ve_entry, "environment list entry")
+                set sse_ve_equals to text.index_of(sse_ve_entry, "=")
+                if sse_ve_equals is nothing then
+                    _sse_fail("environment list entry must contain '='")
+                end
+                if sse_ve_equals is 0 then
+                    _sse_fail("environment list entry must have a non-empty name")
+                end
+            end
+            give back nothing
+        end
+        _sse_fail("environment must be a record, a list, or nothing")
+        give back nothing
+    end
+
+    to _sse_env_lookup(environment, name)
+        if environment is nothing then
+            give back {found: no, value: ""}
+        end
+        if is_record(environment) then
+            if name is in keys(environment) then
+                set sse_el_raw to collections.field(environment, name)
+                if sse_el_raw is nothing then
+                    give back {found: no, value: ""}
+                end
+                give back {found: yes, value: _sse_value_text(sse_el_raw, "environment value for '" + name + "'")}
+            end
+            give back {found: no, value: ""}
+        end
+        if is_list(environment) then
+            set sse_el_prefix to name + "="
+            set sse_el_found to no
+            set sse_el_value to ""
+            for each sse_el_entry in environment
+                if text.starts_with(sse_el_entry, sse_el_prefix) then
+                    set sse_el_found to yes
+                    set sse_el_value to text.slice(sse_el_entry, length(sse_el_prefix), length(sse_el_entry) - length(sse_el_prefix))
+                end
+            end
+            if sse_el_found then
+                give back {found: yes, value: sse_el_value}
+            end
+            give back {found: no, value: ""}
+        end
+        _sse_fail("environment must be a record, a list, or nothing")
+        give back {found: no, value: ""}
+    end
+
+    to _sse_nested_lookup(environment, container_name, name)
+        if not is_record(environment) then
+            give back {found: no, value: ""}
+        end
+        if not (container_name is in keys(environment)) then
+            give back {found: no, value: ""}
+        end
+        set sse_nl_container to collections.field(environment, container_name)
+        if not is_record(sse_nl_container) then
+            give back {found: no, value: ""}
+        end
+        give back _sse_env_lookup(sse_nl_container, name)
+    end
+
+    to _sse_user_home(user, environment)
+        for each sse_uh_container in ["users", "USERS", "homes", "HOMES"]
+            set sse_uh_nested to _sse_nested_lookup(environment, sse_uh_container, user)
+            if sse_uh_nested.found then
+                give back sse_uh_nested
+            end
+        end
+        set sse_uh_candidates to ["~" + user, user, "home_" + user, "HOME_" + user, "home_" + text.lowercase(user), "HOME_" + text.lowercase(user), "user:" + user]
+        for each sse_uh_name in sse_uh_candidates
+            set sse_uh_result to _sse_env_lookup(environment, sse_uh_name)
+            if sse_uh_result.found then
+                give back sse_uh_result
+            end
+        end
+        give back {found: no, value: ""}
+    end
+
+    to _sse_has_parent_segment(path)
+        for each sse_hp_part in text.split(path, "/")
+            if sse_hp_part is ".." then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to _sse_safe_username(user)
+        _sse_require_text(user, "user name")
+        if user is "" or user is "." or user is ".." then
+            give back no
+        end
+        if text.index_of(user, "/") is not nothing then
+            give back no
+        end
+        if text.index_of(user, "\\") is not nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    to _sse_safe_home(home)
+        if not is_text(home) then
+            give back "home must be text"
+        end
+        if length(home) is 0 then
+            give back "home must not be empty"
+        end
+        if text.index_of(home, SSE_NUL) is not nothing then
+            give back "home must not contain NUL"
+        end
+        if not text.starts_with(home, "/") then
+            give back "home must be an absolute path"
+        end
+        if _sse_has_parent_segment(home) then
+            give back "home must not contain parent traversal"
+        end
+        give back ""
+    end
+
+    to _sse_ends_with(source, suffix)
+        if length(suffix) > length(source) then
+            give back no
+        end
+        if text.slice(source, length(source) - length(suffix), length(suffix)) is suffix then
+            give back yes
+        end
+        give back no
+    end
+
+    to _sse_trim_home(home)
+        set sse_th_result to home
+        while length(sse_th_result) > 1 and _sse_ends_with(sse_th_result, "/")
+            set sse_th_result to text.slice(sse_th_result, 0, length(sse_th_result) - 1)
+        end
+        give back sse_th_result
+    end
+
+    to _sse_join_home(home, remainder)
+        if remainder is "" then
+            give back home
+        end
+        if text.starts_with(remainder, "/") then
+            if home is "/" then
+                give back remainder
+            end
+            give back home + remainder
+        end
+        if _sse_ends_with(home, "/") then
+            give back home + remainder
+        end
+        give back home + "/" + remainder
+    end
+
+    to _sse_expand_tilde_impl(source, environment, options, depth)
+        if not text.starts_with(source, "~") then
+            give back source
+        end
+        set sse_et_rest to text.slice(source, 1, length(source) - 1)
+        set sse_et_slash to text.index_of(sse_et_rest, "/")
+        set sse_et_user to sse_et_rest
+        set sse_et_remainder to ""
+        if sse_et_slash is not nothing then
+            set sse_et_user to text.slice(sse_et_rest, 0, sse_et_slash)
+            set sse_et_remainder to text.slice(sse_et_rest, sse_et_slash, length(sse_et_rest) - sse_et_slash)
+        end
+        set sse_et_home to ""
+        if sse_et_user is "" then
+            set sse_et_entry to _sse_env_lookup(environment, "HOME")
+            if not sse_et_entry.found then
+                give back _sse_error("home_not_found", "HOME is not present in the supplied environment", {input: source, user: "", name: "HOME"})
+            end
+            set sse_et_home to sse_et_entry.value
+        else if sse_et_user is "+" then
+            set sse_et_entry to _sse_env_lookup(environment, "PWD")
+            if not sse_et_entry.found then
+                give back _sse_error("pwd_not_found", "PWD is not present in the supplied environment", {input: source, user: "+", name: "PWD"})
+            end
+            set sse_et_home to sse_et_entry.value
+        else if sse_et_user is "-" then
+            set sse_et_entry to _sse_env_lookup(environment, "OLDPWD")
+            if not sse_et_entry.found then
+                give back _sse_error("oldpwd_not_found", "OLDPWD is not present in the supplied environment", {input: source, user: "-", name: "OLDPWD"})
+            end
+            set sse_et_home to sse_et_entry.value
+        else
+            if not _sse_safe_username(sse_et_user) then
+                give back _sse_error("invalid_user", "tilde user name is not a safe path component", {input: source, user: sse_et_user, name: sse_et_user})
+            end
+            set sse_et_entry to _sse_user_home(sse_et_user, environment)
+            if not sse_et_entry.found then
+                give back _sse_error("user_not_found", "no home directory for tilde user '" + sse_et_user + "'", {input: source, user: sse_et_user, name: sse_et_user})
+            end
+            set sse_et_home to sse_et_entry.value
+        end
+        set sse_et_problem to _sse_safe_home(sse_et_home)
+        if sse_et_problem is not "" then
+            give back _sse_error("unsafe_home", sse_et_problem, {input: source, user: sse_et_user, name: sse_et_user, value: sse_et_home})
+        end
+        set sse_et_home to _sse_trim_home(sse_et_home)
+        set sse_et_result to _sse_join_home(sse_et_home, sse_et_remainder)
+        if _sse_has_parent_segment(sse_et_result) then
+            give back _sse_error("path_traversal", "tilde expansion must not traverse to a parent directory", {input: source, user: sse_et_user, name: sse_et_user, value: sse_et_result})
+        end
+        give back sse_et_result
+    end
+
+    to _sse_is_name_start(character)
+        if character is "" then
+            give back no
+        end
+        if text.index_of(SSE_NAME_START, character) is nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    to _sse_is_name_continue(character)
+        if character is "" then
+            give back no
+        end
+        if text.index_of(SSE_NAME_CONTINUE, character) is nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    to _sse_valid_name(name)
+        if not is_text(name) then
+            give back no
+        end
+        if name is "" then
+            give back no
+        end
+        if not _sse_is_name_start(text.slice(name, 0, 1)) then
+            give back no
+        end
+        set sse_vn_index to 1
+        while sse_vn_index < length(name)
+            if not _sse_is_name_continue(text.slice(name, sse_vn_index, 1)) then
+                give back no
+            end
+            set sse_vn_index to sse_vn_index + 1
+        end
+        give back yes
+    end
+
+    to _sse_name_end(source, start)
+        set sse_ne_index to start
+        while sse_ne_index < length(source)
+            if not _sse_is_name_continue(text.slice(source, sse_ne_index, 1)) then
+                give back sse_ne_index
+            end
+            set sse_ne_index to sse_ne_index + 1
+        end
+        give back sse_ne_index
+    end
+
+    to _sse_expand_env_impl(source, environment, options, depth, stack)
+        set sse_ee_total to length(source)
+        set sse_ee_index to 0
+        set sse_ee_state to "plain"
+        set sse_ee_chunks to []
+        while sse_ee_index < sse_ee_total
+            set sse_ee_character to text.slice(source, sse_ee_index, 1)
+            if sse_ee_state is "single" then
+                append("sse_ee_chunks", sse_ee_character)
+                if sse_ee_character is "'" then
+                    set sse_ee_state to "plain"
+                end
+                set sse_ee_index to sse_ee_index + 1
+                skip
+            end
+            if sse_ee_state is "double" then
+                if sse_ee_character is "\\" and sse_ee_index + 1 < sse_ee_total then
+                    append("sse_ee_chunks", sse_ee_character)
+                    append("sse_ee_chunks", text.slice(source, sse_ee_index + 1, 1))
+                    set sse_ee_index to sse_ee_index + 2
+                    skip
+                end
+                append("sse_ee_chunks", sse_ee_character)
+                if sse_ee_character is "\"" then
+                    set sse_ee_state to "plain"
+                end
+                set sse_ee_index to sse_ee_index + 1
+                skip
+            end
+            if sse_ee_character is "\\" then
+                if sse_ee_index + 1 < sse_ee_total then
+                    append("sse_ee_chunks", text.slice(source, sse_ee_index + 1, 1))
+                    set sse_ee_index to sse_ee_index + 2
+                else
+                    append("sse_ee_chunks", "\\")
+                    set sse_ee_index to sse_ee_index + 1
+                end
+                skip
+            end
+            if sse_ee_character is "'" then
+                set sse_ee_state to "single"
+                append("sse_ee_chunks", sse_ee_character)
+                set sse_ee_index to sse_ee_index + 1
+                skip
+            end
+            if sse_ee_character is "\"" then
+                set sse_ee_state to "double"
+                append("sse_ee_chunks", sse_ee_character)
+                set sse_ee_index to sse_ee_index + 1
+                skip
+            end
+            if sse_ee_character is not "$" then
+                append("sse_ee_chunks", sse_ee_character)
+                set sse_ee_index to sse_ee_index + 1
+                skip
+            end
+            set sse_ee_start to sse_ee_index
+            if sse_ee_index + 1 >= sse_ee_total then
+                append("sse_ee_chunks", "$")
+                set sse_ee_index to sse_ee_index + 1
+                skip
+            end
+            set sse_ee_next to text.slice(source, sse_ee_index + 1, 1)
+            if sse_ee_next is "$" then
+                append("sse_ee_chunks", "$$")
+                set sse_ee_index to sse_ee_index + 2
+                skip
+            end
+            if sse_ee_next is "{" then
+                set sse_ee_after_brace to sse_ee_index + 2
+                set sse_ee_tail to text.slice(source, sse_ee_after_brace, sse_ee_total - sse_ee_after_brace)
+                set sse_ee_close_offset to text.index_of(sse_ee_tail, "}")
+                if sse_ee_close_offset is nothing then
+                    append("sse_ee_chunks", "$")
+                    set sse_ee_index to sse_ee_index + 1
+                    skip
+                end
+                set sse_ee_close to sse_ee_after_brace + sse_ee_close_offset
+                set sse_ee_name to text.slice(source, sse_ee_after_brace, sse_ee_close - sse_ee_after_brace)
+                set sse_ee_after to sse_ee_close + 1
+                if not _sse_valid_name(sse_ee_name) then
+                    append("sse_ee_chunks", text.slice(source, sse_ee_start, sse_ee_after - sse_ee_start))
+                    set sse_ee_index to sse_ee_after
+                    skip
+                end
+            else if _sse_is_name_start(sse_ee_next) then
+                set sse_ee_name_end to _sse_name_end(source, sse_ee_index + 1)
+                set sse_ee_name to text.slice(source, sse_ee_index + 1, sse_ee_name_end - sse_ee_index - 1)
+                set sse_ee_after to sse_ee_name_end
+            else
+                append("sse_ee_chunks", "$")
+                set sse_ee_index to sse_ee_index + 1
+                skip
+            end
+            set sse_ee_literal to text.slice(source, sse_ee_start, sse_ee_after - sse_ee_start)
+            set sse_ee_entry to _sse_env_lookup(environment, sse_ee_name)
+            if not sse_ee_entry.found then
+                if options.strict then
+                    give back _sse_error("undefined_variable", "environment variable '" + sse_ee_name + "' is not defined", {name: sse_ee_name, position: sse_ee_start, input: source})
+                end
+                append("sse_ee_chunks", sse_ee_literal)
+                set sse_ee_index to sse_ee_after
+                skip
+            end
+            append("sse_ee_chunks", sse_ee_entry.value)
+            set sse_ee_index to sse_ee_after
+        end
+        set sse_ee_result to text.join(sse_ee_chunks, "")
+        if length(sse_ee_result) > SSE_MAX_TEXT then
+            give back _sse_error("output_too_large", "expanded text must be at most " + to_text(SSE_MAX_TEXT) + " characters", {input: source})
+        end
+        give back sse_ee_result
+    end
+
+    constant SSE_SENT_DOLLAR to "\uE000"
+    constant SSE_SENT_BACKSLASH to "\uE001"
+    constant SSE_SENT_SINGLE to "\uE002"
+    constant SSE_SENT_DOUBLE to "\uE003"
+
+    to _sse_protect(source)
+        set sse_pr_total to length(source)
+        set sse_pr_index to 0
+        set sse_pr_state to "plain"
+        set sse_pr_chunks to []
+        while sse_pr_index < sse_pr_total
+            set sse_pr_character to text.slice(source, sse_pr_index, 1)
+            if sse_pr_state is "single" then
+                append("sse_pr_chunks", sse_pr_character)
+                if sse_pr_character is "'" then
+                    set sse_pr_state to "plain"
+                end
+                set sse_pr_index to sse_pr_index + 1
+                skip
+            end
+            if sse_pr_state is "double" then
+                append("sse_pr_chunks", sse_pr_character)
+                if sse_pr_character is "\\" and sse_pr_index + 1 < sse_pr_total then
+                    append("sse_pr_chunks", text.slice(source, sse_pr_index + 1, 1))
+                    set sse_pr_index to sse_pr_index + 2
+                    skip
+                end
+                if sse_pr_character is "\"" then
+                    set sse_pr_state to "plain"
+                end
+                set sse_pr_index to sse_pr_index + 1
+                skip
+            end
+            if sse_pr_character is "\\" then
+                if sse_pr_index + 1 >= sse_pr_total then
+                    append("sse_pr_chunks", SSE_SENT_BACKSLASH)
+                    set sse_pr_index to sse_pr_index + 1
+                    skip
+                end
+                set sse_pr_next to text.slice(source, sse_pr_index + 1, 1)
+                if sse_pr_next is "$" then
+                    append("sse_pr_chunks", SSE_SENT_DOLLAR)
+                else if sse_pr_next is "\\" then
+                    append("sse_pr_chunks", SSE_SENT_BACKSLASH)
+                else if sse_pr_next is "'" then
+                    append("sse_pr_chunks", SSE_SENT_SINGLE)
+                else if sse_pr_next is "\"" then
+                    append("sse_pr_chunks", SSE_SENT_DOUBLE)
+                else
+                    append("sse_pr_chunks", sse_pr_next)
+                end
+                set sse_pr_index to sse_pr_index + 2
+                skip
+            end
+            append("sse_pr_chunks", sse_pr_character)
+            if sse_pr_character is "'" then
+                set sse_pr_state to "single"
+            else if sse_pr_character is "\"" then
+                set sse_pr_state to "double"
+            end
+            set sse_pr_index to sse_pr_index + 1
+        end
+        give back text.join(sse_pr_chunks, "")
+    end
+
+    to _sse_restore(source)
+        set sse_rs_result to text.replace(source, SSE_SENT_DOLLAR, "$")
+        set sse_rs_result to text.replace(sse_rs_result, SSE_SENT_BACKSLASH, "\\")
+        set sse_rs_result to text.replace(sse_rs_result, SSE_SENT_SINGLE, "'")
+        set sse_rs_result to text.replace(sse_rs_result, SSE_SENT_DOUBLE, "\"")
+        give back sse_rs_result
+    end
+
+    to _sse_expand_once(source, environment, options, with_tilde)
+        set sse_eo_text to source
+        if with_tilde and text.starts_with(source, "~") then
+            set sse_eo_tilde to _sse_expand_tilde_impl(source, environment, options, 0)
+            if is_record(sse_eo_tilde) then
+                if sse_eo_tilde.ok is no then
+                    give back sse_eo_tilde
+                end
+            end
+            set sse_eo_text to sse_eo_tilde
+        end
+        give back _sse_expand_env_impl(sse_eo_text, environment, options, 0, [])
+    end
+
+    to _sse_expand_iterative(source, environment, options, with_tilde)
+        if not options.recursive then
+            give back _sse_expand_once(source, environment, options, with_tilde)
+        end
+        set sse_ei_original to _sse_protect(source)
+        set sse_ei_current to sse_ei_original
+        set sse_ei_seen to []
+        set sse_ei_pass to 0
+        while sse_ei_pass < options.max_depth
+            set sse_ei_next to _sse_expand_once(sse_ei_current, environment, options, with_tilde)
+            if is_record(sse_ei_next) then
+                if sse_ei_next.ok is no then
+                    give back sse_ei_next
+                end
+            end
+            set sse_ei_next to _sse_protect(sse_ei_next)
+            if sse_ei_next is sse_ei_current then
+                if options.strict and text.index_of(sse_ei_current, "$") is not nothing then
+                    give back _sse_error("cyclic_variable", "environment expansion cycle detected", {input: source})
+                end
+                break
+            end
+            set sse_ei_repeated to no
+            for each sse_ei_seen_text in sse_ei_seen
+                if sse_ei_seen_text is sse_ei_next then
+                    set sse_ei_repeated to yes
+                end
+            end
+            if sse_ei_repeated then
+                if options.strict then
+                    give back _sse_error("cyclic_variable", "environment expansion cycle detected", {input: source})
+                end
+                set sse_ei_current to sse_ei_original
+                break
+            end
+            set sse_ei_seen to push(sse_ei_seen, sse_ei_current)
+            set sse_ei_current to sse_ei_next
+            set sse_ei_pass to sse_ei_pass + 1
+        end
+        give back _sse_restore(sse_ei_current)
+    end
+
+    to expand_tilde(value, environment, options)
+        set sse_pt_value to _sse_require_text(value, "value")
+        _sse_validate_environment(environment)
+        set sse_pt_options to _sse_options(options, no, no)
+        give back _sse_expand_tilde_impl(sse_pt_value, environment, sse_pt_options, 0)
+    end
+
+    to expand_env(value, environment, options)
+        set sse_pe_value to _sse_require_text(value, "value")
+        _sse_validate_environment(environment)
+        set sse_pe_options to _sse_options(options, no, no)
+        give back _sse_expand_iterative(sse_pe_value, environment, sse_pe_options, no)
+    end
+
+    to expand_full(value, environment, options)
+        set sse_pf_value to _sse_require_text(value, "value")
+        _sse_validate_environment(environment)
+        set sse_pf_options to _sse_options(options, yes, yes)
+        give back _sse_expand_iterative(sse_pf_value, environment, sse_pf_options, yes)
+    end
+
+    to expand_str(value, environment, options)
+        set sse_ps_value to _sse_require_text(value, "value")
+        _sse_validate_environment(environment)
+        set sse_ps_options to _sse_options(options, no, no)
+        give back _sse_expand_iterative(sse_ps_value, environment, sse_ps_options, yes)
+    end
+
+    to lookup_var(name, environment, options)
+        set sse_lv_name to _sse_require_text(name, "name")
+        if text.starts_with(sse_lv_name, "${") and _sse_ends_with(sse_lv_name, "}") then
+            set sse_lv_name to text.slice(sse_lv_name, 2, length(sse_lv_name) - 3)
+        else if text.starts_with(sse_lv_name, "$") then
+            set sse_lv_name to text.slice(sse_lv_name, 1, length(sse_lv_name) - 1)
+        end
+        if not _sse_valid_name(sse_lv_name) then
+            _sse_fail("name must be a valid environment variable name")
+        end
+        _sse_validate_environment(environment)
+        set sse_lv_options to _sse_options(options, no, no)
+        set sse_lv_entry to _sse_env_lookup(environment, sse_lv_name)
+        if sse_lv_entry.found then
+            if sse_lv_options.recursive then
+                give back _sse_expand_iterative(sse_lv_entry.value, environment, sse_lv_options, yes)
+            end
+            give back sse_lv_entry.value
+        end
+        give back nothing
+    end
+
+    to version()
+        give back VERSION
+    end
+end

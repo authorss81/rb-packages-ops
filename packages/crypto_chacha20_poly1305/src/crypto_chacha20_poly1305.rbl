@@ -1,0 +1,822 @@
+// crypto_chacha20_poly1305 — RFC 8439 ChaCha20-Poly1305 AEAD in pure Redblue.
+//
+// ChaCha20 is a 20-round ARX stream cipher. Poly1305 is evaluated with exact
+// integer arithmetic on base-2^13 limbs so every intermediate product stays far
+// below Redblue's IEEE-754 safe-integer ceiling. The AEAD construction follows
+// RFC 8439 section 2.8: the first ChaCha20 block (counter 0) supplies the
+// one-time Poly1305 key, payload encryption starts at counter 1, and the tag
+// covers AAD, ciphertext, and their little-endian 64-bit lengths.
+//
+// The public detached API mirrors Go crypto/cipher AEAD (BSD-3-Clause) and the
+// OpenSSL EVP detached-tag shape (Apache-2.0). Result variants return typed
+// error records instead of raising, matching the rest of this package family.
+
+module crypto_chacha20_poly1305
+    constant CP_U32_MAX to 4294967295
+    constant CP_U32_SPAN to 4294967296
+    constant CP_BLOCK_BYTES to 64
+    constant CP_KEY_BYTES to 32
+    constant CP_NONCE_BYTES to 12
+    constant CP_TAG_BYTES to 16
+    constant CP_POLY_BYTES to 16
+    constant CP_MAX_PLAINTEXT to 274877906880
+    constant CP_MAX_POLY1305 to 274877906880
+    constant CP_BASE to 8192
+    constant CP_LIMBS to 11
+
+    set CP_SIGMA to [1634760805, 857760878, 2036477234, 1797285236]
+    set _cp_pow2 to [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648, 4294967296]
+    set _cp_xor_table_cache to []
+    set _cp_last_error_code to "invalid_input"
+    set _cp_last_error_detail to ""
+
+    to _cp_fail(kind, detail)
+        set _cp_last_error_code to kind
+        set _cp_last_error_detail to detail
+        assert(no, "crypto_chacha20_poly1305: " + kind + ": " + detail)
+        give back nothing
+    end
+
+    to _cp_is_whole(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not value then
+            give back no
+        end
+        if value - value is not 0 then
+            give back no
+        end
+        if value is not math.floor(value) then
+            give back no
+        end
+        give back yes
+    end
+
+    to _cp_is_byte(value)
+        if not _cp_is_whole(value) then
+            give back no
+        end
+        if value < 0 or value > 255 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _cp_list_set(values, index, value)
+        set cp_ls_out to []
+        set cp_ls_i to 0
+        while cp_ls_i < length(values)
+            if cp_ls_i is index then
+                set cp_ls_out to push(cp_ls_out, value)
+            else
+                set cp_ls_out to push(cp_ls_out, values[cp_ls_i])
+            end
+            set cp_ls_i to cp_ls_i + 1
+        end
+        give back cp_ls_out
+    end
+
+    to _cp_slice(values, start, count)
+        set cp_sl_out to []
+        set cp_sl_i to 0
+        while cp_sl_i < count
+            if start + cp_sl_i < length(values) then
+                set cp_sl_out to push(cp_sl_out, values[start + cp_sl_i])
+            end
+            set cp_sl_i to cp_sl_i + 1
+        end
+        give back cp_sl_out
+    end
+
+    to _cp_to_bytes(value, label)
+        if is_text(value) then
+            give back bytes.from_text(value)
+        end
+        if not is_list(value) then
+            _cp_fail("invalid_data", label + " must be text or a list of byte values")
+        end
+        set cp_tb_out to []
+        set cp_tb_i to 0
+        while cp_tb_i < length(value)
+            set cp_tb_item to value[cp_tb_i]
+            if not _cp_is_byte(cp_tb_item) then
+                _cp_fail("invalid_data", label + " byte at index " + to_text(cp_tb_i) + " must be a whole number between 0 and 255")
+            end
+            set cp_tb_out to push(cp_tb_out, cp_tb_item)
+            set cp_tb_i to cp_tb_i + 1
+        end
+        give back cp_tb_out
+    end
+
+    to _cp_key(value)
+        set cp_k_bytes to _cp_to_bytes(value, "key")
+        if length(cp_k_bytes) is not CP_KEY_BYTES then
+            _cp_fail("invalid_key", "key must be exactly 32 bytes")
+        end
+        give back cp_k_bytes
+    end
+
+    to _cp_nonce(value)
+        set cp_n_bytes to _cp_to_bytes(value, "nonce")
+        if length(cp_n_bytes) is not CP_NONCE_BYTES then
+            _cp_fail("invalid_nonce", "nonce must be exactly 12 bytes")
+        end
+        give back cp_n_bytes
+    end
+
+    to _cp_aad(value)
+        if value is nothing then
+            give back []
+        end
+        set cp_a_bytes to _cp_to_bytes(value, "additional authenticated data")
+        if length(cp_a_bytes) > CP_MAX_PLAINTEXT then
+            _cp_fail("length_limit", "additional authenticated data exceeds the AEAD length limit")
+        end
+        give back cp_a_bytes
+    end
+
+    to _cp_plaintext(value)
+        if is_text(value) then
+            if length(value) > CP_MAX_PLAINTEXT then
+                _cp_fail("length_limit", "plaintext exceeds the AEAD limit of 2^32-1 ChaCha20 blocks")
+            end
+        end
+        if is_list(value) then
+            if length(value) > CP_MAX_PLAINTEXT then
+                _cp_fail("length_limit", "plaintext exceeds the AEAD limit of 2^32-1 ChaCha20 blocks")
+            end
+        end
+        set cp_p_bytes to _cp_to_bytes(value, "plaintext")
+        if length(cp_p_bytes) > CP_MAX_PLAINTEXT then
+            _cp_fail("length_limit", "plaintext exceeds the AEAD limit of 2^32-1 ChaCha20 blocks")
+        end
+        give back cp_p_bytes
+    end
+
+    to _cp_ciphertext(value)
+        if is_text(value) then
+            if length(value) > CP_MAX_PLAINTEXT then
+                _cp_fail("length_limit", "ciphertext exceeds the AEAD limit of 2^32-1 ChaCha20 blocks")
+            end
+        end
+        if is_list(value) then
+            if length(value) > CP_MAX_PLAINTEXT then
+                _cp_fail("length_limit", "ciphertext exceeds the AEAD limit of 2^32-1 ChaCha20 blocks")
+            end
+        end
+        set cp_c_bytes to _cp_to_bytes(value, "ciphertext")
+        if length(cp_c_bytes) > CP_MAX_PLAINTEXT then
+            _cp_fail("length_limit", "ciphertext exceeds the AEAD limit of 2^32-1 ChaCha20 blocks")
+        end
+        give back cp_c_bytes
+    end
+
+    to _cp_counter(value)
+        if not _cp_is_whole(value) then
+            _cp_fail("invalid_counter", "counter must be a whole number between 0 and 4294967295")
+        end
+        if value < 0 then
+            _cp_fail("invalid_counter", "counter must not be negative")
+        end
+        if value > CP_U32_MAX then
+            _cp_fail("counter_overflow", "counter exceeds 4294967295")
+        end
+        give back value
+    end
+
+    to _cp_xor4(left, right)
+        set cp_x4_left to left
+        set cp_x4_right to right
+        set cp_x4_result to 0
+        set cp_x4_place to 1
+        set cp_x4_step to 0
+        while cp_x4_step < 4
+            if cp_x4_left % 2 is not cp_x4_right % 2 then
+                set cp_x4_result to cp_x4_result + cp_x4_place
+            end
+            set cp_x4_left to math.floor(cp_x4_left / 2)
+            set cp_x4_right to math.floor(cp_x4_right / 2)
+            set cp_x4_place to cp_x4_place * 2
+            set cp_x4_step to cp_x4_step + 1
+        end
+        give back cp_x4_result
+    end
+
+    to _cp_xor_table()
+        if length(_cp_xor_table_cache) is 0 then
+            set cp_xt_table to []
+            set cp_xt_left to 0
+            while cp_xt_left < 16
+                set cp_xt_right to 0
+                while cp_xt_right < 16
+                    set cp_xt_table to push(cp_xt_table, _cp_xor4(cp_xt_left, cp_xt_right))
+                    set cp_xt_right to cp_xt_right + 1
+                end
+                set cp_xt_left to cp_xt_left + 1
+            end
+            set _cp_xor_table_cache to cp_xt_table
+        end
+        give back _cp_xor_table_cache
+    end
+
+    to _cp_xor8(left, right)
+        set cp_x8_table to _cp_xor_table()
+        set cp_x8_high to cp_x8_table[math.floor(left / 16) * 16 + math.floor(right / 16)]
+        set cp_x8_low to cp_x8_table[left % 16 * 16 + right % 16]
+        give back cp_x8_high * 16 + cp_x8_low
+    end
+
+    to _cp_xor32(left, right)
+        set cp_x32_left to left
+        set cp_x32_right to right
+        set cp_x32_result to 0
+        set cp_x32_place to 1
+        set cp_x32_step to 0
+        while cp_x32_step < 4
+            set cp_x32_result to cp_x32_result + _cp_xor8(cp_x32_left % 256, cp_x32_right % 256) * cp_x32_place
+            set cp_x32_left to math.floor(cp_x32_left / 256)
+            set cp_x32_right to math.floor(cp_x32_right / 256)
+            set cp_x32_place to cp_x32_place * 256
+            set cp_x32_step to cp_x32_step + 1
+        end
+        give back cp_x32_result
+    end
+
+    to _cp_rotl(value, count)
+        if count is 0 then
+            give back value
+        end
+        set cp_r_divisor to _cp_pow2[32 - count]
+        set cp_r_multiplier to _cp_pow2[count]
+        give back math.floor(value / cp_r_divisor) + value % cp_r_divisor * cp_r_multiplier
+    end
+
+    to _cp_state_words(key, counter, nonce)
+        set cp_sw_state to []
+        set cp_sw_i to 0
+        while cp_sw_i < 4
+            set cp_sw_state to push(cp_sw_state, CP_SIGMA[cp_sw_i])
+            set cp_sw_i to cp_sw_i + 1
+        end
+        set cp_sw_i to 0
+        while cp_sw_i < 8
+            set cp_sw_base to 4 * cp_sw_i
+            set cp_sw_word to key[cp_sw_base] + key[cp_sw_base + 1] * 256 + key[cp_sw_base + 2] * 65536 + key[cp_sw_base + 3] * 16777216
+            set cp_sw_state to push(cp_sw_state, cp_sw_word)
+            set cp_sw_i to cp_sw_i + 1
+        end
+        set cp_sw_state to push(cp_sw_state, counter)
+        set cp_sw_i to 0
+        while cp_sw_i < 3
+            set cp_sw_base to 4 * cp_sw_i
+            set cp_sw_word to nonce[cp_sw_base] + nonce[cp_sw_base + 1] * 256 + nonce[cp_sw_base + 2] * 65536 + nonce[cp_sw_base + 3] * 16777216
+            set cp_sw_state to push(cp_sw_state, cp_sw_word)
+            set cp_sw_i to cp_sw_i + 1
+        end
+        give back cp_sw_state
+    end
+
+    to _cp_qr_state(state, ia, ib, ic, id)
+        set cp_qr_a to state[ia]
+        set cp_qr_b to state[ib]
+        set cp_qr_c to state[ic]
+        set cp_qr_d to state[id]
+        set cp_qr_a to (cp_qr_a + cp_qr_b) % CP_U32_SPAN
+        set cp_qr_d to _cp_rotl(_cp_xor32(cp_qr_d, cp_qr_a), 16)
+        set cp_qr_c to (cp_qr_c + cp_qr_d) % CP_U32_SPAN
+        set cp_qr_b to _cp_rotl(_cp_xor32(cp_qr_b, cp_qr_c), 12)
+        set cp_qr_a to (cp_qr_a + cp_qr_b) % CP_U32_SPAN
+        set cp_qr_d to _cp_rotl(_cp_xor32(cp_qr_d, cp_qr_a), 8)
+        set cp_qr_c to (cp_qr_c + cp_qr_d) % CP_U32_SPAN
+        set cp_qr_b to _cp_rotl(_cp_xor32(cp_qr_b, cp_qr_c), 7)
+        set state to _cp_list_set(state, ia, cp_qr_a)
+        set state to _cp_list_set(state, ib, cp_qr_b)
+        set state to _cp_list_set(state, ic, cp_qr_c)
+        set state to _cp_list_set(state, id, cp_qr_d)
+        give back state
+    end
+
+    to _cp_block_bytes(key, counter, nonce)
+        set cp_bb_state to _cp_state_words(key, counter, nonce)
+        set cp_bb_work to cp_bb_state
+        set cp_bb_round to 0
+        while cp_bb_round < 10
+            set cp_bb_work to _cp_qr_state(cp_bb_work, 0, 4, 8, 12)
+            set cp_bb_work to _cp_qr_state(cp_bb_work, 1, 5, 9, 13)
+            set cp_bb_work to _cp_qr_state(cp_bb_work, 2, 6, 10, 14)
+            set cp_bb_work to _cp_qr_state(cp_bb_work, 3, 7, 11, 15)
+            set cp_bb_work to _cp_qr_state(cp_bb_work, 0, 5, 10, 15)
+            set cp_bb_work to _cp_qr_state(cp_bb_work, 1, 6, 11, 12)
+            set cp_bb_work to _cp_qr_state(cp_bb_work, 2, 7, 8, 13)
+            set cp_bb_work to _cp_qr_state(cp_bb_work, 3, 4, 9, 14)
+            set cp_bb_round to cp_bb_round + 1
+        end
+        set cp_bb_out to []
+        set cp_bb_i to 0
+        while cp_bb_i < 16
+            set cp_bb_word to (cp_bb_work[cp_bb_i] + cp_bb_state[cp_bb_i]) % CP_U32_SPAN
+            set cp_bb_out to push(cp_bb_out, cp_bb_word % 256)
+            set cp_bb_out to push(cp_bb_out, math.floor(cp_bb_word / 256) % 256)
+            set cp_bb_out to push(cp_bb_out, math.floor(cp_bb_word / 65536) % 256)
+            set cp_bb_out to push(cp_bb_out, math.floor(cp_bb_word / 16777216) % 256)
+            set cp_bb_i to cp_bb_i + 1
+        end
+        give back cp_bb_out
+    end
+
+    to chacha20_block(key, counter, nonce)
+        set cp_cb_key to _cp_key(key)
+        set cp_cb_counter to _cp_counter(counter)
+        set cp_cb_nonce to _cp_nonce(nonce)
+        give back _cp_block_bytes(cp_cb_key, cp_cb_counter, cp_cb_nonce)
+    end
+
+    to _cp_counter_xor(key, start_counter, nonce, data)
+        if length(data) > CP_MAX_PLAINTEXT then
+            _cp_fail("length_limit", "data exceeds the AEAD limit of 2^32-1 ChaCha20 blocks")
+        end
+        set cp_cx_blocks to math.floor((length(data) + CP_BLOCK_BYTES - 1) / CP_BLOCK_BYTES)
+        if cp_cx_blocks > 0 then
+            if start_counter + cp_cx_blocks - 1 > CP_U32_MAX then
+                _cp_fail("counter_overflow", "message length exceeds the remaining ChaCha20 counter space")
+            end
+        end
+        set cp_cx_out to []
+        set cp_cx_offset to 0
+        set cp_cx_counter to start_counter
+        while cp_cx_offset < length(data)
+            set cp_cx_stream to _cp_block_bytes(key, cp_cx_counter, nonce)
+            set cp_cx_j to 0
+            while cp_cx_j < CP_BLOCK_BYTES and cp_cx_offset + cp_cx_j < length(data)
+                set cp_cx_out to push(cp_cx_out, _cp_xor8(data[cp_cx_offset + cp_cx_j], cp_cx_stream[cp_cx_j]))
+                set cp_cx_j to cp_cx_j + 1
+            end
+            set cp_cx_offset to cp_cx_offset + CP_BLOCK_BYTES
+            set cp_cx_counter to cp_cx_counter + 1
+        end
+        give back cp_cx_out
+    end
+
+    to _cp_le64(value)
+        set cp_l64_out to []
+        set cp_l64_value to value
+        set cp_l64_i to 0
+        while cp_l64_i < 8
+            set cp_l64_out to push(cp_l64_out, cp_l64_value % 256)
+            set cp_l64_value to math.floor(cp_l64_value / 256)
+            set cp_l64_i to cp_l64_i + 1
+        end
+        give back cp_l64_out
+    end
+
+    to _cp_pad16(data)
+        set cp_pd_out to []
+        set cp_pd_i to 0
+        while cp_pd_i < length(data)
+            set cp_pd_out to push(cp_pd_out, data[cp_pd_i])
+            set cp_pd_i to cp_pd_i + 1
+        end
+        while length(cp_pd_out) % 16 is not 0
+            set cp_pd_out to push(cp_pd_out, 0)
+        end
+        give back cp_pd_out
+    end
+
+    to _cp_aead_mac_data(aad, ciphertext)
+        set cp_md_data to _cp_pad16(aad)
+        set cp_md_data to chain(cp_md_data, _cp_pad16(ciphertext))
+        set cp_md_data to chain(cp_md_data, _cp_le64(length(aad)))
+        set cp_md_data to chain(cp_md_data, _cp_le64(length(ciphertext)))
+        give back cp_md_data
+    end
+
+    to _cp_bn_zero()
+        set cp_bz_out to []
+        set cp_bz_i to 0
+        while cp_bz_i < CP_LIMBS
+            set cp_bz_out to push(cp_bz_out, 0)
+            set cp_bz_i to cp_bz_i + 1
+        end
+        give back cp_bz_out
+    end
+
+    to _cp_bn_pad(value)
+        set cp_bp_out to []
+        set cp_bp_i to 0
+        while cp_bp_i < CP_LIMBS
+            if cp_bp_i < length(value) then
+                set cp_bp_out to push(cp_bp_out, value[cp_bp_i])
+            else
+                set cp_bp_out to push(cp_bp_out, 0)
+            end
+            set cp_bp_i to cp_bp_i + 1
+        end
+        give back cp_bp_out
+    end
+
+    to _cp_bn_from_bytes_le(data)
+        set cp_fb_out to _cp_bn_zero()
+        set cp_fb_i to 0
+        while cp_fb_i < length(data)
+            set cp_fb_byte to data[cp_fb_i]
+            set cp_fb_bit to 0
+            while cp_fb_bit < 8
+                if math.floor(cp_fb_byte / _cp_pow2[cp_fb_bit]) % 2 is 1 then
+                    set cp_fb_pos to cp_fb_i * 8 + cp_fb_bit
+                    set cp_fb_limb to math.floor(cp_fb_pos / 13)
+                    set cp_fb_off to cp_fb_pos % 13
+                    if cp_fb_limb < CP_LIMBS then
+                        set cp_fb_out to _cp_list_set(cp_fb_out, cp_fb_limb, cp_fb_out[cp_fb_limb] + _cp_pow2[cp_fb_off])
+                    end
+                end
+                set cp_fb_bit to cp_fb_bit + 1
+            end
+            set cp_fb_i to cp_fb_i + 1
+        end
+        give back cp_fb_out
+    end
+
+    to _cp_bn_normalize(values)
+        set cp_bn_out to []
+        set cp_bn_carry to 0
+        set cp_bn_i to 0
+        while cp_bn_i < length(values)
+            set cp_bn_value to values[cp_bn_i] + cp_bn_carry
+            set cp_bn_out to push(cp_bn_out, cp_bn_value % CP_BASE)
+            set cp_bn_carry to math.floor(cp_bn_value / CP_BASE)
+            set cp_bn_i to cp_bn_i + 1
+        end
+        while cp_bn_carry > 0
+            set cp_bn_out to push(cp_bn_out, cp_bn_carry % CP_BASE)
+            set cp_bn_carry to math.floor(cp_bn_carry / CP_BASE)
+        end
+        give back cp_bn_out
+    end
+
+    to _cp_bn_add(first, second)
+        set cp_ba_a to _cp_bn_pad(first)
+        set cp_ba_b to _cp_bn_pad(second)
+        set cp_ba_out to []
+        set cp_ba_carry to 0
+        set cp_ba_i to 0
+        while cp_ba_i < CP_LIMBS
+            set cp_ba_value to cp_ba_a[cp_ba_i] + cp_ba_b[cp_ba_i] + cp_ba_carry
+            set cp_ba_out to push(cp_ba_out, cp_ba_value % CP_BASE)
+            set cp_ba_carry to math.floor(cp_ba_value / CP_BASE)
+            set cp_ba_i to cp_ba_i + 1
+        end
+        if cp_ba_carry > 0 then
+            set cp_ba_out to push(cp_ba_out, cp_ba_carry)
+        end
+        give back cp_ba_out
+    end
+
+    to _cp_bn_mul(first, second)
+        set cp_bm_a to _cp_bn_pad(first)
+        set cp_bm_b to _cp_bn_pad(second)
+        set cp_bm_raw to []
+        set cp_bm_k to 0
+        while cp_bm_k < CP_LIMBS * 2
+            set cp_bm_value to 0
+            set cp_bm_i to 0
+            while cp_bm_i < CP_LIMBS
+                set cp_bm_j to cp_bm_k - cp_bm_i
+                if cp_bm_j >= 0 and cp_bm_j < CP_LIMBS then
+                    set cp_bm_value to cp_bm_value + cp_bm_a[cp_bm_i] * cp_bm_b[cp_bm_j]
+                end
+                set cp_bm_i to cp_bm_i + 1
+            end
+            set cp_bm_raw to push(cp_bm_raw, cp_bm_value)
+            set cp_bm_k to cp_bm_k + 1
+        end
+        give back _cp_bn_normalize(cp_bm_raw)
+    end
+
+    to _cp_bn_reduce_p(values)
+        set cp_rp_limbs to _cp_bn_normalize(values)
+        set cp_rp_guard to 0
+        while cp_rp_guard < 12
+            set cp_rp_limbs to _cp_bn_normalize(cp_rp_limbs)
+            set cp_rp_highest to 0 - 1
+            set cp_rp_i to length(cp_rp_limbs) - 1
+            while cp_rp_i >= 10
+                if cp_rp_limbs[cp_rp_i] is not 0 then
+                    if cp_rp_highest < 0 then
+                        set cp_rp_highest to cp_rp_i
+                    end
+                end
+                set cp_rp_i to cp_rp_i - 1
+            end
+            if cp_rp_highest < 0 then
+                set cp_rp_guard to 12
+            else
+                set cp_rp_i to cp_rp_highest
+                while cp_rp_i >= 10
+                    set cp_rp_value to cp_rp_limbs[cp_rp_i]
+                    set cp_rp_limbs to _cp_list_set(cp_rp_limbs, cp_rp_i, 0)
+                    set cp_rp_limbs to _cp_list_set(cp_rp_limbs, cp_rp_i - 10, cp_rp_limbs[cp_rp_i - 10] + 5 * cp_rp_value)
+                    set cp_rp_i to cp_rp_i - 1
+                end
+                set cp_rp_guard to cp_rp_guard + 1
+            end
+        end
+        set cp_rp_low to []
+        set cp_rp_i to 0
+        while cp_rp_i < 10
+            if cp_rp_i < length(cp_rp_limbs) then
+                set cp_rp_low to push(cp_rp_low, cp_rp_limbs[cp_rp_i])
+            else
+                set cp_rp_low to push(cp_rp_low, 0)
+            end
+            set cp_rp_i to cp_rp_i + 1
+        end
+        set cp_rp_cmp to 0
+        set cp_rp_i to 9
+        while cp_rp_i >= 0
+            set cp_rp_prime to CP_BASE - 1
+            if cp_rp_i is 0 then
+                set cp_rp_prime to CP_BASE - 5
+            end
+            if cp_rp_cmp is 0 then
+                if cp_rp_low[cp_rp_i] > cp_rp_prime then
+                    set cp_rp_cmp to 1
+                else if cp_rp_low[cp_rp_i] < cp_rp_prime then
+                    set cp_rp_cmp to 0 - 1
+                end
+            end
+            set cp_rp_i to cp_rp_i - 1
+        end
+        if cp_rp_cmp >= 0 then
+            set cp_rp_out to []
+            set cp_rp_borrow to 0
+            set cp_rp_i to 0
+            while cp_rp_i < 10
+                set cp_rp_prime to CP_BASE - 1
+                if cp_rp_i is 0 then
+                    set cp_rp_prime to CP_BASE - 5
+                end
+                set cp_rp_value to cp_rp_low[cp_rp_i] - cp_rp_prime - cp_rp_borrow
+                if cp_rp_value < 0 then
+                    set cp_rp_value to cp_rp_value + CP_BASE
+                    set cp_rp_borrow to 1
+                else
+                    set cp_rp_borrow to 0
+                end
+                set cp_rp_out to push(cp_rp_out, cp_rp_value)
+                set cp_rp_i to cp_rp_i + 1
+            end
+            set cp_rp_low to cp_rp_out
+        end
+        give back _cp_bn_pad(cp_rp_low)
+    end
+
+    to _cp_bn_mulmod(first, second)
+        give back _cp_bn_reduce_p(_cp_bn_mul(first, second))
+    end
+
+    to _cp_bn_low_bytes(values, count)
+        set cp_lb_out to []
+        set cp_lb_byte to 0
+        while cp_lb_byte < count
+            set cp_lb_value to 0
+            set cp_lb_bit to 0
+            while cp_lb_bit < 8
+                set cp_lb_pos to cp_lb_byte * 8 + cp_lb_bit
+                set cp_lb_limb to math.floor(cp_lb_pos / 13)
+                set cp_lb_off to cp_lb_pos % 13
+                set cp_lb_bits to 0
+                if cp_lb_limb < length(values) then
+                    set cp_lb_bits to math.floor(values[cp_lb_limb] / _cp_pow2[cp_lb_off]) % 2
+                end
+                set cp_lb_value to cp_lb_value + cp_lb_bits * _cp_pow2[cp_lb_bit]
+                set cp_lb_bit to cp_lb_bit + 1
+            end
+            set cp_lb_out to push(cp_lb_out, cp_lb_value)
+            set cp_lb_byte to cp_lb_byte + 1
+        end
+        give back cp_lb_out
+    end
+
+    to poly1305_mac(key, message)
+        set cp_pm_key to _cp_to_bytes(key, "one-time key")
+        if length(cp_pm_key) is not CP_KEY_BYTES then
+            _cp_fail("invalid_key", "Poly1305 one-time key must be exactly 32 bytes")
+        end
+        if is_list(message) then
+            if length(message) > CP_MAX_POLY1305 then
+                _cp_fail("length_limit", "Poly1305 message exceeds the supported length limit")
+            end
+        end
+        set cp_pm_message to _cp_to_bytes(message, "message")
+        if length(cp_pm_message) > CP_MAX_POLY1305 then
+            _cp_fail("length_limit", "Poly1305 message exceeds the supported length limit")
+        end
+        set cp_pm_rbytes to []
+        set cp_pm_i to 0
+        while cp_pm_i < 16
+            set cp_pm_byte to cp_pm_key[cp_pm_i]
+            if cp_pm_i is 3 or cp_pm_i is 7 or cp_pm_i is 11 or cp_pm_i is 15 then
+                set cp_pm_byte to cp_pm_byte % 16
+            end
+            if cp_pm_i is 4 or cp_pm_i is 8 or cp_pm_i is 12 then
+                set cp_pm_byte to cp_pm_byte - cp_pm_byte % 4
+            end
+            set cp_pm_rbytes to push(cp_pm_rbytes, cp_pm_byte)
+            set cp_pm_i to cp_pm_i + 1
+        end
+        set cp_pm_r to _cp_bn_from_bytes_le(cp_pm_rbytes)
+        set cp_pm_s to _cp_bn_from_bytes_le(_cp_slice(cp_pm_key, 16, 16))
+        set cp_pm_acc to _cp_bn_zero()
+        set cp_pm_offset to 0
+        while cp_pm_offset < length(cp_pm_message)
+            set cp_pm_len to 16
+            if cp_pm_offset + 16 > length(cp_pm_message) then
+                set cp_pm_len to length(cp_pm_message) - cp_pm_offset
+            end
+            set cp_pm_block to _cp_slice(cp_pm_message, cp_pm_offset, cp_pm_len)
+            set cp_pm_block to push(cp_pm_block, 1)
+            set cp_pm_n to _cp_bn_from_bytes_le(cp_pm_block)
+            set cp_pm_acc to _cp_bn_add(cp_pm_acc, cp_pm_n)
+            set cp_pm_acc to _cp_bn_mulmod(cp_pm_acc, cp_pm_r)
+            set cp_pm_offset to cp_pm_offset + 16
+        end
+        set cp_pm_total to _cp_bn_add(cp_pm_acc, cp_pm_s)
+        give back _cp_bn_low_bytes(cp_pm_total, CP_POLY_BYTES)
+    end
+
+    to _cp_constant_equal(first, second)
+        if length(first) is not length(second) then
+            give back no
+        end
+        set cp_ce_difference to 0
+        set cp_ce_i to 0
+        while cp_ce_i < length(first)
+            set cp_ce_delta to first[cp_ce_i] - second[cp_ce_i]
+            set cp_ce_difference to cp_ce_difference + cp_ce_delta * cp_ce_delta
+            set cp_ce_i to cp_ce_i + 1
+        end
+        give back cp_ce_difference is 0
+    end
+
+    to _cp_one_time_key(key, nonce)
+        give back _cp_slice(_cp_block_bytes(key, 0, nonce), 0, 32)
+    end
+
+    to _cp_tag(key, nonce, aad, ciphertext)
+        set cp_t_one_time to _cp_one_time_key(key, nonce)
+        give back poly1305_mac(cp_t_one_time, _cp_aead_mac_data(aad, ciphertext))
+    end
+
+    to chacha20_poly1305_encrypt(key, nonce, plaintext, aad)
+        set cp_e_key to _cp_key(key)
+        set cp_e_nonce to _cp_nonce(nonce)
+        set cp_e_aad to _cp_aad(aad)
+        set cp_e_plaintext to _cp_plaintext(plaintext)
+        set cp_e_ciphertext to _cp_counter_xor(cp_e_key, 1, cp_e_nonce, cp_e_plaintext)
+        set cp_e_tag to _cp_tag(cp_e_key, cp_e_nonce, cp_e_aad, cp_e_ciphertext)
+        give back {ciphertext: cp_e_ciphertext, tag: cp_e_tag}
+    end
+
+    to chacha20_poly1305_decrypt(key, nonce, ciphertext, tag, aad)
+        set cp_d_key to _cp_key(key)
+        set cp_d_nonce to _cp_nonce(nonce)
+        set cp_d_ciphertext to _cp_ciphertext(ciphertext)
+        set cp_d_tag to _cp_to_bytes(tag, "tag")
+        if length(cp_d_tag) is not CP_TAG_BYTES then
+            _cp_fail("invalid_tag", "authentication tag must be exactly 16 bytes")
+        end
+        set cp_d_aad to _cp_aad(aad)
+        set cp_d_expected to _cp_tag(cp_d_key, cp_d_nonce, cp_d_aad, cp_d_ciphertext)
+        if not _cp_constant_equal(cp_d_expected, cp_d_tag) then
+            _cp_fail("authentication_failed", "message authentication failed")
+        end
+        give back _cp_counter_xor(cp_d_key, 1, cp_d_nonce, cp_d_ciphertext)
+    end
+
+    to chacha20_poly1305_seal_detached(key, nonce, plaintext, aad)
+        give back chacha20_poly1305_encrypt(key, nonce, plaintext, aad)
+    end
+
+    to chacha20_poly1305_open_detached(key, nonce, ciphertext, tag, aad)
+        give back chacha20_poly1305_decrypt(key, nonce, ciphertext, tag, aad)
+    end
+
+    to chacha20_poly1305_seal(key, nonce, plaintext, aad)
+        set cp_s_result to chacha20_poly1305_encrypt(key, nonce, plaintext, aad)
+        give back chain(cp_s_result.ciphertext, cp_s_result.tag)
+    end
+
+    to chacha20_poly1305_open(key, nonce, sealed, aad)
+        set cp_o_sealed to _cp_to_bytes(sealed, "sealed data")
+        if length(cp_o_sealed) < CP_TAG_BYTES then
+            _cp_fail("invalid_tag", "sealed data must contain at least a 16-byte tag")
+        end
+        set cp_o_tag to _cp_slice(cp_o_sealed, length(cp_o_sealed) - CP_TAG_BYTES, CP_TAG_BYTES)
+        set cp_o_ciphertext to _cp_slice(cp_o_sealed, 0, length(cp_o_sealed) - CP_TAG_BYTES)
+        give back chacha20_poly1305_decrypt(key, nonce, cp_o_ciphertext, cp_o_tag, aad)
+    end
+
+    to _cp_error_code(message)
+        if contains(message, "authentication_failed") then
+            give back "authentication_failed"
+        end
+        if contains(message, "counter_overflow") then
+            give back "counter_overflow"
+        end
+        if contains(message, "length_limit") then
+            give back "length_limit"
+        end
+        if contains(message, "invalid_key") then
+            give back "invalid_key"
+        end
+        if contains(message, "invalid_nonce") then
+            give back "invalid_nonce"
+        end
+        if contains(message, "invalid_tag") then
+            give back "invalid_tag"
+        end
+        if contains(message, "invalid_counter") then
+            give back "invalid_counter"
+        end
+        if contains(message, "invalid_data") then
+            give back "invalid_data"
+        end
+        give back "invalid_input"
+    end
+
+    to chacha20_block_result(key, counter, nonce)
+        set _cp_last_error_code to "invalid_input"
+        set _cp_last_error_detail to ""
+        try
+            set cp_cbr_block to chacha20_block(key, counter, nonce)
+            give back {ok: yes, block: cp_cbr_block, bytes: cp_cbr_block, error_code: "", error: ""}
+        catch cp_cbr_problem
+            give back {ok: no, block: [], bytes: [], error_code: _cp_last_error_code, error: _cp_last_error_detail}
+        end
+        give back {ok: no, block: [], bytes: [], error_code: "invalid_input", error: "block generation failed"}
+    end
+
+    to poly1305_mac_result(key, message)
+        set _cp_last_error_code to "invalid_input"
+        set _cp_last_error_detail to ""
+        try
+            set cp_pmr_tag to poly1305_mac(key, message)
+            give back {ok: yes, tag: cp_pmr_tag, mac: cp_pmr_tag, error_code: "", error: ""}
+        catch cp_pmr_problem
+            give back {ok: no, tag: [], mac: [], error_code: _cp_last_error_code, error: _cp_last_error_detail}
+        end
+        give back {ok: no, tag: [], mac: [], error_code: "invalid_input", error: "Poly1305 failed"}
+    end
+
+    to chacha20_poly1305_encrypt_result(key, nonce, plaintext, aad)
+        set _cp_last_error_code to "invalid_input"
+        set _cp_last_error_detail to ""
+        try
+            set cp_er_result to chacha20_poly1305_encrypt(key, nonce, plaintext, aad)
+            give back {ok: yes, ciphertext: cp_er_result.ciphertext, tag: cp_er_result.tag, error_code: "", error: ""}
+        catch cp_er_problem
+            give back {ok: no, ciphertext: [], tag: [], error_code: _cp_last_error_code, error: _cp_last_error_detail}
+        end
+        give back {ok: no, ciphertext: [], tag: [], error_code: "invalid_input", error: "encryption failed"}
+    end
+
+    to chacha20_poly1305_decrypt_result(key, nonce, ciphertext, tag, aad)
+        set _cp_last_error_code to "invalid_input"
+        set _cp_last_error_detail to ""
+        try
+            set cp_dr_plaintext to chacha20_poly1305_decrypt(key, nonce, ciphertext, tag, aad)
+            give back {ok: yes, plaintext: cp_dr_plaintext, error_code: "", error: ""}
+        catch cp_dr_problem
+            give back {ok: no, plaintext: [], error_code: _cp_last_error_code, error: _cp_last_error_detail}
+        end
+        give back {ok: no, plaintext: [], error_code: "authentication_failed", error: "message authentication failed"}
+    end
+
+    to chacha20_poly1305_open_detached_result(key, nonce, ciphertext, tag, aad)
+        give back chacha20_poly1305_decrypt_result(key, nonce, ciphertext, tag, aad)
+    end
+
+    to chacha20_poly1305_seal_detached_result(key, nonce, plaintext, aad)
+        give back chacha20_poly1305_encrypt_result(key, nonce, plaintext, aad)
+    end
+
+    to chacha20_poly1305_max_plaintext()
+        give back CP_MAX_PLAINTEXT
+    end
+
+    to chacha20_poly1305_check_length(byte_length)
+        if not _cp_is_whole(byte_length) then
+            give back {ok: no, length: byte_length, max: CP_MAX_PLAINTEXT, error_code: "length_limit", error: "length must be a whole number"}
+        end
+        if byte_length < 0 then
+            give back {ok: no, length: byte_length, max: CP_MAX_PLAINTEXT, error_code: "length_limit", error: "length must not be negative"}
+        end
+        if byte_length > CP_MAX_PLAINTEXT then
+            give back {ok: no, length: byte_length, max: CP_MAX_PLAINTEXT, error_code: "length_limit", error: "length exceeds the AEAD limit of 2^32-1 ChaCha20 blocks"}
+        end
+        give back {ok: yes, length: byte_length, max: CP_MAX_PLAINTEXT, error_code: "", error: ""}
+    end
+
+    export all
+end
