@@ -1,8 +1,5 @@
-# AGENTS.md - authorss81/rb-packages-ops
+# AGENTS.md - authorss81/rb-packages
 
-Orchestrator directives for `authorss81/rb-packages-ops` targeting `authorss81/rb-packages`.
-
-1. **18-Worker Cap / 2 Reserved CI Slots**: Never configure `max-parallel` above 18 in `.github/workflows/`.
-2. **Zero UTF-8 BOMs**: `phases.json` and all `.sh`/`.yml` files must remain BOM-free UTF-8 with LF line endings.
-3. **Single-Target Delta Gates**: Verify only modified components with `ops-core/verify.sh`.
-4. **Honest Status Reporting**: Never mark a phase `"completed"` unless `ops-core/verify.sh` returns exit code `0`.
+1. Pure Redblue `.rb` packages under `packages/<pkg_name>/{package.json, rb.toml, README.md, src/, tests/}`.
+2. Every package must pass `rb test packages/<pkg_name>/tests/`.
+3. Registered in `authorss81/rb-pkg` (`leases/`, `index/`, `capabilities/`) so domain orgs never duplicate packages.

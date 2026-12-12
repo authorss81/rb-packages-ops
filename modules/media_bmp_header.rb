@@ -1,0 +1,1 @@
+../packages/media_bmp_header/src/media_bmp_header.rb

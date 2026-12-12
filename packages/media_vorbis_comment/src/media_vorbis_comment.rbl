@@ -1,0 +1,603 @@
+// media_vorbis_comment - pure Redblue Vorbis comment block codec.
+//
+// A Vorbis comment block stores a vendor string and an ordered list of user
+// comments. Each of those fields is preceded by its byte length as a
+// little-endian unsigned 32-bit integer:
+//
+//   vendor_length(4 LE) | vendor bytes
+//   comment_count(4 LE) | comment_length(4 LE) | comment bytes ... (repeated)
+//
+// Every length is bounds checked against the bytes that actually remain, so a
+// malformed block can never read past the supplied buffer. Vendor strings and
+// comments must be valid UTF-8 and must not contain a NUL byte. Comment order
+// is preserved. The reader reports structured failures instead of raising, and
+// the writer rejects fields that cannot be represented by a 32-bit length.
+//
+// The layout follows the Xiph.Org Vorbis I specification
+// (https://xiph.org/vorbis/doc/Vorbis_I_spec.html) and the comment-writing
+// behavior of libvorbis (BSD-3-Clause), Mutagen (GPL-2.0, format reference
+// only), and the Rust lewton/vorbis crates (Apache-2.0 OR MIT). This is an
+// original pure Redblue implementation with no FFI or native shims.
+module media_vorbis_comment
+    constant MVC_U32_MAX to 4294967295
+    constant MVC_U32_BYTES to 4
+    constant MVC_MAX_BLOCK_BYTES to 67108864
+    constant MVC_MAX_COMMENTS to 1000000
+    constant MVC_MAX_FIELD_BYTES to 4294967295
+    to _mvc_fail(code, message)
+        assert(no, "media_vorbis_comment: [" + code + "] " + message)
+        give back nothing
+    end
+    to _mvc_error(code, message)
+        give back {ok: no, valid: no, error_code: code, code: code, error: message, reason: message, message: message}
+    end
+    to _mvc_is_whole(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not value then
+            give back no
+        end
+        if value - value is not 0 then
+            give back no
+        end
+        if value is not math.floor(value) then
+            give back no
+        end
+        give back yes
+    end
+    to _mvc_is_byte(value)
+        if not _mvc_is_whole(value) then
+            give back no
+        end
+        if value < 0 or value > 255 then
+            give back no
+        end
+        give back yes
+    end
+    to _mvc_try_bytes(value, label)
+        if is_text(value) then
+            set mvc_tb_text to bytes.from_text(value)
+            if length(mvc_tb_text) > MVC_MAX_BLOCK_BYTES then
+                give back {ok: no, data: [], error_code: "too_large", error: label + " must be at most " + to_text(MVC_MAX_BLOCK_BYTES) + " bytes"}
+            end
+            give back {ok: yes, data: mvc_tb_text, error_code: "", error: ""}
+        end
+        if not is_list(value) then
+            give back {ok: no, data: [], error_code: "bad_type", error: label + " must be text or a list of byte values"}
+        end
+        if length(value) > MVC_MAX_BLOCK_BYTES then
+            give back {ok: no, data: [], error_code: "too_large", error: label + " must be at most " + to_text(MVC_MAX_BLOCK_BYTES) + " bytes"}
+        end
+        set mvc_tb_out to []
+        set mvc_tb_index to 0
+        while mvc_tb_index < length(value)
+            set mvc_tb_item to value[mvc_tb_index]
+            if not _mvc_is_byte(mvc_tb_item) then
+                give back {ok: no, data: [], error_code: "bad_type", error: label + " byte at index " + to_text(mvc_tb_index) + " must be a whole number from 0 to 255"}
+            end
+            set mvc_tb_out to push(mvc_tb_out, mvc_tb_item)
+            set mvc_tb_index to mvc_tb_index + 1
+        end
+        give back {ok: yes, data: mvc_tb_out, error_code: "", error: ""}
+    end
+    to _mvc_bytes(value, label)
+        set mvc_b_conv to _mvc_try_bytes(value, label)
+        if mvc_b_conv.ok is no then
+            _mvc_fail(mvc_b_conv.error_code, mvc_b_conv.error)
+        end
+        give back mvc_b_conv.data
+    end
+    to _mvc_slice(data, start, stop)
+        set mvc_s_out to []
+        set mvc_s_index to start
+        while mvc_s_index < stop and mvc_s_index < length(data)
+            set mvc_s_out to push(mvc_s_out, data[mvc_s_index])
+            set mvc_s_index to mvc_s_index + 1
+        end
+        give back mvc_s_out
+    end
+    to _mvc_first_field(record, names, fallback)
+        for each mvc_ff_name in names
+            if mvc_ff_name is in keys(record) then
+                give back collections.field(record, mvc_ff_name)
+            end
+        end
+        give back fallback
+    end
+    to _mvc_try_offset(value, label, fallback)
+        if value is nothing then
+            give back {ok: yes, value: fallback, error_code: "", error: ""}
+        end
+        if not _mvc_is_whole(value) then
+            give back {ok: no, value: fallback, error_code: "bad_offset", error: "[" + label + "] must be a whole number"}
+        end
+        if value < 0 then
+            give back {ok: no, value: fallback, error_code: "bad_offset", error: "[" + label + "] must not be negative"}
+        end
+        give back {ok: yes, value: value, error_code: "", error: ""}
+    end
+    to _mvc_offset(value, label, fallback)
+        set mvc_o_result to _mvc_try_offset(value, label, fallback)
+        if mvc_o_result.ok is no then
+            _mvc_fail(mvc_o_result.error_code, mvc_o_result.error)
+        end
+        give back mvc_o_result.value
+    end
+    to _mvc_read_u32(data, offset)
+        if offset < 0 then
+            set mvc_r_bad to _mvc_error("bad_offset", "little-endian u32 offset must not be negative")
+            set mvc_r_bad.offset to offset
+            set mvc_r_bad.available to 0
+            give back mvc_r_bad
+        end
+        set mvc_r_available to length(data) - offset
+        if mvc_r_available < 0 then
+            set mvc_r_available to 0
+        end
+        if mvc_r_available < MVC_U32_BYTES then
+            set mvc_r_short to _mvc_error("truncated_length", "little-endian u32 requires four bytes at byte " + to_text(offset) + " but only " + to_text(mvc_r_available) + " remain")
+            set mvc_r_short.offset to offset
+            set mvc_r_short.available to mvc_r_available
+            set mvc_r_short.needed to MVC_U32_BYTES
+            give back mvc_r_short
+        end
+        set mvc_r_value to data[offset] + data[offset + 1] * 256 + data[offset + 2] * 65536 + data[offset + 3] * 16777216
+        give back {ok: yes, valid: yes, error_code: "", code: "", error: "", value: mvc_r_value, offset: offset, next: offset + MVC_U32_BYTES, end_offset: offset + MVC_U32_BYTES, size: MVC_U32_BYTES, bytes: MVC_U32_BYTES, available: mvc_r_available}
+    end
+    to read_little_u32(value, offset)
+        set mvc_rl_conv to _mvc_try_bytes(value, "little-endian u32 value")
+        if mvc_rl_conv.ok is no then
+            _mvc_fail(mvc_rl_conv.error_code, mvc_rl_conv.error)
+        end
+        set mvc_rl_offset to _mvc_offset(offset, "little-endian u32 offset", 0)
+        set mvc_rl_result to _mvc_read_u32(mvc_rl_conv.data, mvc_rl_offset)
+        if mvc_rl_result.ok is no then
+            _mvc_fail(mvc_rl_result.error_code, mvc_rl_result.error)
+        end
+        give back mvc_rl_result.value
+    end
+    to try_read_little_u32(value, offset)
+        set mvc_tr_conv to _mvc_try_bytes(value, "little-endian u32 value")
+        if mvc_tr_conv.ok is no then
+            give back {ok: no, valid: no, error_code: mvc_tr_conv.error_code, code: mvc_tr_conv.error_code, error: mvc_tr_conv.error, reason: mvc_tr_conv.error, message: mvc_tr_conv.error}
+        end
+        set mvc_tr_offset to _mvc_try_offset(offset, "little-endian u32 offset", 0)
+        if mvc_tr_offset.ok is no then
+            give back {ok: no, valid: no, error_code: mvc_tr_offset.error_code, code: mvc_tr_offset.error_code, error: mvc_tr_offset.error, reason: mvc_tr_offset.error, message: mvc_tr_offset.error}
+        end
+        give back _mvc_read_u32(mvc_tr_conv.data, mvc_tr_offset.value)
+    end
+    to _mvc_utf8_error(code, message, offset)
+        set mvc_ue_result to _mvc_error(code, message)
+        set mvc_ue_result.offset to offset
+        set mvc_ue_result.position to offset
+        set mvc_ue_result.valid to no
+        give back mvc_ue_result
+    end
+    to _mvc_utf8_detail(data, allow_nul)
+        set mvc_u8_codes to []
+        set mvc_u8_index to 0
+        while mvc_u8_index < length(data)
+            set mvc_u8_first to data[mvc_u8_index]
+            if mvc_u8_first is 0 and allow_nul is no then
+                give back _mvc_utf8_error("nul_character", "UTF-8 field contains a NUL byte at position " + to_text(mvc_u8_index), mvc_u8_index)
+            end
+            if mvc_u8_first < 128 then
+                set mvc_u8_codes to push(mvc_u8_codes, mvc_u8_first)
+                set mvc_u8_index to mvc_u8_index + 1
+            else if mvc_u8_first >= 194 and mvc_u8_first <= 223 then
+                if mvc_u8_index + 1 >= length(data) then
+                    give back _mvc_utf8_error("truncated_utf8", "truncated two-byte UTF-8 sequence at position " + to_text(mvc_u8_index), mvc_u8_index)
+                end
+                set mvc_u8_second to data[mvc_u8_index + 1]
+                if mvc_u8_second < 128 or mvc_u8_second > 191 then
+                    give back _mvc_utf8_error("invalid_utf8", "invalid two-byte UTF-8 continuation byte at position " + to_text(mvc_u8_index + 1), mvc_u8_index + 1)
+                end
+                set mvc_u8_codes to push(mvc_u8_codes, (mvc_u8_first - 192) * 64 + (mvc_u8_second - 128))
+                set mvc_u8_index to mvc_u8_index + 2
+            else if mvc_u8_first >= 224 and mvc_u8_first <= 239 then
+                if mvc_u8_index + 2 >= length(data) then
+                    give back _mvc_utf8_error("truncated_utf8", "truncated three-byte UTF-8 sequence at position " + to_text(mvc_u8_index), mvc_u8_index)
+                end
+                set mvc_u8_second to data[mvc_u8_index + 1]
+                set mvc_u8_third to data[mvc_u8_index + 2]
+                if mvc_u8_second < 128 or mvc_u8_second > 191 or mvc_u8_third < 128 or mvc_u8_third > 191 then
+                    give back _mvc_utf8_error("invalid_utf8", "invalid three-byte UTF-8 continuation byte at position " + to_text(mvc_u8_index), mvc_u8_index)
+                end
+                if mvc_u8_first is 224 and mvc_u8_second < 160 then
+                    give back _mvc_utf8_error("overlong_utf8", "overlong three-byte UTF-8 sequence at position " + to_text(mvc_u8_index), mvc_u8_index)
+                end
+                if mvc_u8_first is 237 and mvc_u8_second > 159 then
+                    give back _mvc_utf8_error("surrogate_utf8", "UTF-8 sequence encodes a surrogate at position " + to_text(mvc_u8_index), mvc_u8_index)
+                end
+                set mvc_u8_codes to push(mvc_u8_codes, (mvc_u8_first - 224) * 4096 + (mvc_u8_second - 128) * 64 + (mvc_u8_third - 128))
+                set mvc_u8_index to mvc_u8_index + 3
+            else if mvc_u8_first >= 240 and mvc_u8_first <= 244 then
+                if mvc_u8_index + 3 >= length(data) then
+                    give back _mvc_utf8_error("truncated_utf8", "truncated four-byte UTF-8 sequence at position " + to_text(mvc_u8_index), mvc_u8_index)
+                end
+                set mvc_u8_second to data[mvc_u8_index + 1]
+                set mvc_u8_third to data[mvc_u8_index + 2]
+                set mvc_u8_fourth to data[mvc_u8_index + 3]
+                if mvc_u8_second < 128 or mvc_u8_second > 191 or mvc_u8_third < 128 or mvc_u8_third > 191 or mvc_u8_fourth < 128 or mvc_u8_fourth > 191 then
+                    give back _mvc_utf8_error("invalid_utf8", "invalid four-byte UTF-8 continuation byte at position " + to_text(mvc_u8_index), mvc_u8_index)
+                end
+                if mvc_u8_first is 240 and mvc_u8_second < 144 then
+                    give back _mvc_utf8_error("overlong_utf8", "overlong four-byte UTF-8 sequence at position " + to_text(mvc_u8_index), mvc_u8_index)
+                end
+                if mvc_u8_first is 244 and mvc_u8_second > 143 then
+                    give back _mvc_utf8_error("codepoint_too_large", "UTF-8 code point exceeds 1114111 at position " + to_text(mvc_u8_index), mvc_u8_index)
+                end
+                set mvc_u8_codes to push(mvc_u8_codes, (mvc_u8_first - 240) * 262144 + (mvc_u8_second - 128) * 4096 + (mvc_u8_third - 128) * 64 + (mvc_u8_fourth - 128))
+                set mvc_u8_index to mvc_u8_index + 4
+            else
+                give back _mvc_utf8_error("invalid_utf8", "invalid UTF-8 lead byte " + to_text(mvc_u8_first) + " at position " + to_text(mvc_u8_index), mvc_u8_index)
+            end
+        end
+        give back {ok: yes, valid: yes, error_code: "", code: "", error: "", text: bytes.text(data), codepoints: mvc_u8_codes, length: length(mvc_u8_codes), byte_length: length(data)}
+    end
+    to validate_utf8(value)
+        set mvc_vu_conv to _mvc_try_bytes(value, "UTF-8 value")
+        if mvc_vu_conv.ok is no then
+            give back no
+        end
+        set mvc_vu_detail to _mvc_utf8_detail(mvc_vu_conv.data, no)
+        if mvc_vu_detail.ok is yes then
+            give back yes
+        end
+        give back no
+    end
+    to try_validate_utf8(value)
+        set mvc_tv_conv to _mvc_try_bytes(value, "UTF-8 value")
+        if mvc_tv_conv.ok is no then
+            give back {ok: no, valid: no, error_code: mvc_tv_conv.error_code, code: mvc_tv_conv.error_code, error: mvc_tv_conv.error, reason: mvc_tv_conv.error, message: mvc_tv_conv.error}
+        end
+        give back _mvc_utf8_detail(mvc_tv_conv.data, no)
+    end
+    to decode_utf8(value)
+        set mvc_du_conv to _mvc_try_bytes(value, "UTF-8 value")
+        if mvc_du_conv.ok is no then
+            _mvc_fail(mvc_du_conv.error_code, mvc_du_conv.error)
+        end
+        set mvc_du_detail to _mvc_utf8_detail(mvc_du_conv.data, no)
+        if mvc_du_detail.ok is no then
+            _mvc_fail(mvc_du_detail.error_code, mvc_du_detail.error)
+        end
+        give back mvc_du_detail.text
+    end
+    to _mvc_vendor_utf8_code(code)
+        if code is "nul_character" then
+            give back "vendor_nul"
+        end
+        give back "invalid_vendor_utf8"
+    end
+    to _mvc_comment_utf8_code(code)
+        if code is "nul_character" then
+            give back "comment_nul"
+        end
+        give back "invalid_comment_utf8"
+    end
+    to _mvc_encode_u32(value)
+        if not _mvc_is_whole(value) or value < 0 or value > MVC_U32_MAX then
+            _mvc_fail("bad_length", "length " + to_text(value) + " does not fit in a little-endian unsigned 32-bit field")
+        end
+        give back [value % 256, math.floor(value / 256) % 256, math.floor(value / 65536) % 256, math.floor(value / 16777216) % 256]
+    end
+    to _mvc_field_data(value, label)
+        set mvc_fd_conv to _mvc_try_bytes(value, label)
+        if mvc_fd_conv.ok is no then
+            _mvc_fail(mvc_fd_conv.error_code, mvc_fd_conv.error)
+        end
+        set mvc_fd_detail to _mvc_utf8_detail(mvc_fd_conv.data, no)
+        if mvc_fd_detail.ok is no then
+            _mvc_fail("invalid_utf8", label + ": " + mvc_fd_detail.error)
+        end
+        if length(mvc_fd_conv.data) > MVC_MAX_FIELD_BYTES then
+            _mvc_fail("field_too_long", label + " is longer than the 32-bit Vorbis length limit")
+        end
+        give back mvc_fd_conv.data
+    end
+    to _mvc_append_bytes(target, data)
+        for each mvc_ab_byte in data
+            append("target", mvc_ab_byte)
+        end
+        give back target
+    end
+    to parse_vorbis_comment(value, offset)
+        set mvc_p_conv to _mvc_try_bytes(value, "Vorbis comment block")
+        if mvc_p_conv.ok is no then
+            set mvc_p_type_error to _mvc_error(mvc_p_conv.error_code, mvc_p_conv.error)
+            give back mvc_p_type_error
+        end
+        set mvc_p_data to mvc_p_conv.data
+        if length(mvc_p_data) > MVC_MAX_BLOCK_BYTES then
+            set mvc_p_large to _mvc_error("too_large", "Vorbis comment block must be at most " + to_text(MVC_MAX_BLOCK_BYTES) + " bytes")
+            set mvc_p_large.actual_size to length(mvc_p_data)
+            set mvc_p_large.max_size to MVC_MAX_BLOCK_BYTES
+            give back mvc_p_large
+        end
+        set mvc_p_start_result to _mvc_try_offset(offset, "Vorbis comment offset", 0)
+        if mvc_p_start_result.ok is no then
+            set mvc_p_start_error to _mvc_error(mvc_p_start_result.error_code, mvc_p_start_result.error)
+            give back mvc_p_start_error
+        end
+        set mvc_p_start to mvc_p_start_result.value
+        set mvc_p_total to length(mvc_p_data)
+        if mvc_p_start > mvc_p_total then
+            set mvc_p_beyond to _mvc_error("bad_offset", "Vorbis comment offset " + to_text(mvc_p_start) + " is beyond the " + to_text(mvc_p_total) + "-byte input")
+            set mvc_p_beyond.offset to mvc_p_start
+            set mvc_p_beyond.available to 0
+            give back mvc_p_beyond
+        end
+        set mvc_p_vendor_read to _mvc_read_u32(mvc_p_data, mvc_p_start)
+        if mvc_p_vendor_read.ok is no then
+            set mvc_p_vendor_short to _mvc_error("truncated_vendor_length", "Vorbis comment block needs a four-byte vendor length at byte " + to_text(mvc_p_start))
+            set mvc_p_vendor_short.stage to "vendor_length"
+            set mvc_p_vendor_short.offset to mvc_p_start
+            set mvc_p_vendor_short.available to mvc_p_total - mvc_p_start
+            set mvc_p_vendor_short.needed to MVC_U32_BYTES
+            set mvc_p_vendor_short.utf8_error_code to mvc_p_vendor_read.error_code
+            give back mvc_p_vendor_short
+        end
+        set mvc_p_vendor_length to mvc_p_vendor_read.value
+        set mvc_p_vendor_start to mvc_p_start + MVC_U32_BYTES
+        set mvc_p_after_vendor_length to mvc_p_total - mvc_p_vendor_start
+        if mvc_p_vendor_length > mvc_p_after_vendor_length then
+            set mvc_p_vendor_long to _mvc_error("vendor_length_exceeds_buffer", "Vorbis vendor length " + to_text(mvc_p_vendor_length) + " exceeds the " + to_text(mvc_p_after_vendor_length) + " bytes remaining after the length prefix")
+            set mvc_p_vendor_long.stage to "vendor"
+            set mvc_p_vendor_long.offset to mvc_p_vendor_start
+            set mvc_p_vendor_long.vendor_length to mvc_p_vendor_length
+            set mvc_p_vendor_long.available to mvc_p_after_vendor_length
+            set mvc_p_vendor_long.needed to mvc_p_vendor_length
+            give back mvc_p_vendor_long
+        end
+        set mvc_p_vendor_end to mvc_p_vendor_start + mvc_p_vendor_length
+        set mvc_p_vendor_bytes to _mvc_slice(mvc_p_data, mvc_p_vendor_start, mvc_p_vendor_end)
+        set mvc_p_vendor_detail to _mvc_utf8_detail(mvc_p_vendor_bytes, no)
+        if mvc_p_vendor_detail.ok is no then
+            set mvc_p_vendor_bad to _mvc_error(_mvc_vendor_utf8_code(mvc_p_vendor_detail.error_code), "Vorbis vendor string is not valid UTF-8: " + mvc_p_vendor_detail.error)
+            set mvc_p_vendor_bad.stage to "vendor"
+            set mvc_p_vendor_bad.offset to mvc_p_vendor_start + mvc_p_vendor_detail.offset
+            set mvc_p_vendor_bad.vendor_length to mvc_p_vendor_length
+            set mvc_p_vendor_bad.utf8_error_code to mvc_p_vendor_detail.error_code
+            give back mvc_p_vendor_bad
+        end
+        set mvc_p_count_read to _mvc_read_u32(mvc_p_data, mvc_p_vendor_end)
+        if mvc_p_count_read.ok is no then
+            set mvc_p_count_short to _mvc_error("truncated_comment_count", "Vorbis comment block needs a four-byte comment count at byte " + to_text(mvc_p_vendor_end))
+            set mvc_p_count_short.stage to "comment_count"
+            set mvc_p_count_short.offset to mvc_p_vendor_end
+            set mvc_p_count_short.available to mvc_p_total - mvc_p_vendor_end
+            set mvc_p_count_short.needed to MVC_U32_BYTES
+            give back mvc_p_count_short
+        end
+        set mvc_p_count to mvc_p_count_read.value
+        set mvc_p_cursor to mvc_p_vendor_end + MVC_U32_BYTES
+        set mvc_p_remaining to mvc_p_total - mvc_p_cursor
+        if mvc_p_count > MVC_MAX_COMMENTS then
+            set mvc_p_count_limit to _mvc_error("comment_count_overflow", "Vorbis comment count " + to_text(mvc_p_count) + " exceeds the supported limit of " + to_text(MVC_MAX_COMMENTS))
+            set mvc_p_count_limit.stage to "comment_count"
+            set mvc_p_count_limit.comment_count to mvc_p_count
+            set mvc_p_count_limit.max_comments to MVC_MAX_COMMENTS
+            set mvc_p_count_limit.available to mvc_p_remaining
+            set mvc_p_count_limit.overflow to yes
+            give back mvc_p_count_limit
+        end
+        if mvc_p_count > math.floor(mvc_p_remaining / MVC_U32_BYTES) and mvc_p_count > 1 then
+            set mvc_p_count_overflow to _mvc_error("comment_count_overflow", "Vorbis comment count " + to_text(mvc_p_count) + " needs at least " + to_text(mvc_p_count * MVC_U32_BYTES) + " bytes for length prefixes but only " + to_text(mvc_p_remaining) + " remain")
+            set mvc_p_count_overflow.stage to "comment_count"
+            set mvc_p_count_overflow.comment_count to mvc_p_count
+            set mvc_p_count_overflow.count to mvc_p_count
+            set mvc_p_count_overflow.available to mvc_p_remaining
+            set mvc_p_count_overflow.needed to mvc_p_count * MVC_U32_BYTES
+            set mvc_p_count_overflow.overflow to yes
+            give back mvc_p_count_overflow
+        end
+        set mvc_p_comments to []
+        set mvc_p_comments_bytes to []
+        set mvc_p_comment_records to []
+        set mvc_p_index to 0
+        while mvc_p_index < mvc_p_count
+            set mvc_p_length_read to _mvc_read_u32(mvc_p_data, mvc_p_cursor)
+            if mvc_p_length_read.ok is no then
+                set mvc_p_length_short to _mvc_error("truncated_comment_length", "Vorbis comment " + to_text(mvc_p_index) + " needs a four-byte length at byte " + to_text(mvc_p_cursor))
+                set mvc_p_length_short.stage to "comment_length"
+                set mvc_p_length_short.comment_index to mvc_p_index
+                set mvc_p_length_short.index to mvc_p_index
+                set mvc_p_length_short.offset to mvc_p_cursor
+                set mvc_p_length_short.available to mvc_p_total - mvc_p_cursor
+                set mvc_p_length_short.needed to MVC_U32_BYTES
+                set mvc_p_length_short.utf8_error_code to mvc_p_length_read.error_code
+                give back mvc_p_length_short
+            end
+            set mvc_p_comment_length to mvc_p_length_read.value
+            set mvc_p_comment_start to mvc_p_cursor + MVC_U32_BYTES
+            set mvc_p_after_comment_length to mvc_p_total - mvc_p_comment_start
+            if mvc_p_comment_length > mvc_p_after_comment_length then
+                set mvc_p_comment_long to _mvc_error("comment_length_exceeds_buffer", "Vorbis comment " + to_text(mvc_p_index) + " length " + to_text(mvc_p_comment_length) + " exceeds the " + to_text(mvc_p_after_comment_length) + " bytes remaining after its length prefix")
+                set mvc_p_comment_long.stage to "comment"
+                set mvc_p_comment_long.comment_index to mvc_p_index
+                set mvc_p_comment_long.index to mvc_p_index
+                set mvc_p_comment_long.offset to mvc_p_comment_start
+                set mvc_p_comment_long.comment_length to mvc_p_comment_length
+                set mvc_p_comment_long.length_value to mvc_p_comment_length
+                set mvc_p_comment_long.available to mvc_p_after_comment_length
+                set mvc_p_comment_long.needed to mvc_p_comment_length
+                give back mvc_p_comment_long
+            end
+            set mvc_p_comment_end to mvc_p_comment_start + mvc_p_comment_length
+            set mvc_p_comment_bytes to _mvc_slice(mvc_p_data, mvc_p_comment_start, mvc_p_comment_end)
+            set mvc_p_comment_detail to _mvc_utf8_detail(mvc_p_comment_bytes, no)
+            if mvc_p_comment_detail.ok is no then
+                set mvc_p_comment_bad to _mvc_error(_mvc_comment_utf8_code(mvc_p_comment_detail.error_code), "Vorbis comment " + to_text(mvc_p_index) + " is not valid UTF-8: " + mvc_p_comment_detail.error)
+                set mvc_p_comment_bad.stage to "comment"
+                set mvc_p_comment_bad.comment_index to mvc_p_index
+                set mvc_p_comment_bad.index to mvc_p_index
+                set mvc_p_comment_bad.offset to mvc_p_comment_start + mvc_p_comment_detail.offset
+                set mvc_p_comment_bad.comment_length to mvc_p_comment_length
+                set mvc_p_comment_bad.utf8_error_code to mvc_p_comment_detail.error_code
+                give back mvc_p_comment_bad
+            end
+            set mvc_p_comments to push(mvc_p_comments, mvc_p_comment_detail.text)
+            set mvc_p_comments_bytes to push(mvc_p_comments_bytes, mvc_p_comment_bytes)
+            set mvc_p_comment_records to push(mvc_p_comment_records, {index: mvc_p_index, value: mvc_p_comment_detail.text, text: mvc_p_comment_detail.text, comment: mvc_p_comment_detail.text, length: mvc_p_comment_length, byte_length: mvc_p_comment_length, offset: mvc_p_cursor, length_offset: mvc_p_cursor, data_offset: mvc_p_comment_start, start: mvc_p_comment_start, end_offset: mvc_p_comment_end, bytes: mvc_p_comment_bytes, data: mvc_p_comment_bytes})
+            set mvc_p_cursor to mvc_p_comment_end
+            set mvc_p_index to mvc_p_index + 1
+        end
+        set mvc_p_consumed to mvc_p_cursor - mvc_p_start
+        set mvc_p_trailing to _mvc_slice(mvc_p_data, mvc_p_cursor, mvc_p_total)
+        give back {ok: yes, valid: yes, error_code: "", code: "", error: "", reason: "", message: "", vendor: mvc_p_vendor_detail.text, vendor_string: mvc_p_vendor_detail.text, vendor_text: mvc_p_vendor_detail.text, vendor_bytes: mvc_p_vendor_bytes, vendor_length: mvc_p_vendor_length, vendor_offset: mvc_p_vendor_start, vendor_end: mvc_p_vendor_end, vendor_length_offset: mvc_p_start, comments: mvc_p_comments, user_comments: mvc_p_comments, comment_list: mvc_p_comments, comments_bytes: mvc_p_comments_bytes, user_comment_bytes: mvc_p_comments_bytes, comment_records: mvc_p_comment_records, comment_count: mvc_p_count, count: mvc_p_count, count_offset: mvc_p_vendor_end, comments_offset: mvc_p_vendor_end + MVC_U32_BYTES, comments_end: mvc_p_cursor, offset: mvc_p_start, start: mvc_p_start, next: mvc_p_cursor, end_offset: mvc_p_cursor, size: mvc_p_consumed, consumed: mvc_p_consumed, total_size: mvc_p_consumed, trailing: mvc_p_trailing, trailing_length: mvc_p_total - mvc_p_cursor, remaining: mvc_p_total - mvc_p_cursor, framing_offset: mvc_p_cursor}
+    end
+    to try_parse_vorbis_comment(value, offset)
+        set mvc_tp_result to nothing
+        try
+            set mvc_tp_result to parse_vorbis_comment(value, offset)
+        catch mvc_tp_problem
+            give back {ok: no, valid: no, error_code: "invalid_comment_block", code: "invalid_comment_block", error: to_text(mvc_tp_problem), reason: to_text(mvc_tp_problem), message: to_text(mvc_tp_problem)}
+        end
+        give back mvc_tp_result
+    end
+    to vendor_string(value, offset)
+        if is_record(value) then
+            set mvc_vs_field to _mvc_first_field(value, ["vendor", "vendor_string", "vendor_text"], nothing)
+            if mvc_vs_field is not nothing then
+                if is_text(mvc_vs_field) then
+                    set mvc_vs_text_detail to _mvc_utf8_detail(_mvc_bytes(mvc_vs_field, "vendor string"), no)
+                    if mvc_vs_text_detail.ok is no then
+                        _mvc_fail(_mvc_vendor_utf8_code(mvc_vs_text_detail.error_code), mvc_vs_text_detail.error)
+                    end
+                    give back mvc_vs_text_detail.text
+                end
+                if is_list(mvc_vs_field) then
+                    set mvc_vs_detail to _mvc_utf8_detail(_mvc_bytes(mvc_vs_field, "vendor string"), no)
+                    if mvc_vs_detail.ok is no then
+                        _mvc_fail(_mvc_vendor_utf8_code(mvc_vs_detail.error_code), mvc_vs_detail.error)
+                    end
+                    give back mvc_vs_detail.text
+                end
+                _mvc_fail("bad_type", "vendor record field must be text or a list of byte values")
+            end
+            if _mvc_first_field(value, ["ok"], nothing) is no then
+                _mvc_fail(_mvc_first_field(value, ["error_code", "code"], "invalid_comment_block"), _mvc_first_field(value, ["error", "message"], "invalid Vorbis comment block"))
+            end
+            _mvc_fail("missing_vendor", "Vorbis comment record does not contain a vendor string")
+        end
+        set mvc_vs_parsed to parse_vorbis_comment(value, offset)
+        if mvc_vs_parsed.ok is no then
+            _mvc_fail(mvc_vs_parsed.error_code, mvc_vs_parsed.error)
+        end
+        give back mvc_vs_parsed.vendor
+    end
+    to user_comments(value, offset)
+        if is_record(value) then
+            set mvc_uc_field to _mvc_first_field(value, ["comments", "user_comments", "comment_list"], nothing)
+            if mvc_uc_field is not nothing then
+                if not is_list(mvc_uc_field) then
+                    _mvc_fail("bad_type", "Vorbis comment record field must be a list")
+                end
+                set mvc_uc_out to []
+                for each mvc_uc_item in mvc_uc_field
+                    if is_text(mvc_uc_item) then
+                        set mvc_uc_text_detail to _mvc_utf8_detail(_mvc_bytes(mvc_uc_item, "user comment"), no)
+                        if mvc_uc_text_detail.ok is no then
+                            _mvc_fail(_mvc_comment_utf8_code(mvc_uc_text_detail.error_code), mvc_uc_text_detail.error)
+                        end
+                        set mvc_uc_out to push(mvc_uc_out, mvc_uc_text_detail.text)
+                    else if is_list(mvc_uc_item) then
+                        set mvc_uc_detail to _mvc_utf8_detail(_mvc_bytes(mvc_uc_item, "user comment"), no)
+                        if mvc_uc_detail.ok is no then
+                            _mvc_fail(_mvc_comment_utf8_code(mvc_uc_detail.error_code), mvc_uc_detail.error)
+                        end
+                        set mvc_uc_out to push(mvc_uc_out, mvc_uc_detail.text)
+                    else
+                        _mvc_fail("bad_type", "user comment must be text or a list of byte values")
+                    end
+                end
+                give back mvc_uc_out
+            end
+            if _mvc_first_field(value, ["ok"], nothing) is no then
+                _mvc_fail(_mvc_first_field(value, ["error_code", "code"], "invalid_comment_block"), _mvc_first_field(value, ["error", "message"], "invalid Vorbis comment block"))
+            end
+            _mvc_fail("missing_comments", "Vorbis comment record does not contain a comment list")
+        end
+        set mvc_uc_parsed to parse_vorbis_comment(value, offset)
+        if mvc_uc_parsed.ok is no then
+            _mvc_fail(mvc_uc_parsed.error_code, mvc_uc_parsed.error)
+        end
+        give back mvc_uc_parsed.comments
+    end
+    to serialize_vorbis_comment(vendor, comments)
+        set mvc_sv_vendor to vendor
+        set mvc_sv_comments to comments
+        if is_record(vendor) then
+            set mvc_sv_vendor to _mvc_first_field(vendor, ["vendor", "vendor_string", "vendor_text"], nothing)
+            if mvc_sv_comments is nothing then
+                set mvc_sv_comments to _mvc_first_field(vendor, ["comments", "user_comments", "comment_list"], [])
+            end
+            if mvc_sv_vendor is nothing then
+                _mvc_fail("missing_vendor", "Vorbis comment record does not contain a vendor string")
+            end
+        end
+        if mvc_sv_comments is nothing then
+            set mvc_sv_comments to []
+        end
+        if is_text(mvc_sv_comments) then
+            set mvc_sv_comments to [mvc_sv_comments]
+        end
+        if not is_list(mvc_sv_comments) then
+            _mvc_fail("bad_type", "Vorbis comments must be a list of text or byte fields")
+        end
+        if length(mvc_sv_comments) > MVC_MAX_COMMENTS then
+            _mvc_fail("comment_count_overflow", "Vorbis comment count " + to_text(length(mvc_sv_comments)) + " exceeds the supported limit of " + to_text(MVC_MAX_COMMENTS))
+        end
+        set mvc_sv_vendor_data to _mvc_field_data(mvc_sv_vendor, "Vorbis vendor string")
+        set mvc_sv_comment_data to []
+        for each mvc_sv_comment in mvc_sv_comments
+            set mvc_sv_comment_data to push(mvc_sv_comment_data, _mvc_field_data(mvc_sv_comment, "Vorbis user comment"))
+        end
+        set mvc_sv_output to []
+        set mvc_sv_output to _mvc_append_bytes(mvc_sv_output, _mvc_encode_u32(length(mvc_sv_vendor_data)))
+        set mvc_sv_output to _mvc_append_bytes(mvc_sv_output, mvc_sv_vendor_data)
+        set mvc_sv_output to _mvc_append_bytes(mvc_sv_output, _mvc_encode_u32(length(mvc_sv_comment_data)))
+        for each mvc_sv_comment_field in mvc_sv_comment_data
+            set mvc_sv_output to _mvc_append_bytes(mvc_sv_output, _mvc_encode_u32(length(mvc_sv_comment_field)))
+            set mvc_sv_output to _mvc_append_bytes(mvc_sv_output, mvc_sv_comment_field)
+            if length(mvc_sv_output) > MVC_MAX_BLOCK_BYTES then
+                _mvc_fail("block_too_large", "serialized Vorbis comment block exceeds " + to_text(MVC_MAX_BLOCK_BYTES) + " bytes")
+            end
+        end
+        if length(mvc_sv_output) > MVC_MAX_BLOCK_BYTES then
+            _mvc_fail("block_too_large", "serialized Vorbis comment block exceeds " + to_text(MVC_MAX_BLOCK_BYTES) + " bytes")
+        end
+        give back mvc_sv_output
+    end
+    to build_vorbis_comment(vendor, comments)
+        give back serialize_vorbis_comment(vendor, comments)
+    end
+    to comment_count(value)
+        if is_record(value) then
+            set mvc_cc_field to _mvc_first_field(value, ["comment_count", "count"], nothing)
+            if mvc_cc_field is not nothing then
+                give back mvc_cc_field
+            end
+            set mvc_cc_comments to _mvc_first_field(value, ["comments", "user_comments", "comment_list"], nothing)
+            if mvc_cc_comments is not nothing and is_list(mvc_cc_comments) then
+                give back length(mvc_cc_comments)
+            end
+            if _mvc_first_field(value, ["ok"], nothing) is no then
+                _mvc_fail(_mvc_first_field(value, ["error_code", "code"], "invalid_comment_block"), _mvc_first_field(value, ["error", "message"], "invalid Vorbis comment block"))
+            end
+            _mvc_fail("missing_comments", "Vorbis comment record does not contain a comment count")
+        end
+        set mvc_cc_parsed to parse_vorbis_comment(value, nothing)
+        if mvc_cc_parsed.ok is no then
+            _mvc_fail(mvc_cc_parsed.error_code, mvc_cc_parsed.error)
+        end
+        give back mvc_cc_parsed.comment_count
+    end
+    export parse_vorbis_comment, try_parse_vorbis_comment, read_little_u32
+    export try_read_little_u32, validate_utf8, try_validate_utf8, decode_utf8
+    export vendor_string, user_comments, comment_count
+    export serialize_vorbis_comment, build_vorbis_comment
+end

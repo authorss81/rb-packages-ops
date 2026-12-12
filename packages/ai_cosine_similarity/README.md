@@ -1,0 +1,179 @@
+# ai_cosine_similarity
+
+Pure Redblue vector cosine similarity primitives for embeddings, semantic
+search, and nearest-neighbour scoring. It provides the dot product, the L2
+vector norm, normalization, cosine similarity, and a stable score-based ranking
+helper. It has no FFI, C/Rust shim, or host dependency.
+
+Concept id: `ai_ai_cosine_similarity`
+
+## Install and import
+
+The package exposes the module `ai_cosine_similarity` from
+`src/ai_cosine_similarity.rbl`.
+
+```redblue
+import ai_cosine_similarity to C
+
+set score to C.cosine_similarity([1, 0], [1, 0])
+```
+
+## Representation
+
+A vector is a non-empty list of finite numbers. Every public function validates
+the input and raises a catchable Redblue runtime error for malformed vectors.
+Vectors are capped at 131,072 components and functions never modify their
+arguments.
+
+Norm and cosine calculations scale by the largest component magnitude first, so
+very large and very small finite inputs do not overflow or underflow
+prematurely. Sums use compensated (Kahan) accumulation for high-dimensional
+accuracy. Normalization divides the scaled components directly, so it is stable
+even when the true norm exceeds the representable number range. A dot product or
+norm whose true result leaves the finite number range is rejected with a
+catchable error instead of leaking a non-finite value.
+
+`dot_product` first evaluates the direct compensated sum. If an intermediate
+product or partial sum overflows while the true sum is still finite, it retries
+with per-vector scaling, so extreme cancellation such as
+`dot_product([1e308, 1e308], [2, -1])` returns `1e308` instead of failing.
+A dot product whose true value leaves the finite range is still rejected.
+
+The overflow fallback classifies each term: products that are already finite
+are summed with magnitude partitioning and compensated expansion, while only
+overflowing products are rescaled. This keeps a small residual that survives
+after huge terms cancel, for example
+`dot_product([1e308, 1e-300, -1e308], [1e308, 1e308, 1e308])` returns `1e8`
+and `dot_product([1e308, 1e308, -1e308, -1e308], [1, 1, 1, 1])` returns `0`
+even though the naive partial sums overflow.
+
+## API
+
+### `dot_product(first, second)`
+
+Returns the scalar dot product of two equal-length vectors.
+
+```redblue
+expect C.dot_product([1, 2, 3], [4, 5, 6]) to be 32
+expect C.dot_product([1, 0], [0, 1]) to be 0
+```
+
+### `vector_norm(vector)`
+
+Returns the Euclidean (L2) norm of a vector. The zero vector has norm `0`.
+
+```redblue
+expect C.vector_norm([3, 4]) to be 5
+expect C.vector_norm([0, 0, 0]) to be 0
+```
+
+### `normalize_vector(vector)`
+
+Returns a unit-length copy of the vector. Normalizing the zero vector raises a
+runtime error because it has no direction.
+
+```redblue
+set unit to C.normalize_vector([3, 4])
+expect unit[0] to be 0.6
+expect unit[1] to be 0.8
+```
+
+### `cosine_similarity(first, second)`
+
+Returns the cosine similarity in the range `-1` to `1`: `1` for parallel
+vectors, `0` for orthogonal vectors, and `-1` for opposite vectors. The
+similarity of a zero vector is undefined and raises a runtime error. Results are
+clamped to `[-1, 1]` to absorb floating-point rounding.
+
+```redblue
+expect C.cosine_similarity([1, 2, 3], [1, 2, 3]) to be 1
+expect C.cosine_similarity([1, 0], [0, 1]) to be 0
+expect C.cosine_similarity([1, 0], [-1, 0]) to be -1
+```
+
+### `rank_by_score(query, candidates, options)`
+
+Scores every candidate against `query` with cosine similarity and returns
+records `{index, score, vector, value}` sorted by descending score. `vector` is
+a normalized copy of the candidate vector and `value` is the original candidate
+(value or record), so caller metadata is never discarded. Ties keep their
+original input order. An empty candidate list returns an empty list, but the
+query is still validated before the empty result is returned.
+
+A candidate may be a vector or a record containing a `vector`, `embedding`, or
+`vec` field. Aliases are checked in that order and the first present field with
+a non-`nothing` value wins. The optional third argument may be a limit number or
+a record with `limit`, `top_k`, `topk`, or `k`. Alias values that are `nothing`
+are skipped so a later valid alias can still apply, and a record with no
+recognized limit field means unlimited results.
+
+```redblue
+set ranked to C.rank_by_score([1, 0], [[0, 1], [1, 0], [0.6, 0.8]])
+expect ranked[0].index to be 1
+expect ranked[0].score to be 1
+
+set top to C.rank_by_score([1, 0], [[0, 1], [1, 0]], {limit: 1})
+expect length(top) to be 1
+```
+
+When called with a single list of raw scores, `rank_by_score` ranks those scores
+instead and returns records `{index, score, value}` in descending score order.
+Records that already contain a numeric `score` field are accepted as well.
+
+```redblue
+set ranked to C.rank_by_score([0.2, 0.9, 0.5])
+expect ranked[0].index to be 1
+expect ranked[0].score to be 0.9
+```
+
+### Aliases
+
+`dot`, `norm`, `normalize`, `cosine`, `cosine_sim`, and `rank` delegate to the
+canonical functions above. `cosine_distance` returns `1 - cosine_similarity`.
+
+## Error behavior
+
+Vectors must be non-empty lists of finite numbers, and paired vectors must have
+the same length. The following conditions raise a catchable Redblue runtime
+error:
+
+- a non-list, empty, or over-limit vector
+- a list containing a non-number, non-finite, or nested element
+- paired vectors of different lengths
+- cosine similarity or normalization of a zero vector
+- a dot product or norm outside the finite number range
+- a candidate that is neither a vector nor a record with a non-`nothing` vector field
+- a candidate alias present with an invalid (non-list or non-numeric) value
+- a negative or fractional limit, or an invalid options value
+- a scored candidate without a numeric score
+
+Use `try` / `catch` when input is untrusted.
+
+## Tests
+
+```bash
+rb test tests/ai_cosine_similarity_test.rbl
+rb test tests/ai_cosine_similarity_hardening_test.rbl
+rb test tests/ai_cosine_similarity_extra_hardening_test.rbl
+rb test tests/ai_cosine_similarity_edge_cases_test.rbl
+rb test tests/ai_cosine_similarity_spec_compliance_test.rbl
+rb test tests/ai_cosine_similarity_slice3_hardening_test.rbl
+rb test tests/ai_cosine_similarity_slice3_edge_test.rbl
+rb test tests/ai_cosine_similarity_slice3_residual_test.rbl
+rb test tests/ai_cosine_similarity_slice3_contract_test.rbl
+rb test tests/ai_cosine_similarity_slice3_invariants_test.rbl
+rb test tests/ai_cosine_similarity_slice3_stress_test.rbl
+rb test tests/ai_cosine_similarity_slice3_final_hardening_test.rbl
+rb test tests/ai_cosine_similarity_slice3_extended_edge_test.rbl
+rb test tests/ai_cosine_similarity_slice3_cancellation_edge_test.rbl
+rb test tests/ai_cosine_similarity_slice3_additional_edge_test.rbl
+rb test tests/ai_cosine_similarity_realworld_edge_test.rbl
+rb test tests/ai_cosine_similarity_slice2_hardening_test.rbl
+rb test tests/ai_cosine_similarity_stress_test.rbl
+```
+
+## Attribution
+
+Cosine similarity, L2 norm, scaling, and ranking conventions follow NumPy
+(BSD-3-Clause, https://numpy.org) and scikit-learn `cosine_similarity`
+(BSD-3-Clause, https://scikit-learn.org).
