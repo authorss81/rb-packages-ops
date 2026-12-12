@@ -1,0 +1,393 @@
+module media_pcm_wave
+    constant MPW_TWO_PI to 6.283185307179586
+    constant MPW_MIN_SAMPLE_RATE to 0.000000001
+    constant MPW_MAX_SAMPLE_RATE to 10000000
+    constant MPW_MAX_SAMPLES to 1000000
+    constant MPW_MAX_FREQUENCY to 1000000000
+    constant MPW_MAX_PHASE_MAGNITUDE to 1000000000000
+    constant MPW_MAX_AMPLITUDE to 1000000
+    constant MPW_MAX_SAMPLE_MAGNITUDE to 1e150
+    constant MPW_MAX_TRACKS to 256
+    constant MPW_MAX_MIX_SAMPLES to 1000000
+    constant MPW_MAX_MIX_WORK to 2000000
+    constant MPW_NEXT_BELOW_ONE to 0.9999999999999999
+    constant MPW_DIRECT_PHASE_LIMIT to 10000
+    constant MPW_TWO_PI_0 to 6.283203125
+    constant MPW_TWO_PI_1 to -0.000017817820413523076
+    constant MPW_TWO_PI_2 to 1.3128014171494002e-21
+    constant MPW_TWO_PI_3 to 2.727596917176732e-38
+    constant MPW_TWO_PI_4 to -1.1572117790234288e-54
+
+    to _mpw_fail(reason)
+        assert(no, "media_pcm_wave: " + reason)
+        give back nothing
+    end
+
+    to _mpw_is_finite(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not value then
+            give back no
+        end
+        if value - value is not 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _mpw_number(value, label)
+        if not _mpw_is_finite(value) then
+            _mpw_fail(label + " must be a finite number")
+        end
+        give back value
+    end
+
+    to _mpw_non_negative(value, label)
+        set mpw_nn_number to _mpw_number(value, label)
+        if mpw_nn_number < 0 then
+            _mpw_fail(label + " must be non-negative")
+        end
+        give back mpw_nn_number
+    end
+
+    to _mpw_positive(value, label)
+        set mpw_p_number to _mpw_number(value, label)
+        if mpw_p_number <= 0 then
+            _mpw_fail(label + " must be positive")
+        end
+        give back mpw_p_number
+    end
+
+    to _mpw_frequency(value)
+        set mpw_fr_frequency to _mpw_non_negative(value, "frequency")
+        if mpw_fr_frequency > MPW_MAX_FREQUENCY then
+            _mpw_fail("frequency must be at most " + to_text(MPW_MAX_FREQUENCY))
+        end
+        give back mpw_fr_frequency
+    end
+
+    to _mpw_sample_rate(value)
+        set mpw_sr_rate to _mpw_positive(value, "sample_rate")
+        if mpw_sr_rate < MPW_MIN_SAMPLE_RATE then
+            _mpw_fail("sample_rate must be at least " + to_text(MPW_MIN_SAMPLE_RATE))
+        end
+        if mpw_sr_rate > MPW_MAX_SAMPLE_RATE then
+            _mpw_fail("sample_rate must be at most " + to_text(MPW_MAX_SAMPLE_RATE))
+        end
+        give back mpw_sr_rate
+    end
+
+    to _mpw_duration(value)
+        give back _mpw_non_negative(value, "duration")
+    end
+
+    to _mpw_amplitude(value, label)
+        set mpw_a_amount to 1
+        if value is not nothing then
+            set mpw_a_amount to _mpw_non_negative(value, label)
+            if mpw_a_amount > MPW_MAX_AMPLITUDE then
+                _mpw_fail(label + " must be at most " + to_text(MPW_MAX_AMPLITUDE))
+            end
+        end
+        give back mpw_a_amount
+    end
+
+    to _mpw_phase(value, label)
+        set mpw_ph_amount to 0
+        if value is not nothing then
+            set mpw_ph_amount to _mpw_number(value, label)
+            if math.abs(mpw_ph_amount) > MPW_MAX_PHASE_MAGNITUDE then
+                _mpw_fail(label + " must have magnitude at most " + to_text(MPW_MAX_PHASE_MAGNITUDE))
+            end
+        end
+        give back mpw_ph_amount
+    end
+
+    to _mpw_sample_count(sample_rate, duration)
+        set mpw_sc_rate to _mpw_sample_rate(sample_rate)
+        set mpw_sc_duration to _mpw_duration(duration)
+        if mpw_sc_duration is 0 then
+            give back 0
+        end
+        if mpw_sc_duration > (MPW_MAX_SAMPLES + 1) / mpw_sc_rate then
+            _mpw_fail("sample count must be at most " + to_text(MPW_MAX_SAMPLES) + " samples")
+        end
+        set mpw_sc_count to math.round(mpw_sc_rate * mpw_sc_duration)
+        if mpw_sc_count > MPW_MAX_SAMPLES then
+            _mpw_fail("sample count must be at most " + to_text(MPW_MAX_SAMPLES) + " samples")
+        end
+        if mpw_sc_count < 0 then
+            give back 0
+        end
+        give back mpw_sc_count
+    end
+
+    to _mpw_check_cycle_precision(frequency, sample_rate, count, phase)
+        set mpw_cp_frequency to _mpw_frequency(frequency)
+        set mpw_cp_rate to _mpw_sample_rate(sample_rate)
+        set mpw_cp_count to _mpw_non_negative(count, "count")
+        _mpw_phase(phase, "phase")
+        if mpw_cp_count <= 1 then
+            give back nothing
+        end
+        set mpw_cp_increment to (mpw_cp_frequency mod mpw_cp_rate) / mpw_cp_rate
+        if not _mpw_is_finite(mpw_cp_increment) then
+            _mpw_fail("phase increment must be finite")
+        end
+        give back nothing
+    end
+
+    to _mpw_samples(value, label)
+        if not is_list(value) then
+            _mpw_fail(label + " must be a list")
+        end
+        if length(value) > MPW_MAX_SAMPLES then
+            _mpw_fail(label + " must contain at most " + to_text(MPW_MAX_SAMPLES) + " samples")
+        end
+        for each mpw_s_item in value
+            if not _mpw_is_finite(mpw_s_item) then
+                _mpw_fail(label + " must contain only finite numbers")
+            end
+            if math.abs(mpw_s_item) > MPW_MAX_SAMPLE_MAGNITUDE then
+                _mpw_fail(label + " must contain samples with magnitude at most " + to_text(MPW_MAX_SAMPLE_MAGNITUDE))
+            end
+        end
+        give back value
+    end
+
+    to _mpw_track_list(tracks)
+        if not is_list(tracks) then
+            _mpw_fail("tracks must be a list of sample lists")
+        end
+        if length(tracks) > MPW_MAX_TRACKS then
+            _mpw_fail("tracks must contain at most " + to_text(MPW_MAX_TRACKS) + " tracks")
+        end
+        set mpw_tl_total to 0
+        set mpw_tl_max to 0
+        for each mpw_tl_hint in tracks
+            if is_list(mpw_tl_hint) then
+                set mpw_tl_length to length(mpw_tl_hint)
+                set mpw_tl_total to mpw_tl_total + mpw_tl_length
+                if mpw_tl_length > mpw_tl_max then
+                    set mpw_tl_max to mpw_tl_length
+                end
+                if mpw_tl_total > MPW_MAX_MIX_SAMPLES then
+                    _mpw_fail("mixed tracks must contain at most " + to_text(MPW_MAX_MIX_SAMPLES) + " samples")
+                end
+            end
+        end
+        if mpw_tl_max * length(tracks) > MPW_MAX_MIX_WORK then
+            _mpw_fail("mix work must be at most " + to_text(MPW_MAX_MIX_WORK) + " sample operations")
+        end
+        for each mpw_tl_track in tracks
+            _mpw_samples(mpw_tl_track, "each track")
+        end
+        give back tracks
+    end
+
+    to _mpw_wrap01(value)
+        set mpw_w_value to _mpw_number(value, "value")
+        set mpw_w_lower to math.floor(mpw_w_value)
+        set mpw_w_wrapped to mpw_w_value - mpw_w_lower
+        if mpw_w_wrapped < 0 then
+            set mpw_w_wrapped to mpw_w_wrapped + 1
+        end
+        if mpw_w_value < 0 then
+            if mpw_w_wrapped >= 1 then
+                give back MPW_NEXT_BELOW_ONE
+            end
+            if mpw_w_wrapped is 0 and mpw_w_value is not mpw_w_lower then
+                give back MPW_NEXT_BELOW_ONE
+            end
+        end
+        if mpw_w_wrapped >= 1 then
+            set mpw_w_wrapped to 0
+        end
+        give back mpw_w_wrapped
+    end
+
+    to _mpw_compensated_remainder(phase, turns)
+        set mpw_cr_remainder to phase - turns * MPW_TWO_PI_0
+        set mpw_cr_remainder to mpw_cr_remainder - turns * MPW_TWO_PI_1
+        set mpw_cr_remainder to mpw_cr_remainder - turns * MPW_TWO_PI_2
+        set mpw_cr_remainder to mpw_cr_remainder - turns * MPW_TWO_PI_3
+        set mpw_cr_remainder to mpw_cr_remainder - turns * MPW_TWO_PI_4
+        give back mpw_cr_remainder
+    end
+
+    to _mpw_reduce_phase(phase)
+        set mpw_rp_phase to _mpw_phase(phase, "phase")
+        if math.abs(mpw_rp_phase) <= MPW_DIRECT_PHASE_LIMIT then
+            set mpw_rp_quotient to mpw_rp_phase / MPW_TWO_PI
+            set mpw_rp_cycle to _mpw_wrap01(mpw_rp_quotient)
+            if mpw_rp_cycle is 0 and mpw_rp_phase < 0 then
+                set mpw_rp_turns to math.round(mpw_rp_quotient)
+                set mpw_rp_residual to _mpw_compensated_remainder(mpw_rp_phase, mpw_rp_turns)
+                if mpw_rp_residual < 0 then
+                    give back MPW_NEXT_BELOW_ONE
+                end
+            end
+            give back mpw_rp_cycle
+        end
+        set mpw_rp_turns to math.round(mpw_rp_phase / MPW_TWO_PI)
+        set mpw_rp_remainder to _mpw_compensated_remainder(mpw_rp_phase, mpw_rp_turns)
+        set mpw_rp_quotient to mpw_rp_remainder / MPW_TWO_PI
+        set mpw_rp_cycle to _mpw_wrap01(mpw_rp_quotient)
+        if mpw_rp_cycle is 0 and mpw_rp_remainder < 0 then
+            give back MPW_NEXT_BELOW_ONE
+        end
+        give back mpw_rp_cycle
+    end
+
+    to sine_wave(frequency, sample_rate, duration, amplitude, phase)
+        set mpw_sn_frequency to _mpw_frequency(frequency)
+        set mpw_sn_rate to _mpw_sample_rate(sample_rate)
+        set mpw_sn_duration to _mpw_duration(duration)
+        set mpw_sn_amplitude to _mpw_amplitude(amplitude, "amplitude")
+        set mpw_sn_phase to _mpw_phase(phase, "phase")
+        set mpw_sn_count to _mpw_sample_count(mpw_sn_rate, mpw_sn_duration)
+        _mpw_check_cycle_precision(mpw_sn_frequency, mpw_sn_rate, mpw_sn_count, mpw_sn_phase)
+        set mpw_sn_cycle to _mpw_reduce_phase(mpw_sn_phase)
+        set mpw_sn_step to _mpw_wrap01((mpw_sn_frequency mod mpw_sn_rate) / mpw_sn_rate)
+        set mpw_sn_out to []
+        set mpw_sn_index to 0
+        while mpw_sn_index < mpw_sn_count
+            append("mpw_sn_out", mpw_sn_amplitude * math.sin(MPW_TWO_PI * mpw_sn_cycle))
+            set mpw_sn_cycle to _mpw_wrap01(mpw_sn_cycle + mpw_sn_step)
+            set mpw_sn_index to mpw_sn_index + 1
+        end
+        give back mpw_sn_out
+    end
+
+    to square_wave(frequency, sample_rate, duration, amplitude, duty_cycle, phase)
+        set mpw_sq_frequency to _mpw_frequency(frequency)
+        set mpw_sq_rate to _mpw_sample_rate(sample_rate)
+        set mpw_sq_duration to _mpw_duration(duration)
+        set mpw_sq_amplitude to _mpw_amplitude(amplitude, "amplitude")
+        set mpw_sq_duty to 0.5
+        if duty_cycle is not nothing then
+            set mpw_sq_duty to _mpw_number(duty_cycle, "duty_cycle")
+        end
+        if mpw_sq_duty < 0 or mpw_sq_duty > 1 then
+            _mpw_fail("duty_cycle must be between 0 and 1")
+        end
+        set mpw_sq_phase to _mpw_phase(phase, "phase")
+        set mpw_sq_count to _mpw_sample_count(mpw_sq_rate, mpw_sq_duration)
+        _mpw_check_cycle_precision(mpw_sq_frequency, mpw_sq_rate, mpw_sq_count, mpw_sq_phase)
+        set mpw_sq_cycle to _mpw_reduce_phase(mpw_sq_phase)
+        set mpw_sq_step to _mpw_wrap01((mpw_sq_frequency mod mpw_sq_rate) / mpw_sq_rate)
+        set mpw_sq_out to []
+        set mpw_sq_index to 0
+        while mpw_sq_index < mpw_sq_count
+            if mpw_sq_cycle < mpw_sq_duty then
+                append("mpw_sq_out", mpw_sq_amplitude)
+            else
+                append("mpw_sq_out", 0 - mpw_sq_amplitude)
+            end
+            set mpw_sq_cycle to _mpw_wrap01(mpw_sq_cycle + mpw_sq_step)
+            set mpw_sq_index to mpw_sq_index + 1
+        end
+        give back mpw_sq_out
+    end
+
+    to triangle_wave(frequency, sample_rate, duration, amplitude, phase)
+        set mpw_tw_frequency to _mpw_frequency(frequency)
+        set mpw_tw_rate to _mpw_sample_rate(sample_rate)
+        set mpw_tw_duration to _mpw_duration(duration)
+        set mpw_tw_amplitude to _mpw_amplitude(amplitude, "amplitude")
+        set mpw_tw_phase to _mpw_phase(phase, "phase")
+        set mpw_tw_count to _mpw_sample_count(mpw_tw_rate, mpw_tw_duration)
+        _mpw_check_cycle_precision(mpw_tw_frequency, mpw_tw_rate, mpw_tw_count, mpw_tw_phase)
+        set mpw_tw_cycle to _mpw_reduce_phase(mpw_tw_phase)
+        set mpw_tw_step to _mpw_wrap01((mpw_tw_frequency mod mpw_tw_rate) / mpw_tw_rate)
+        set mpw_tw_out to []
+        set mpw_tw_index to 0
+        while mpw_tw_index < mpw_tw_count
+            set mpw_tw_value to 0
+            if mpw_tw_cycle < 0.25 then
+                set mpw_tw_value to 4 * mpw_tw_cycle
+            else if mpw_tw_cycle < 0.75 then
+                set mpw_tw_value to 2 - 4 * mpw_tw_cycle
+            else
+                set mpw_tw_value to 4 * mpw_tw_cycle - 4
+            end
+            append("mpw_tw_out", mpw_tw_amplitude * mpw_tw_value)
+            set mpw_tw_cycle to _mpw_wrap01(mpw_tw_cycle + mpw_tw_step)
+            set mpw_tw_index to mpw_tw_index + 1
+        end
+        give back mpw_tw_out
+    end
+
+    to clamp_sample(value, minimum, maximum)
+        set mpw_cs_value to _mpw_number(value, "value")
+        set mpw_cs_minimum to 0 - 1
+        set mpw_cs_maximum to 1
+        if minimum is not nothing then
+            set mpw_cs_minimum to _mpw_number(minimum, "minimum")
+        end
+        if maximum is not nothing then
+            set mpw_cs_maximum to _mpw_number(maximum, "maximum")
+        end
+        if mpw_cs_minimum > mpw_cs_maximum then
+            _mpw_fail("minimum must not exceed maximum")
+        end
+        if mpw_cs_value < mpw_cs_minimum then
+            give back mpw_cs_minimum
+        end
+        if mpw_cs_value > mpw_cs_maximum then
+            give back mpw_cs_maximum
+        end
+        give back mpw_cs_value
+    end
+
+    to mix_tracks(tracks, limit)
+        set mpw_mx_tracks to _mpw_track_list(tracks)
+        set mpw_mx_limit to 1
+        if limit is not nothing then
+            set mpw_mx_limit to _mpw_positive(limit, "limit")
+            if mpw_mx_limit > MPW_MAX_SAMPLE_MAGNITUDE then
+                _mpw_fail("limit must be at most " + to_text(MPW_MAX_SAMPLE_MAGNITUDE))
+            end
+        end
+        set mpw_mx_length to 0
+        for each mpw_mx_track in mpw_mx_tracks
+            if length(mpw_mx_track) > mpw_mx_length then
+                set mpw_mx_length to length(mpw_mx_track)
+            end
+        end
+        set mpw_mx_out to []
+        set mpw_mx_index to 0
+        while mpw_mx_index < mpw_mx_length
+            set mpw_mx_total to 0
+            for each mpw_mx_track in mpw_mx_tracks
+                if mpw_mx_index < length(mpw_mx_track) then
+                    set mpw_mx_total to mpw_mx_total + mpw_mx_track[mpw_mx_index]
+                end
+            end
+            if mpw_mx_total < 0 - mpw_mx_limit then
+                set mpw_mx_total to 0 - mpw_mx_limit
+            end
+            if mpw_mx_total > mpw_mx_limit then
+                set mpw_mx_total to mpw_mx_limit
+            end
+            append("mpw_mx_out", mpw_mx_total)
+            set mpw_mx_index to mpw_mx_index + 1
+        end
+        give back mpw_mx_out
+    end
+
+    to rms_level(samples)
+        set mpw_rl_samples to _mpw_samples(samples, "samples")
+        if length(mpw_rl_samples) is 0 then
+            give back 0
+        end
+        set mpw_rl_sum to 0
+        for each mpw_rl_sample in mpw_rl_samples
+            set mpw_rl_sum to mpw_rl_sum + mpw_rl_sample * mpw_rl_sample
+        end
+        give back math.sqrt(mpw_rl_sum / length(mpw_rl_samples))
+    end
+
+    export sine_wave, square_wave, triangle_wave, clamp_sample, mix_tracks, rms_level
+end

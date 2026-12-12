@@ -1,0 +1,162 @@
+# media_flac_frame
+
+Pure Redblue parser for FLAC frame headers. It reads the 14-bit sync code, the
+reserved bit, the blocking strategy, block-size, sample-rate, channel, and
+sample-size codes, the optional block-size and sample-rate bytes, and the
+UTF-8-coded frame or sample number up to 36 bits. It validates the header
+CRC-8 and exposes CRC-16 verification for a complete frame. There are no host
+FFI shims, native extensions, or external dependencies.
+
+Concept id: `media_media_flac_frame`
+
+The wire format follows RFC 9639 and the Xiph.Org libFLAC reference
+implementation (BSD-3-Clause).
+
+## Installation and imports
+
+```redblue
+import media_flac_frame to F
+```
+
+Every function accepts either a text value (encoded as UTF-8 bytes) or a list
+of byte values from `0` to `255`. Inputs are limited to 16,777,216 bytes.
+
+## API
+
+### `parse_frame_header(value, offset, options)`
+
+Parses one FLAC frame header and returns a record. `offset` defaults to `0`
+and may also be supplied as an `offset` field in an options record. By default
+the header CRC-8 is verified. Pass `no` as the second or third argument, or
+`{verify_crc8: no}`, to inspect a header with a damaged checksum. When a
+`frame_size` option is supplied, the CRC-16 of the complete frame is also
+verified unless `verify_crc16: no` is given.
+
+Invalid input raises a catchable `media_flac_frame:` runtime error. Use
+`try_parse_frame_header` for the same parse with structured errors instead.
+
+```redblue
+set header to F.parse_frame_header([255, 248, 201, 24, 0, 194])
+expect header.sample_rate to be 44100
+expect header.channels to be 2
+expect header.bits_per_sample to be 16
+expect header.block_size to be 4096
+expect header.crc8_ok to be yes
+
+set frame to [255, 248, 201, 24, 0, 194, 1, 2, 3, 4, 42, 29]
+set checked to F.parse_frame_header(frame, {frame_size: 12})
+expect checked.crc16_ok to be yes
+```
+
+The successful record includes `ok`, `valid`, `sync_code`, `blocking_strategy`,
+`blocking_strategy_name`, `variable_blocking`, `fixed_blocking`,
+`block_size_code`, `block_size`, `sample_count`, `sample_rate_code`,
+`sample_rate`, `sample_rate_from_streaminfo`, `channel_assignment`, `channels`,
+`channel_mode`, `stereo`, `left_side`, `right_side`, `mid_side`,
+`sample_size_code`, `bits_per_sample`, `bit_depth`, `sample_size_from_streaminfo`,
+`number`, `frame_number`, `sample_number`, `number_type`, `number_size`,
+`number_start`, `number_end`, `header_size`, `header_end`, `crc8`, `stored_crc8`,
+`computed_crc8`, `crc8_ok`, and, when a frame size is supplied, `frame_size`,
+`frame_end`, `stored_crc16`, `computed_crc16`, and `crc16_ok`.
+
+Structured failures contain `ok: no`, `valid: no`, `error_code`, `code`,
+`error`, `reason`, and `message`. Error codes include `bad_type`, `too_large`,
+`bad_offset`, `bad_sync`, `reserved_bit`, `reserved_block_size`,
+`reserved_sample_rate`, `reserved_channel`, `reserved_sample_size`,
+`truncated_header`, `truncated_number`, `truncated_block_size`,
+`truncated_sample_rate`, `truncated_frame`, `invalid_utf8`, `overlong_utf8`,
+`bad_crc8`, and `bad_crc16`.
+
+### `try_parse_frame_header(value, offset, options)`
+
+Identical to `parse_frame_header` but returns the structured error record
+instead of raising.
+
+### `decode_utf8_number(value, offset)` and `decode_utf8_number_at(value, offset)`
+
+Decode the FLAC UTF-8-coded number. `decode_utf8_number` returns the integer.
+`decode_utf8_number_at` returns a record with `value`, `next`, `size`, `start`,
+and `end_offset`. One-byte through seven-byte encodings are supported, covering
+the full 36-bit FLAC range. Continuation bytes, truncation, overlong encodings,
+and `0xFF` starts are rejected.
+
+```redblue
+expect F.decode_utf8_number([254, 191, 191, 191, 191, 191, 191]) to be 68719476735
+set at to F.decode_utf8_number_at([194, 128])
+expect at.value to be 128
+expect at.next to be 2
+```
+
+### `frame_sample_count(block_size_code, extra)`
+
+Returns the inter-channel sample count for a block-size code.
+
+| Code | Samples |
+|---|---|
+| `0000` | reserved, error |
+| `0001` | 192 |
+| `0010`-`0101` | 576, 1152, 2304, 4608 |
+| `0110` | `extra + 1`, where `extra` is the 8-bit stored value |
+| `0111` | `extra + 1`, where `extra` is the 16-bit stored value |
+| `1000`-`1111` | 256, 512, 1024, 2048, 4096, 8192, 16384, 32768 |
+
+A record such as `{code: 7, block_size_minus_one: 4095}` is also accepted.
+Codes `6` and `7` require the stored `extra` value; reserving code `0` is an
+error.
+
+### `crc8(value, offset, count)` and `crc16(value, offset, count)`
+
+Compute the FLAC CRC-8 and CRC-16. CRC-8 uses polynomial `0x07`, initial value
+`0`, no reflection, and no final XOR. CRC-16 uses polynomial `0x8005`, initial
+value `0`, no reflection, and no final XOR. Optional `offset` and `count`
+arguments select a slice.
+
+```redblue
+expect F.crc8("123456789") to be 244
+expect F.crc16("123456789") to be 65256
+```
+
+### `verify_frame_crc16(value, frame_size, offset)` and `validate_frame_crc16(...)`
+
+Verify the big-endian CRC-16 stored in the last two bytes of a complete frame.
+`verify_frame_crc16` returns a record with `ok`, `crc16_ok`, `stored_crc16`,
+`computed_crc16`, `frame_size`, `frame_start`, and `frame_end`.
+`validate_frame_crc16` returns `yes` or `no`. A corrupted header byte or frame
+body fails the check. `compute_frame_crc16` returns the computed CRC-16 over
+the frame excluding its final two bytes.
+
+## Header layout
+
+| Bits | Field |
+|---|---|
+| 14 | sync code `11111111111110` |
+| 1 | reserved, must be `0` |
+| 1 | blocking strategy: `0` fixed frame number, `1` variable sample number |
+| 4 | block-size code |
+| 4 | sample-rate code |
+| 4 | channel assignment |
+| 3 | sample-size code |
+| 1 | reserved, must be `0` |
+| 8-56 | UTF-8-coded frame or sample number |
+| 0/8/16 | optional block-size value |
+| 0/8/16 | optional sample-rate value |
+| 8 | header CRC-8 |
+| ... | frame body |
+| 16 | frame CRC-16 |
+
+Sample-rate codes `0001`-`1011` map to the standard FLAC rates, `0000` means
+the rate comes from STREAMINFO, `1100` is an 8-bit value in kHz, `1101` is a
+16-bit value in Hz, `1110` is a 16-bit value in tens of Hz, and `1111` is
+reserved. Channel assignments `0000`-`0111` are independent channels minus one,
+`1000`, `1001`, and `1010` are left/side, right/side, and mid/side stereo, and
+`1011`-`1111` are reserved. Sample-size codes `001`, `010`, `100`, `101`, `110`,
+and `111` map to 8, 12, 16, 20, 24, and 32 bits, `000` comes from STREAMINFO,
+and `011` is reserved.
+
+## Attribution
+
+The frame layout and reserved-code rules follow RFC 9639 and libFLAC
+(BSD-3-Clause). UTF-8 number and CRC behavior was cross-checked against claxon
+(Apache-2.0 OR MIT), Symphonia (MPL-2.0), and dr_flac (public domain or MIT-0).
+This package is an original pure Redblue implementation with no upstream source
+code and no FFI shims.

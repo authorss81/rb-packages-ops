@@ -1,0 +1,66 @@
+# sys_os_release — Implementation Ledger
+
+Package: `packages/sys_os_release` (pkg-sys-249)
+Scope: new pure Redblue package for `/etc/os-release` parsing. No existing
+package source or test was modified, and no C/Rust FFI, shim, placeholder, or
+TODO was introduced.
+
+## Public surface
+
+- `parse_os_release(content)` — parses text into an ordered key/value record.
+- `get_value(release, key, fallback)` — ordered-record lookup with fallback.
+- `parse_line(line, line_number)` — parses one assignment or returns `nothing`
+  for a blank/comment line.
+- `unquote_value(value, line_number)` — unquotes one raw value.
+- `parse_file(path)` — reads a file through `files_read` and parses it.
+- `ordered_keys(release)` and `version()` — metadata helpers.
+
+## Behavior and failure contract
+
+Blank lines and comment lines whose first non-space character is `#` are
+ignored. Each assignment is `KEY=VALUE`; keys are shell-style identifiers.
+Values may be unquoted, single quoted, double quoted, escaped, or adjacent
+combinations. Unquoted backslashes escape the next byte. Double quotes remove
+backslashes before `\`, `"`, `$` and backtick; other backslashes stay literal.
+Single quotes are fully literal. `$()`, backticks and semicolons are never
+executed and remain text.
+
+CRLF input is normalized by stripping the trailing carriage return before
+parsing. Duplicate keys are last-wins while retaining the first occurrence's
+position in the returned ordered record. Malformed quoting, missing `=`,
+invalid names, NUL bytes, oversized lines and message-safe input limits raise
+catchable package-prefixed `Runtime failure`s; line-aware messages include the
+one-based line number.
+
+## Source and layout
+
+- `src/sys_os_release.rbl` — canonical pure Redblue implementation.
+- `modules/sys_os_release.rbl` — package-local module link.
+- `modules/sys_os_release.rbl` at the repository root — root module link used
+  by `rb test packages/sys_os_release/tests/...`.
+- `tests/sys_os_release_test.rbl` — nominal, edge, security and failure tests.
+- `tests/sys_os_release_realworld_test.rbl` — BOM/CRLF/whitespace, real Ubuntu
+  image content, inline-hash literalness, duplicate first-position ordering,
+  list-form lookup, unreadable-file errors and additional shell-literal cases.
+- `package.json`, `rb.toml`, `README.md` — package metadata and documentation.
+
+## Hardening slice (pkg-sys-249)
+
+Existing working source and tests were preserved. Added a byte-length guard to
+`unquote_value` so multi-byte text cannot exceed the per-line byte limit while
+passing the character-count check, and added real-world/adversarial tests for
+BOM-prefixed CRLF input, whitespace around assignments, inline `#` literal
+values, escaped dollar/backtick text, adjacent quoted segments, duplicate-key
+position stability, list-entry lookup, and unreadable-path failures.
+
+## Verification
+
+`rb test packages/sys_os_release/tests/` passes with exit code 0. Coverage
+includes the acceptance examples `ID=debian` and `VERSION="12 (bookworm)"`,
+single/double/unquoted/escaped values, comments, blank lines, CRLF input,
+duplicate last-wins, literal command-substitution text, NUL rejection,
+oversized-line rejection, unterminated quotes with line numbers, and
+`parse_file`.
+
+No `[BLOCKED_BY_CORE]` item was encountered; the Redblue compiler and stdlib
+provided everything needed for the pure implementation.

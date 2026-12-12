@@ -1,0 +1,234 @@
+# media_ppm_raster
+
+Pure Redblue in-memory 2D RGB framebuffer with pixel, rectangle, and line
+drawing plus a Plain PPM (`P3`) text exporter. Everything runs on the Redblue
+VM with no FFI, C shim, or host dependency.
+
+Concept id: `media.graphics.ppm_raster`
+
+The wire format follows the Netpbm Plain PPM specification. Drawing and
+clipping behavior is modelled on the Python Pillow PPM plugin (MIT-CMU) and
+`stb_image_write` (MIT/public domain); the implementation is original pure
+Redblue.
+
+## Install and import
+
+```redblue
+import media_ppm_raster to M
+```
+
+## Buffer representation
+
+`new_buffer` returns a record with `id`, `handle`, `width`, `height`, `pixels`,
+and `background`. `pixels` is a flat row-major list of RGB channel values, so
+the first pixel is `[pixels[0], pixels[1], pixels[2]]` and there are
+`width * height * 3` numbers in total. Each channel is a whole number from `0`
+to `255`. `id` is a monotonically increasing number for diagnostics; `handle`
+is an opaque, randomly generated bearer capability used to resolve the live
+buffer.
+
+A canvas may contain at most 1,000,000 pixels, for example 1000 by 1000, and
+each individual width or height may be at most 1,000,000. Dimensions are
+validated before they are multiplied, so huge finite values such as `1e300`
+are rejected instead of overflowing or triggering an allocation. At most 4,096
+live buffers may be registered at once, a single `set_pixels` batch may
+contain at most 1,000,000 entries, internal repetition counts are capped at
+1,000,000, and any single repetition may produce at most 3,000,000 values.
+Larger values raise a Redblue runtime error.
+
+Coordinates, rectangle origins, and rectangle extents are capped at
+16,777,216 (`2^24`) in absolute value. This keeps `2 * dy * step`, the Bresenham
+span arithmetic, below `2^53`, so every permitted line is interpolated exactly
+by the VM's finite-number arithmetic. Values outside the inclusive cap raise a
+package-prefixed error before any arithmetic. Clipping still accepts values well
+outside a small canvas, such as `-1000000` or `1000000`.
+
+Buffers are live objects resolved by `handle`. The handle is unguessable, so a
+buffer record cannot be forged from another buffer's numeric `id`. A handle is
+a bearer capability: any code that can read a buffer record can pass its handle
+back to the API and reach that buffer, so do not expose buffer records or
+handles to untrusted callers. There is no per-caller authorization layer.
+Mutating functions update the canvas and return the same buffer, so both styles
+work:
+
+```redblue
+set canvas to M.new_buffer(4, 3)
+set canvas to M.set_pixel(canvas, 1, 1, "#ff0000")
+M.fill_rect(canvas, 0, 0, 2, 2, {r: 0, g: 0, b: 255})
+```
+
+Buffers stay registered for the lifetime of the process unless you release
+them with `delete_buffer` or `clear_buffers`.
+
+## Colors
+
+A color may be any of these forms:
+
+- a single number `0..255` for a gray level, for example `128`
+- an RGB list `[r, g, b]` (an optional fourth alpha value is ignored)
+- a one-element list `[gray]`
+- an RGB record `{r: 0, g: 128, b: 255}` or `{red: 0, green: 128, blue: 255}`
+- hex text `"#08f"`, `"#0088ff"`, `"0x0088ff"`, or `"0X0088FF"`
+
+Channels must be whole numbers in range. Fractional, negative, oversized, and
+malformed values raise a Redblue runtime error.
+
+## API
+
+### `new_buffer(width, height, background)`
+
+Creates a `width` by `height` canvas. `width` and `height` must be positive
+whole numbers, each may be at most 1,000,000, and their product may not exceed
+1,000,000 pixels. Both dimensions are validated before multiplication.
+`background` is optional and defaults to black (`[0, 0, 0]`).
+
+```redblue
+set canvas to M.new_buffer(2, 2)
+set red to M.new_buffer(1, 1, "#ff0000")
+set gray to M.new_buffer(1, 1, 128)
+set warm to M.new_buffer(1, 1, {red: 255, green: 128, blue: 0})
+```
+
+### `set_pixel(buffer, x, y, color)`
+
+Sets one pixel. `x` and `y` must be whole numbers inside the canvas; an
+out-of-bounds coordinate raises an error. Use `fill_rect` or `draw_line` when
+clipping is desired.
+
+```redblue
+M.set_pixel(canvas, 0, 0, [255, 0, 0])
+```
+
+### `set_pixels(buffer, entries)`
+
+Sets several pixels in one call. `entries` is a list whose items are either
+`[x, y, color]` lists or records with `x`, `y`, and `color` fields. Every
+coordinate and color is validated exactly as in `set_pixel`, including bounds
+and whole-number checks. An out-of-bounds coordinate raises an error before the
+canvas is changed.
+
+When the same pixel appears more than once, the last entry in the input wins.
+An empty list is a no-op.
+
+```redblue
+M.set_pixels(canvas, [[0, 0, [255, 0, 0]], {x: 1, y: 1, color: "#00ff00"}])
+```
+
+### `fill_rect(buffer, x, y, width, height, color)`
+
+Fills a rectangle. `x` and `y` may be negative, and the rectangle is clipped to
+the canvas. `width` and `height` must be non-negative whole numbers; a zero
+width or height is a no-op.
+
+```redblue
+M.fill_rect(canvas, -1, -1, 3, 3, [0, 255, 0])
+```
+
+### `draw_line(buffer, x0, y0, x1, y1, color)`
+
+Draws an integer Bresenham line from `(x0, y0)` to `(x1, y1)`, inclusive.
+The segment is clipped to the canvas before rasterization, so endpoints and
+intermediate points outside the canvas are skipped without walking the full
+mathematical span. Visible steps are found by intersecting independent,
+monotonic horizontal and vertical axis spans, so lines that start inside the
+canvas and leave it are clipped correctly in every direction. All four
+coordinates must be whole numbers. Reversed, steep, horizontal, vertical,
+single-point, corner-touching, and very long clipped lines are supported.
+
+```redblue
+M.draw_line(canvas, 0, 0, 3, 3, [0, 0, 255])
+```
+
+### `to_ppm(buffer)`
+
+Returns the canvas as Plain PPM text. The header is `P3`, then
+`<width> <height>`, then the maximum value `255`. Sample values are emitted as
+space-separated RGB triples in row-major order, wrapped so that no line is
+longer than 70 characters as recommended by Netpbm. Token order is preserved:
+a new line starts only between triples, and each scanline begins a new line.
+The result ends with a trailing newline.
+
+```redblue
+set text to M.to_ppm(M.new_buffer(1, 1, [255, 0, 0]))
+expect text to be "P3\n1 1\n255\n255 0 0\n"
+```
+
+### Helpers
+
+- `get_pixel(buffer, x, y)` returns `{r, g, b}` for an in-bounds pixel.
+- `buffer_width(buffer)` and `buffer_height(buffer)` return the canvas size.
+- `delete_buffer(buffer)` unregisters one canvas; using it afterwards raises an
+  unknown-buffer error.
+- `clear_buffers()` unregisters every canvas and frees their pixel storage.
+
+## Error behavior
+
+Malformed sizes, coordinates, colors, and unknown buffers raise a Redblue
+runtime error through `assert(no, ...)`. Tests exercise these cases with
+`try` / `catch`.
+
+## Tests
+
+```bash
+rb test tests/media_ppm_raster_test.rb
+rb test tests/media_ppm_raster_hardening_test.rbl
+rb test tests/media_ppm_raster_slice4_test.rbl
+rb test tests/media_ppm_raster_slice4_edge_test.rbl
+rb test tests/media_ppm_raster_slice4_exactness_test.rbl
+rb test tests/media_ppm_raster_slice4_public_edges_test.rbl
+rb test tests/media_ppm_raster_slice4_coverage_gaps_test.rbl
+rb test tests/media_ppm_raster_slice4_remaining_edges_test.rbl
+rb test tests/media_ppm_raster_slice4_final_edges_test.rbl
+rb test tests/media_ppm_raster_slice4_novel_edges_test.rbl
+rb test tests/media_ppm_raster_stress_test.rbl
+```
+
+The original suite covers default and colored buffers, every color form, single
+and batch pixel writes, duplicate batch entries, overlapping and clipped
+rectangles, Bresenham lines in all directions, inside-to-outside and
+outside-to-inside clipping, corner touches, mirrored anti-diagonal crossings,
+huge-coordinate line clipping, wrapped PPM output, every channel boundary,
+1000 by 1000 canvases, the pixel-count limit, buffer isolation and release, and
+failure paths.
+
+The hardening suite adds finite/whole predicate checks, inclusive coordinate
+and extent caps, atomic rejection of overflow-prone arguments, extreme
+in-cap clipping, exact pixel-count boundaries, malformed hex text at every
+length and digit position, all documented color shapes, mixed duplicate batch
+entries, single-row and single-column rectangles, one-point-per-step Bresenham
+coverage across all octants, fully-outside clipping, canonical PPM whitespace,
+width sweeps up to 100 columns, row-major sample order, integer token ranges,
+buffer lifecycle and registry clearing, and direct internal-helper checks.
+
+The Slice 4 suite adds exact `2 * dy * step` interpolation at the lowered
+`2^24` coordinate cap, extreme in-cap line clipping, rejection of huge finite
+dimensions before multiplication, opaque handle uniqueness and forgery
+rejection, the bearer-capability trust boundary, the live-buffer registry cap,
+and malformed or unbounded repeat-count rejection. The Slice 4 edge suite adds
+huge finite whole values (`2^53`, `1e300`, and their negatives) rejected
+atomically at every coordinate, extent, dimension, pixel, line, and rectangle
+entry point, plus exact Bresenham endpoints in all eight directions at the
+coordinate cap and handle stability across mutation and deletion.
+
+The Slice 4 public-edge suite adds one new allocation, argument, clipping, or
+lifecycle check per exported function: failed `new_buffer` calls consume no id,
+non-numeric `set_pixel` inputs are rejected atomically, unsorted multi-row
+`set_pixels` batches keep last-entry-wins semantics, failed `fill_rect` calls
+leave the canvas intact, leaving diagonals clip correctly, `to_ppm` is pure and
+rejects empty handles, `get_pixel` rejects empty or non-text handles and
+fractional rows, stale handles are rejected by both dimension helpers,
+`delete_buffer` resolves by handle alone (including borrowed records), and
+`clear_buffers` invalidates every old handle while preserving monotonic ids.
+
+The final-edge suite adds one previously uncovered scenario per exported
+function: boolean dimensions rejected without consuming ids, exact-cap pixel
+rejection with overwrite semantics, gray-list batch colors, a full-width
+interior rectangle band with prefix and suffix rows, hex and record line
+colors, reverse-order row-major PPM export, borrowed-handle reads after
+mutation, live dimension reads despite wrong borrowed fields, double deletion
+through separate borrowed handles, and id monotonicity across repeated clears.
+
+The stress suite exercises 512 by 512 canvases, 2000-pixel-wide and tall
+canvases, a 10,000-pixel batch write, long diagonals and anti-diagonals, all
+256 gray levels, 200 live buffers, repeated clipped line sweeps, and 99 nested
+overlapping rectangles, all within the 1,000,000-pixel cap.

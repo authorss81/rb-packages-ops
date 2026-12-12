@@ -1,0 +1,1 @@
+../packages/net_idna_label/src/net_idna_label.rb

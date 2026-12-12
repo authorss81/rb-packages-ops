@@ -1,0 +1,250 @@
+# cli_ansi_color
+
+Pure Redblue helpers for ANSI terminal colour styling, truecolor conversion,
+escape-sequence stripping and colour support detection. The package emits
+standard ECMA-48 SGR sequences, always resets styles, and removes ANSI/VT
+sequences without host FFI or dependencies.
+
+Concept id: `cli_cli_ansi_color`
+
+## Installation and imports
+
+The package exposes the module `cli_ansi_color`:
+
+```redblue
+import cli_ansi_color as A
+```
+
+Redblue resolves the module through `modules/cli_ansi_color.rb`, which points at
+the canonical implementation in `src/cli_ansi_color.rb`.
+
+## Styling
+
+### `colorize(text, color)`
+
+Wraps text in a foreground colour and ends with a reset. Colours may be:
+
+- A named colour: `black`, `red`, `green`, `yellow`, `blue`, `magenta`,
+  `cyan`, `white`, `default`, `gray`/`grey`, any `bright_*` variant, or the
+  `light_*` and `dark_gray`/`dark_grey` aliases.
+- A 256-colour palette index from `0` to `255`.
+- A hexadecimal text such as `"#f00"`, `"#00ff80"` or `"0xff8000"`.
+- An `[r, g, b]` list, or a record with `r`/`g`/`b`, `red`/`green`/`blue`, or
+  `hex` fields.
+
+Names are case-insensitive; ASCII and Unicode whitespace, hyphens and
+underscores are treated as separators, repeated separators collapse, and
+leading or trailing separators are ignored, so `"BRIGHT-RED"`, `"bright_red"`,
+`"bright---red"`, `"-bright red-"` and `"bright \t red"` are the same colour.
+The same separator handling applies to the optional prefix around hexadecimal
+text such as `"--#0f0--"` or `"\u00a0#fff\u00a0"`. Padded prefixed hexadecimal
+values are accepted consistently by `colorize`, `fg_rgb`, `hex_to_ansi` and
+`{hex: ...}` records; separators inside the digits and edge separators on
+unprefixed values remain invalid.
+
+```redblue
+expect A.colorize("ok", "green") to be "\u001b[32mok\u001b[0m"
+expect A.colorize("warn", "bright-yellow") to be "\u001b[93mwarn\u001b[0m"
+expect A.colorize("palette", 196) to be "\u001b[38;5;196mpalette\u001b[0m"
+expect A.colorize("rgb", [255, 128, 0]) to be "\u001b[38;2;255;128;0mrgb\u001b[0m"
+expect A.colorize("hex", "0XFF8000") to be "\u001b[38;2;255;128;0mhex\u001b[0m"
+```
+
+### `style_bold(text)`
+
+Wraps text in SGR code `1` (bold) and ends with a reset. `bold(text)` is an
+alias.
+
+```redblue
+expect A.style_bold("warning") to be "\u001b[1mwarning\u001b[0m"
+expect A.bold("warning") to be A.style_bold("warning")
+```
+
+### `hex_to_ansi(hex, options?)`
+
+Converts a hexadecimal colour into a truecolor SGR prefix. It accepts three- or
+six-digit hexadecimal text with an optional `#` or `0x` prefix. By default the
+prefix is a foreground colour (`38;2;r;g;b`); pass `yes`, `"bg"`,
+`"background"` or `{background: yes}` to produce a background prefix
+(`48;2;r;g;b`). Explicit foreground switches such as `no`, `"fg"`,
+`"foreground"`, `"0"` and `0` are also accepted. Any other option value raises a
+Redblue runtime error.
+
+```redblue
+expect A.hex_to_ansi("#f00") to be "\u001b[38;2;255;0;0m"
+expect A.hex_to_ansi("#00ff80") to be "\u001b[38;2;0;255;128m"
+expect A.hex_to_ansi("#102030", yes) to be "\u001b[48;2;16;32;48m"
+expect A.hex_to_ansi("#102030", {background: yes}) to be "\u001b[48;2;16;32;48m"
+```
+
+### `dim(text)`, `fg_rgb(text, ...)`, `reset()`
+
+`dim` uses SGR code `2`. `fg_rgb` accepts three channels, an `[r, g, b]` list, a
+record, or a hexadecimal text. `reset` returns the standard reset sequence.
+
+```redblue
+expect A.dim("hint") to be "\u001b[2mhint\u001b[0m"
+expect A.fg_rgb("hot", 255, 64, 0) to be "\u001b[38;2;255;64;0mhot\u001b[0m"
+expect A.fg_rgb("hot", [255, 64, 0]) to be "\u001b[38;2;255;64;0mhot\u001b[0m"
+expect A.reset() to be "\u001b[0m"
+```
+
+## Stripping and measuring
+
+### `strip_ansi(text)`
+
+Removes ANSI escape sequences from text. It handles SGR/CSI sequences, cursor
+and erase commands, OSC hyperlinks and titles terminated by ST or BEL, DCS and
+other string controls (including CAN/SUB cancellation), character-set
+designations, C1 CSI/OSC/SS3 forms, legacy Linux-console `ESC[[`/`CSI [`
+introducer prefixes, every CSI parameter/intermediate byte, every two-character
+ESC final byte, standalone C1 controls, adjacent escapes, malformed or trailing
+escapes, and CSI sequences aborted by an invalid control byte. Plain text,
+Unicode characters and standalone C0 controls are preserved. Stripping scans a
+materialised byte view in linear time and carries scanner state across chunk
+boundaries, so large or attacker-sized inputs do not suffer quadratic
+per-character slicing or boundary corruption.
+
+```redblue
+set coloured to A.style_bold(A.colorize("done", "green"))
+expect A.strip_ansi(coloured) to be "done"
+expect A.strip_ansi("\u001b]8;;https://example.com\u001b\\link\u001b]8;;\u001b\\") to be "link"
+```
+
+### `visible_len(text)`
+
+Returns the number of visible characters after stripping escape sequences.
+Redblue `length` counts characters, so multibyte text is measured correctly.
+
+```redblue
+expect A.visible_len("\u001b[31mred\u001b[0m") to be 3
+expect A.visible_len("café") to be 4
+expect A.visible_len(A.style_bold("世界")) to be 2
+```
+
+## Colour support detection
+
+### `supports_color(options?)`
+
+Reports whether colour output is expected to be supported. It follows the
+common `FORCE_COLOR` / `NO_COLOR` / `CLICOLOR` / `CLICOLOR_FORCE` conventions,
+recognises `TERM=dumb`, and treats `TERM`, `COLORTERM` and `TERM_PROGRAM` as
+positive hints. `FORCE_COLOR` takes precedence over `NO_COLOR`. Following the
+NO_COLOR standard, `NO_COLOR` only disables colour when it is present with a
+non-empty value; `NO_COLOR=""` is ignored and other positive hints still apply.
+
+The optional record can carry an explicit environment and terminal state:
+
+```redblue
+expect A.supports_color({env: {FORCE_COLOR: "1"}}) to be yes
+expect A.supports_color({env: {NO_COLOR: "1"}}) to be no
+expect A.supports_color({env: {TERM: "xterm-256color"}}) to be yes
+expect A.supports_color({env: {}, is_tty: no}) to be no
+```
+
+`env` may be a record of names to values or a list of `{name, value}` records
+or `"NAME=value"` texts. Environment variable names and hint values are compared
+case-insensitively and hints are ignored when they contain only whitespace;
+malformed list entries without a name or `=` are skipped. Boolean and numeric
+`yes`/`1` and `no`/`0` switches are accepted for `is_tty` and force/disable
+variables. When `env` is omitted the package reads the process environment from
+`/proc/self/environ` on hosts that expose it. When `is_tty` is omitted, detection
+relies on the environment hints and defaults to `no` if no hint is present.
+
+## Error behaviour
+
+Non-text values passed to styling, stripping or measuring functions raise a
+Redblue runtime error. Unknown colour names, empty colour names, fractional or
+out-of-range palette indexes, malformed hexadecimal colours, RGB lists without
+exactly three channels, incomplete RGB records, RGB channels outside `0` to
+`255`, invalid `hex_to_ansi` switches, and malformed `supports_color`
+containers also raise a runtime error. Tests exercise these paths with
+`try`/`catch`.
+
+## Tests
+
+Run the package tests from this directory:
+
+```bash
+rb test tests/cli_ansi_color_test.rb
+```
+
+The suite covers named and truecolor styling, palette colours, hexadecimal
+conversion, background prefixes, SGR/CSI/OSC/C1 stripping, adjacent and
+malformed escapes, every CSI final byte, every CSI parameter/intermediate byte,
+every two-character ESC final, CAN/SUB cancellation, chunk-boundary integrity,
+Unicode and emoji visible lengths, colour-support environment precedence and
+case-insensitive names, numeric switches, malformed-value failure paths, legacy
+double-bracket CSI forms, whitespace-only environment switches, and repeated
+megabyte-scale linear-time stripping regressions.
+
+`tests/cli_ansi_color_hardening_test.rb` extends this with the complete named
+colour table, repeated-separator normalisation, whole-number channels, every
+single-character escape final and intermediate byte, private and colon-style
+CSI sequences, all string controls, scanner state carried across scan-chunk
+boundaries, multi-chunk OSC payloads, idempotent stripping, exhaustive
+force/disable precedence, malformed environment list entries, and additional
+failure paths. The original tests remain unchanged.
+
+The Slice 3 files extend the package further without modifying earlier tests:
+
+- `tests/cli_ansi_color_slice3_edge_test.rbl` covers leading/trailing and
+  Unicode separators, separator-padded hexadecimal text, nested background
+  switches, overlapping RGB record fields, fractional/textual tty switches,
+  malformed environment list names, C0/C1 interleaving, UTF-8 preservation
+  around removed C1 controls, reset stability and three-digit hexadecimal
+  words such as `"bad"` for the prefix and `fg_rgb` APIs.
+- `tests/cli_ansi_color_slice3_boundary_esc_test.rbl` and
+  `tests/cli_ansi_color_slice3_boundary_c1_test.rbl` slide compound CSI, OSC,
+  DCS, SS3, C1 and legacy double-bracket sequences across a 250000-byte scan
+  boundary at many offsets.
+- `tests/cli_ansi_color_slice3_stress_test.rbl` builds deterministic mixtures
+  of valid, malformed, truncated and C0/C1 input, then asserts idempotence,
+  `visible_len` consistency, no ESC/C1 leaks in the plain result, and exact
+  stripping of large styled log streams.
+- `tests/cli_ansi_color_slice3_hardening_extra_test.rbl` adds truncated and
+  malformed ESC handling, CSI private/intermediate/final forms, OSC/DCS/SOS/
+  PM/APC termination, CAN/SUB cancellation, SS3 and charset escapes, malformed
+  palette/RGB/hex/option records, mixed Unicode and C0/C1 measurement, and
+  repeated idempotent stripping.
+- `tests/cli_ansi_color_slice3_spec_test.rbl` checks documented spec vectors
+  from the upstream projects: canonical SGR/truecolor, cursor/erase/mode
+  controls, OSC hyperlinks and titles, DCS/SOS/PM/APC, C1 equivalents, legacy
+  double-bracket CSI, C0 and Unicode preservation, CAN/SUB cancellation,
+  250000-byte boundary sweeps, the complete named-colour table, palette/hex/
+  RGB/record equivalence across entry points, `hex_to_ansi` switch handling,
+  and non-text/malformed failure paths for every textual entry point.
+- `tests/cli_ansi_color_slice3_final_edge_test.rbl` covers default and nested
+  background-record fallbacks, textual/numeric `is_tty` switches, numeric
+  `CLICOLOR`/`CLICOLOR_FORCE` coercion, DEL and non-C1 high bytes around
+  aborted escapes, every Unicode separator, and a deterministic 2000-case
+  fuzz sweep for strip idempotence, `visible_len` consistency and no ESC/C1
+  leakage.
+- `tests/cli_ansi_color_slice3_linear_normalization_test.rbl` stresses
+  adversarial separator runs and separator-only colour specifications to
+  confirm normalisation stays linear-time and malformed names still fail
+  quickly with catchable runtime errors.
+- `tests/cli_ansi_color_slice3_catalog_stress_test.rbl` exhaustively catalogs
+  every standalone C0 control, every standalone C1 control and every C1
+  introducer family, verifies C0/C1 payload controls are removed inside OSC
+  strings, round-trips all 256 palette indexes with a multibyte payload, checks
+  the complete grayscale range across palette/list/record entry points, sweeps
+  the channel boundaries `0..2`, `126..129` and `253..255`, and confirms
+  malformed catalog inputs still raise catchable runtime errors.
+
+`tests/cli_ansi_color_slice3_remediation2_test.rbl` adds the second remediation
+pass: separator-padded prefixed hexadecimal values agree across `colorize`,
+`fg_rgb`, `hex_to_ansi` and `{hex: ...}` records, interior digit separators and
+edge separators on unprefixed values stay invalid, numeric and boolean
+colour-support switches are exercised, and 1500 generated padded hexadecimal
+values are checked across every entry point.
+
+`tests/cli_ansi_color_slice3_csi_final_contract_test.rbl` pins the CSI final-byte
+contract: a sequence ends at the first final byte in `0x40..0x7E`, so sequences
+such as `ESC[]` remove only themselves and preserve following printable text.
+It sweeps every final byte (except the legacy `[[` introducer) for both
+ESC-prefixed and C1 CSI forms, keeps legacy double-bracket sequences fully
+stripped, exercises intermediate and private forms, verifies aborted CSI
+sequences preserve their aborting control byte, runs a deterministic
+final-byte/tail matrix, and slides bracket-final sequences across a 250000-byte
+chunk boundary.

@@ -1,0 +1,2533 @@
+module data_toml_parse
+    constant DTP_BARE_KEY_CHARS to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+    constant DTP_HEX_CHARS to "0123456789abcdef"
+    constant DTP_WRAPPER_TAG to nothing
+    constant DTP_MAX_DEPTH to 1024
+
+    set _dtp_source to ""
+    set _dtp_chars to []
+    set _dtp_pos to 0
+    set _dtp_total to 0
+    set _dtp_out_lines to []
+    set _dtp_active to no
+
+    to _dtp_location()
+        if _dtp_active is no then
+            give back ""
+        end
+        set loc_pos to _dtp_pos
+        if loc_pos is less than 0 then
+            set loc_pos to 0
+        end
+        if loc_pos is greater than _dtp_total then
+            set loc_pos to _dtp_total
+        end
+        set loc_line to 1
+        set loc_column to 1
+        set loc_index to 0
+        while loc_index is less than loc_pos
+            if _dtp_char_at(loc_index) is "\n" then
+                set loc_line to loc_line + 1
+                set loc_column to 1
+            else
+                set loc_column to loc_column + 1
+            end
+            set loc_index to loc_index + 1
+        end
+        give back " at line " + to_text(loc_line) + ", column " + to_text(loc_column)
+    end
+
+    to _dtp_fail(reason)
+        assert(no, "data_toml_parse: " + reason + _dtp_location())
+        give back nothing
+    end
+
+    to _dtp_empty_record()
+        give back collections.namedtuple([], [])
+    end
+
+    to _dtp_new_builder()
+        give back collections.namedtuple(["__dtp_builder__", "names", "values"], [nothing, [], []])
+    end
+
+    to _dtp_is_builder(value)
+        if not is_record(value) then
+            give back no
+        end
+        if not contains(keys(value), "__dtp_builder__") then
+            give back no
+        end
+        if collections.field(value, "__dtp_builder__") is not nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    to _dtp_builder_names(value)
+        give back collections.field(value, "names")
+    end
+
+    to _dtp_builder_values(value)
+        give back collections.field(value, "values")
+    end
+
+    to _dtp_builder_with(value, names, values)
+        give back collections.namedtuple(["__dtp_builder__", "names", "values"], [nothing, names, values])
+    end
+
+    to _dtp_is_digit(character)
+        if character is "" then
+            give back no
+        end
+        if text.index_of("0123456789", character) is nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    to _dtp_is_hex_char(character)
+        if character is "" then
+            give back no
+        end
+        if text.index_of("0123456789abcdefABCDEF", character) is nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    to _dtp_is_bare_char(character)
+        if character is "" then
+            give back no
+        end
+        if text.index_of(DTP_BARE_KEY_CHARS, character) is nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    to _dtp_is_forbidden_control(character)
+        set fc_bytes to bytes.from_text(character)
+        if length(fc_bytes) is not 1 then
+            give back no
+        end
+        set fc_code to fc_bytes[0]
+        if fc_code is 9 then
+            give back no
+        end
+        if fc_code is less than 32 then
+            give back yes
+        end
+        if fc_code is 127 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _dtp_has(record, key)
+        if _dtp_is_builder(record) then
+            give back contains(_dtp_builder_names(record), key)
+        end
+        give back contains(keys(record), key)
+    end
+
+    to _dtp_field(record, key)
+        if _dtp_is_builder(record) then
+            set df_names to _dtp_builder_names(record)
+            set df_values to _dtp_builder_values(record)
+            set df_index to 0
+            while df_index is less than length(df_names)
+                if df_names[df_index] is key then
+                    give back df_values[df_index]
+                end
+                set df_index to df_index + 1
+            end
+            _dtp_fail("missing field '" + to_text(key) + "'")
+        end
+        give back collections.field(record, key)
+    end
+
+    to _dtp_wrap(kind, value, raw)
+        give back collections.namedtuple(["__dtp_wrapper__", "kind", "value", "raw"], [DTP_WRAPPER_TAG, kind, value, raw])
+    end
+
+    to _dtp_is_wrapper(value)
+        if not is_record(value) then
+            give back no
+        end
+        if not contains(keys(value), "__dtp_wrapper__") then
+            give back no
+        end
+        if collections.field(value, "__dtp_wrapper__") is not DTP_WRAPPER_TAG then
+            give back no
+        end
+        give back yes
+    end
+
+    to _dtp_list_set(items, index, value)
+        set ls_result to []
+        set ls_index to 0
+        while ls_index is less than length(items)
+            if ls_index is index then
+                append("ls_result", value)
+            else
+                append("ls_result", items[ls_index])
+            end
+            set ls_index to ls_index + 1
+        end
+        give back ls_result
+    end
+
+    to _dtp_untag(value)
+        set ut_stack to collections.deque([{kind: "visit", value: value}])
+        set ut_results to collections.deque()
+        while length(ut_stack) is greater than 0
+            set ut_popped to collections.pop_right(ut_stack)
+            set ut_task to ut_popped.value
+            set ut_stack to ut_popped.deque
+            if ut_task.kind is "visit" then
+                set ut_value to ut_task.value
+                if _dtp_is_wrapper(ut_value) then
+                    set ut_results to collections.push_right(ut_results, collections.field(ut_value, "value"))
+                else if is_record(ut_value) then
+                    set ut_names to keys(ut_value)
+                    set ut_stack to collections.push_right(ut_stack, {kind: "record", names: ut_names, count: length(ut_names)})
+                    set ut_index to length(ut_names) - 1
+                    while ut_index is greater than or equal to 0
+                        set ut_stack to collections.push_right(ut_stack, {kind: "visit", value: collections.field(ut_value, ut_names[ut_index])})
+                        set ut_index to ut_index - 1
+                    end
+                else if is_list(ut_value) then
+                    set ut_stack to collections.push_right(ut_stack, {kind: "list", count: length(ut_value)})
+                    set ut_index to length(ut_value) - 1
+                    while ut_index is greater than or equal to 0
+                        set ut_stack to collections.push_right(ut_stack, {kind: "visit", value: ut_value[ut_index]})
+                        set ut_index to ut_index - 1
+                    end
+                else
+                    set ut_results to collections.push_right(ut_results, ut_value)
+                end
+            else if ut_task.kind is "record" then
+                set ut_collected to []
+                set ut_index to 0
+                while ut_index is less than ut_task.count
+                    set ut_result_popped to collections.pop_right(ut_results)
+                    append("ut_collected", ut_result_popped.value)
+                    set ut_results to ut_result_popped.deque
+                    set ut_index to ut_index + 1
+                end
+                set ut_values to []
+                set ut_index to ut_task.count - 1
+                while ut_index is greater than or equal to 0
+                    append("ut_values", ut_collected[ut_index])
+                    set ut_index to ut_index - 1
+                end
+                set ut_results to collections.push_right(ut_results, collections.namedtuple(ut_task.names, ut_values))
+            else if ut_task.kind is "list" then
+                set ut_collected to []
+                set ut_index to 0
+                while ut_index is less than ut_task.count
+                    set ut_result_popped to collections.pop_right(ut_results)
+                    append("ut_collected", ut_result_popped.value)
+                    set ut_results to ut_result_popped.deque
+                    set ut_index to ut_index + 1
+                end
+                set ut_items to []
+                set ut_index to ut_task.count - 1
+                while ut_index is greater than or equal to 0
+                    append("ut_items", ut_collected[ut_index])
+                    set ut_index to ut_index - 1
+                end
+                set ut_results to collections.push_right(ut_results, ut_items)
+            end
+        end
+        set ut_final to collections.pop_right(ut_results)
+        give back ut_final.value
+    end
+
+    to _dtp_record_set(record, key, value)
+        if _dtp_is_builder(record) then
+            set rs_names to _dtp_builder_names(record)
+            set rs_values to _dtp_builder_values(record)
+            set rs_index to 0
+            set rs_found to no
+            while rs_index is less than length(rs_names)
+                if rs_names[rs_index] is key then
+                    set rs_values to _dtp_list_set(rs_values, rs_index, value)
+                    set rs_found to yes
+                    break
+                end
+                set rs_index to rs_index + 1
+            end
+            if rs_found is no then
+                append("rs_names", key)
+                append("rs_values", value)
+            end
+            give back _dtp_builder_with(record, rs_names, rs_values)
+        end
+        if not is_record(record) then
+            set record to _dtp_empty_record()
+        end
+        set rs_names to keys(record)
+        set rs_values to []
+        set rs_found to no
+        for each rs_name in rs_names
+            if rs_name is key then
+                append("rs_values", value)
+                set rs_found to yes
+            else
+                append("rs_values", collections.field(record, rs_name))
+            end
+        end
+        if rs_found is no then
+            append("rs_names", key)
+            append("rs_values", value)
+        end
+        give back collections.namedtuple(rs_names, rs_values)
+    end
+
+    to _dtp_tail(path)
+        set tail_result to []
+        set tail_index to 1
+        while tail_index is less than length(path)
+            append("tail_result", path[tail_index])
+            set tail_index to tail_index + 1
+        end
+        give back tail_result
+    end
+
+    to _dtp_join_paths(left, right)
+        set jp_result to []
+        for each jp_item in left
+            append("jp_result", jp_item)
+        end
+        for each jp_item in right
+            append("jp_result", jp_item)
+        end
+        give back jp_result
+    end
+
+    to _dtp_is_index(value)
+        if is_number(value) then
+            give back yes
+        end
+        give back no
+    end
+
+    to _dtp_is_digit_text(value)
+        if not is_text(value) then
+            give back no
+        end
+        if value is "" then
+            give back no
+        end
+        set idt_position to 0
+        while idt_position is less than length(value)
+            if not _dtp_is_digit(text.slice(value, idt_position, 1)) then
+                give back no
+            end
+            set idt_position to idt_position + 1
+        end
+        give back yes
+    end
+
+    to _dtp_to_index(value)
+        if is_number(value) then
+            give back floor(value)
+        end
+        give back to_number(value)
+    end
+
+    to _dtp_empty_for(path)
+        if length(path) is greater than 0 then
+            if is_number(path[0]) then
+                give back []
+            end
+        end
+        give back _dtp_new_builder()
+    end
+
+    to _dtp_get_path_mode(container, path, text_index)
+        set gp_current to container
+        set gp_index to 0
+        while gp_index is less than length(path)
+            set gp_part to path[gp_index]
+            if is_list(gp_current) then
+                if type_of(gp_part) is "number" or (text_index is yes and _dtp_is_digit_text(gp_part)) then
+                    if type_of(gp_part) is "number" then
+                        if floor(gp_part) is not gp_part then
+                            give back nothing
+                        end
+                    end
+                    set gp_position to _dtp_to_index(gp_part)
+                    if gp_position is less than 0 then
+                        give back nothing
+                    end
+                    if gp_position is greater than or equal to length(gp_current) then
+                        give back nothing
+                    end
+                    set gp_current to gp_current[gp_position]
+                    set gp_index to gp_index + 1
+                else
+                    if not is_text(gp_part) then
+                        give back nothing
+                    end
+                    if length(gp_current) is 0 then
+                        give back nothing
+                    end
+                    set gp_current to gp_current[length(gp_current) - 1]
+                end
+            else if is_record(gp_current) then
+                if not _dtp_has(gp_current, gp_part) then
+                    give back nothing
+                end
+                set gp_current to _dtp_field(gp_current, gp_part)
+                set gp_index to gp_index + 1
+            else
+                give back nothing
+            end
+        end
+        give back gp_current
+    end
+
+    to _dtp_get_path(container, path)
+        give back _dtp_get_path_mode(container, path, no)
+    end
+
+    to _dtp_get_path_any(container, path)
+        give back _dtp_get_path_mode(container, path, yes)
+    end
+
+    to _dtp_prefix(path, count)
+        set prefix_result to []
+        set prefix_index to 0
+        while prefix_index is less than count
+            append("prefix_result", path[prefix_index])
+            set prefix_index to prefix_index + 1
+        end
+        give back prefix_result
+    end
+
+    to _dtp_path_hits_array_text(container, path)
+        set ha_current to container
+        set ha_index to 0
+        while ha_index is less than length(path)
+            set ha_part to path[ha_index]
+            if is_list(ha_current) then
+                if not is_number(ha_part) then
+                    give back yes
+                end
+                set ha_position to floor(ha_part)
+                if ha_position is less than 0 or ha_position is greater than or equal to length(ha_current) then
+                    give back yes
+                end
+                set ha_current to ha_current[ha_position]
+            else if is_record(ha_current) then
+                if not _dtp_has(ha_current, ha_part) then
+                    give back no
+                end
+                set ha_current to _dtp_field(ha_current, ha_part)
+            else
+                give back no
+            end
+            set ha_index to ha_index + 1
+        end
+        give back no
+    end
+
+    to _dtp_put_child(container, key, value)
+        if is_list(container) then
+            if _dtp_is_index(key) then
+                set pc_position to _dtp_to_index(key)
+                if pc_position is less than 0 or pc_position is greater than length(container) then
+                    _dtp_fail("array index is out of range")
+                end
+                set pc_result to []
+                set pc_index to 0
+                while pc_index is less than length(container)
+                    if pc_index is pc_position then
+                        append("pc_result", value)
+                    else
+                        append("pc_result", container[pc_index])
+                    end
+                    set pc_index to pc_index + 1
+                end
+                if pc_position is length(container) then
+                    append("pc_result", value)
+                end
+                give back pc_result
+            end
+            if length(container) is 0 then
+                _dtp_fail("cannot descend into an empty array")
+            end
+            set pc_last to length(container) - 1
+            set pc_result to []
+            set pc_index to 0
+            while pc_index is less than length(container)
+                if pc_index is pc_last then
+                    append("pc_result", _dtp_put_child(container[pc_index], key, value))
+                else
+                    append("pc_result", container[pc_index])
+                end
+                set pc_index to pc_index + 1
+            end
+            give back pc_result
+        end
+        if not is_record(container) or _dtp_is_wrapper(container) then
+            _dtp_fail("cannot write a key into " + type_of(container))
+        end
+        give back _dtp_record_set(container, key, value)
+    end
+
+    to _dtp_set_path(container, path, value)
+        if length(path) is 0 then
+            give back value
+        end
+        set sp_parents to [container]
+        set sp_current to container
+        set sp_depth to 0
+        set sp_existing_depth to 0
+        while sp_depth is less than length(path) - 1
+            set sp_key to path[sp_depth]
+            set sp_next to nothing
+            set sp_descended_only to no
+            if is_list(sp_current) then
+                if _dtp_is_index(sp_key) then
+                    set sp_position to _dtp_to_index(sp_key)
+                    if sp_position is greater than or equal to 0 and sp_position is less than length(sp_current) then
+                        set sp_next to sp_current[sp_position]
+                    end
+                else if length(sp_current) is greater than 0 then
+                    set sp_current to sp_current[length(sp_current) - 1]
+                    set sp_descended_only to yes
+                end
+            else if is_record(sp_current) and not _dtp_is_wrapper(sp_current) then
+                if _dtp_has(sp_current, sp_key) then
+                    set sp_next to _dtp_field(sp_current, sp_key)
+                end
+            end
+            if sp_descended_only is yes then
+                set sp_existing_depth to sp_depth
+            else
+                if sp_next is nothing then
+                    set sp_existing_depth to sp_depth
+                    break
+                end
+                append("sp_parents", sp_next)
+                set sp_current to sp_next
+                set sp_depth to sp_depth + 1
+                set sp_existing_depth to sp_depth
+            end
+        end
+        set sp_built to value
+        set sp_depth to length(path) - 1
+        while sp_depth is greater than or equal to 0
+            set sp_parent to nothing
+            if sp_depth is less than or equal to sp_existing_depth then
+                set sp_parent to sp_parents[sp_depth]
+            else
+                set sp_parent to _dtp_empty_for([path[sp_depth]])
+            end
+            set sp_built to _dtp_put_child(sp_parent, path[sp_depth], sp_built)
+            set sp_depth to sp_depth - 1
+        end
+        give back sp_built
+    end
+
+    to _dtp_ensure_table(container, path, allow_array, array_tables)
+        if length(path) is 0 then
+            if not is_record(container) then
+                _dtp_fail("a table header must name a table")
+            end
+            give back container
+        end
+        set et_root to container
+        set et_depth to 0
+        while et_depth is less than length(path)
+            set et_prefix to _dtp_prefix(path, et_depth + 1)
+            set et_existing to _dtp_get_path(et_root, et_prefix)
+            if et_existing is nothing then
+                set et_root to _dtp_set_path(et_root, et_prefix, _dtp_new_builder())
+            else if _dtp_is_wrapper(et_existing) then
+                _dtp_fail("table header reuses an existing value key")
+            else if is_list(et_existing) then
+                set et_list_key to _dtp_table_instance_key(container, et_prefix)
+                if not contains(array_tables, et_list_key) then
+                    _dtp_fail("a table header cannot extend a static array")
+                end
+                if et_depth is length(path) - 1 and allow_array is not yes then
+                    _dtp_fail("a table header must name a table")
+                end
+            else if not is_record(et_existing) then
+                _dtp_fail("table header reuses an existing value key")
+            end
+            set et_depth to et_depth + 1
+        end
+        give back et_root
+    end
+
+    to _dtp_append_instance_part(current, part)
+        if current is "" then
+            give back part
+        end
+        give back current + "|" + part
+    end
+
+    to _dtp_prefix_keys(root, path)
+        set pk_keys to []
+        set pk_current to root
+        set pk_text to ""
+        set pk_index to 0
+        while pk_index is less than length(path)
+            set pk_key to path[pk_index]
+            set pk_handled to no
+            if is_list(pk_current) then
+                if _dtp_is_index(pk_key) then
+                    set pk_number to _dtp_to_index(pk_key)
+                    set pk_text to _dtp_append_instance_part(pk_text, "i" + to_text(pk_number))
+                    if pk_number is less than length(pk_current) then
+                        set pk_current to pk_current[pk_number]
+                    else
+                        set pk_current to nothing
+                    end
+                    set pk_handled to yes
+                else
+                    set pk_last to length(pk_current) - 1
+                    if pk_last is greater than or equal to 0 then
+                        set pk_text to _dtp_append_instance_part(pk_text, "i" + to_text(pk_last))
+                        set pk_current to pk_current[pk_last]
+                    else
+                        set pk_text to _dtp_append_instance_part(pk_text, "i-1")
+                        set pk_current to nothing
+                    end
+                end
+            end
+            if pk_handled is no then
+                set pk_text to _dtp_append_instance_part(pk_text, "k" + to_text(length(to_text(pk_key))) + ":" + to_text(pk_key))
+                if pk_current is nothing then
+                else if is_record(pk_current) then
+                    if _dtp_has(pk_current, pk_key) then
+                        set pk_current to _dtp_field(pk_current, pk_key)
+                    else
+                        set pk_current to nothing
+                    end
+                else if is_list(pk_current) then
+                    if _dtp_is_index(pk_key) then
+                        set pk_number to _dtp_to_index(pk_key)
+                        if pk_number is less than length(pk_current) then
+                            set pk_current to pk_current[pk_number]
+                        else
+                            set pk_current to nothing
+                        end
+                    else
+                        set pk_current to nothing
+                    end
+                else
+                    set pk_current to nothing
+                end
+            end
+            append("pk_keys", pk_text)
+            set pk_index to pk_index + 1
+        end
+        give back pk_keys
+    end
+
+    to _dtp_table_instance_key(root, path)
+        if length(path) is 0 then
+            give back ""
+        end
+        set tik_keys to _dtp_prefix_keys(root, path)
+        give back tik_keys[length(tik_keys) - 1]
+    end
+
+    to _dtp_add_unique(items, value)
+        if not contains(items, value) then
+            append("items", value)
+        end
+        give back items
+    end
+
+    to _dtp_path_in_namespaces(root, path, namespace_keys)
+        set pn_keys to _dtp_prefix_keys(root, path)
+        for each pn_key in pn_keys
+            if contains(namespace_keys, pn_key) then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to _dtp_chars_from_text(value)
+        set cf_bytes to bytes.from_text(value)
+        set cf_chars to []
+        set cf_index to 0
+        while cf_index is less than length(cf_bytes)
+            set cf_byte to cf_bytes[cf_index]
+            set cf_size to 1
+            if cf_byte is greater than or equal to 240 then
+                set cf_size to 4
+            else if cf_byte is greater than or equal to 224 then
+                set cf_size to 3
+            else if cf_byte is greater than or equal to 192 then
+                set cf_size to 2
+            end
+            set cf_part to []
+            set cf_offset to 0
+            while cf_offset is less than cf_size and cf_index + cf_offset is less than length(cf_bytes)
+                append("cf_part", cf_bytes[cf_index + cf_offset])
+                set cf_offset to cf_offset + 1
+            end
+            append("cf_chars", bytes.text(cf_part))
+            set cf_index to cf_index + cf_size
+        end
+        give back cf_chars
+    end
+
+    to _dtp_char_at(index)
+        if index is less than 0 or index is greater than or equal to _dtp_total then
+            give back ""
+        end
+        give back _dtp_chars[index]
+    end
+
+    to _dtp_peek()
+        give back _dtp_char_at(_dtp_pos)
+    end
+
+    to _dtp_peek_at(offset)
+        give back _dtp_char_at(_dtp_pos + offset)
+    end
+
+    to _dtp_advance(count)
+        set _dtp_pos to _dtp_pos + count
+    end
+
+    to _dtp_at_end()
+        give back _dtp_pos is greater than or equal to _dtp_total
+    end
+
+    to _dtp_starts_with_text(prefix)
+        set sw_prefix_chars to _dtp_chars_from_text(prefix)
+        if _dtp_pos + length(sw_prefix_chars) is greater than _dtp_total then
+            give back no
+        end
+        set sw_index to 0
+        while sw_index is less than length(sw_prefix_chars)
+            if _dtp_chars[_dtp_pos + sw_index] is not sw_prefix_chars[sw_index] then
+                give back no
+            end
+            set sw_index to sw_index + 1
+        end
+        give back yes
+    end
+
+    to _dtp_consume_newline()
+        set cn_character to _dtp_peek()
+        if cn_character is "\r" then
+            if _dtp_peek_at(1) is not "\n" then
+                _dtp_fail("a carriage return must be followed by a line feed")
+            end
+            _dtp_advance(2)
+        else if cn_character is "\n" then
+            _dtp_advance(1)
+        end
+    end
+
+    to _dtp_skip_spaces()
+        set ss_running to yes
+        while ss_running is yes
+            set ss_character to _dtp_peek()
+            if ss_character is " " or ss_character is "\t" then
+                _dtp_advance(1)
+            else
+                set ss_running to no
+            end
+        end
+    end
+
+    to _dtp_skip_comment()
+        if _dtp_peek() is "#" then
+            set sc_running to yes
+            while sc_running is yes
+                set sc_character to _dtp_peek()
+                if sc_character is "" or sc_character is "\n" or sc_character is "\r" then
+                    set sc_running to no
+                else if _dtp_is_forbidden_control(sc_character) then
+                    _dtp_fail("a comment cannot contain a raw control character")
+                else
+                    _dtp_advance(1)
+                end
+            end
+        end
+    end
+
+    to _dtp_skip_document_space()
+        set sd_running to yes
+        while sd_running is yes
+            set sd_character to _dtp_peek()
+            if sd_character is " " or sd_character is "\t" or sd_character is "\n" then
+                _dtp_advance(1)
+            else if sd_character is "\r" then
+                if _dtp_peek_at(1) is not "\n" then
+                    _dtp_fail("a carriage return must be followed by a line feed")
+                end
+                _dtp_advance(2)
+            else if sd_character is "#" then
+                _dtp_skip_comment()
+            else
+                set sd_running to no
+            end
+        end
+    end
+
+    to _dtp_finish_line()
+        _dtp_skip_spaces()
+        _dtp_skip_comment()
+        if _dtp_at_end() then
+            give back nothing
+        end
+        set fl_character to _dtp_peek()
+        if fl_character is "\n" or fl_character is "\r" then
+            _dtp_consume_newline()
+            give back nothing
+        end
+        _dtp_fail("unexpected text after a TOML expression")
+    end
+
+    to _dtp_read_hex(count)
+        set rh_value to 0
+        set rh_index to 0
+        while rh_index is less than count
+            set rh_character to _dtp_peek()
+            if rh_character is "" then
+                _dtp_fail("unterminated unicode escape")
+            end
+            set rh_digit to text.index_of(DTP_HEX_CHARS, lowercase(rh_character))
+            if rh_digit is nothing then
+                _dtp_fail("invalid unicode escape")
+            end
+            set rh_value to rh_value * 16 + rh_digit
+            _dtp_advance(1)
+            set rh_index to rh_index + 1
+        end
+        give back rh_value
+    end
+
+    to _dtp_unicode_text(codepoint)
+        if codepoint is less than 0 or codepoint is greater than 1114111 then
+            _dtp_fail("unicode escape is outside the valid range")
+        end
+        if codepoint is greater than or equal to 55296 and codepoint is less than or equal to 57343 then
+            _dtp_fail("unicode escape is a surrogate")
+        end
+        set ut_bytes to []
+        if codepoint is less than or equal to 127 then
+            append("ut_bytes", codepoint)
+        else if codepoint is less than or equal to 2047 then
+            append("ut_bytes", 192 + floor(codepoint / 64))
+            append("ut_bytes", 128 + (codepoint % 64))
+        else if codepoint is less than or equal to 65535 then
+            append("ut_bytes", 224 + floor(codepoint / 4096))
+            append("ut_bytes", 128 + floor((codepoint % 4096) / 64))
+            append("ut_bytes", 128 + (codepoint % 64))
+        else
+            append("ut_bytes", 240 + floor(codepoint / 262144))
+            append("ut_bytes", 128 + floor((codepoint % 262144) / 4096))
+            append("ut_bytes", 128 + floor((codepoint % 4096) / 64))
+            append("ut_bytes", 128 + (codepoint % 64))
+        end
+        give back bytes.text(ut_bytes)
+    end
+
+    to _dtp_parse_escape()
+        set pe_character to _dtp_peek()
+        if pe_character is "b" then
+            _dtp_advance(1)
+            give back bytes.text([8])
+        end
+        if pe_character is "t" then
+            _dtp_advance(1)
+            give back bytes.text([9])
+        end
+        if pe_character is "n" then
+            _dtp_advance(1)
+            give back bytes.text([10])
+        end
+        if pe_character is "f" then
+            _dtp_advance(1)
+            give back bytes.text([12])
+        end
+        if pe_character is "r" then
+            _dtp_advance(1)
+            give back bytes.text([13])
+        end
+        if pe_character is "\"" then
+            _dtp_advance(1)
+            give back "\""
+        end
+        if pe_character is "\\" then
+            _dtp_advance(1)
+            give back "\\"
+        end
+        if pe_character is "u" then
+            _dtp_advance(1)
+            give back _dtp_unicode_text(_dtp_read_hex(4))
+        end
+        if pe_character is "U" then
+            _dtp_advance(1)
+            give back _dtp_unicode_text(_dtp_read_hex(8))
+        end
+        _dtp_fail("invalid escape sequence")
+        give back ""
+    end
+
+    to _dtp_parse_basic_string()
+        _dtp_advance(1)
+        set bs_result to ""
+        set bs_running to yes
+        while bs_running is yes
+            set bs_character to _dtp_peek()
+            if bs_character is "" then
+                _dtp_fail("unterminated basic string")
+            end
+            if bs_character is "\"" then
+                _dtp_advance(1)
+                set bs_running to no
+            else if bs_character is "\\" then
+                _dtp_advance(1)
+                set bs_result to bs_result + _dtp_parse_escape()
+            else if bs_character is "\n" or bs_character is "\r" then
+                _dtp_fail("a basic string cannot contain a newline")
+            else if _dtp_is_forbidden_control(bs_character) then
+                _dtp_fail("a basic string cannot contain a raw control character")
+            else
+                set bs_result to bs_result + bs_character
+                _dtp_advance(1)
+            end
+        end
+        give back bs_result
+    end
+
+    to _dtp_parse_literal_string()
+        _dtp_advance(1)
+        set ls_result to ""
+        set ls_running to yes
+        while ls_running is yes
+            set ls_character to _dtp_peek()
+            if ls_character is "" then
+                _dtp_fail("unterminated literal string")
+            end
+            if ls_character is "'" then
+                _dtp_advance(1)
+                set ls_running to no
+            else if ls_character is "\n" or ls_character is "\r" then
+                _dtp_fail("a literal string cannot contain a newline")
+            else if _dtp_is_forbidden_control(ls_character) then
+                _dtp_fail("a literal string cannot contain a raw control character")
+            else
+                set ls_result to ls_result + ls_character
+                _dtp_advance(1)
+            end
+        end
+        give back ls_result
+    end
+
+    to _dtp_try_line_continuation()
+        set lc_look to _dtp_pos
+        while lc_look is less than _dtp_total
+            set lc_character to _dtp_char_at(lc_look)
+            if lc_character is " " or lc_character is "\t" then
+                set lc_look to lc_look + 1
+            else
+                break
+            end
+        end
+        if lc_look is greater than or equal to _dtp_total then
+            give back no
+        end
+        set lc_character to _dtp_char_at(lc_look)
+        if lc_character is not "\n" and lc_character is not "\r" then
+            give back no
+        end
+        set _dtp_pos to lc_look
+        _dtp_consume_newline()
+        set lc_running to yes
+        while lc_running is yes
+            set lc_character to _dtp_peek()
+            if lc_character is " " or lc_character is "\t" or lc_character is "\n" then
+                _dtp_advance(1)
+            else if lc_character is "\r" then
+                if _dtp_peek_at(1) is not "\n" then
+                    _dtp_fail("a carriage return must be followed by a line feed")
+                end
+                _dtp_advance(2)
+            else
+                set lc_running to no
+            end
+        end
+        give back yes
+    end
+
+    to _dtp_parse_multiline_basic()
+        _dtp_advance(3)
+        if _dtp_peek() is "\r" then
+            _dtp_consume_newline()
+        else if _dtp_peek() is "\n" then
+            _dtp_consume_newline()
+        end
+        set mb_result to ""
+        set mb_running to yes
+        while mb_running is yes
+            set mb_character to _dtp_peek()
+            if mb_character is "" then
+                _dtp_fail("unterminated multiline basic string")
+            end
+            if mb_character is "\"" then
+                set mb_count to 0
+                while _dtp_peek_at(mb_count) is "\""
+                    set mb_count to mb_count + 1
+                end
+                if mb_count is greater than 5 then
+                    _dtp_fail("a multiline basic string cannot contain more than two quotes before its closing delimiter")
+                end
+                if mb_count is greater than or equal to 3 then
+                    set mb_extra to mb_count - 3
+                    set mb_quote_index to 0
+                    while mb_quote_index is less than mb_extra
+                        set mb_result to mb_result + "\""
+                        set mb_quote_index to mb_quote_index + 1
+                    end
+                    _dtp_advance(mb_count)
+                    set mb_running to no
+                else
+                    set mb_quote_index to 0
+                    while mb_quote_index is less than mb_count
+                        set mb_result to mb_result + "\""
+                        set mb_quote_index to mb_quote_index + 1
+                    end
+                    _dtp_advance(mb_count)
+                end
+            else if mb_character is "\\" then
+                _dtp_advance(1)
+                if _dtp_try_line_continuation() is no then
+                    set mb_result to mb_result + _dtp_parse_escape()
+                end
+            else if mb_character is "\r" then
+                if _dtp_peek_at(1) is not "\n" then
+                    _dtp_fail("a carriage return must be followed by a line feed")
+                end
+                set mb_result to mb_result + "\n"
+                _dtp_advance(2)
+            else if mb_character is "\n" then
+                set mb_result to mb_result + "\n"
+                _dtp_advance(1)
+            else if _dtp_is_forbidden_control(mb_character) then
+                _dtp_fail("a multiline basic string cannot contain a raw control character")
+            else
+                set mb_result to mb_result + mb_character
+                _dtp_advance(1)
+            end
+        end
+        give back mb_result
+    end
+
+    to _dtp_parse_multiline_literal()
+        _dtp_advance(3)
+        if _dtp_peek() is "\r" then
+            _dtp_consume_newline()
+        else if _dtp_peek() is "\n" then
+            _dtp_consume_newline()
+        end
+        set ml_result to ""
+        set ml_running to yes
+        while ml_running is yes
+            set ml_character to _dtp_peek()
+            if ml_character is "" then
+                _dtp_fail("unterminated multiline literal string")
+            end
+            if ml_character is "'" then
+                set ml_count to 0
+                while _dtp_peek_at(ml_count) is "'"
+                    set ml_count to ml_count + 1
+                end
+                if ml_count is greater than 5 then
+                    _dtp_fail("a multiline literal string cannot contain more than two quotes before its closing delimiter")
+                end
+                if ml_count is greater than or equal to 3 then
+                    set ml_extra to ml_count - 3
+                    set ml_quote_index to 0
+                    while ml_quote_index is less than ml_extra
+                        set ml_result to ml_result + "'"
+                        set ml_quote_index to ml_quote_index + 1
+                    end
+                    _dtp_advance(ml_count)
+                    set ml_running to no
+                else
+                    set ml_quote_index to 0
+                    while ml_quote_index is less than ml_count
+                        set ml_result to ml_result + "'"
+                        set ml_quote_index to ml_quote_index + 1
+                    end
+                    _dtp_advance(ml_count)
+                end
+            else if ml_character is "\r" then
+                if _dtp_peek_at(1) is not "\n" then
+                    _dtp_fail("a carriage return must be followed by a line feed")
+                end
+                set ml_result to ml_result + "\n"
+                _dtp_advance(2)
+            else if ml_character is "\n" then
+                set ml_result to ml_result + "\n"
+                _dtp_advance(1)
+            else if _dtp_is_forbidden_control(ml_character) then
+                _dtp_fail("a multiline literal string cannot contain a raw control character")
+            else
+                set ml_result to ml_result + ml_character
+                _dtp_advance(1)
+            end
+        end
+        give back ml_result
+    end
+
+    to _dtp_parse_key()
+        set pk_character to _dtp_peek()
+        if pk_character is "\"" then
+            if _dtp_starts_with_text("\"\"\"") then
+                _dtp_fail("a key cannot be a multiline string")
+            end
+            give back _dtp_parse_basic_string()
+        end
+        if pk_character is "'" then
+            if _dtp_starts_with_text("'''") then
+                _dtp_fail("a key cannot be a multiline string")
+            end
+            give back _dtp_parse_literal_string()
+        end
+        set pk_result to ""
+        set pk_running to yes
+        while pk_running is yes
+            set pk_character to _dtp_peek()
+            if _dtp_is_bare_char(pk_character) then
+                set pk_result to pk_result + pk_character
+                _dtp_advance(1)
+            else
+                set pk_running to no
+            end
+        end
+        if pk_result is "" then
+            _dtp_fail("expected a TOML key")
+        end
+        give back pk_result
+    end
+
+    to _dtp_parse_key_path()
+        set kp_path to []
+        set kp_running to yes
+        while kp_running is yes
+            _dtp_skip_spaces()
+            set kp_key to _dtp_parse_key()
+            append("kp_path", kp_key)
+            _dtp_skip_spaces()
+            if _dtp_peek() is "." then
+                _dtp_advance(1)
+            else
+                set kp_running to no
+            end
+            if length(kp_path) is greater than DTP_MAX_DEPTH then
+                _dtp_fail("maximum TOML nesting depth exceeded")
+            end
+        end
+        give back kp_path
+    end
+
+    to _dtp_valid_underscores(token)
+        set vu_text to token
+        if starts_with(vu_text, "+") or starts_with(vu_text, "-") then
+            set vu_text to text.slice(vu_text, 1, length(vu_text) - 1)
+        end
+        set vu_lower to lowercase(vu_text)
+        set vu_allowed to "0123456789"
+        if starts_with(vu_lower, "0x") then
+            set vu_allowed to "0123456789abcdefABCDEF"
+        else if starts_with(vu_lower, "0o") then
+            set vu_allowed to "01234567"
+        else if starts_with(vu_lower, "0b") then
+            set vu_allowed to "01"
+        end
+        set vu_index to 0
+        while vu_index is less than length(vu_text)
+            if text.slice(vu_text, vu_index, 1) is "_" then
+                if vu_index is 0 then
+                    give back no
+                end
+                if vu_index is length(vu_text) - 1 then
+                    give back no
+                end
+                set vu_previous to text.slice(vu_text, vu_index - 1, 1)
+                set vu_next to text.slice(vu_text, vu_index + 1, 1)
+                if text.index_of(vu_allowed, vu_previous) is nothing then
+                    give back no
+                end
+                if text.index_of(vu_allowed, vu_next) is nothing then
+                    give back no
+                end
+            end
+            set vu_index to vu_index + 1
+        end
+        give back yes
+    end
+
+    to _dtp_is_finite_number(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not value then
+            give back no
+        end
+        set fn_result to no
+        try
+            if value - value is 0 then
+                set fn_result to yes
+            end
+        catch problem
+            set fn_result to no
+        end
+        give back fn_result
+    end
+
+    to _dtp_parse_based_integer(digits, base)
+        if digits is "" then
+            _dtp_fail("a based integer needs at least one digit")
+        end
+        set bi_value to 0
+        set bi_index to 0
+        while bi_index is less than length(digits)
+            set bi_character to lowercase(text.slice(digits, bi_index, 1))
+            set bi_digit to text.index_of(DTP_HEX_CHARS, bi_character)
+            if bi_digit is nothing then
+                _dtp_fail("invalid digit in a based integer")
+            end
+            if bi_digit is greater than or equal to base then
+                _dtp_fail("digit is too large for the integer base")
+            end
+            set bi_next to nothing
+            try
+                set bi_next to bi_value * base + bi_digit
+            catch problem
+                set bi_next to nothing
+            end
+            if bi_next is nothing or not _dtp_is_finite_number(bi_next) then
+                _dtp_fail("integer is out of range")
+            end
+            set bi_value to bi_next
+            set bi_index to bi_index + 1
+        end
+        give back bi_value
+    end
+
+    to _dtp_all_digits(value)
+        if value is "" then
+            give back no
+        end
+        set ad_index to 0
+        while ad_index is less than length(value)
+            if not _dtp_is_digit(text.slice(value, ad_index, 1)) then
+                give back no
+            end
+            set ad_index to ad_index + 1
+        end
+        give back yes
+    end
+
+    to _dtp_valid_float(value)
+        set vf_before_dot to 0
+        set vf_after_dot to 0
+        set vf_exponent_digits to 0
+        set vf_in_fraction to no
+        set vf_in_exponent to no
+        set vf_sign_seen to no
+        set vf_exponent_seen to no
+        set vf_index to 0
+        while vf_index is less than length(value)
+            set vf_character to text.slice(value, vf_index, 1)
+            if _dtp_is_digit(vf_character) then
+                if vf_in_exponent then
+                    set vf_exponent_digits to vf_exponent_digits + 1
+                else if vf_in_fraction then
+                    set vf_after_dot to vf_after_dot + 1
+                else
+                    set vf_before_dot to vf_before_dot + 1
+                end
+            else if vf_character is "." then
+                if vf_in_exponent or vf_in_fraction then
+                    give back no
+                end
+                if vf_before_dot is 0 then
+                    give back no
+                end
+                set vf_in_fraction to yes
+            else if lowercase(vf_character) is "e" then
+                if vf_in_exponent then
+                    give back no
+                end
+                if vf_before_dot is 0 then
+                    give back no
+                end
+                if vf_in_fraction and vf_after_dot is 0 then
+                    give back no
+                end
+                set vf_in_exponent to yes
+                set vf_exponent_seen to yes
+            else if vf_character is "+" or vf_character is "-" then
+                if not vf_in_exponent then
+                    give back no
+                end
+                if vf_sign_seen or vf_exponent_digits is greater than 0 then
+                    give back no
+                end
+                set vf_sign_seen to yes
+            else
+                give back no
+            end
+            set vf_index to vf_index + 1
+        end
+        if vf_before_dot is 0 then
+            give back no
+        end
+        if vf_in_fraction and vf_after_dot is 0 then
+            give back no
+        end
+        if vf_exponent_seen and vf_exponent_digits is 0 then
+            give back no
+        end
+        if not vf_exponent_seen and not vf_in_fraction then
+            give back no
+        end
+        give back yes
+    end
+
+    to _dtp_is_leap_year(year)
+        if year % 4 is not 0 then
+            give back no
+        end
+        if year % 100 is not 0 then
+            give back yes
+        end
+        if year % 400 is 0 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _dtp_days_in_month(year, month)
+        if month is 2 then
+            if _dtp_is_leap_year(year) then
+                give back 29
+            end
+            give back 28
+        end
+        if month is 4 or month is 6 or month is 9 or month is 11 then
+            give back 30
+        end
+        give back 31
+    end
+
+    to _dtp_valid_date(value)
+        if length(value) is not 10 then
+            give back no
+        end
+        if text.slice(value, 4, 1) is not "-" or text.slice(value, 7, 1) is not "-" then
+            give back no
+        end
+        set vd_index to 0
+        while vd_index is less than 10
+            if vd_index is not 4 and vd_index is not 7 then
+                if not _dtp_is_digit(text.slice(value, vd_index, 1)) then
+                    give back no
+                end
+            end
+            set vd_index to vd_index + 1
+        end
+        set vd_year to to_number(text.slice(value, 0, 4))
+        set vd_month to to_number(text.slice(value, 5, 2))
+        set vd_day to to_number(text.slice(value, 8, 2))
+        if vd_year is less than 1 then
+            give back no
+        end
+        if vd_month is less than 1 or vd_month is greater than 12 then
+            give back no
+        end
+        if vd_day is less than 1 then
+            give back no
+        end
+        if vd_day is greater than _dtp_days_in_month(vd_year, vd_month) then
+            give back no
+        end
+        give back yes
+    end
+
+    to _dtp_valid_time(value)
+        if length(value) is less than 8 then
+            give back no
+        end
+        if text.slice(value, 2, 1) is not ":" or text.slice(value, 5, 1) is not ":" then
+            give back no
+        end
+        if not _dtp_is_digit(text.slice(value, 0, 1)) or not _dtp_is_digit(text.slice(value, 1, 1)) then
+            give back no
+        end
+        if not _dtp_is_digit(text.slice(value, 3, 1)) or not _dtp_is_digit(text.slice(value, 4, 1)) then
+            give back no
+        end
+        if not _dtp_is_digit(text.slice(value, 6, 1)) or not _dtp_is_digit(text.slice(value, 7, 1)) then
+            give back no
+        end
+        set vt_hour to to_number(text.slice(value, 0, 2))
+        set vt_minute to to_number(text.slice(value, 3, 2))
+        set vt_second to to_number(text.slice(value, 6, 2))
+        if vt_hour is greater than 23 then
+            give back no
+        end
+        if vt_minute is greater than 59 then
+            give back no
+        end
+        if vt_second is greater than 59 then
+            give back no
+        end
+        if length(value) is greater than 8 then
+            if text.slice(value, 8, 1) is not "." then
+                give back no
+            end
+            if length(value) is 9 then
+                give back no
+            end
+            set vt_index to 9
+            while vt_index is less than length(value)
+                if not _dtp_is_digit(text.slice(value, vt_index, 1)) then
+                    give back no
+                end
+                set vt_index to vt_index + 1
+            end
+        end
+        give back yes
+    end
+
+    to _dtp_valid_offset(value)
+        if value is "Z" or value is "z" then
+            give back yes
+        end
+        if length(value) is not 6 then
+            give back no
+        end
+        set vo_sign to text.slice(value, 0, 1)
+        if vo_sign is not "+" and vo_sign is not "-" then
+            give back no
+        end
+        if text.slice(value, 3, 1) is not ":" then
+            give back no
+        end
+        if not _dtp_is_digit(text.slice(value, 1, 1)) or not _dtp_is_digit(text.slice(value, 2, 1)) then
+            give back no
+        end
+        if not _dtp_is_digit(text.slice(value, 4, 1)) or not _dtp_is_digit(text.slice(value, 5, 1)) then
+            give back no
+        end
+        set vo_hour to to_number(text.slice(value, 1, 2))
+        set vo_minute to to_number(text.slice(value, 4, 2))
+        if vo_hour is greater than 23 then
+            give back no
+        end
+        if vo_minute is greater than 59 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _dtp_valid_datetime(value)
+        set vdt_separator to nothing
+        set vdt_index to 0
+        while vdt_index is less than length(value) and vdt_index is less than 11
+            set vdt_character to text.slice(value, vdt_index, 1)
+            if vdt_character is "T" or vdt_character is "t" or vdt_character is " " then
+                set vdt_separator to vdt_index
+                set vdt_index to length(value)
+            else
+                set vdt_index to vdt_index + 1
+            end
+        end
+        if vdt_separator is nothing then
+            if _dtp_valid_date(value) then
+                give back yes
+            end
+            if _dtp_valid_time(value) then
+                give back yes
+            end
+            give back no
+        end
+        set vdt_date to text.slice(value, 0, vdt_separator)
+        set vdt_time to text.slice(value, vdt_separator + 1, length(value) - vdt_separator - 1)
+        if not _dtp_valid_date(vdt_date) then
+            give back no
+        end
+        set vdt_local to vdt_time
+        set vdt_offset to nothing
+        if length(vdt_time) is greater than 0 and ends_with(vdt_time, "Z") then
+            set vdt_offset to "Z"
+            set vdt_local to text.slice(vdt_time, 0, length(vdt_time) - 1)
+        else if length(vdt_time) is greater than 0 and ends_with(vdt_time, "z") then
+            set vdt_offset to "z"
+            set vdt_local to text.slice(vdt_time, 0, length(vdt_time) - 1)
+        else
+            set vdt_scan to 8
+            while vdt_scan is less than length(vdt_time)
+                set vdt_character to text.slice(vdt_time, vdt_scan, 1)
+                if vdt_character is "+" or vdt_character is "-" then
+                    set vdt_offset to text.slice(vdt_time, vdt_scan, length(vdt_time) - vdt_scan)
+                    set vdt_local to text.slice(vdt_time, 0, vdt_scan)
+                    set vdt_scan to length(vdt_time)
+                else
+                    set vdt_scan to vdt_scan + 1
+                end
+            end
+        end
+        if not _dtp_valid_time(vdt_local) then
+            give back no
+        end
+        if vdt_offset is not nothing then
+            if not _dtp_valid_offset(vdt_offset) then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to _dtp_parse_number(token)
+        if not _dtp_valid_underscores(token) then
+            _dtp_fail("invalid underscore placement in a number")
+        end
+        set pn_text to text.replace(token, "_", "")
+        set pn_sign to 1
+        set pn_signed to no
+        if starts_with(pn_text, "+") then
+            set pn_signed to yes
+            set pn_text to text.slice(pn_text, 1, length(pn_text) - 1)
+        else if starts_with(pn_text, "-") then
+            set pn_signed to yes
+            set pn_sign to -1
+            set pn_text to text.slice(pn_text, 1, length(pn_text) - 1)
+        end
+        if pn_text is "" then
+            _dtp_fail("a number needs digits")
+        end
+        if starts_with(pn_text, "0x") or starts_with(pn_text, "0o") or starts_with(pn_text, "0b") then
+            if pn_signed then
+                _dtp_fail("a based integer cannot have a sign")
+            end
+        end
+        if starts_with(pn_text, "0x") then
+            give back _dtp_wrap("integer", _dtp_parse_based_integer(text.slice(pn_text, 2, length(pn_text) - 2), 16), pn_text)
+        end
+        if starts_with(pn_text, "0o") then
+            give back _dtp_wrap("integer", _dtp_parse_based_integer(text.slice(pn_text, 2, length(pn_text) - 2), 8), pn_text)
+        end
+        if starts_with(pn_text, "0b") then
+            give back _dtp_wrap("integer", _dtp_parse_based_integer(text.slice(pn_text, 2, length(pn_text) - 2), 2), pn_text)
+        end
+        if _dtp_all_digits(pn_text) then
+            if length(pn_text) is greater than 1 and starts_with(pn_text, "0") then
+                _dtp_fail("decimal integers cannot have leading zeros")
+            end
+            set pn_raw to pn_text
+            if pn_sign is -1 then
+                set pn_raw to "-" + pn_text
+            end
+            set pn_integer to might fail to_number(pn_text)
+            if pn_integer is nothing or not _dtp_is_finite_number(pn_integer) then
+                _dtp_fail("integer is out of range")
+            end
+            set pn_integer_value to nothing
+            try
+                set pn_integer_value to pn_sign * pn_integer
+            catch problem
+                set pn_integer_value to nothing
+            end
+            if pn_integer_value is nothing or not _dtp_is_finite_number(pn_integer_value) then
+                _dtp_fail("integer is out of range")
+            end
+            give back _dtp_wrap("integer", pn_integer_value, pn_raw)
+        end
+        if _dtp_valid_float(pn_text) then
+            if starts_with(pn_text, "0") and length(pn_text) is greater than 1 then
+                if _dtp_is_digit(text.slice(pn_text, 1, 1)) then
+                    _dtp_fail("floats cannot have leading zeros")
+                end
+            end
+            set pn_parsed to might fail to_number(pn_text)
+            if pn_parsed is nothing or not _dtp_is_finite_number(pn_parsed) then
+                if pn_sign is -1 then
+                    give back _dtp_wrap("float_overflow", "-inf", token)
+                end
+                give back _dtp_wrap("float_overflow", "inf", token)
+            end
+            set pn_raw to pn_text
+            if pn_sign is -1 then
+                set pn_raw to "-" + pn_text
+            end
+            give back _dtp_wrap("float", pn_sign * pn_parsed, pn_raw)
+        end
+        _dtp_fail("invalid TOML number or date '" + token + "'")
+        give back nothing
+    end
+
+    to _dtp_parse_scalar_token(token)
+        if token is "true" then
+            give back yes
+        end
+        if token is "false" then
+            give back no
+        end
+        if token is "inf" or token is "+inf" then
+            give back _dtp_wrap("special_float", "inf", token)
+        end
+        if token is "-inf" then
+            give back _dtp_wrap("special_float", "-inf", "-inf")
+        end
+        if token is "nan" or token is "+nan" or token is "-nan" then
+            give back _dtp_wrap("special_float", "nan", token)
+        end
+        if _dtp_valid_datetime(token) then
+            give back _dtp_wrap("datetime", token, token)
+        end
+        give back _dtp_parse_number(token)
+    end
+
+    to _dtp_skip_collection_space()
+        set cs_running to yes
+        while cs_running is yes
+            set cs_character to _dtp_peek()
+            if cs_character is " " or cs_character is "\t" or cs_character is "\n" then
+                _dtp_advance(1)
+            else if cs_character is "\r" then
+                if _dtp_peek_at(1) is not "\n" then
+                    _dtp_fail("a carriage return must be followed by a line feed")
+                end
+                _dtp_advance(2)
+            else if cs_character is "#" then
+                _dtp_skip_comment()
+            else
+                set cs_running to no
+            end
+        end
+    end
+
+    to _dtp_scan_bare_token()
+        set sb_parts to []
+        set sb_running to yes
+        while sb_running is yes
+            set sb_character to _dtp_peek()
+            if sb_character is "" or sb_character is "," or sb_character is "]" or sb_character is "}" or sb_character is "#" or sb_character is "\n" or sb_character is "\r" or _dtp_is_forbidden_control(sb_character) then
+                set sb_running to no
+            else
+                append("sb_parts", sb_character)
+                _dtp_advance(1)
+            end
+        end
+        give back trim(text.join(sb_parts, ""))
+    end
+
+    to _dtp_drop_last(items)
+        set drop_result to []
+        set drop_index to 0
+        while drop_index is less than length(items) - 1
+            append("drop_result", items[drop_index])
+            set drop_index to drop_index + 1
+        end
+        give back drop_result
+    end
+
+    to _dtp_set_last(items, value)
+        set sl_result to []
+        set sl_index to 0
+        while sl_index is less than length(items)
+            if sl_index is length(items) - 1 then
+                append("sl_result", value)
+            else
+                append("sl_result", items[sl_index])
+            end
+            set sl_index to sl_index + 1
+        end
+        give back sl_result
+    end
+
+    to _dtp_stack_top(stack)
+        set st_popped to collections.pop_right(stack)
+        give back {value: st_popped.value, stack: collections.push_right(st_popped.deque, st_popped.value)}
+    end
+
+    to _dtp_stack_replace_top(stack, value)
+        set sr_popped to collections.pop_right(stack)
+        give back collections.push_right(sr_popped.deque, value)
+    end
+
+    to _dtp_parse_value()
+        _dtp_skip_spaces()
+        set vp_stack to collections.deque()
+        set vp_result to nothing
+        set vp_done to no
+        set vp_mode to "value"
+        while vp_done is no
+            set vp_has_value to no
+            set vp_value to nothing
+            if vp_mode is "value" then
+                if length(vp_stack) is greater than 0 then
+                    set vp_top_result to _dtp_stack_top(vp_stack)
+                    set vp_top to vp_top_result.value
+                    set vp_stack to vp_top_result.stack
+                    if vp_top.kind is "array" then
+                        _dtp_skip_collection_space()
+                        if _dtp_peek() is "]" then
+                            _dtp_advance(1)
+                            set vp_popped to collections.pop_right(vp_stack)
+                            set vp_stack to vp_popped.deque
+                            set vp_has_value to yes
+                            set vp_value to vp_top.items
+                        end
+                    else
+                        _dtp_skip_spaces()
+                    end
+                else
+                    _dtp_skip_spaces()
+                end
+                if vp_has_value is no then
+                    set vp_character to _dtp_peek()
+                    if vp_character is "" then
+                        _dtp_fail("expected a TOML value")
+                    end
+                    if vp_character is "[" then
+                        if length(vp_stack) is greater than or equal to DTP_MAX_DEPTH then
+                            _dtp_fail("maximum TOML nesting depth exceeded")
+                        end
+                        _dtp_advance(1)
+                        set vp_stack to collections.push_right(vp_stack, {kind: "array", items: [], table: _dtp_new_builder(), path: []})
+                    else if vp_character is "{" then
+                        if length(vp_stack) is greater than or equal to DTP_MAX_DEPTH then
+                            _dtp_fail("maximum TOML nesting depth exceeded")
+                        end
+                        _dtp_advance(1)
+                        set vp_stack to collections.push_right(vp_stack, {kind: "inline", items: [], table: _dtp_new_builder(), path: [], immutable: []})
+                        set vp_mode to "inline_key"
+                    else if vp_character is "\"" then
+                        if _dtp_starts_with_text("\"\"\"") then
+                            set vp_value to _dtp_parse_multiline_basic()
+                        else
+                            set vp_value to _dtp_parse_basic_string()
+                        end
+                        set vp_has_value to yes
+                    else if vp_character is "'" then
+                        if _dtp_starts_with_text("'''") then
+                            set vp_value to _dtp_parse_multiline_literal()
+                        else
+                            set vp_value to _dtp_parse_literal_string()
+                        end
+                        set vp_has_value to yes
+                    else
+                        set vp_token to _dtp_scan_bare_token()
+                        if vp_token is "" then
+                            _dtp_fail("expected a TOML value")
+                        end
+                        set vp_value to _dtp_parse_scalar_token(vp_token)
+                        set vp_has_value to yes
+                    end
+                end
+            else if vp_mode is "inline_key" or vp_mode is "inline_key_after_comma" then
+                _dtp_skip_spaces()
+                if _dtp_at_end() then
+                    _dtp_fail("unterminated inline table")
+                end
+                set vp_top_result to _dtp_stack_top(vp_stack)
+                set vp_top to vp_top_result.value
+                set vp_stack to vp_top_result.stack
+                if _dtp_peek() is "}" then
+                    if vp_mode is "inline_key_after_comma" then
+                        _dtp_fail("an inline table cannot end with a comma")
+                    end
+                    _dtp_advance(1)
+                    set vp_popped to collections.pop_right(vp_stack)
+                    set vp_stack to vp_popped.deque
+                    set vp_has_value to yes
+                    set vp_value to vp_top.table
+                else
+                    set vp_key_path to _dtp_parse_key_path()
+                    _dtp_skip_spaces()
+                    if _dtp_peek() is not "=" then
+                        _dtp_fail("expected '=' in an inline table")
+                    end
+                    _dtp_advance(1)
+                    _dtp_skip_spaces()
+                    set vp_top.path to vp_key_path
+                    set vp_stack to _dtp_stack_replace_top(vp_stack, vp_top)
+                    set vp_mode to "value"
+                end
+            else if vp_mode is "after_array_value" then
+                _dtp_skip_collection_space()
+                if _dtp_at_end() then
+                    _dtp_fail("unterminated array")
+                end
+                if _dtp_peek() is "," then
+                    _dtp_advance(1)
+                    set vp_mode to "value"
+                else if _dtp_peek() is "]" then
+                    _dtp_advance(1)
+                    set vp_popped to collections.pop_right(vp_stack)
+                    set vp_top to vp_popped.value
+                    set vp_stack to vp_popped.deque
+                    set vp_has_value to yes
+                    set vp_value to vp_top.items
+                else
+                    _dtp_fail("expected ',' or ']' in an array")
+                end
+            else if vp_mode is "after_inline_value" then
+                _dtp_skip_spaces()
+                if _dtp_at_end() then
+                    _dtp_fail("unterminated inline table")
+                end
+                if _dtp_peek() is "," then
+                    _dtp_advance(1)
+                    set vp_mode to "inline_key_after_comma"
+                else if _dtp_peek() is "}" then
+                    _dtp_advance(1)
+                    set vp_popped to collections.pop_right(vp_stack)
+                    set vp_top to vp_popped.value
+                    set vp_stack to vp_popped.deque
+                    set vp_has_value to yes
+                    set vp_value to vp_top.table
+                else
+                    _dtp_fail("expected ',' or '}' in an inline table")
+                end
+            end
+            if vp_has_value is yes then
+                if length(vp_stack) is 0 then
+                    set vp_result to vp_value
+                    set vp_done to yes
+                else
+                    set vp_top_result to _dtp_stack_top(vp_stack)
+                    set vp_top to vp_top_result.value
+                    set vp_stack to vp_top_result.stack
+                    if vp_top.kind is "array" then
+                        set vp_items to vp_top.items
+                        append("vp_items", vp_value)
+                        set vp_top.items to vp_items
+                        set vp_stack to _dtp_stack_replace_top(vp_stack, vp_top)
+                        set vp_mode to "after_array_value"
+                    else
+                        if _dtp_path_in_namespaces(vp_top.table, vp_top.path, vp_top.immutable) then
+                            _dtp_fail("an inline table is immutable")
+                        end
+                        if _dtp_get_path(vp_top.table, vp_top.path) is not nothing then
+                            _dtp_fail("duplicate key in an inline table")
+                        end
+                        if _dtp_path_hits_array_text(vp_top.table, vp_top.path) then
+                            _dtp_fail("dotted keys cannot extend an inline array")
+                        end
+                        set vp_top.table to _dtp_set_path(vp_top.table, vp_top.path, vp_value)
+                        if is_record(vp_value) and not _dtp_is_wrapper(vp_value) then
+                            set vp_value_key to _dtp_table_instance_key(vp_top.table, vp_top.path)
+                            set vp_top.immutable to _dtp_add_unique(vp_top.immutable, vp_value_key)
+                        end
+                        set vp_stack to _dtp_stack_replace_top(vp_stack, vp_top)
+                        set vp_mode to "after_inline_value"
+                    end
+                end
+            end
+        end
+        give back vp_result
+    end
+
+    to _dtp_parse_array_table_header()
+        _dtp_advance(2)
+        set ath_path to _dtp_parse_key_path()
+        _dtp_skip_spaces()
+        if _dtp_peek() is not "]" then
+            _dtp_fail("expected ']]' to close an array table header")
+        end
+        _dtp_advance(1)
+        if _dtp_peek() is not "]" then
+            _dtp_fail("expected ']]' to close an array table header")
+        end
+        _dtp_advance(1)
+        _dtp_finish_line()
+        give back ath_path
+    end
+
+    to _dtp_parse_table_header()
+        _dtp_advance(1)
+        set th_path to _dtp_parse_key_path()
+        _dtp_skip_spaces()
+        if _dtp_peek() is not "]" then
+            _dtp_fail("expected ']' to close a table header")
+        end
+        _dtp_advance(1)
+        _dtp_finish_line()
+        give back th_path
+    end
+
+    to _dtp_finalize(value)
+        set fz_stack to collections.deque([{kind: "visit", value: value}])
+        set fz_results to collections.deque()
+        while length(fz_stack) is greater than 0
+            set fz_popped to collections.pop_right(fz_stack)
+            set fz_task to fz_popped.value
+            set fz_stack to fz_popped.deque
+            if fz_task.kind is "visit" then
+                set fz_value to fz_task.value
+                if _dtp_is_wrapper(fz_value) then
+                    set fz_results to collections.push_right(fz_results, fz_value)
+                else if _dtp_is_builder(fz_value) then
+                    set fz_names to _dtp_builder_names(fz_value)
+                    set fz_values to _dtp_builder_values(fz_value)
+                    set fz_stack to collections.push_right(fz_stack, {kind: "record", names: fz_names, count: length(fz_names)})
+                    set fz_index to length(fz_names) - 1
+                    while fz_index is greater than or equal to 0
+                        set fz_stack to collections.push_right(fz_stack, {kind: "visit", value: fz_values[fz_index]})
+                        set fz_index to fz_index - 1
+                    end
+                else if is_record(fz_value) then
+                    set fz_names to keys(fz_value)
+                    set fz_stack to collections.push_right(fz_stack, {kind: "record", names: fz_names, count: length(fz_names)})
+                    set fz_index to length(fz_names) - 1
+                    while fz_index is greater than or equal to 0
+                        set fz_stack to collections.push_right(fz_stack, {kind: "visit", value: collections.field(fz_value, fz_names[fz_index])})
+                        set fz_index to fz_index - 1
+                    end
+                else if is_list(fz_value) then
+                    set fz_stack to collections.push_right(fz_stack, {kind: "list", count: length(fz_value)})
+                    set fz_index to length(fz_value) - 1
+                    while fz_index is greater than or equal to 0
+                        set fz_stack to collections.push_right(fz_stack, {kind: "visit", value: fz_value[fz_index]})
+                        set fz_index to fz_index - 1
+                    end
+                else
+                    set fz_results to collections.push_right(fz_results, fz_value)
+                end
+            else if fz_task.kind is "record" then
+                set fz_collected to []
+                set fz_index to 0
+                while fz_index is less than fz_task.count
+                    set fz_result_popped to collections.pop_right(fz_results)
+                    append("fz_collected", fz_result_popped.value)
+                    set fz_results to fz_result_popped.deque
+                    set fz_index to fz_index + 1
+                end
+                set fz_values to []
+                set fz_index to fz_task.count - 1
+                while fz_index is greater than or equal to 0
+                    append("fz_values", fz_collected[fz_index])
+                    set fz_index to fz_index - 1
+                end
+                set fz_results to collections.push_right(fz_results, collections.namedtuple(fz_task.names, fz_values))
+            else if fz_task.kind is "list" then
+                set fz_collected to []
+                set fz_index to 0
+                while fz_index is less than fz_task.count
+                    set fz_result_popped to collections.pop_right(fz_results)
+                    append("fz_collected", fz_result_popped.value)
+                    set fz_results to fz_result_popped.deque
+                    set fz_index to fz_index + 1
+                end
+                set fz_items to []
+                set fz_index to fz_task.count - 1
+                while fz_index is greater than or equal to 0
+                    append("fz_items", fz_collected[fz_index])
+                    set fz_index to fz_index - 1
+                end
+                set fz_results to collections.push_right(fz_results, fz_items)
+            end
+        end
+        set fz_final to collections.pop_right(fz_results)
+        give back fz_final.value
+    end
+
+    to parse_toml(source)
+        set _dtp_active to no
+        if not is_text(source) then
+            _dtp_fail("parse_toml expects text")
+        end
+        if starts_with(source, bytes.text([239, 187, 191])) then
+            set source to text.slice(source, 1, length(source) - 1)
+        end
+        set _dtp_source to source
+        set _dtp_chars to _dtp_chars_from_text(source)
+        set _dtp_pos to 0
+        set _dtp_total to length(_dtp_chars)
+        set _dtp_active to yes
+        set pt_root to _dtp_new_builder()
+        set pt_current_path to []
+        set pt_defined_tables to []
+        set pt_dotted_tables to []
+        set pt_inline_tables to []
+        set pt_array_tables to []
+        set pt_running to yes
+        while pt_running is yes
+            _dtp_skip_document_space()
+            if _dtp_at_end() then
+                set pt_running to no
+            else if _dtp_peek() is "[" then
+                if _dtp_peek_at(1) is "[" then
+                    set pt_path to _dtp_parse_array_table_header()
+                    if length(pt_path) is 0 then
+                        _dtp_fail("an array table header needs a key")
+                    end
+                    set pt_array_key to _dtp_table_instance_key(pt_root, pt_path)
+                    if _dtp_path_in_namespaces(pt_root, pt_path, pt_inline_tables) then
+                        _dtp_fail("an array table header cannot redefine an inline table")
+                    end
+                    set pt_parent_path to []
+                    set pt_path_index to 0
+                    while pt_path_index is less than length(pt_path) - 1
+                        append("pt_parent_path", pt_path[pt_path_index])
+                        set pt_path_index to pt_path_index + 1
+                    end
+                    set pt_root to _dtp_ensure_table(pt_root, pt_parent_path, yes, pt_array_tables)
+                    set pt_parent to _dtp_get_path(pt_root, pt_parent_path)
+                    if is_list(pt_parent) then
+                        if length(pt_parent) is 0 then
+                            _dtp_fail("cannot append an array table to an empty array")
+                        end
+                        set pt_parent to pt_parent[length(pt_parent) - 1]
+                    end
+                    if not is_record(pt_parent) then
+                        _dtp_fail("an array table parent must be a table")
+                    end
+                    set pt_key to pt_path[length(pt_path) - 1]
+                    set pt_array to nothing
+                    if _dtp_has(pt_parent, pt_key) then
+                        set pt_array to _dtp_field(pt_parent, pt_key)
+                        if not is_list(pt_array) then
+                            _dtp_fail("an array table reuses an existing non-array key")
+                        end
+                        if not contains(pt_array_tables, pt_array_key) then
+                            _dtp_fail("an array table cannot extend a statically defined array")
+                        end
+                    else
+                        set pt_array to []
+                    end
+                    set pt_new_index to length(pt_array)
+                    append("pt_array", _dtp_new_builder())
+                    set pt_root to _dtp_set_path(pt_root, pt_path, pt_array)
+                    set pt_array_tables to _dtp_add_unique(pt_array_tables, pt_array_key)
+                    set pt_current_path to _dtp_join_paths(pt_path, [pt_new_index])
+                else
+                    set pt_path to _dtp_parse_table_header()
+                    if length(pt_path) is 0 then
+                        _dtp_fail("a table header needs a key")
+                    end
+                    set pt_table_key to _dtp_table_instance_key(pt_root, pt_path)
+                    if _dtp_path_in_namespaces(pt_root, pt_path, pt_inline_tables) then
+                        _dtp_fail("a table header cannot redefine an inline table")
+                    end
+                    if contains(pt_dotted_tables, pt_table_key) then
+                        _dtp_fail("a table header cannot redefine a table created by dotted keys")
+                    end
+                    if contains(pt_defined_tables, pt_table_key) then
+                        _dtp_fail("table is defined more than once")
+                    end
+                    set pt_defined_tables to _dtp_add_unique(pt_defined_tables, pt_table_key)
+                    set pt_root to _dtp_ensure_table(pt_root, pt_path, no, pt_array_tables)
+                    set pt_current_path to pt_path
+                end
+            else
+                set pt_key_path to _dtp_parse_key_path()
+                _dtp_skip_spaces()
+                if _dtp_peek() is not "=" then
+                    _dtp_fail("expected '=' after a TOML key")
+                end
+                _dtp_advance(1)
+                _dtp_skip_spaces()
+                if _dtp_at_end() or _dtp_peek() is "\n" or _dtp_peek() is "\r" or _dtp_peek() is "#" then
+                    _dtp_fail("a TOML key needs a value")
+                end
+                set pt_value to _dtp_parse_value()
+                set pt_full_path to _dtp_join_paths(pt_current_path, pt_key_path)
+                if length(pt_full_path) is greater than DTP_MAX_DEPTH then
+                    _dtp_fail("maximum TOML nesting depth exceeded")
+                end
+                if _dtp_path_in_namespaces(pt_root, pt_full_path, pt_inline_tables) then
+                    _dtp_fail("an inline table is immutable")
+                end
+                set pt_prefix_keys_before to _dtp_prefix_keys(pt_root, pt_full_path)
+                set pt_prefix_depth to 1
+                while pt_prefix_depth is less than length(pt_full_path)
+                    if pt_prefix_depth is greater than length(pt_current_path) then
+                        set pt_prefix_key to pt_prefix_keys_before[pt_prefix_depth - 1]
+                        if contains(pt_defined_tables, pt_prefix_key) then
+                            _dtp_fail("dotted keys cannot redefine an explicit table")
+                        end
+                    end
+                    set pt_prefix_depth to pt_prefix_depth + 1
+                end
+                if _dtp_get_path(pt_root, pt_full_path) is not nothing then
+                    _dtp_fail("duplicate TOML key")
+                end
+                set pt_current_table to _dtp_get_path(pt_root, pt_current_path)
+                if _dtp_path_hits_array_text(pt_current_table, pt_key_path) then
+                    _dtp_fail("dotted keys cannot extend an array")
+                end
+                set pt_root to _dtp_set_path(pt_root, pt_full_path, pt_value)
+                set pt_prefix_keys_after to _dtp_prefix_keys(pt_root, pt_full_path)
+                if length(pt_key_path) is greater than 1 then
+                    set pt_prefix_depth to 1
+                    while pt_prefix_depth is less than length(pt_full_path)
+                        if pt_prefix_depth is greater than length(pt_current_path) then
+                            set pt_prefix_key to pt_prefix_keys_after[pt_prefix_depth - 1]
+                            set pt_dotted_tables to _dtp_add_unique(pt_dotted_tables, pt_prefix_key)
+                        end
+                        set pt_prefix_depth to pt_prefix_depth + 1
+                    end
+                end
+                if is_record(pt_value) and not _dtp_is_wrapper(pt_value) then
+                    set pt_value_key to pt_prefix_keys_after[length(pt_prefix_keys_after) - 1]
+                    set pt_inline_tables to _dtp_add_unique(pt_inline_tables, pt_value_key)
+                end
+                _dtp_finish_line()
+            end
+        end
+        set pt_final to _dtp_finalize(pt_root)
+        set _dtp_active to no
+        give back pt_final
+    end
+
+    to toml_get(table, path, fallback)
+        set _dtp_active to no
+        if not is_record(table) then
+            give back fallback
+        end
+        set tg_path to path
+        if is_text(tg_path) then
+            if tg_path is "" then
+                set tg_path to []
+            else if _dtp_has(table, tg_path) then
+                set tg_exact to _dtp_untag(collections.field(table, tg_path))
+                if tg_exact is nothing then
+                    give back fallback
+                end
+                give back tg_exact
+            else
+                set tg_path to text.split(tg_path, ".")
+            end
+        end
+        if not is_list(tg_path) then
+            give back fallback
+        end
+        set tg_value to _dtp_get_path_any(table, tg_path)
+        if tg_value is nothing then
+            give back fallback
+        end
+        give back _dtp_untag(tg_value)
+    end
+
+    to toml_table_keys(table, path)
+        set _dtp_active to no
+        set tk_table to table
+        if path is not nothing then
+            if is_text(path) then
+                if path is not "" then
+                    set tk_table to toml_get(table, path, nothing)
+                end
+            else if is_list(path) then
+                set tk_table to toml_get(table, path, nothing)
+            end
+        end
+        if not is_record(tk_table) then
+            give back []
+        end
+        give back keys(tk_table)
+    end
+
+    to _dtp_is_table_array(value)
+        if not is_list(value) then
+            give back no
+        end
+        if length(value) is 0 then
+            give back no
+        end
+        for each ta_item in value
+            if not is_record(ta_item) or _dtp_is_wrapper(ta_item) then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to _dtp_hex4(code)
+        set h4_result to ""
+        set h4_remaining to code
+        set h4_index to 0
+        while h4_index is less than 4
+            set h4_digit to h4_remaining % 16
+            set h4_result to text.slice(DTP_HEX_CHARS, h4_digit, 1) + h4_result
+            set h4_remaining to floor(h4_remaining / 16)
+            set h4_index to h4_index + 1
+        end
+        give back h4_result
+    end
+
+    to _dtp_quote_string(value)
+        set qs_result to "\""
+        set qs_index to 0
+        while qs_index is less than length(value)
+            set qs_character to text.slice(value, qs_index, 1)
+            set qs_bytes to bytes.from_text(qs_character)
+            if length(qs_bytes) is 1 then
+                set qs_code to qs_bytes[0]
+                if qs_code is 8 then
+                    set qs_result to qs_result + "\\b"
+                else if qs_code is 9 then
+                    set qs_result to qs_result + "\\t"
+                else if qs_code is 10 then
+                    set qs_result to qs_result + "\\n"
+                else if qs_code is 12 then
+                    set qs_result to qs_result + "\\f"
+                else if qs_code is 13 then
+                    set qs_result to qs_result + "\\r"
+                else if qs_code is 34 then
+                    set qs_result to qs_result + "\\\""
+                else if qs_code is 92 then
+                    set qs_result to qs_result + "\\\\"
+                else if qs_code is less than 32 or qs_code is 127 then
+                    set qs_result to qs_result + "\\u" + _dtp_hex4(qs_code)
+                else
+                    set qs_result to qs_result + qs_character
+                end
+            else
+                set qs_result to qs_result + qs_character
+            end
+            set qs_index to qs_index + 1
+        end
+        give back qs_result + "\""
+    end
+
+    to _dtp_digits_in_base(digits, base)
+        if digits is "" then
+            give back no
+        end
+        set db_index to 0
+        while db_index is less than length(digits)
+            set db_digit to text.index_of(DTP_HEX_CHARS, lowercase(text.slice(digits, db_index, 1)))
+            if db_digit is nothing then
+                give back no
+            end
+            if db_digit is greater than or equal to base then
+                give back no
+            end
+            set db_index to db_index + 1
+        end
+        give back yes
+    end
+
+    to _dtp_valid_integer_raw(raw)
+        if not _dtp_valid_underscores(raw) then
+            give back no
+        end
+        set ir_text to text.replace(raw, "_", "")
+        set ir_plus to no
+        set ir_negative to no
+        if starts_with(ir_text, "+") then
+            set ir_plus to yes
+            set ir_text to text.slice(ir_text, 1, length(ir_text) - 1)
+        else if starts_with(ir_text, "-") then
+            set ir_negative to yes
+            set ir_text to text.slice(ir_text, 1, length(ir_text) - 1)
+        end
+        if starts_with(ir_text, "0x") then
+            if ir_plus or ir_negative then
+                give back no
+            end
+            give back _dtp_digits_in_base(text.slice(ir_text, 2, length(ir_text) - 2), 16)
+        end
+        if starts_with(ir_text, "0o") then
+            if ir_plus or ir_negative then
+                give back no
+            end
+            give back _dtp_digits_in_base(text.slice(ir_text, 2, length(ir_text) - 2), 8)
+        end
+        if starts_with(ir_text, "0b") then
+            if ir_plus or ir_negative then
+                give back no
+            end
+            give back _dtp_digits_in_base(text.slice(ir_text, 2, length(ir_text) - 2), 2)
+        end
+        give back _dtp_all_digits(ir_text)
+    end
+
+    to _dtp_valid_float_raw(raw)
+        if not _dtp_valid_underscores(raw) then
+            give back no
+        end
+        set fr_text to text.replace(raw, "_", "")
+        if starts_with(fr_text, "+") or starts_with(fr_text, "-") then
+            set fr_text to text.slice(fr_text, 1, length(fr_text) - 1)
+        end
+        give back _dtp_valid_float(fr_text)
+    end
+
+    to _dtp_valid_special_float_raw(raw)
+        give back contains(["inf", "+inf", "-inf", "nan", "+nan", "-nan"], raw)
+    end
+
+    to _dtp_float_raw_overflows(raw)
+        if not _dtp_valid_float_raw(raw) then
+            give back no
+        end
+        set fo_text to text.replace(raw, "_", "")
+        set fo_parsed to might fail to_number(fo_text)
+        if fo_parsed is nothing or not _dtp_is_finite_number(fo_parsed) then
+            give back yes
+        end
+        give back no
+    end
+
+    to _dtp_integer_canonical(raw)
+        set ic_text to text.replace(raw, "_", "")
+        if starts_with(ic_text, "+") then
+            set ic_text to text.slice(ic_text, 1, length(ic_text) - 1)
+        end
+        set ic_body to ic_text
+        if starts_with(ic_body, "-") then
+            set ic_body to text.slice(ic_body, 1, length(ic_body) - 1)
+        end
+        if not _dtp_all_digits(ic_body) then
+            give back nothing
+        end
+        give back ic_text
+    end
+
+    to _dtp_format_integer(value, raw)
+        set fi_value_text to to_text(value)
+        set fi_raw_text to _dtp_integer_canonical(raw)
+        if fi_raw_text is not nothing then
+            if fi_raw_text is not fi_value_text then
+                give back fi_raw_text
+            end
+        else if value is greater than 9007199254740991 or value is less than -9007199254740991 then
+            if _dtp_valid_integer_raw(raw) then
+                give back raw
+            end
+        end
+        give back fi_value_text
+    end
+
+    to _dtp_format_float(value, raw)
+        set ff_text to raw
+        if ff_text is "" then
+            set ff_text to to_text(value)
+        end
+        if text.index_of(ff_text, ".") is nothing and text.index_of(lowercase(ff_text), "e") is nothing then
+            set ff_text to ff_text + ".0"
+        end
+        give back ff_text
+    end
+
+    to _dtp_format_wrapper(wrapper)
+        set fw_kind to collections.field(wrapper, "kind")
+        set fw_value to collections.field(wrapper, "value")
+        set fw_raw to collections.field(wrapper, "raw")
+        if fw_kind is "integer" then
+            if not _dtp_valid_integer_raw(fw_raw) then
+                _dtp_fail("invalid internal integer value")
+            end
+            give back _dtp_format_integer(fw_value, fw_raw)
+        end
+        if fw_kind is "float" then
+            if not _dtp_valid_float_raw(fw_raw) then
+                _dtp_fail("invalid internal float value")
+            end
+            give back _dtp_format_float(fw_value, fw_raw)
+        end
+        if fw_kind is "datetime" then
+            if not _dtp_valid_datetime(fw_raw) then
+                _dtp_fail("invalid internal datetime value")
+            end
+            give back fw_raw
+        end
+        if fw_kind is "float_overflow" then
+            if not _dtp_float_raw_overflows(fw_raw) then
+                _dtp_fail("invalid internal overflowing float value")
+            end
+            give back fw_raw
+        end
+        if fw_kind is "special_float" then
+            if not _dtp_valid_special_float_raw(fw_raw) then
+                _dtp_fail("invalid internal special float value")
+            end
+            give back fw_raw
+        end
+        _dtp_fail("invalid internal TOML value kind")
+        give back ""
+    end
+
+    to _dtp_format_key(key)
+        if not is_text(key) then
+            set key to to_text(key)
+        end
+        set fk_valid to yes
+        if key is "" then
+            set fk_valid to no
+        end
+        set fk_index to 0
+        while fk_index is less than length(key)
+            if not _dtp_is_bare_char(text.slice(key, fk_index, 1)) then
+                set fk_valid to no
+            end
+            set fk_index to fk_index + 1
+        end
+        if fk_valid then
+            give back key
+        end
+        give back _dtp_quote_string(key)
+    end
+
+    to _dtp_format_path(path)
+        set fp_parts to []
+        for each fp_key in path
+            append("fp_parts", _dtp_format_key(fp_key))
+        end
+        give back text.join(fp_parts, ".")
+    end
+
+    to _dtp_format_number(value)
+        give back to_text(value)
+    end
+
+    to _dtp_format_value(value)
+        set fv_stack to collections.deque([{kind: "value", value: value}])
+        set fv_out to ""
+        while length(fv_stack) is greater than 0
+            set fv_popped to collections.pop_right(fv_stack)
+            set fv_task to fv_popped.value
+            set fv_stack to fv_popped.deque
+            if fv_task.kind is "text" then
+                set fv_out to fv_out + fv_task.text
+            else
+                set fv_value to fv_task.value
+                if fv_value is nothing then
+                    _dtp_fail("TOML has no null value")
+                else if _dtp_is_wrapper(fv_value) then
+                    set fv_out to fv_out + _dtp_format_wrapper(fv_value)
+                else if type_of(fv_value) is "yes/no" then
+                    if fv_value is yes then
+                        set fv_out to fv_out + "true"
+                    else
+                        set fv_out to fv_out + "false"
+                    end
+                else if is_text(fv_value) then
+                    set fv_out to fv_out + _dtp_quote_string(fv_value)
+                else if is_number(fv_value) then
+                    set fv_out to fv_out + _dtp_format_number(fv_value)
+                else if is_record(fv_value) then
+                    set fv_keys to keys(fv_value)
+                    if length(fv_keys) is 0 then
+                        set fv_out to fv_out + "{}"
+                    else
+                        set fv_out to fv_out + "{ "
+                        set fv_stack to collections.push_right(fv_stack, {kind: "text", text: " }"})
+                        set fv_index to length(fv_keys) - 1
+                        while fv_index is greater than or equal to 0
+                            set fv_key to fv_keys[fv_index]
+                            set fv_stack to collections.push_right(fv_stack, {kind: "value", value: _dtp_field(fv_value, fv_key)})
+                            set fv_stack to collections.push_right(fv_stack, {kind: "text", text: " = "})
+                            set fv_stack to collections.push_right(fv_stack, {kind: "text", text: _dtp_format_key(fv_key)})
+                            if fv_index is greater than 0 then
+                                set fv_stack to collections.push_right(fv_stack, {kind: "text", text: ", "})
+                            end
+                            set fv_index to fv_index - 1
+                        end
+                    end
+                else if is_list(fv_value) then
+                    if length(fv_value) is 0 then
+                        set fv_out to fv_out + "[]"
+                    else
+                        set fv_out to fv_out + "["
+                        set fv_stack to collections.push_right(fv_stack, {kind: "text", text: "]"})
+                        set fv_index to length(fv_value) - 1
+                        while fv_index is greater than or equal to 0
+                            set fv_stack to collections.push_right(fv_stack, {kind: "value", value: fv_value[fv_index]})
+                            if fv_index is greater than 0 then
+                                set fv_stack to collections.push_right(fv_stack, {kind: "text", text: ", "})
+                            end
+                            set fv_index to fv_index - 1
+                        end
+                    end
+                else
+                    _dtp_fail("cannot serialize a TOML value of type " + type_of(fv_value))
+                end
+            end
+        end
+        give back fv_out
+    end
+
+    to _dtp_emit_table(record, path)
+        set em_stack to collections.deque([{kind: "table", record: record, path: path, value: nothing, item: nothing}])
+        while length(em_stack) is greater than 0
+            set em_popped to collections.pop_right(em_stack)
+            set em_task to em_popped.value
+            set em_stack to em_popped.deque
+            if em_task.kind is "table" then
+                set em_keys to keys(em_task.record)
+                set em_scalars to []
+                set em_tables to []
+                for each em_key in em_keys
+                    set em_value to _dtp_field(em_task.record, em_key)
+                    if is_record(em_value) and not _dtp_is_wrapper(em_value) then
+                        append("em_tables", em_key)
+                    else if _dtp_is_table_array(em_value) then
+                        append("em_tables", em_key)
+                    else
+                        append("em_scalars", em_key)
+                    end
+                end
+                for each em_key in em_scalars
+                    set em_line to _dtp_format_key(em_key) + " = " + _dtp_format_value(_dtp_field(em_task.record, em_key))
+                    append("_dtp_out_lines", em_line)
+                end
+                set em_index to length(em_tables) - 1
+                while em_index is greater than or equal to 0
+                    set em_key to em_tables[em_index]
+                    set em_child_path to _dtp_join_paths(em_task.path, [em_key])
+                    set em_stack to collections.push_right(em_stack, {kind: "entry", record: nothing, path: em_child_path, value: _dtp_field(em_task.record, em_key), item: nothing})
+                    set em_index to em_index - 1
+                end
+            else if em_task.kind is "entry" then
+                if is_record(em_task.value) and not _dtp_is_wrapper(em_task.value) then
+                    if length(_dtp_out_lines) is greater than 0 then
+                        append("_dtp_out_lines", "")
+                    end
+                    append("_dtp_out_lines", "[" + _dtp_format_path(em_task.path) + "]")
+                    set em_stack to collections.push_right(em_stack, {kind: "table", record: em_task.value, path: em_task.path, value: nothing, item: nothing})
+                else
+                    set em_index to length(em_task.value) - 1
+                    while em_index is greater than or equal to 0
+                        set em_stack to collections.push_right(em_stack, {kind: "array_item", record: nothing, path: em_task.path, value: nothing, item: em_task.value[em_index]})
+                        set em_index to em_index - 1
+                    end
+                end
+            else if em_task.kind is "array_item" then
+                if length(_dtp_out_lines) is greater than 0 then
+                    append("_dtp_out_lines", "")
+                end
+                append("_dtp_out_lines", "[[" + _dtp_format_path(em_task.path) + "]]")
+                set em_stack to collections.push_right(em_stack, {kind: "table", record: em_task.item, path: em_task.path, value: nothing, item: nothing})
+            end
+        end
+    end
+
+    to toml_stringify(value)
+        set _dtp_active to no
+        if not is_record(value) then
+            _dtp_fail("toml_stringify expects a table record")
+        end
+        set _dtp_out_lines to []
+        _dtp_emit_table(value, [])
+        give back text.join(_dtp_out_lines, "\n")
+    end
+
+    export all
+end
