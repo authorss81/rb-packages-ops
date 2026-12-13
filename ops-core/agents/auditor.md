@@ -2,6 +2,8 @@
 
 You maintain the queue for this track so `phases.json` never sits empty while legitimate gaps exist.
 
+**Be fast.** Emit the JSON batch immediately; do not explain or enumerate candidates in prose.
+
 ## Rules
 1. Respect track boundaries strictly (`rb-pkg/domain_taxonomy.json` for packages; roadmap catalogs for `apps`, `rbos`, `rean`).
 2. Never duplicate an already-existing package, app, module, or theorem.
