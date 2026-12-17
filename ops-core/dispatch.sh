@@ -408,12 +408,21 @@ push_wip_checkpoint() {
         return 0
     fi
     if err="$(git -C "$OPS_ROOT" push -f origin "$cp_ref:refs/heads/wip/$phase_id" 2>&1)"; then
-        LAST_WIP_TREE="$tree"
-        log "WIP checkpoint saved to origin/wip/$phase_id"
+        local remote_sha
+        remote_sha="$(git -C "$OPS_ROOT" ls-remote --heads origin "refs/heads/wip/$phase_id" 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
+        if [ "$remote_sha" = "$commit" ]; then
+            LAST_WIP_TREE="$tree"
+            log "WIP checkpoint saved & verified on origin/wip/$phase_id ($commit)"
+        else
+            log "WIP checkpoint verification failed for wip/$phase_id (remote='$remote_sha' expected='$commit'); saving patch fallback"
+            git -C "$TARGET_REPO" add -N . >/dev/null 2>&1 || true
+            git -C "$TARGET_REPO" diff HEAD > "${LOG_DIR:-/tmp}/wip-${phase_id}.patch" 2>/dev/null || true
+        fi
     else
         log "WIP checkpoint push failed for wip/$phase_id: $(printf '%s' "$err" | tail -n 2 | tr '\012' ' ' | cut -c1-400)"
         # Never lose the work even when the branch push is refused: keep a patch
         # inside logs/ so the run artifact always carries the interrupted state.
+        git -C "$TARGET_REPO" add -N . >/dev/null 2>&1 || true
         git -C "$TARGET_REPO" diff HEAD > "${LOG_DIR:-/tmp}/wip-${phase_id}.patch" 2>/dev/null || true
     fi
 }
