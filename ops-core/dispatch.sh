@@ -9,7 +9,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TRACK="pkg"
-TARGET_REPO="${TARGET_REPO:-$OPS_ROOT/target-repo}"
+TARGET_REPO="${TARGET_REPO:-$OPS_ROOT/authorss81/rb-packages-ops}"
 RB_PKG_DIR="${RB_PKG_DIR:-$OPS_ROOT/rb-pkg}"
 LOG_DIR="$OPS_ROOT/logs"
 mkdir -p "$LOG_DIR" "$OPS_ROOT/phases"
@@ -137,6 +137,17 @@ run_agent() {
     local idle_cap="${RBOPS_IDLE_TIMEOUT:-3600}"
     local min_output="${RBOPS_MIN_OUTPUT:-500}"
     local extra_args=()
+    local run_dir="."
+    local fwd_args=()
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = "--dir" ] && [ "$#" -ge 2 ]; then
+            run_dir="$2"
+            shift 2
+        else
+            fwd_args+=("$1")
+            shift
+        fi
+    done
 
     if [ "$role" = "review" ]; then
         local review_cap="${RBOPS_REVIEW_TIMEOUT:-1800}"
@@ -212,9 +223,9 @@ ${eff_msg}"
         code=0
 
         if [ -n "$eff_msg" ]; then
-            timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "$@" "$eff_msg" >>"$logfile" 2>&1 &
+            (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "${fwd_args[@]}" "$eff_msg") >>"$logfile" 2>&1 &
         else
-            timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "$@" >>"$logfile" 2>&1 &
+            (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "${fwd_args[@]}") >>"$logfile" 2>&1 &
         fi
         ag_pid=$!
 
@@ -598,7 +609,7 @@ file_upstream_blocker_issue() {
     local target_name="$2"
     local phase_title="$3"
     local phase_log="$4"
-    local ops_slug="${OPS_REPO_SLUG:-authorss81/ops}"
+    local ops_slug="${OPS_REPO_SLUG:-authorss81/rb-packages/ops}"
     local tag_key="${ops_slug}:${phase_id}"
     local ledger="$TARGET_REPO/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md"
 
