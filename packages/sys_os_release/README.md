@@ -1,0 +1,117 @@
+# sys_os_release
+
+Pure Redblue parser for the freedesktop.org `/etc/os-release` format. It returns
+an ordered key/value record and supports unquoted, single-quoted, double-quoted
+and escaped values without using a shell, FFI, or external dependencies.
+
+Concept id: `sys_sys_os_release`
+
+## Import
+
+```redblue
+import sys_os_release as osr
+```
+
+The package entry point is `src/sys_os_release.rbl`. The `modules/` directory
+contains a relative link so the Redblue module loader can resolve the import.
+
+## Format rules
+
+| Input | Behavior |
+| :--- | :--- |
+| Blank line | Ignored. |
+| Line whose first non-space character is `#` | Ignored. |
+| `ID=debian` | Unquoted value `debian`. |
+| `VERSION="12 (bookworm)"` | Double-quoted value `12 (bookworm)`. |
+| `NAME='Debian GNU/Linux'` | Single-quoted value, with backslashes literal. |
+| `PRETTY="Debian \"GNU/Linux\""` | `\"` becomes `"`. |
+| `PATH=a\ b` | Unquoted backslash escapes the next byte. |
+| `A=a'b'c"d"` | Adjacent segments concatenate to `abcd`. |
+| `A=$(rm -rf /)` | Literal text; command substitution is never executed. |
+| `A=` | Empty value. |
+| Leading UTF-8 BOM | Ignored at the start of the input. |
+| CRLF line ending | The trailing carriage return is removed before parsing. |
+| Duplicate key | Last value wins; the key keeps its first position. |
+| `A=value # note` | The `#` is literal; only whole-line comments are ignored. |
+
+Comments are whole lines only. An inline `#` is part of the value, matching the
+os-release rule that only lines beginning with `#` are comments. Keys are
+shell-style identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
+
+## Public functions
+
+### `parse_os_release(content)`
+
+Parses text into an ordered record whose fields are the variable names. Field
+access and `get_value` both work.
+
+```redblue
+set release to osr.parse_os_release("ID=debian\nVERSION=\"12 (bookworm)\"")
+expect release.ID to be "debian"
+expect release.VERSION to be "12 (bookworm)"
+expect osr.get_value(release, "ID") to be "debian"
+expect keys(release) to be ["ID", "VERSION"]
+```
+
+### `get_value(release, key, fallback)`
+
+Returns the value for a key, or `fallback` when the key is absent. The fallback
+is optional and defaults to `nothing`. A list of `{key, value}` records is also
+accepted.
+
+```redblue
+expect osr.get_value(release, "MISSING") to be nothing
+expect osr.get_value([{key: "ID", value: "debian"}], "ID") to be "debian"
+```
+
+### `parse_line(line, line_number)`
+
+Parses one assignment and returns `{key, value}`. Blank and comment lines return
+`nothing`. The optional one-based line number is used in error messages.
+
+```redblue
+expect osr.parse_line("ID=debian") to be {key: "ID", value: "debian"}
+expect osr.parse_line("# comment") to be nothing
+```
+
+### `unquote_value(value, line_number)`
+
+Unquotes one raw value using the same rules as `parse_line`.
+
+```redblue
+expect osr.unquote_value("\"12 (bookworm)\"") to be "12 (bookworm)"
+expect osr.unquote_value("a\\ b") to be "a b"
+```
+
+### `parse_file(path)`
+
+Reads a file with the Redblue `files_read` builtin and parses its content.
+
+```redblue
+set release to osr.parse_file("/etc/os-release")
+```
+
+### `ordered_keys(release)` and `version()`
+
+`ordered_keys` returns the record's key order. `version()` returns the package
+version.
+
+## Errors and limits
+
+NUL bytes, lines longer than 1,048,576 bytes, input longer than 8,388,608 bytes,
+missing `=`, invalid names, unterminated quotes, and dangling value backslashes
+raise catchable, package-prefixed `Runtime failure`s. Line-aware failures include
+the one-based offending line number, for example:
+
+```text
+sys_os_release: line 2: unterminated double quote
+```
+
+## Attribution
+
+Behavior follows the freedesktop.org os-release specification and systemd
+environment-file parsing semantics. API and error-handling decisions are
+informed by Python configparser (PSF-2.0), Rust os-release crates
+(MIT/Apache-2.0), Go os-release readers (MIT/BSD-3-Clause), and the MIT
+`sys_env_path` package in `authorss81/rb-packages`. The implementation is
+original pure Redblue.
