@@ -27,7 +27,6 @@ log() {
 
 toolchain_ok() {
     command -v opencode >/dev/null 2>&1 || { log "opencode CLI not on PATH"; return 3; }
-    [ -n "${OPENCODE_API_KEY:-}" ] || [ -n "${OPENCODE_KEY_1:-}" ] || { log "OPENCODE_API_KEY is not set"; return 3; }
     return 0
 }
 
