@@ -1,0 +1,1046 @@
+// media_mp4_box - pure Redblue ISO base media file format (ISO BMFF) boxes.
+//
+// The wire format follows ISO/IEC 14496-12 (ISO base media file format). A box
+// starts with a 32-bit big-endian size and a four-byte type. When the 32-bit
+// size is 1 an unsigned 64-bit "largesize" follows the type. A size of 0 means
+// the box extends to the end of its parent (the end of the file at top level).
+// A type of "uuid" adds a 16-byte extended type after the size field(s), and a
+// full box stores a 1-byte version plus a 24-bit flags field at the start of
+// its payload.
+//
+// Every read is bounds checked against the supplied byte buffer and against an
+// optional parent limit, so malformed input can never read past the buffer.
+// All input is treated as bytes: text is UTF-8 encoded and byte lists are
+// validated element by element. There are no host FFI shims or dependencies.
+module media_mp4_box
+    set _mmb_zero to decimal.from_text("0")
+    set _mmb_one to decimal.from_text("1")
+    set _mmb_256 to decimal.from_text("256")
+    set _mmb_safe_max to decimal.from_text("9007199254740991")
+    set _mmb_u64_max to decimal.from_text("18446744073709551615")
+    // Compatibility cap: small payloads keep the eager list-valued payload
+    // field used by existing callers, while large payloads are exposed as
+    // lazy views so parsing a huge mdat cannot copy the whole file.
+    set _mmb_max_eager to 4096
+    set _mmb_preview_bytes to 64
+    // Bounded default for list-returning iteration. Use iter_boxes_page for
+    // streaming traversal beyond this cap.
+    set _mmb_max_iter_boxes to 4096
+    set _mmb_max_page_boxes to 4096
+    // Implicit payload_slice ranges are capped so a lazy mdat cannot be
+    // materialised by accident; callers must pass an explicit bounded range
+    // or use payload_page for streaming.
+    set _mmb_max_default_slice to 4096
+    set _mmb_max_page_bytes to 65536
+
+    to _mmb_fail(reason)
+        assert(no, "media_mp4_box: " + reason)
+        give back nothing
+    end
+
+    to _mmb_is_finite_number(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not value then
+            give back no
+        end
+        if value - value is not 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _mmb_is_whole(value)
+        if not _mmb_is_finite_number(value) then
+            give back no
+        end
+        if value is not math.floor(value) then
+            give back no
+        end
+        give back yes
+    end
+
+    to _mmb_is_byte(value)
+        if not _mmb_is_whole(value) then
+            give back no
+        end
+        if value < 0 or value > 255 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _mmb_whole_decimal(value, label)
+        if type_of(value) is "decimal" then
+            if value % _mmb_one is not _mmb_zero then
+                _mmb_fail(label + " must be a whole number")
+            end
+            give back value
+        end
+        if is_number(value) then
+            if not _mmb_is_finite_number(value) then
+                _mmb_fail(label + " must be a finite number")
+            end
+            if value is not math.floor(value) then
+                _mmb_fail(label + " must be a whole number")
+            end
+            give back decimal.from_number(value)
+        end
+        if is_text(value) then
+            set mmb_wd_text to text.trim(value)
+            if length(mmb_wd_text) is 0 then
+                _mmb_fail(label + " must not be empty")
+            end
+            set mmb_wd_ok to yes
+            set mmb_wd_value to nothing
+            try
+                set mmb_wd_value to decimal.from_text(mmb_wd_text)
+            catch mmb_wd_problem
+                // Never propagate runtime parse errors that may echo the
+                // caller's text (including bidi/control characters).
+                set mmb_wd_ok to no
+            end
+            if mmb_wd_ok is no then
+                _mmb_fail(label + " must be a whole number")
+            end
+            if mmb_wd_value % _mmb_one is not _mmb_zero then
+                _mmb_fail(label + " must be a whole number")
+            end
+            give back mmb_wd_value
+        end
+        _mmb_fail(label + " must be a whole number")
+    end
+
+    to _mmb_index(value, label, fallback)
+        if value is nothing then
+            give back fallback
+        end
+        set mmb_ix_value to _mmb_whole_decimal(value, label)
+        if mmb_ix_value < _mmb_zero then
+            _mmb_fail(label + " must not be negative")
+        end
+        if mmb_ix_value > _mmb_safe_max then
+            _mmb_fail(label + " is larger than this runtime can index")
+        end
+        give back decimal.to_number(mmb_ix_value)
+    end
+
+    to _mmb_output(value)
+        if value >= _mmb_zero and value <= _mmb_safe_max then
+            give back decimal.to_number(value)
+        end
+        give back value
+    end
+
+    to _mmb_input(value, label)
+        if is_text(value) then
+            give back bytes.from_text(value)
+        end
+        if not is_list(value) then
+            _mmb_fail(label + " must be text or a list of byte values")
+        end
+        // Validate in place; do not duplicate the caller's input list.
+        set mmb_in_index to 0
+        while mmb_in_index < length(value)
+            set mmb_in_item to value[mmb_in_index]
+            if not _mmb_is_byte(mmb_in_item) then
+                _mmb_fail("byte at index " + to_text(mmb_in_index) + " must be a whole number from 0 to 255")
+            end
+            set mmb_in_index to mmb_in_index + 1
+        end
+        give back value
+    end
+
+    to _mmb_byte(data, index, label)
+        if index < 0 or index >= length(data) then
+            _mmb_fail(label + " is truncated at byte " + to_text(index))
+        end
+        give back data[index]
+    end
+
+    to _mmb_u32be(data, offset, label)
+        give back _mmb_byte(data, offset, label) * 16777216 + _mmb_byte(data, offset + 1, label) * 65536 + _mmb_byte(data, offset + 2, label) * 256 + _mmb_byte(data, offset + 3, label)
+    end
+
+    to _mmb_u24be(data, offset, label)
+        give back _mmb_byte(data, offset, label) * 65536 + _mmb_byte(data, offset + 1, label) * 256 + _mmb_byte(data, offset + 2, label)
+    end
+
+    to _mmb_u64be(data, offset, label)
+        set mmb_u64_value to _mmb_zero
+        set mmb_u64_index to offset
+        while mmb_u64_index < offset + 8
+            set mmb_u64_value to mmb_u64_value * _mmb_256 + decimal.from_number(_mmb_byte(data, mmb_u64_index, label))
+            set mmb_u64_index to mmb_u64_index + 1
+        end
+        give back mmb_u64_value
+    end
+
+    to _mmb_slice(data, start, stop)
+        set mmb_sl_out to []
+        set mmb_sl_index to start
+        while mmb_sl_index < stop and mmb_sl_index < length(data)
+            set mmb_sl_out to push(mmb_sl_out, data[mmb_sl_index])
+            set mmb_sl_index to mmb_sl_index + 1
+        end
+        give back mmb_sl_out
+    end
+
+    // Lazy payload view: metadata only, never copies the backing bytes.
+    to _mmb_view(data, start, stop)
+        set mmb_vw_size to stop - start
+        if mmb_vw_size < 0 then
+            set mmb_vw_size to 0
+        end
+        give back {ok: yes, valid: yes, kind: "payload_view", lazy: yes, view: yes, source_validated: yes, source_data: data, source_buffer: data, raw_data: data, buffer: data, offset: start, start: start, payload_offset: start, data_offset: start, end_offset: stop, next: stop, size: mmb_vw_size, payload_size: mmb_vw_size, data_length: mmb_vw_size, byte_length: mmb_vw_size}
+    end
+
+    to _mmb_hex_digit(value)
+        give back text.slice("0123456789abcdef", value, 1)
+    end
+
+    to _mmb_hex_byte(value)
+        give back _mmb_hex_digit(math.floor(value / 16)) + _mmb_hex_digit(value % 16)
+    end
+
+    to _mmb_hex_range(data, start, stop)
+        set mmb_hr_text to ""
+        set mmb_hr_index to start
+        while mmb_hr_index < stop
+            set mmb_hr_text to mmb_hr_text + _mmb_hex_byte(data[mmb_hr_index])
+            set mmb_hr_index to mmb_hr_index + 1
+        end
+        give back mmb_hr_text
+    end
+
+    to _mmb_uuid_text(uuid)
+        if length(uuid) is not 16 then
+            give back ""
+        end
+        give back _mmb_hex_range(uuid, 0, 4) + "-" + _mmb_hex_range(uuid, 4, 6) + "-" + _mmb_hex_range(uuid, 6, 8) + "-" + _mmb_hex_range(uuid, 8, 10) + "-" + _mmb_hex_range(uuid, 10, 16)
+    end
+
+    to _mmb_type_bytes_safe(type_bytes)
+        set mmb_ts_length to length(type_bytes)
+        set mmb_ts_index to 0
+        while mmb_ts_index < mmb_ts_length
+            set mmb_ts_byte to type_bytes[mmb_ts_index]
+            if mmb_ts_byte < 32 or mmb_ts_byte is 127 then
+                give back no
+            end
+            // C1 controls (U+0080..U+009F) encode as C2 80..C2 9F.
+            if mmb_ts_byte is 194 and mmb_ts_index + 1 < mmb_ts_length then
+                set mmb_ts_next to type_bytes[mmb_ts_index + 1]
+                if mmb_ts_next >= 128 and mmb_ts_next <= 159 then
+                    give back no
+                end
+            end
+            set mmb_ts_index to mmb_ts_index + 1
+        end
+        give back yes
+    end
+
+    to _mmb_char_code(character)
+        set mmb_cc_bytes to bytes.from_text(character)
+        if length(mmb_cc_bytes) is 1 then
+            give back mmb_cc_bytes[0]
+        end
+        if length(mmb_cc_bytes) is 2 then
+            give back (mmb_cc_bytes[0] - 192) * 64 + (mmb_cc_bytes[1] - 128)
+        end
+        if length(mmb_cc_bytes) is 3 then
+            give back (mmb_cc_bytes[0] - 224) * 4096 + (mmb_cc_bytes[1] - 128) * 64 + (mmb_cc_bytes[2] - 128)
+        end
+        if length(mmb_cc_bytes) is 4 then
+            give back (mmb_cc_bytes[0] - 240) * 262144 + (mmb_cc_bytes[1] - 128) * 4096 + (mmb_cc_bytes[2] - 128) * 64 + (mmb_cc_bytes[3] - 128)
+        end
+        give back -1
+    end
+
+    // Reject every Unicode Cc/Cf/Zl/Zp character, including bidi overrides,
+    // isolates, zero-width/soft-hyphen/BOM characters, tags, and variation
+    // selectors, before a decoded FourCC can reach logs or error text.
+    to _mmb_is_unsafe_code(code)
+        if code < 32 then
+            give back yes
+        end
+        if code >= 127 and code <= 159 then
+            give back yes
+        end
+        if code is 173 or code is 847 or code is 1564 or code is 1807 or code is 6158 or code is 65279 then
+            give back yes
+        end
+        if code is 1536 or code >= 1537 and code <= 1541 then
+            give back yes
+        end
+        if code >= 1757 and code <= 1758 then
+            give back yes
+        end
+        if code >= 2192 and code <= 2193 then
+            give back yes
+        end
+        if code >= 2274 and code <= 2275 then
+            give back yes
+        end
+        if code >= 6155 and code <= 6159 then
+            give back yes
+        end
+        if code >= 8203 and code <= 8207 then
+            give back yes
+        end
+        if code >= 8232 and code <= 8233 then
+            give back yes
+        end
+        if code >= 8234 and code <= 8238 then
+            give back yes
+        end
+        if code >= 8288 and code <= 8303 then
+            give back yes
+        end
+        if code >= 65024 and code <= 65039 then
+            give back yes
+        end
+        if code >= 65529 and code <= 65531 then
+            give back yes
+        end
+        if code is 917505 then
+            give back yes
+        end
+        if code >= 917536 and code <= 917631 then
+            give back yes
+        end
+        if code >= 917760 and code <= 917999 then
+            give back yes
+        end
+        if code >= 78896 and code <= 78912 then
+            give back yes
+        end
+        if code >= 113824 and code <= 113827 then
+            give back yes
+        end
+        if code >= 119155 and code <= 119170 then
+            give back yes
+        end
+        if code >= 119210 and code <= 119213 then
+            give back yes
+        end
+        if code is 123023 then
+            give back yes
+        end
+        if code >= 123184 and code <= 123190 then
+            give back yes
+        end
+        if code >= 124140 and code <= 124143 then
+            give back yes
+        end
+        if code >= 125136 and code <= 125142 then
+            give back yes
+        end
+        if code >= 13430 and code <= 13463 then
+            give back yes
+        end
+        if code >= 1114112 or code < 0 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _mmb_text_has_unsafe(value)
+        set mmb_tu_index to 0
+        set mmb_tu_length to length(value)
+        while mmb_tu_index < mmb_tu_length
+            set mmb_tu_char to text.slice(value, mmb_tu_index, 1)
+            if _mmb_is_unsafe_code(_mmb_char_code(mmb_tu_char)) is yes then
+                give back yes
+            end
+            set mmb_tu_index to mmb_tu_index + 1
+        end
+        give back no
+    end
+
+    to _mmb_safe_problem_text(problem)
+        set mmb_sp_text to to_text(problem)
+        if length(mmb_sp_text) > 200 then
+            set mmb_sp_text to text.slice(mmb_sp_text, 0, 200)
+        end
+        if _mmb_text_has_unsafe(mmb_sp_text) is yes then
+            give back "invalid box header"
+        end
+        give back mmb_sp_text
+    end
+
+    // ISO BMFF four-character codes are arbitrary bytes, not necessarily valid
+    // UTF-8 (for example QuickTime uses 0xA9 for the copyright sign in types
+    // such as "(c)nam"). Decode only when the bytes are valid UTF-8 and contain
+    // no terminal/log control, format, bidi, or invisible characters;
+    // otherwise expose a stable "0x"-prefixed hex spelling so untrusted types
+    // cannot forge logs or errors.
+    to _mmb_type_text(type_bytes)
+        set mmb_tt_text to nothing
+        set mmb_tt_decoded to no
+        if _mmb_type_bytes_safe(type_bytes) is yes then
+            try
+                set mmb_tt_text to bytes.text(type_bytes)
+                if _mmb_text_has_unsafe(mmb_tt_text) is no then
+                    set mmb_tt_decoded to yes
+                end
+            catch mmb_tt_problem
+                set mmb_tt_decoded to no
+            end
+        end
+        if mmb_tt_decoded is yes then
+            give back mmb_tt_text
+        end
+        give back "0x" + _mmb_hex_range(type_bytes, 0, length(type_bytes))
+    end
+
+    to _mmb_field(record, name, fallback)
+        if name is in keys(record) then
+            give back collections.field(record, name)
+        end
+        give back fallback
+    end
+
+    to _mmb_first_field(record, names, fallback)
+        for each mmb_ff_name in names
+            if mmb_ff_name is in keys(record) then
+                give back collections.field(record, mmb_ff_name)
+            end
+        end
+        give back fallback
+    end
+
+    to _mmb_first_value_field(record, names, fallback)
+        for each mmb_fv_name in names
+            if mmb_fv_name is in keys(record) then
+                set mmb_fv_value to collections.field(record, mmb_fv_name)
+                if mmb_fv_value is not nothing then
+                    give back mmb_fv_value
+                end
+            end
+        end
+        give back fallback
+    end
+
+    to _mmb_offset_args(value, finish)
+        if is_record(value) then
+            set mmb_oa_finish to finish
+            if mmb_oa_finish is nothing then
+                set mmb_oa_finish to _mmb_first_field(value, ["end_offset", "end", "next", "finish", "limit"], nothing)
+            end
+            set mmb_oa_offset to _mmb_first_field(value, ["offset", "start", "header_offset", "position"], nothing)
+            give back {offset: mmb_oa_offset, finish: mmb_oa_finish}
+        end
+        give back {offset: value, finish: finish}
+    end
+
+    to _mmb_unpack(value, offset, finish)
+        set mmb_up_data to value
+        set mmb_up_offset to offset
+        set mmb_up_end to finish
+        if is_record(value) then
+            // Prefer the distinct original-buffer reference stored on parsed
+            // records; fall back to legacy "data"/"buffer" inputs.
+            set mmb_up_data to _mmb_first_value_field(value, ["source_data", "source_buffer", "raw_data", "buffer", "input_data", "data", "bytes", "input"], nothing)
+            if mmb_up_offset is nothing then
+                set mmb_up_offset to _mmb_first_field(value, ["offset", "start", "position"], nothing)
+            end
+            if mmb_up_end is nothing then
+                set mmb_up_end to _mmb_first_field(value, ["end", "finish", "limit", "parent_end", "end_offset"], nothing)
+            end
+        end
+        give back {data: mmb_up_data, offset: mmb_up_offset, finish: mmb_up_end}
+    end
+
+    to _mmb_limit(data, end_value)
+        set mmb_lm_length to length(data)
+        if end_value is nothing then
+            give back mmb_lm_length
+        end
+        set mmb_lm_end to _mmb_whole_decimal(end_value, "end")
+        if mmb_lm_end < _mmb_zero then
+            _mmb_fail("end must not be negative")
+        end
+        // Parent limits larger than the supplied buffer (including full
+        // unsigned 64-bit values) simply clamp to the buffer end; they are
+        // never treated as an invitation to read past the input.
+        if mmb_lm_end > decimal.from_number(mmb_lm_length) then
+            give back mmb_lm_length
+        end
+        give back decimal.to_number(mmb_lm_end)
+    end
+
+    to _mmb_parse_header(data, start, limit)
+        set mmb_ph_length to length(data)
+        if start > limit then
+            _mmb_fail("box offset " + to_text(start) + " is beyond the parent boundary " + to_text(limit))
+        end
+        if start >= mmb_ph_length or limit - start < 8 then
+            _mmb_fail("box header is truncated: eight bytes are required for the size and type fields")
+        end
+        set mmb_ph_size32 to _mmb_u32be(data, start, "box size")
+        set mmb_ph_type_bytes to _mmb_slice(data, start + 4, start + 8)
+        set mmb_ph_type to _mmb_type_text(mmb_ph_type_bytes)
+        set mmb_ph_type_hex to _mmb_hex_range(mmb_ph_type_bytes, 0, 4)
+        set mmb_ph_header_size to 8
+        set mmb_ph_is_large to no
+        set mmb_ph_is_zero to no
+        set mmb_ph_large to nothing
+        set mmb_ph_size to _mmb_zero
+        if mmb_ph_size32 is 1 then
+            set mmb_ph_is_large to yes
+            if limit - start < 16 then
+                _mmb_fail("box largesize is truncated: sixteen bytes are required for size, type, and largesize")
+            end
+            set mmb_ph_large to _mmb_u64be(data, start + 8, "box largesize")
+            set mmb_ph_header_size to 16
+            set mmb_ph_size to mmb_ph_large
+        else if mmb_ph_size32 is 0 then
+            set mmb_ph_is_zero to yes
+            set mmb_ph_size to decimal.from_number(limit - start)
+        else
+            set mmb_ph_size to decimal.from_number(mmb_ph_size32)
+        end
+        set mmb_ph_has_uuid to no
+        set mmb_ph_uuid to []
+        if mmb_ph_type is "uuid" then
+            set mmb_ph_has_uuid to yes
+            if limit - start < mmb_ph_header_size + 16 then
+                _mmb_fail("uuid box is truncated: sixteen extended type bytes are required after the header")
+            end
+            set mmb_ph_uuid to _mmb_slice(data, start + mmb_ph_header_size, start + mmb_ph_header_size + 16)
+            set mmb_ph_header_size to mmb_ph_header_size + 16
+        end
+        set mmb_ph_header_dec to decimal.from_number(mmb_ph_header_size)
+        if mmb_ph_size < mmb_ph_header_dec then
+            if mmb_ph_is_zero is yes then
+                _mmb_fail("box is truncated before its payload: the parent ends inside the header")
+            end
+            _mmb_fail("box size " + to_text(mmb_ph_size) + " is smaller than its " + to_text(mmb_ph_header_size) + "-byte header")
+        end
+        set mmb_ph_start_dec to decimal.from_number(start)
+        set mmb_ph_end_dec to mmb_ph_start_dec + mmb_ph_size
+        if mmb_ph_end_dec > _mmb_u64_max then
+            _mmb_fail("64-bit box size overflows: offset plus size exceeds the unsigned 64-bit range")
+        end
+        set mmb_ph_limit_dec to decimal.from_number(limit)
+        if mmb_ph_end_dec > mmb_ph_limit_dec then
+            _mmb_fail("box '" + mmb_ph_type + "' declares " + to_text(mmb_ph_size) + " bytes but only " + to_text(limit - start) + " bytes remain in the parent")
+        end
+        set mmb_ph_end to decimal.to_number(mmb_ph_end_dec)
+        set mmb_ph_payload_offset to start + mmb_ph_header_size
+        set mmb_ph_payload_size to mmb_ph_end - mmb_ph_payload_offset
+        set mmb_ph_payload_view to _mmb_view(data, mmb_ph_payload_offset, mmb_ph_end)
+        set mmb_ph_payload to mmb_ph_payload_view
+        set mmb_ph_payload_eager to no
+        if mmb_ph_payload_size <= _mmb_max_eager then
+            set mmb_ph_payload to _mmb_slice(data, mmb_ph_payload_offset, mmb_ph_end)
+            set mmb_ph_payload_eager to yes
+        end
+        set mmb_ph_payload_preview to mmb_ph_payload
+        if mmb_ph_payload_size > _mmb_preview_bytes then
+            set mmb_ph_payload_preview to _mmb_slice(data, mmb_ph_payload_offset, mmb_ph_payload_offset + _mmb_preview_bytes)
+        end
+        set mmb_ph_uuid_text to ""
+        if mmb_ph_has_uuid is yes then
+            set mmb_ph_uuid_text to _mmb_uuid_text(mmb_ph_uuid)
+        end
+        set mmb_ph_large_output to nothing
+        if mmb_ph_large is not nothing then
+            set mmb_ph_large_output to _mmb_output(mmb_ph_large)
+        end
+        give back {ok: yes, valid: yes, offset: start, start: start, size: _mmb_output(mmb_ph_size), box_size: _mmb_output(mmb_ph_size), declared_size: mmb_ph_size32, raw_size: mmb_ph_size32, largesize: mmb_ph_large_output, large_size: mmb_ph_large_output, uses_largesize: mmb_ph_is_large, is_largesize: mmb_ph_is_large, large: mmb_ph_is_large, extends_to_end: mmb_ph_is_zero, size_zero: mmb_ph_is_zero, to_end: mmb_ph_is_zero, type: mmb_ph_type, box_type: mmb_ph_type, type_text: mmb_ph_type, fourcc: mmb_ph_type, type_hex: mmb_ph_type_hex, type_bytes: mmb_ph_type_bytes, uuid: mmb_ph_uuid, uuid_bytes: mmb_ph_uuid, user_type: mmb_ph_uuid, usertype: mmb_ph_uuid, user_type_bytes: mmb_ph_uuid, extended_type: mmb_ph_uuid, extended_type_bytes: mmb_ph_uuid, uuid_text: mmb_ph_uuid_text, has_uuid: mmb_ph_has_uuid, header_offset: start, header_size: mmb_ph_header_size, header_length: mmb_ph_header_size, header_end: mmb_ph_payload_offset, payload_offset: mmb_ph_payload_offset, data_offset: mmb_ph_payload_offset, payload_size: mmb_ph_payload_size, data_length: mmb_ph_payload_size, payload: mmb_ph_payload, data: mmb_ph_payload, payload_view: mmb_ph_payload_view, payload_preview: mmb_ph_payload_preview, payload_eager: mmb_ph_payload_eager, payload_lazy: not mmb_ph_payload_eager, source_validated: yes, source_data: data, source_buffer: data, raw_data: data, buffer: data, input_data: data, input_size: length(data), input_length: length(data), end_offset: mmb_ph_end, next: mmb_ph_end, total_size: mmb_ph_end - start}
+    end
+
+    to parse_box_header(value, offset, finish)
+        set mmb_parse_args to _mmb_offset_args(offset, finish)
+        set mmb_parse_unpacked to _mmb_unpack(value, mmb_parse_args.offset, mmb_parse_args.finish)
+        set mmb_parse_data to _mmb_input(mmb_parse_unpacked.data, "box data")
+        set mmb_parse_start to _mmb_index(mmb_parse_unpacked.offset, "offset", 0)
+        set mmb_parse_limit to _mmb_limit(mmb_parse_data, mmb_parse_unpacked.finish)
+        give back _mmb_parse_header(mmb_parse_data, mmb_parse_start, mmb_parse_limit)
+    end
+
+    to try_parse_box_header(value, offset, finish)
+        set mmb_try_result to nothing
+        try
+            set mmb_try_result to parse_box_header(value, offset, finish)
+        catch mmb_try_problem
+            set mmb_try_text to _mmb_safe_problem_text(mmb_try_problem)
+            give back {ok: no, valid: no, error_code: "invalid_box", code: "invalid_box", error: mmb_try_text, reason: mmb_try_text, message: mmb_try_text}
+        end
+        give back mmb_try_result
+    end
+
+    to read_full_box(value, offset, finish)
+        set mmb_full_args to _mmb_offset_args(offset, finish)
+        set mmb_full_unpacked to _mmb_unpack(value, mmb_full_args.offset, mmb_full_args.finish)
+        set mmb_full_data to _mmb_input(mmb_full_unpacked.data, "box data")
+        set mmb_full_start to _mmb_index(mmb_full_unpacked.offset, "offset", 0)
+        set mmb_full_limit to _mmb_limit(mmb_full_data, mmb_full_unpacked.finish)
+        set mmb_full_header to _mmb_parse_header(mmb_full_data, mmb_full_start, mmb_full_limit)
+        if mmb_full_header.payload_size < 4 then
+            _mmb_fail("full box '" + mmb_full_header.type + "' is truncated before its version and flags")
+        end
+        set mmb_full_offset to mmb_full_header.payload_offset
+        set mmb_full_version to mmb_full_data[mmb_full_offset]
+        set mmb_full_flags to _mmb_u24be(mmb_full_data, mmb_full_offset + 1, "full box flags")
+        set mmb_full_body_offset to mmb_full_offset + 4
+        set mmb_full_body_size to mmb_full_header.end_offset - mmb_full_body_offset
+        set mmb_full_body_view to _mmb_view(mmb_full_data, mmb_full_body_offset, mmb_full_header.end_offset)
+        set mmb_full_body to mmb_full_body_view
+        set mmb_full_body_eager to no
+        if mmb_full_body_size <= _mmb_max_eager then
+            set mmb_full_body to _mmb_slice(mmb_full_data, mmb_full_body_offset, mmb_full_header.end_offset)
+            set mmb_full_body_eager to yes
+        end
+        set mmb_full_body_preview to mmb_full_body
+        if mmb_full_body_size > _mmb_preview_bytes then
+            set mmb_full_body_preview to _mmb_slice(mmb_full_data, mmb_full_body_offset, mmb_full_body_offset + _mmb_preview_bytes)
+        end
+        set mmb_full_header.version to mmb_full_version
+        set mmb_full_header.flags to mmb_full_flags
+        set mmb_full_header.full_box to yes
+        set mmb_full_header.full_box_header_size to 4
+        set mmb_full_header.version_flags_offset to mmb_full_offset
+        set mmb_full_header.body_offset to mmb_full_body_offset
+        set mmb_full_header.body_size to mmb_full_body_size
+        set mmb_full_header.body to mmb_full_body
+        set mmb_full_header.body_data to mmb_full_body
+        set mmb_full_header.full_box_payload to mmb_full_body
+        set mmb_full_header.body_view to mmb_full_body_view
+        set mmb_full_header.body_preview to mmb_full_body_preview
+        set mmb_full_header.body_eager to mmb_full_body_eager
+        set mmb_full_header.body_lazy to not mmb_full_body_eager
+        give back mmb_full_header
+    end
+
+    to _mmb_iter_context(value, offset, finish)
+        // A validated context is reused as-is so paging does not re-scan the
+        // entire source buffer (and its byte list) on every page.
+        if is_record(value) then
+            if _mmb_field(value, "kind", nothing) is "iter_context" then
+                set mmb_ic_ctx_data to _mmb_field(value, "data", nothing)
+                if not is_list(mmb_ic_ctx_data) and not is_text(mmb_ic_ctx_data) then
+                    _mmb_fail("iteration context has no valid box data")
+                end
+                set mmb_ic_ctx_start to _mmb_index(_mmb_field(value, "start", nothing), "offset", 0)
+                set mmb_ic_ctx_limit to _mmb_index(_mmb_field(value, "limit", nothing), "limit", length(mmb_ic_ctx_data))
+                if mmb_ic_ctx_start > mmb_ic_ctx_limit then
+                    _mmb_fail("box offset " + to_text(mmb_ic_ctx_start) + " is beyond the parent boundary " + to_text(mmb_ic_ctx_limit))
+                end
+                if mmb_ic_ctx_limit > length(mmb_ic_ctx_data) then
+                    _mmb_fail("iteration context limit exceeds its source buffer")
+                end
+                give back {kind: "iter_context", validated: yes, reused: yes, data: mmb_ic_ctx_data, start: mmb_ic_ctx_start, limit: mmb_ic_ctx_limit}
+            end
+        end
+        set mmb_ic_data_value to value
+        set mmb_ic_start_arg to offset
+        set mmb_ic_end_arg to finish
+        set mmb_ic_source_validated to no
+        if is_record(value) then
+            set mmb_ic_unpacked to _mmb_unpack(value, offset, finish)
+            set mmb_ic_data_value to mmb_ic_unpacked.data
+            set mmb_ic_start_arg to mmb_ic_unpacked.offset
+            set mmb_ic_end_arg to mmb_ic_unpacked.finish
+            if _mmb_field(value, "source_validated", no) is yes then
+                set mmb_ic_source_validated to yes
+            end
+        end
+        if is_record(mmb_ic_start_arg) then
+            set mmb_ic_parent to mmb_ic_start_arg
+            set mmb_ic_start_arg to _mmb_first_field(mmb_ic_parent, ["body_offset", "payload_offset", "data_offset", "header_end"], nothing)
+            if mmb_ic_start_arg is nothing then
+                set mmb_ic_start_arg to _mmb_first_field(mmb_ic_parent, ["offset", "start"], 0)
+            end
+            if mmb_ic_end_arg is nothing then
+                set mmb_ic_end_arg to _mmb_first_field(mmb_ic_parent, ["end_offset", "end", "next"], nothing)
+            end
+        end
+        set mmb_ic_data to nothing
+        if mmb_ic_source_validated is yes and (is_list(mmb_ic_data_value) or is_text(mmb_ic_data_value)) then
+            set mmb_ic_data to mmb_ic_data_value
+        else
+            set mmb_ic_data to _mmb_input(mmb_ic_data_value, "box data")
+        end
+        set mmb_ic_start to _mmb_index(mmb_ic_start_arg, "offset", 0)
+        set mmb_ic_limit to _mmb_limit(mmb_ic_data, mmb_ic_end_arg)
+        if mmb_ic_start > mmb_ic_limit then
+            _mmb_fail("box offset " + to_text(mmb_ic_start) + " is beyond the parent boundary " + to_text(mmb_ic_limit))
+        end
+        give back {kind: "iter_context", validated: yes, reused: no, data: mmb_ic_data, start: mmb_ic_start, limit: mmb_ic_limit}
+    end
+
+    // Build a validated iteration handle once, then pass it to iter_boxes or
+    // iter_boxes_page for O(boxes) traversal instead of O(pages x buffer).
+    to create_iter_context(value, offset, finish)
+        give back _mmb_iter_context(value, offset, finish)
+    end
+
+    to iter_context(value, offset, finish)
+        give back create_iter_context(value, offset, finish)
+    end
+
+    to _mmb_iter_page(context, cursor, page_size)
+        set mmb_ip_data to context.data
+        set mmb_ip_position to cursor
+        set mmb_ip_limit to context.limit
+        set mmb_ip_boxes to []
+        set mmb_ip_count to 0
+        while mmb_ip_position < mmb_ip_limit and mmb_ip_count < page_size
+            set mmb_ip_box to _mmb_parse_header(mmb_ip_data, mmb_ip_position, mmb_ip_limit)
+            if mmb_ip_box.end_offset <= mmb_ip_position then
+                _mmb_fail("box at offset " + to_text(mmb_ip_position) + " did not advance the cursor")
+            end
+            set mmb_ip_boxes to push(mmb_ip_boxes, mmb_ip_box)
+            set mmb_ip_count to mmb_ip_count + 1
+            set mmb_ip_position to mmb_ip_box.end_offset
+        end
+        give back {ok: yes, valid: yes, boxes: mmb_ip_boxes, count: length(mmb_ip_boxes), next_offset: mmb_ip_position, cursor: mmb_ip_position, done: mmb_ip_position >= mmb_ip_limit, has_more: mmb_ip_position < mmb_ip_limit, start_offset: context.start, parent_end: mmb_ip_limit, page_size: page_size, context_reused: _mmb_field(context, "reused", no), validated_context: _mmb_field(context, "validated", no)}
+    end
+
+    // Bounded, list-returning iteration. The default cap prevents a file made
+    // of many tiny boxes from amplifying into an unbounded list of records.
+    // Use iter_boxes_page(value, offset, finish, cursor, page_size) to stream
+    // arbitrarily many boxes in fixed-size batches.
+    to iter_boxes(value, offset, finish, max_boxes)
+        set mmb_iter_context to _mmb_iter_context(value, offset, finish)
+        set mmb_iter_cap to _mmb_max_iter_boxes
+        if max_boxes is not nothing then
+            set mmb_iter_cap to _mmb_index(max_boxes, "max_boxes", _mmb_max_iter_boxes)
+            if mmb_iter_cap <= 0 then
+                _mmb_fail("max_boxes must be positive")
+            end
+            if mmb_iter_cap > _mmb_max_page_boxes then
+                _mmb_fail("max_boxes must be at most " + to_text(_mmb_max_page_boxes))
+            end
+        end
+        set mmb_iter_page to _mmb_iter_page(mmb_iter_context, mmb_iter_context.start, mmb_iter_cap)
+        if mmb_iter_page.done is no then
+            _mmb_fail("box iteration exceeded the " + to_text(mmb_iter_cap) + "-box cap; use iter_boxes_page to stream remaining boxes")
+        end
+        give back mmb_iter_page.boxes
+    end
+
+    to iter_boxes_page(value, offset, finish, cursor, page_size)
+        set mmb_ipt_context to _mmb_iter_context(value, offset, finish)
+        set mmb_ipt_cursor to mmb_ipt_context.start
+        if cursor is not nothing then
+            set mmb_ipt_cursor to _mmb_index(cursor, "cursor", mmb_ipt_context.start)
+            if mmb_ipt_cursor < mmb_ipt_context.start then
+                _mmb_fail("cursor must not precede the iteration start")
+            end
+            if mmb_ipt_cursor > mmb_ipt_context.limit then
+                _mmb_fail("cursor is beyond the parent boundary")
+            end
+        end
+        set mmb_ipt_size to 256
+        if page_size is not nothing then
+            set mmb_ipt_size to _mmb_index(page_size, "page_size", 256)
+            if mmb_ipt_size <= 0 then
+                _mmb_fail("page_size must be positive")
+            end
+            if mmb_ipt_size > _mmb_max_page_boxes then
+                _mmb_fail("page_size must be at most " + to_text(_mmb_max_page_boxes))
+            end
+        end
+        give back _mmb_iter_page(mmb_ipt_context, mmb_ipt_cursor, mmb_ipt_size)
+    end
+
+    to _mmb_payload_info(value)
+        if not is_record(value) then
+            _mmb_fail("payload slicing requires a parsed box or payload view record")
+        end
+        set mmb_pi_source to _mmb_first_value_field(value, ["source_data", "source_buffer", "raw_data", "buffer", "input_data"], nothing)
+        if mmb_pi_source is nothing then
+            _mmb_fail("payload record has no source buffer")
+        end
+        set mmb_pi_base to _mmb_first_value_field(value, ["payload_offset", "data_offset", "offset", "start"], nothing)
+        if mmb_pi_base is nothing then
+            _mmb_fail("payload record has no payload offset")
+        end
+        set mmb_pi_size to _mmb_first_value_field(value, ["payload_size", "data_length", "size"], nothing)
+        if mmb_pi_size is nothing then
+            _mmb_fail("payload record has no payload size")
+        end
+        set mmb_pi_base_index to _mmb_index(mmb_pi_base, "payload offset", 0)
+        set mmb_pi_size_index to _mmb_index(mmb_pi_size, "payload size", 0)
+        set mmb_pi_data to nothing
+        if _mmb_field(value, "source_validated", no) is yes and (is_list(mmb_pi_source) or is_text(mmb_pi_source)) then
+            set mmb_pi_data to mmb_pi_source
+        else
+            set mmb_pi_data to _mmb_input(mmb_pi_source, "box data")
+        end
+        give back {source: mmb_pi_data, offset: mmb_pi_base_index, size: mmb_pi_size_index}
+    end
+
+    to payload_view(value)
+        if is_record(value) and _mmb_field(value, "kind", nothing) is "payload_view" then
+            give back value
+        end
+        if is_record(value) and _mmb_field(value, "payload_view", nothing) is not nothing then
+            give back value.payload_view
+        end
+        set mmb_pv_info to _mmb_payload_info(value)
+        set mmb_pv_end to mmb_pv_info.offset + mmb_pv_info.size
+        if mmb_pv_end > length(mmb_pv_info.source) then
+            _mmb_fail("payload view exceeds its source buffer")
+        end
+        give back _mmb_view(mmb_pv_info.source, mmb_pv_info.offset, mmb_pv_end)
+    end
+
+    to payload_slice(value, start, stop)
+        set mmb_ps_info to _mmb_payload_info(value)
+        set mmb_ps_start to 0
+        if start is not nothing then
+            set mmb_ps_start to _mmb_index(start, "payload start", 0)
+        end
+        set mmb_ps_stop to nothing
+        if stop is not nothing then
+            set mmb_ps_stop to _mmb_index(stop, "payload stop", mmb_ps_info.size)
+        else
+            // Never materialise an unbounded payload by default. Explicit
+            // ranges are allowed, but an implicit full-payload copy is not.
+            if mmb_ps_info.size - mmb_ps_start > _mmb_max_default_slice then
+                _mmb_fail("payload_slice requires an explicit stop for ranges larger than " + to_text(_mmb_max_default_slice) + " bytes; use payload_page to stream")
+            end
+            set mmb_ps_stop to mmb_ps_info.size
+        end
+        if mmb_ps_start < 0 or mmb_ps_stop < mmb_ps_start or mmb_ps_stop > mmb_ps_info.size then
+            _mmb_fail("payload slice range is out of bounds")
+        end
+        set mmb_ps_base to mmb_ps_info.offset
+        if mmb_ps_base + mmb_ps_stop > length(mmb_ps_info.source) then
+            _mmb_fail("payload slice exceeds its source buffer")
+        end
+        give back _mmb_slice(mmb_ps_info.source, mmb_ps_base + mmb_ps_start, mmb_ps_base + mmb_ps_stop)
+    end
+
+    // Bounded page of payload bytes for streaming a large lazy payload without
+    // materialising it all at once. Returns an empty page at the end.
+    to payload_page(value, start, page_size)
+        set mmb_pp_info to _mmb_payload_info(value)
+        set mmb_pp_start to 0
+        if start is not nothing then
+            set mmb_pp_start to _mmb_index(start, "payload start", 0)
+        end
+        if mmb_pp_start < 0 or mmb_pp_start > mmb_pp_info.size then
+            _mmb_fail("payload page start is out of bounds")
+        end
+        set mmb_pp_size to _mmb_max_default_slice
+        if page_size is not nothing then
+            set mmb_pp_size to _mmb_index(page_size, "page_size", _mmb_max_default_slice)
+            if mmb_pp_size <= 0 then
+                _mmb_fail("page_size must be positive")
+            end
+            if mmb_pp_size > _mmb_max_page_bytes then
+                _mmb_fail("page_size must be at most " + to_text(_mmb_max_page_bytes))
+            end
+        end
+        set mmb_pp_stop to mmb_pp_start + mmb_pp_size
+        if mmb_pp_stop > mmb_pp_info.size then
+            set mmb_pp_stop to mmb_pp_info.size
+        end
+        set mmb_pp_base to mmb_pp_info.offset
+        if mmb_pp_base + mmb_pp_stop > length(mmb_pp_info.source) then
+            _mmb_fail("payload page exceeds its source buffer")
+        end
+        set mmb_pp_bytes to _mmb_slice(mmb_pp_info.source, mmb_pp_base + mmb_pp_start, mmb_pp_base + mmb_pp_stop)
+        give back {ok: yes, valid: yes, kind: "payload_page", lazy: no, offset: mmb_pp_start, start: mmb_pp_start, stop: mmb_pp_stop, next_offset: mmb_pp_stop, cursor: mmb_pp_stop, size: length(mmb_pp_bytes), payload_size: mmb_pp_info.size, page_size: mmb_pp_size, done: mmb_pp_stop >= mmb_pp_info.size, has_more: mmb_pp_stop < mmb_pp_info.size, data: mmb_pp_bytes, bytes: mmb_pp_bytes, payload: mmb_pp_bytes, source_offset: mmb_pp_base + mmb_pp_start}
+    end
+
+    to slice_payload(value, start, stop)
+        give back payload_slice(value, start, stop)
+    end
+
+    to box_type(value, offset)
+        if is_record(value) then
+            set mmb_bt_record_type to _mmb_first_field(value, ["type", "box_type", "fourcc"], nothing)
+            if mmb_bt_record_type is not nothing then
+                if is_text(mmb_bt_record_type) then
+                    set mmb_bt_type_bytes to bytes.from_text(mmb_bt_record_type)
+                    if length(mmb_bt_type_bytes) is 4 then
+                        give back _mmb_type_text(mmb_bt_type_bytes)
+                    end
+                    set mmb_bt_hex to _mmb_field(value, "type_hex", nothing)
+                    set mmb_bt_hex_text to "0x" + to_text(mmb_bt_hex)
+                    if is_text(mmb_bt_hex) and length(mmb_bt_hex) is 8 and mmb_bt_record_type is mmb_bt_hex_text then
+                        give back mmb_bt_record_type
+                    end
+                    _mmb_fail("box record type must be exactly four bytes")
+                end
+                if is_list(mmb_bt_record_type) then
+                    set mmb_bt_record_bytes to _mmb_input(mmb_bt_record_type, "box type")
+                    if length(mmb_bt_record_bytes) is not 4 then
+                        _mmb_fail("box record type must be exactly four bytes")
+                    end
+                    give back _mmb_type_text(mmb_bt_record_bytes)
+                end
+                _mmb_fail("box record type must be text or a list of four byte values")
+            end
+            if _mmb_first_field(value, ["uuid", "user_type", "usertype", "extended_type"], nothing) is not nothing then
+                give back "uuid"
+            end
+            _mmb_fail("box record needs a type, box_type, fourcc, or uuid field")
+        end
+        set mmb_bt_data to nothing
+        if is_text(value) then
+            set mmb_bt_data to bytes.from_text(value)
+        else if is_list(value) then
+            set mmb_bt_data to _mmb_input(value, "box type")
+        else
+            _mmb_fail("box type source must be text, a list of byte values, or a parsed box record")
+        end
+        if length(mmb_bt_data) is 4 and _mmb_index(offset, "offset", 0) is 0 then
+            give back _mmb_type_text(mmb_bt_data)
+        end
+        set mmb_bt_start to _mmb_index(offset, "offset", 0)
+        set mmb_bt_type_offset to mmb_bt_start + 4
+        if mmb_bt_type_offset + 4 > length(mmb_bt_data) then
+            _mmb_fail("box type field is truncated at byte " + to_text(mmb_bt_type_offset))
+        end
+        give back _mmb_type_text(_mmb_slice(mmb_bt_data, mmb_bt_type_offset, mmb_bt_type_offset + 4))
+    end
+
+    to _mmb_validate_failure(message, strict)
+        if strict is yes then
+            _mmb_fail(message)
+        end
+        give back no
+    end
+
+    to validate_box_size(value, header_size, parent_end, offset, strict)
+        set mmb_val_strict to no
+        if strict is yes then
+            set mmb_val_strict to yes
+        end
+        set mmb_val_size_arg to value
+        set mmb_val_header_arg to header_size
+        set mmb_val_parent_arg to parent_end
+        set mmb_val_offset_arg to offset
+        if is_record(value) then
+            set mmb_val_size_arg to _mmb_first_field(value, ["size", "box_size", "largesize", "large_size", "declared_size", "raw_size"], nothing)
+            if mmb_val_header_arg is nothing then
+                set mmb_val_header_arg to _mmb_first_field(value, ["header_size", "header_length"], nothing)
+            end
+            if mmb_val_parent_arg is nothing then
+                set mmb_val_parent_arg to _mmb_first_field(value, ["parent_end", "limit", "file_size"], nothing)
+            end
+            if mmb_val_offset_arg is nothing then
+                set mmb_val_offset_arg to _mmb_first_field(value, ["offset", "start"], nothing)
+            end
+        end
+        if mmb_val_size_arg is nothing then
+            give back _mmb_validate_failure("box size is required", mmb_val_strict)
+        end
+        set mmb_val_size to nothing
+        set mmb_val_size_ok to yes
+        try
+            set mmb_val_size to _mmb_whole_decimal(mmb_val_size_arg, "box size")
+        catch mmb_val_size_problem
+            set mmb_val_size_ok to no
+        end
+        if mmb_val_size_ok is no then
+            give back _mmb_validate_failure("box size must be a whole number", mmb_val_strict)
+        end
+        if mmb_val_size < _mmb_zero then
+            give back _mmb_validate_failure("box size must not be negative", mmb_val_strict)
+        end
+        if mmb_val_size > _mmb_u64_max then
+            give back _mmb_validate_failure("box size does not fit in 64 unsigned bits", mmb_val_strict)
+        end
+        set mmb_val_header to _mmb_zero
+        if mmb_val_header_arg is not nothing then
+            set mmb_val_header_ok to yes
+            try
+                set mmb_val_header to _mmb_whole_decimal(mmb_val_header_arg, "header size")
+            catch mmb_val_header_problem
+                set mmb_val_header_ok to no
+            end
+            if mmb_val_header_ok is no then
+                give back _mmb_validate_failure("header size must be a whole number", mmb_val_strict)
+            end
+        else
+            set mmb_val_header to decimal.from_number(8)
+        end
+        if mmb_val_header < _mmb_zero then
+            give back _mmb_validate_failure("header size must not be negative", mmb_val_strict)
+        end
+        if mmb_val_header > _mmb_u64_max then
+            give back _mmb_validate_failure("header size does not fit in 64 unsigned bits", mmb_val_strict)
+        end
+        if mmb_val_header < decimal.from_number(8) then
+            give back _mmb_validate_failure("header size must be at least 8 bytes", mmb_val_strict)
+        end
+        set mmb_val_offset to _mmb_zero
+        if mmb_val_offset_arg is not nothing then
+            set mmb_val_offset_ok to yes
+            try
+                set mmb_val_offset to _mmb_whole_decimal(mmb_val_offset_arg, "offset")
+            catch mmb_val_offset_problem
+                set mmb_val_offset_ok to no
+            end
+            if mmb_val_offset_ok is no then
+                give back _mmb_validate_failure("offset must be a whole number", mmb_val_strict)
+            end
+        end
+        if mmb_val_offset < _mmb_zero then
+            give back _mmb_validate_failure("offset must not be negative", mmb_val_strict)
+        end
+        if mmb_val_size is _mmb_zero then
+            if mmb_val_parent_arg is nothing then
+                give back _mmb_validate_failure("size-zero box requires a parent end to resolve its extent", mmb_val_strict)
+            end
+        else if mmb_val_size < mmb_val_header then
+            give back _mmb_validate_failure("box size " + to_text(mmb_val_size) + " is smaller than its " + to_text(mmb_val_header) + "-byte header", mmb_val_strict)
+        end
+        set mmb_val_end to mmb_val_offset + mmb_val_size
+        if mmb_val_end > _mmb_u64_max then
+            give back _mmb_validate_failure("64-bit box size overflows: offset plus size exceeds the unsigned 64-bit range", mmb_val_strict)
+        end
+        if mmb_val_parent_arg is not nothing then
+            set mmb_val_parent to nothing
+            set mmb_val_parent_ok to yes
+            try
+                set mmb_val_parent to _mmb_whole_decimal(mmb_val_parent_arg, "parent end")
+            catch mmb_val_parent_problem
+                set mmb_val_parent_ok to no
+            end
+            if mmb_val_parent_ok is no then
+                give back _mmb_validate_failure("parent end must be a whole number", mmb_val_strict)
+            end
+            if mmb_val_parent < _mmb_zero then
+                give back _mmb_validate_failure("parent end must not be negative", mmb_val_strict)
+            end
+            if mmb_val_parent > _mmb_u64_max then
+                give back _mmb_validate_failure("parent end does not fit in 64 unsigned bits", mmb_val_strict)
+            end
+            if mmb_val_parent < mmb_val_offset then
+                give back _mmb_validate_failure("parent end is before the box offset", mmb_val_strict)
+            end
+            if mmb_val_size is _mmb_zero then
+                set mmb_val_end to mmb_val_parent
+                if mmb_val_parent - mmb_val_offset < mmb_val_header then
+                    give back _mmb_validate_failure("size-zero box does not have room for its " + to_text(mmb_val_header) + "-byte header before the parent boundary", mmb_val_strict)
+                end
+            else if mmb_val_end > mmb_val_parent then
+                give back _mmb_validate_failure("box exceeds its parent boundary", mmb_val_strict)
+            end
+        end
+        give back yes
+    end
+
+    to try_validate_box_size(value, header_size, parent_end, offset)
+        set mmb_tv_ok to validate_box_size(value, header_size, parent_end, offset, no)
+        if mmb_tv_ok is yes then
+            give back {ok: yes, valid: yes, error_code: "", error: "", reason: ""}
+        end
+        give back {ok: no, valid: no, error_code: "invalid_size", code: "invalid_size", error: "invalid box size", reason: "invalid box size", message: "invalid box size"}
+    end
+
+    export parse_box_header, try_parse_box_header, read_full_box
+    export iter_boxes, iter_boxes_page, create_iter_context, iter_context, box_type, validate_box_size, try_validate_box_size
+    export payload_view, payload_slice, payload_page, slice_payload
+end

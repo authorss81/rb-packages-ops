@@ -1,0 +1,951 @@
+// web_link_header - pure Redblue RFC 8288 Link header parser and writer.
+//
+// Public functions:
+//   parse_link_header    parse a Link header into a list of link records
+//   format_link_header   serialize link records back into a Link header
+//   find_link_by_rel     return every link carrying a relation type
+//   resolve_link_url     resolve a link URI against an absolute base URL
+//   get_link_param       read one parameter (rel, title, type, ...)
+//   has_link_rel         report whether any link carries a relation type
+//
+// Behaviour is modelled on the npm http-link-header package (MIT) and RFC 8288
+// Web Linking. Commas inside quoted strings and angle-bracket URI references do
+// not split entries. Every local carries a wlh_ prefix because Redblue
+// assignment searches live scopes before it writes a binding.
+
+module web_link_header
+    set wlh_max_header_length to 65536
+    set wlh_max_links to 1024
+    set wlh_max_params to 128
+
+    to wlh_fail(reason)
+        assert(no, "web_link_header: " + reason)
+        give back nothing
+    end
+
+    to wlh_as_text(value, fallback)
+        if value is nothing then
+            give back fallback
+        end
+        if is_text(value) then
+            give back value
+        end
+        give back to_text(value)
+    end
+
+    to wlh_field(record, key, fallback)
+        if is_record(record) then
+            if key is in keys(record) then
+                give back collections.field(record, key)
+            end
+        end
+        give back fallback
+    end
+
+    to wlh_has_char(value, needle)
+        if text.index_of(value, needle) is not nothing then
+            give back yes
+        end
+        give back no
+    end
+
+    to wlh_has_controls(value)
+        if not is_text(value) then
+            give back no
+        end
+        set wlh_hc_bytes to nothing
+        try
+            set wlh_hc_bytes to bytes.from_text(value)
+        catch error
+            give back yes
+        end
+        for each wlh_hc_byte in wlh_hc_bytes
+            if wlh_hc_byte is less than 32 and wlh_hc_byte is not 9 then
+                give back yes
+            end
+            if wlh_hc_byte is 127 then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to wlh_is_alpha(ch)
+        if ch is nothing then
+            give back no
+        end
+        if ch is "" then
+            give back no
+        end
+        if text.index_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", ch) is nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    to wlh_is_digit(ch)
+        if ch is nothing then
+            give back no
+        end
+        if ch is "" then
+            give back no
+        end
+        if text.index_of("0123456789", ch) is nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    to wlh_is_hex(ch)
+        if ch is nothing then
+            give back no
+        end
+        if ch is "" then
+            give back no
+        end
+        if text.index_of("0123456789abcdefABCDEF", ch) is nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    to wlh_is_token_char(ch)
+        if wlh_is_alpha(ch) then
+            give back yes
+        end
+        if wlh_is_digit(ch) then
+            give back yes
+        end
+        if ch is "!" or ch is "#" or ch is "$" or ch is "%" or ch is "&" or ch is "'" or ch is "*" or ch is "+" or ch is "-" or ch is "." or ch is "^" or ch is "_" or ch is "`" or ch is "|" or ch is "~" then
+            give back yes
+        end
+        give back no
+    end
+
+    to wlh_is_token(value)
+        if not is_text(value) then
+            give back no
+        end
+        if value is "" then
+            give back no
+        end
+        set wlh_it_index to 0
+        while wlh_it_index is less than length(value)
+            if not wlh_is_token_char(text.slice(value, wlh_it_index, 1)) then
+                give back no
+            end
+            set wlh_it_index to wlh_it_index + 1
+        end
+        give back yes
+    end
+
+    to wlh_is_scheme(value)
+        if not is_text(value) then
+            give back no
+        end
+        if value is "" then
+            give back no
+        end
+        if not wlh_is_alpha(text.slice(value, 0, 1)) then
+            give back no
+        end
+        set wlh_is_index to 1
+        while wlh_is_index is less than length(value)
+            set wlh_is_ch to text.slice(value, wlh_is_index, 1)
+            if not (wlh_is_alpha(wlh_is_ch) or wlh_is_digit(wlh_is_ch) or wlh_is_ch is "+" or wlh_is_ch is "-" or wlh_is_ch is ".") then
+                give back no
+            end
+            set wlh_is_index to wlh_is_index + 1
+        end
+        give back yes
+    end
+
+    to wlh_check_uri(uri)
+        if not is_text(uri) then
+            wlh_fail("link URI must be text")
+        end
+        if wlh_has_controls(uri) then
+            wlh_fail("link URI contains CR, LF, or NUL")
+        end
+        if wlh_has_char(uri, "<") or wlh_has_char(uri, ">") then
+            wlh_fail("link URI contains an angle bracket")
+        end
+        set wlh_cu_bytes to nothing
+        try
+            set wlh_cu_bytes to bytes.from_text(uri)
+        catch error
+            wlh_fail("link URI is not valid UTF-8 text")
+        end
+        for each wlh_cu_byte in wlh_cu_bytes
+            if wlh_cu_byte is less than 33 or wlh_cu_byte is 127 then
+                wlh_fail("link URI contains whitespace or a control byte")
+            end
+        end
+        set wlh_cu_index to 0
+        set wlh_cu_total to length(uri)
+        while wlh_cu_index is less than wlh_cu_total
+            if text.slice(uri, wlh_cu_index, 1) is "%" then
+                if wlh_cu_index + 2 is greater than or equal to wlh_cu_total then
+                    wlh_fail("invalid percent-encoding in link URI")
+                end
+                if not wlh_is_hex(text.slice(uri, wlh_cu_index + 1, 1)) then
+                    wlh_fail("invalid percent-encoding in link URI")
+                end
+                if not wlh_is_hex(text.slice(uri, wlh_cu_index + 2, 1)) then
+                    wlh_fail("invalid percent-encoding in link URI")
+                end
+                set wlh_cu_index to wlh_cu_index + 3
+            else
+                set wlh_cu_index to wlh_cu_index + 1
+            end
+        end
+        give back yes
+    end
+
+    to wlh_split_links(input)
+        set wlh_sl_parts to []
+        set wlh_sl_current to ""
+        set wlh_sl_in_angle to no
+        set wlh_sl_in_quote to no
+        set wlh_sl_escaped to no
+        set wlh_sl_index to 0
+        while wlh_sl_index is less than length(input)
+            set wlh_sl_ch to text.slice(input, wlh_sl_index, 1)
+            if wlh_sl_in_angle then
+                set wlh_sl_current to wlh_sl_current + wlh_sl_ch
+                if wlh_sl_ch is ">" then
+                    set wlh_sl_in_angle to no
+                end
+            else if wlh_sl_in_quote then
+                set wlh_sl_current to wlh_sl_current + wlh_sl_ch
+                if wlh_sl_escaped then
+                    set wlh_sl_escaped to no
+                else if wlh_sl_ch is "\\" then
+                    set wlh_sl_escaped to yes
+                else if wlh_sl_ch is "\"" then
+                    set wlh_sl_in_quote to no
+                end
+            else if wlh_sl_ch is "<" then
+                set wlh_sl_current to wlh_sl_current + wlh_sl_ch
+                set wlh_sl_in_angle to yes
+            else if wlh_sl_ch is "\"" then
+                set wlh_sl_current to wlh_sl_current + wlh_sl_ch
+                set wlh_sl_in_quote to yes
+            else if wlh_sl_ch is "," then
+                set wlh_sl_parts to push(wlh_sl_parts, wlh_sl_current)
+                set wlh_sl_current to ""
+            else
+                set wlh_sl_current to wlh_sl_current + wlh_sl_ch
+            end
+            set wlh_sl_index to wlh_sl_index + 1
+        end
+        if wlh_sl_in_angle then
+            wlh_fail("unterminated angle-bracket URI reference")
+        end
+        if wlh_sl_in_quote then
+            wlh_fail("unterminated quoted string in header")
+        end
+        set wlh_sl_parts to push(wlh_sl_parts, wlh_sl_current)
+        give back wlh_sl_parts
+    end
+
+    to wlh_split_params(input)
+        set wlh_sp_parts to []
+        set wlh_sp_current to ""
+        set wlh_sp_in_quote to no
+        set wlh_sp_escaped to no
+        set wlh_sp_index to 0
+        while wlh_sp_index is less than length(input)
+            set wlh_sp_ch to text.slice(input, wlh_sp_index, 1)
+            if wlh_sp_in_quote then
+                set wlh_sp_current to wlh_sp_current + wlh_sp_ch
+                if wlh_sp_escaped then
+                    set wlh_sp_escaped to no
+                else if wlh_sp_ch is "\\" then
+                    set wlh_sp_escaped to yes
+                else if wlh_sp_ch is "\"" then
+                    set wlh_sp_in_quote to no
+                end
+            else if wlh_sp_ch is "\"" then
+                set wlh_sp_current to wlh_sp_current + wlh_sp_ch
+                set wlh_sp_in_quote to yes
+            else if wlh_sp_ch is ";" then
+                set wlh_sp_parts to push(wlh_sp_parts, wlh_sp_current)
+                set wlh_sp_current to ""
+            else
+                set wlh_sp_current to wlh_sp_current + wlh_sp_ch
+            end
+            set wlh_sp_index to wlh_sp_index + 1
+        end
+        if wlh_sp_in_quote then
+            wlh_fail("unterminated quoted string in parameter")
+        end
+        set wlh_sp_parts to push(wlh_sp_parts, wlh_sp_current)
+        give back wlh_sp_parts
+    end
+
+    to wlh_is_unquoted_param(value)
+        if not is_text(value) then
+            give back no
+        end
+        if value is "" then
+            give back no
+        end
+        set wlh_iu_index to 0
+        while wlh_iu_index is less than length(value)
+            set wlh_iu_ch to text.slice(value, wlh_iu_index, 1)
+            if wlh_iu_ch is "\"" or wlh_iu_ch is " " or wlh_iu_ch is "\t" then
+                give back no
+            end
+            if wlh_iu_ch is ";" or wlh_iu_ch is "," or wlh_iu_ch is "<" or wlh_iu_ch is ">" then
+                give back no
+            end
+            set wlh_iu_index to wlh_iu_index + 1
+        end
+        give back yes
+    end
+
+    to wlh_unquote(value)
+        set wlh_uq_text to trim(value)
+        if wlh_uq_text is "" then
+            give back ""
+        end
+        if not starts_with(wlh_uq_text, "\"") then
+            if wlh_has_char(wlh_uq_text, "\"") then
+                wlh_fail("malformed quoted parameter")
+            end
+            if not wlh_is_unquoted_param(wlh_uq_text) then
+                wlh_fail("invalid unquoted parameter value")
+            end
+            give back wlh_uq_text
+        end
+        if length(wlh_uq_text) is less than 2 then
+            wlh_fail("unterminated quoted parameter")
+        end
+        if not ends_with(wlh_uq_text, "\"") then
+            wlh_fail("unterminated quoted parameter")
+        end
+        set wlh_uq_inner to text.slice(wlh_uq_text, 1, length(wlh_uq_text) - 2)
+        if wlh_has_controls(wlh_uq_inner) then
+            wlh_fail("parameter contains CR, LF, or NUL")
+        end
+        set wlh_uq_output to ""
+        set wlh_uq_index to 0
+        set wlh_uq_escaped to no
+        while wlh_uq_index is less than length(wlh_uq_inner)
+            set wlh_uq_ch to text.slice(wlh_uq_inner, wlh_uq_index, 1)
+            if wlh_uq_escaped then
+                set wlh_uq_output to wlh_uq_output + wlh_uq_ch
+                set wlh_uq_escaped to no
+            else if wlh_uq_ch is "\\" then
+                set wlh_uq_escaped to yes
+            else
+                set wlh_uq_output to wlh_uq_output + wlh_uq_ch
+            end
+            set wlh_uq_index to wlh_uq_index + 1
+        end
+        if wlh_uq_escaped then
+            wlh_fail("dangling backslash in quoted parameter")
+        end
+        give back wlh_uq_output
+    end
+
+    to wlh_rel_tokens(value)
+        set wlh_rt_tokens to []
+        if not is_text(value) then
+            give back wlh_rt_tokens
+        end
+        set wlh_rt_index to 0
+        set wlh_rt_current to ""
+        while wlh_rt_index is less than length(value)
+            set wlh_rt_ch to text.slice(value, wlh_rt_index, 1)
+            if wlh_rt_ch is " " or wlh_rt_ch is "\t" then
+                if wlh_rt_current is not "" then
+                    set wlh_rt_tokens to push(wlh_rt_tokens, wlh_rt_current)
+                    set wlh_rt_current to ""
+                end
+            else
+                set wlh_rt_current to wlh_rt_current + wlh_rt_ch
+            end
+            set wlh_rt_index to wlh_rt_index + 1
+        end
+        if wlh_rt_current is not "" then
+            set wlh_rt_tokens to push(wlh_rt_tokens, wlh_rt_current)
+        end
+        give back wlh_rt_tokens
+    end
+
+    to wlh_parse_params(rest)
+        set wlh_pp_params to []
+        set wlh_pp_rel to ""
+        set wlh_pp_rels to []
+        set wlh_pp_title to ""
+        set wlh_pp_type to ""
+        set wlh_pp_seen_title to no
+        set wlh_pp_seen_type to no
+        set wlh_pp_count to 0
+        for each wlh_pp_segment in wlh_split_params(rest)
+            set wlh_pp_segment_text to trim(wlh_pp_segment)
+            if wlh_pp_segment_text is not "" then
+                set wlh_pp_count to wlh_pp_count + 1
+                if wlh_pp_count is greater than wlh_max_params then
+                    wlh_fail("too many link parameters")
+                end
+                set wlh_pp_eq to text.index_of(wlh_pp_segment_text, "=")
+                set wlh_pp_name to ""
+                set wlh_pp_value to ""
+                set wlh_pp_bare to yes
+                if wlh_pp_eq is nothing then
+                    set wlh_pp_name to lowercase(trim(wlh_pp_segment_text))
+                else
+                    set wlh_pp_bare to no
+                    set wlh_pp_name to lowercase(trim(text.slice(wlh_pp_segment_text, 0, wlh_pp_eq)))
+                    set wlh_pp_value to wlh_unquote(text.slice(wlh_pp_segment_text, wlh_pp_eq + 1, length(wlh_pp_segment_text) - wlh_pp_eq - 1))
+                end
+                if not wlh_is_token(wlh_pp_name) then
+                    wlh_fail("invalid link parameter name")
+                end
+                if wlh_has_controls(wlh_pp_value) then
+                    wlh_fail("link parameter contains CR, LF, or NUL")
+                end
+                set wlh_pp_params to push(wlh_pp_params, {name: wlh_pp_name, value: wlh_pp_value, bare: wlh_pp_bare})
+                if wlh_pp_name is "rel" then
+                    if wlh_pp_rel is not "" then
+                        set wlh_pp_rel to wlh_pp_rel + " "
+                    end
+                    set wlh_pp_rel to wlh_pp_rel + wlh_pp_value
+                    for each wlh_pp_token in wlh_rel_tokens(wlh_pp_value)
+                        set wlh_pp_rels to push(wlh_pp_rels, wlh_pp_token)
+                    end
+                else if wlh_pp_name is "title" then
+                    if wlh_pp_seen_title is no then
+                        set wlh_pp_title to wlh_pp_value
+                        set wlh_pp_seen_title to yes
+                    end
+                else if wlh_pp_name is "type" then
+                    if wlh_pp_seen_type is no then
+                        set wlh_pp_type to wlh_pp_value
+                        set wlh_pp_seen_type to yes
+                    end
+                end
+            end
+        end
+        give back {
+            params: wlh_pp_params,
+            rel: wlh_pp_rel,
+            rels: wlh_pp_rels,
+            title: wlh_pp_title,
+            type: wlh_pp_type
+        }
+    end
+
+    to wlh_parse_one(segment)
+        set wlh_po_text to trim(segment)
+        if wlh_po_text is "" then
+            give back nothing
+        end
+        if not starts_with(wlh_po_text, "<") then
+            wlh_fail("link URI must be enclosed in angle brackets")
+        end
+        set wlh_po_close to text.index_of(wlh_po_text, ">")
+        if wlh_po_close is nothing then
+            wlh_fail("unterminated angle-bracket URI reference")
+        end
+        if wlh_po_close is less than 1 then
+            wlh_fail("malformed angle-bracket URI reference")
+        end
+        set wlh_po_uri to text.slice(wlh_po_text, 1, wlh_po_close - 1)
+        wlh_check_uri(wlh_po_uri)
+        set wlh_po_rest to trim(text.slice(wlh_po_text, wlh_po_close + 1, length(wlh_po_text) - wlh_po_close - 1))
+        set wlh_po_parsed to {params: [], rel: "", rels: [], title: "", type: ""}
+        if wlh_po_rest is not "" then
+            if not starts_with(wlh_po_rest, ";") then
+                wlh_fail("unexpected text after a link URI")
+            end
+            set wlh_po_parsed to wlh_parse_params(wlh_po_rest)
+        end
+        give back {
+            uri: wlh_po_uri,
+            href: wlh_po_uri,
+            rel: wlh_po_parsed.rel,
+            rels: wlh_po_parsed.rels,
+            title: wlh_po_parsed.title,
+            type: wlh_po_parsed.type,
+            params: wlh_po_parsed.params
+        }
+    end
+
+    // Parse an RFC 8288 Link header into a list of link records. A leading
+    // "Link:" field name is accepted when present.
+    to parse_link_header(header)
+        if header is nothing then
+            give back []
+        end
+        if not is_text(header) then
+            wlh_fail("parse_link_header expects a text header")
+        end
+        if length(header) is greater than wlh_max_header_length then
+            wlh_fail("header is too long")
+        end
+        if wlh_has_controls(header) then
+            wlh_fail("header contains CR, LF, or NUL")
+        end
+        set wlh_parse_text to trim(header)
+        if wlh_parse_text is "" then
+            give back []
+        end
+        set wlh_parse_colon to text.index_of(wlh_parse_text, ":")
+        if wlh_parse_colon is not nothing then
+            set wlh_parse_label to lowercase(trim(text.slice(wlh_parse_text, 0, wlh_parse_colon)))
+            if wlh_parse_label is "link" then
+                set wlh_parse_text to trim(text.slice(wlh_parse_text, wlh_parse_colon + 1, length(wlh_parse_text) - wlh_parse_colon - 1))
+            end
+        end
+        set wlh_parse_links to []
+        set wlh_parse_count to 0
+        for each wlh_parse_segment in wlh_split_links(wlh_parse_text)
+            set wlh_parse_one_result to wlh_parse_one(wlh_parse_segment)
+            if wlh_parse_one_result is not nothing then
+                set wlh_parse_count to wlh_parse_count + 1
+                if wlh_parse_count is greater than wlh_max_links then
+                    wlh_fail("too many links")
+                end
+                set wlh_parse_links to push(wlh_parse_links, wlh_parse_one_result)
+            end
+        end
+        give back wlh_parse_links
+    end
+
+    to wlh_remove_last_segment(value)
+        set wlh_rls_slash to text.last_index_of(value, "/")
+        if wlh_rls_slash is nothing then
+            give back ""
+        end
+        give back text.slice(value, 0, wlh_rls_slash)
+    end
+
+    // RFC 3986 section 5.2.4: remove "." and ".." path segments.
+    to wlh_remove_dot_segments(path)
+        set wlh_rds_input to path
+        set wlh_rds_output to ""
+        while length(wlh_rds_input) is greater than 0
+            if starts_with(wlh_rds_input, "../") then
+                set wlh_rds_input to text.slice(wlh_rds_input, 3, length(wlh_rds_input) - 3)
+            else if starts_with(wlh_rds_input, "./") then
+                set wlh_rds_input to text.slice(wlh_rds_input, 2, length(wlh_rds_input) - 2)
+            else if starts_with(wlh_rds_input, "/./") then
+                set wlh_rds_input to "/" + text.slice(wlh_rds_input, 3, length(wlh_rds_input) - 3)
+            else if wlh_rds_input is "/." then
+                set wlh_rds_input to "/"
+            else if starts_with(wlh_rds_input, "/../") then
+                set wlh_rds_input to "/" + text.slice(wlh_rds_input, 4, length(wlh_rds_input) - 4)
+                set wlh_rds_output to wlh_remove_last_segment(wlh_rds_output)
+            else if wlh_rds_input is "/.." then
+                set wlh_rds_input to "/"
+                set wlh_rds_output to wlh_remove_last_segment(wlh_rds_output)
+            else if wlh_rds_input is "." or wlh_rds_input is ".." then
+                set wlh_rds_input to ""
+            else
+                set wlh_rds_first to ""
+                if starts_with(wlh_rds_input, "/") then
+                    set wlh_rds_rest to text.slice(wlh_rds_input, 1, length(wlh_rds_input) - 1)
+                    set wlh_rds_slash to text.index_of(wlh_rds_rest, "/")
+                    if wlh_rds_slash is nothing then
+                        set wlh_rds_first to wlh_rds_input
+                        set wlh_rds_input to ""
+                    else
+                        set wlh_rds_first to text.slice(wlh_rds_input, 0, wlh_rds_slash + 1)
+                        set wlh_rds_input to text.slice(wlh_rds_input, wlh_rds_slash + 1, length(wlh_rds_input) - wlh_rds_slash - 1)
+                    end
+                else
+                    set wlh_rds_slash to text.index_of(wlh_rds_input, "/")
+                    if wlh_rds_slash is nothing then
+                        set wlh_rds_first to wlh_rds_input
+                        set wlh_rds_input to ""
+                    else
+                        set wlh_rds_first to text.slice(wlh_rds_input, 0, wlh_rds_slash)
+                        set wlh_rds_input to text.slice(wlh_rds_input, wlh_rds_slash, length(wlh_rds_input) - wlh_rds_slash)
+                    end
+                end
+                set wlh_rds_output to wlh_rds_output + wlh_rds_first
+            end
+        end
+        give back wlh_rds_output
+    end
+
+    to wlh_parse_uri(raw)
+        if not is_text(raw) then
+            wlh_fail("resolve_link_url expects a text URI")
+        end
+        set wlh_pu_text to trim(raw)
+        if wlh_has_controls(wlh_pu_text) then
+            wlh_fail("URI contains CR, LF, or NUL")
+        end
+        wlh_check_uri(wlh_pu_text)
+        set wlh_pu_fragment to nothing
+        set wlh_pu_hash to text.index_of(wlh_pu_text, "#")
+        if wlh_pu_hash is not nothing then
+            set wlh_pu_fragment to text.slice(wlh_pu_text, wlh_pu_hash + 1, length(wlh_pu_text) - wlh_pu_hash - 1)
+            set wlh_pu_text to text.slice(wlh_pu_text, 0, wlh_pu_hash)
+        end
+        set wlh_pu_query to nothing
+        set wlh_pu_question to text.index_of(wlh_pu_text, "?")
+        if wlh_pu_question is not nothing then
+            set wlh_pu_query to text.slice(wlh_pu_text, wlh_pu_question + 1, length(wlh_pu_text) - wlh_pu_question - 1)
+            set wlh_pu_text to text.slice(wlh_pu_text, 0, wlh_pu_question)
+        end
+        set wlh_pu_scheme to nothing
+        set wlh_pu_colon to text.index_of(wlh_pu_text, ":")
+        if wlh_pu_colon is not nothing then
+            set wlh_pu_slash to text.index_of(wlh_pu_text, "/")
+            set wlh_pu_scheme_position to no
+            if wlh_pu_slash is nothing then
+                set wlh_pu_scheme_position to yes
+            else if wlh_pu_colon is less than wlh_pu_slash then
+                set wlh_pu_scheme_position to yes
+            end
+            if wlh_pu_scheme_position then
+                set wlh_pu_candidate to text.slice(wlh_pu_text, 0, wlh_pu_colon)
+                if wlh_is_scheme(wlh_pu_candidate) then
+                    set wlh_pu_scheme to lowercase(wlh_pu_candidate)
+                    set wlh_pu_text to text.slice(wlh_pu_text, wlh_pu_colon + 1, length(wlh_pu_text) - wlh_pu_colon - 1)
+                end
+            end
+        end
+        set wlh_pu_authority to nothing
+        set wlh_pu_path to wlh_pu_text
+        if starts_with(wlh_pu_text, "//") then
+            set wlh_pu_after to text.slice(wlh_pu_text, 2, length(wlh_pu_text) - 2)
+            set wlh_pu_slash2 to text.index_of(wlh_pu_after, "/")
+            if wlh_pu_slash2 is nothing then
+                set wlh_pu_authority to wlh_pu_after
+                set wlh_pu_path to ""
+            else
+                set wlh_pu_authority to text.slice(wlh_pu_after, 0, wlh_pu_slash2)
+                set wlh_pu_path to text.slice(wlh_pu_after, wlh_pu_slash2, length(wlh_pu_after) - wlh_pu_slash2)
+            end
+        end
+        give back {
+            scheme: wlh_pu_scheme,
+            authority: wlh_pu_authority,
+            path: wlh_pu_path,
+            query: wlh_pu_query,
+            fragment: wlh_pu_fragment
+        }
+    end
+
+    to wlh_format_uri(parts)
+        set wlh_fu_output to ""
+        if parts.scheme is not nothing and parts.scheme is not "" then
+            set wlh_fu_output to wlh_fu_output + lowercase(parts.scheme) + ":"
+        end
+        if parts.authority is not nothing then
+            set wlh_fu_output to wlh_fu_output + "//" + parts.authority
+        end
+        if parts.path is not nothing then
+            set wlh_fu_output to wlh_fu_output + parts.path
+        end
+        if parts.query is not nothing then
+            set wlh_fu_output to wlh_fu_output + "?" + parts.query
+        end
+        if parts.fragment is not nothing then
+            set wlh_fu_output to wlh_fu_output + "#" + parts.fragment
+        end
+        give back wlh_fu_output
+    end
+
+    to wlh_merge_path(base, reference_path)
+        if base.authority is not nothing and base.path is "" then
+            give back "/" + reference_path
+        end
+        set wlh_mp_slash to text.last_index_of(base.path, "/")
+        if wlh_mp_slash is nothing then
+            give back reference_path
+        end
+        give back text.slice(base.path, 0, wlh_mp_slash + 1) + reference_path
+    end
+
+    // RFC 3986 section 5.2 reference resolution.
+    to wlh_resolve(base_text, reference_text)
+        set wlh_res_base to wlh_parse_uri(base_text)
+        set wlh_res_ref to wlh_parse_uri(reference_text)
+        if wlh_res_base.scheme is nothing then
+            wlh_fail("resolve_link_url needs an absolute base URL")
+        end
+        if wlh_res_ref.scheme is not nothing then
+            give back wlh_format_uri({
+                scheme: wlh_res_ref.scheme,
+                authority: wlh_res_ref.authority,
+                path: wlh_remove_dot_segments(wlh_res_ref.path),
+                query: wlh_res_ref.query,
+                fragment: wlh_res_ref.fragment
+            })
+        end
+        set wlh_res_result to {
+            scheme: wlh_res_base.scheme,
+            authority: wlh_res_base.authority,
+            path: wlh_res_base.path,
+            query: wlh_res_base.query,
+            fragment: wlh_res_ref.fragment
+        }
+        if wlh_res_ref.authority is not nothing then
+            set wlh_res_result.authority to wlh_res_ref.authority
+            set wlh_res_result.path to wlh_remove_dot_segments(wlh_res_ref.path)
+            set wlh_res_result.query to wlh_res_ref.query
+        else if wlh_res_ref.path is "" then
+            if wlh_res_ref.query is not nothing then
+                set wlh_res_result.query to wlh_res_ref.query
+            end
+        else
+            if starts_with(wlh_res_ref.path, "/") then
+                set wlh_res_result.path to wlh_remove_dot_segments(wlh_res_ref.path)
+            else
+                set wlh_res_result.path to wlh_remove_dot_segments(wlh_merge_path(wlh_res_base, wlh_res_ref.path))
+            end
+            set wlh_res_result.query to wlh_res_ref.query
+        end
+        give back wlh_format_uri(wlh_res_result)
+    end
+
+    // Resolve a link record or URI text against an absolute base URL.
+    to resolve_link_url(link, base)
+        set wlh_rl_uri to ""
+        if is_record(link) then
+            set wlh_rl_uri to wlh_as_text(wlh_field(link, "uri", wlh_field(link, "href", "")), "")
+        else
+            set wlh_rl_uri to wlh_as_text(link, "")
+        end
+        if not is_text(base) then
+            wlh_fail("resolve_link_url expects a text base URL")
+        end
+        give back wlh_resolve(base, wlh_rl_uri)
+    end
+
+    to wlh_format_value(value)
+        if not is_text(value) then
+            set wlh_fv_text to to_text(value)
+        else
+            set wlh_fv_text to value
+        end
+        if wlh_has_controls(wlh_fv_text) then
+            wlh_fail("parameter contains CR, LF, or NUL")
+        end
+        if wlh_is_token(wlh_fv_text) then
+            give back wlh_fv_text
+        end
+        set wlh_fv_output to ""
+        set wlh_fv_index to 0
+        while wlh_fv_index is less than length(wlh_fv_text)
+            set wlh_fv_ch to text.slice(wlh_fv_text, wlh_fv_index, 1)
+            if wlh_fv_ch is "\\" or wlh_fv_ch is "\"" then
+                set wlh_fv_output to wlh_fv_output + "\\" + wlh_fv_ch
+            else
+                set wlh_fv_output to wlh_fv_output + wlh_fv_ch
+            end
+            set wlh_fv_index to wlh_fv_index + 1
+        end
+        give back "\"" + wlh_fv_output + "\""
+    end
+
+    to wlh_entries_have(entries, name)
+        for each wlh_eh_entry in entries
+            set wlh_eh_name to lowercase(wlh_as_text(wlh_field(wlh_eh_entry, "name", wlh_field(wlh_eh_entry, "key", "")), ""))
+            if wlh_eh_name is name then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to wlh_add_known(entries, link, name)
+        set wlh_ak_value to wlh_as_text(wlh_field(link, name, ""), "")
+        if wlh_ak_value is not "" and not wlh_entries_have(entries, name) then
+            set wlh_ak_entries to push(entries, {name: name, value: wlh_ak_value, bare: no})
+            give back wlh_ak_entries
+        end
+        give back entries
+    end
+
+    to wlh_link_params(link)
+        set wlh_lp_entries to []
+        set wlh_lp_raw to wlh_field(link, "params", nothing)
+        if is_list(wlh_lp_raw) then
+            for each wlh_lp_item in wlh_lp_raw
+                if is_record(wlh_lp_item) then
+                    set wlh_lp_entries to push(wlh_lp_entries, wlh_lp_item)
+                end
+            end
+        else if is_record(wlh_lp_raw) then
+            for each wlh_lp_key in keys(wlh_lp_raw)
+                set wlh_lp_entries to push(wlh_lp_entries, {name: wlh_lp_key, value: collections.field(wlh_lp_raw, wlh_lp_key), bare: no})
+            end
+        end
+        set wlh_lp_entries to wlh_add_known(wlh_lp_entries, link, "rel")
+        set wlh_lp_entries to wlh_add_known(wlh_lp_entries, link, "title")
+        set wlh_lp_entries to wlh_add_known(wlh_lp_entries, link, "type")
+        give back wlh_lp_entries
+    end
+
+    to wlh_format_one(link, base)
+        if not is_record(link) then
+            wlh_fail("format_link_header expects link records")
+        end
+        set wlh_fo_uri to wlh_as_text(wlh_field(link, "uri", wlh_field(link, "href", "")), "")
+        if base is not nothing and base is not "" then
+            set wlh_fo_uri to wlh_resolve(wlh_as_text(base, ""), wlh_fo_uri)
+        end
+        wlh_check_uri(wlh_fo_uri)
+        set wlh_fo_output to "<" + wlh_fo_uri + ">"
+        for each wlh_fo_entry in wlh_link_params(link)
+            set wlh_fo_name to wlh_as_text(wlh_field(wlh_fo_entry, "name", wlh_field(wlh_fo_entry, "key", "")), "")
+            set wlh_fo_bare to wlh_field(wlh_fo_entry, "bare", no)
+            if not wlh_is_token(wlh_fo_name) then
+                wlh_fail("invalid link parameter name")
+            end
+            set wlh_fo_output to wlh_fo_output + "; " + wlh_fo_name
+            if wlh_fo_bare is not yes then
+                set wlh_fo_output to wlh_fo_output + "=" + wlh_format_value(wlh_field(wlh_fo_entry, "value", ""))
+            end
+        end
+        give back wlh_fo_output
+    end
+
+    // Serialize one link record or a list of link records. An optional base URL
+    // resolves relative URIs before they are written.
+    to format_link_header(links, base)
+        if links is nothing then
+            give back ""
+        end
+        set wlh_fmt_list to []
+        if is_list(links) then
+            set wlh_fmt_list to links
+        else if is_record(links) then
+            set wlh_fmt_refs to wlh_field(links, "refs", nothing)
+            if is_list(wlh_fmt_refs) then
+                set wlh_fmt_list to wlh_fmt_refs
+            else
+                set wlh_fmt_list to [links]
+            end
+        else
+            wlh_fail("format_link_header expects a link record or list")
+        end
+        set wlh_fmt_parts to []
+        for each wlh_fmt_link in wlh_fmt_list
+            set wlh_fmt_parts to push(wlh_fmt_parts, wlh_format_one(wlh_fmt_link, base))
+        end
+        give back text.join(wlh_fmt_parts, ", ")
+    end
+
+    to wlh_link_has_rel(link, target)
+        if not is_record(link) then
+            give back no
+        end
+        set wlh_lhr_target to lowercase(target)
+        set wlh_lhr_rels to wlh_field(link, "rels", nothing)
+        if is_list(wlh_lhr_rels) then
+            for each wlh_lhr_token in wlh_lhr_rels
+                if lowercase(wlh_as_text(wlh_lhr_token, "")) is wlh_lhr_target then
+                    give back yes
+                end
+            end
+        end
+        set wlh_lhr_text to wlh_as_text(wlh_field(link, "rel", ""), "")
+        for each wlh_lhr_text_token in wlh_rel_tokens(wlh_lhr_text)
+            if lowercase(wlh_lhr_text_token) is wlh_lhr_target then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    // Return every link whose rel attribute carries the requested relation.
+    to find_link_by_rel(links, rel)
+        set wlh_find_matches to []
+        if links is nothing then
+            give back wlh_find_matches
+        end
+        set wlh_find_list to []
+        if is_text(links) then
+            set wlh_find_list to parse_link_header(links)
+        else if is_list(links) then
+            set wlh_find_list to links
+        else if is_record(links) then
+            set wlh_find_refs to wlh_field(links, "refs", nothing)
+            if is_list(wlh_find_refs) then
+                set wlh_find_list to wlh_find_refs
+            else if wlh_field(links, "uri", wlh_field(links, "href", nothing)) is not nothing then
+                set wlh_find_list to [links]
+            end
+        end
+        set wlh_find_target to wlh_as_text(rel, "")
+        for each wlh_find_link in wlh_find_list
+            if wlh_link_has_rel(wlh_find_link, wlh_find_target) then
+                set wlh_find_matches to push(wlh_find_matches, wlh_find_link)
+            end
+        end
+        give back wlh_find_matches
+    end
+
+    // True when at least one link carries the requested relation.
+    to has_link_rel(links, rel)
+        if length(find_link_by_rel(links, rel)) is greater than 0 then
+            give back yes
+        end
+        give back no
+    end
+
+    // Read one parameter from a link record (or from the first link of a
+    // header string). Returns the optional fallback when it is absent.
+    to get_link_param(link, name, fallback)
+        set wlh_gp_record to link
+        if is_text(link) then
+            set wlh_gp_parsed to parse_link_header(link)
+            if length(wlh_gp_parsed) is greater than 0 then
+                set wlh_gp_record to wlh_gp_parsed[0]
+            else
+                set wlh_gp_record to nothing
+            end
+        end
+        if not is_record(wlh_gp_record) then
+            give back fallback
+        end
+        set wlh_gp_target to lowercase(wlh_as_text(name, ""))
+        set wlh_gp_params to wlh_field(wlh_gp_record, "params", nothing)
+        if is_list(wlh_gp_params) then
+            for each wlh_gp_entry in wlh_gp_params
+                if is_record(wlh_gp_entry) then
+                    set wlh_gp_entry_name to lowercase(wlh_as_text(wlh_field(wlh_gp_entry, "name", wlh_field(wlh_gp_entry, "key", "")), ""))
+                    if wlh_gp_entry_name is wlh_gp_target then
+                        give back wlh_as_text(wlh_field(wlh_gp_entry, "value", ""), "")
+                    end
+                end
+            end
+        end
+        if is_record(wlh_gp_params) then
+            if wlh_gp_target is in keys(wlh_gp_params) then
+                give back wlh_as_text(collections.field(wlh_gp_params, wlh_gp_target), "")
+            end
+        end
+        if wlh_gp_target is "rel" then
+            set wlh_gp_direct to wlh_as_text(wlh_field(wlh_gp_record, "rel", ""), "")
+            if wlh_gp_direct is not "" then
+                give back wlh_gp_direct
+            end
+        end
+        if wlh_gp_target is "title" then
+            set wlh_gp_direct to wlh_as_text(wlh_field(wlh_gp_record, "title", ""), "")
+            if wlh_gp_direct is not "" then
+                give back wlh_gp_direct
+            end
+        end
+        if wlh_gp_target is "type" then
+            set wlh_gp_direct to wlh_as_text(wlh_field(wlh_gp_record, "type", ""), "")
+            if wlh_gp_direct is not "" then
+                give back wlh_gp_direct
+            end
+        end
+        give back fallback
+    end
+
+    export parse_link_header, format_link_header, find_link_by_rel, resolve_link_url, get_link_param, has_link_rel
+end
