@@ -1,0 +1,946 @@
+// sys_humantime — exact human duration parsing and formatting.
+//
+// Durations are stored as non-negative whole nanoseconds. The parser accepts
+// the unit set ns, us, ms, s, m, h, d and w (with common aliases), supports
+// fractional components, adjacent or space-separated components, and repeated
+// units. Every component and plain decimal second string is scaled with exact
+// integer/decimal digit arithmetic; a fraction that cannot land on a whole
+// nanosecond is rejected instead of rounded. Text forms never tolerate a
+// nonzero residual. Numeric seconds are accepted only when the input double
+// round-trips exactly to the whole nanosecond value (no ULP tolerance window),
+// so fractional nanoseconds are never silently collapsed into a neighbor. The
+// seconds-form APIs likewise reject durations whose nanosecond value cannot be
+// represented distinctly as an IEEE-754 seconds double, preventing near-maximum
+// values from changing identity across parse_secs/duration_nanos.
+//
+// Redblue numbers are IEEE-754 doubles, so the exact whole-nanosecond range is
+// 0..9007199254740991 (2^53 - 1). Values outside that range, including values
+// beyond the signed 64-bit nanosecond range, raise a range error instead of
+// silently wrapping or losing precision.
+//
+// Hardening: input length is capped at 4096 codepoints, whitespace and case
+// folding are pinned to ASCII (with explicit µ/μ/Μ aliases), text slicing is
+// codepoint-safe, and every validation failure is an immediate typed raise so
+// malformed input can never fall through to a unit fallback or non-advancing
+// parse loop. Finiteness is checked with non-throwing comparisons (NaN
+// self-inequality plus explicit finite bounds), never non-finite arithmetic,
+// and runtime arithmetic traps are translated to typed sys_humantime errors.
+// Hyphens inside a unit token are normalized, while a leading or numeric sign
+// hyphen reports the negative-duration error class. Every public text entry
+// point explicitly round-trips text through the UTF-8 byte codec and rejects
+// malformed text objects with a typed sys_humantime error.
+//
+// The grammar and unit semantics follow Go time.ParseDuration (BSD-3-Clause,
+// https://pkg.go.dev/time#ParseDuration), Rust humantime (MIT OR
+// Apache-2.0, https://docs.rs/humantime), and Python pytimeparse (MIT,
+// https://pypi.org/project/pytimeparse/). This is an original pure Redblue
+// implementation with no FFI or external processes.
+module sys_humantime
+    constant HT_MAX_SAFE to 9007199254740991
+    constant HT_MAX_FINITE to 1.7976931348623157e308
+    // Exact double upper bound for numeric seconds: the nearest representable
+    // double to HT_MAX_SAFE / HT_NANOS_PER_SECOND. Values above this bound can
+    // only round to an unsafe integer nanosecond count and are rejected.
+    constant HT_MAX_SECONDS to 9007199.254740991
+    constant HT_NANOS_PER_SECOND to 1000000000
+    constant HT_MAX_TEXT_LENGTH to 4096
+    constant HT_POW10 to [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000]
+    // Numeric seconds are IEEE-754 doubles. A numeric input is accepted only
+    // when the rounded whole-nanosecond count divided by 1e9 is the identical
+    // double value, so fractional nanoseconds are never silently collapsed.
+    // Text inputs use an exact zero residual instead.
+    to _ht_fail(reason)
+        assert(no, "sys_humantime: " + reason)
+        give back nothing
+    end
+    // Validate that a public text input is a real text value and round-trips
+    // through the UTF-8 byte codec. The current runtime rejects invalid UTF-8
+    // at bytes.text, but if a runtime ever surfaces a malformed text object we
+    // fail here with a typed sys_humantime error instead of slicing it.
+    to _ht_require_text(source, reason)
+        if not is_text(source) then
+            _ht_fail(reason)
+            give back no
+        end
+        set ht_rt_ok to no
+        try
+            set ht_rt_bytes to bytes.from_text(source)
+            set ht_rt_text to bytes.text(ht_rt_bytes)
+            if ht_rt_text is source then
+                set ht_rt_ok to yes
+            end
+        catch error of Runtime
+            set ht_rt_ok to no
+        end
+        if not ht_rt_ok then
+            _ht_fail("text must be valid UTF-8")
+            give back no
+        end
+        give back yes
+    end
+    to _ht_is_digit(character)
+        if is_text(character) then
+            if length(character) is 1 then
+                give back text.index_of("0123456789", character) is not nothing
+            end
+        end
+        give back no
+    end
+    to _ht_ascii_lower_character(character)
+        if not is_text(character) then
+            give back ""
+        end
+        if length(character) is not 1 then
+            give back ""
+        end
+        set ht_alc_index to text.index_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ", character)
+        if ht_alc_index is not nothing then
+            give back text.slice("abcdefghijklmnopqrstuvwxyz", ht_alc_index, 1)
+        end
+        if character is "Μ" then
+            give back "μ"
+        end
+        give back character
+    end
+    to _ht_ascii_lower(value)
+        if not is_text(value) then
+            give back value
+        end
+        set ht_al_result to ""
+        set ht_al_index to 0
+        while ht_al_index < length(value)
+            set ht_al_result to ht_al_result + _ht_ascii_lower_character(text.slice(value, ht_al_index, 1))
+            set ht_al_index to ht_al_index + 1
+        end
+        give back ht_al_result
+    end
+    to _ht_is_ascii_letter(character)
+        if not is_text(character) then
+            give back no
+        end
+        if length(character) is not 1 then
+            give back no
+        end
+        give back text.index_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", character) is not nothing
+    end
+    to _ht_is_unit_character(character)
+        if not is_text(character) then
+            give back no
+        end
+        if length(character) is not 1 then
+            give back no
+        end
+        if _ht_is_ascii_letter(character) then
+            give back yes
+        end
+        if character is "µ" or character is "μ" or character is "Μ" then
+            give back yes
+        end
+        give back no
+    end
+    to _ht_is_space(character)
+        if not is_text(character) then
+            give back no
+        end
+        if character is " " or character is "\t" or character is "\n" or character is "\r" then
+            give back yes
+        end
+        give back no
+    end
+    to _ht_ascii_trim(value)
+        if not is_text(value) then
+            give back value
+        end
+        set ht_at_start to 0
+        set ht_at_end to length(value)
+        while ht_at_start < ht_at_end
+            if _ht_is_space(text.slice(value, ht_at_start, 1)) then
+                set ht_at_start to ht_at_start + 1
+            else
+                break
+            end
+        end
+        while ht_at_end > ht_at_start
+            if _ht_is_space(text.slice(value, ht_at_end - 1, 1)) then
+                set ht_at_end to ht_at_end - 1
+            else
+                break
+            end
+        end
+        give back text.slice(value, ht_at_start, ht_at_end - ht_at_start)
+    end
+    // Non-throwing finiteness predicate. Self-inequality catches NaN without
+    // arithmetic, and explicit finite bounds catch +/-Infinity without
+    // evaluating `value - value`, which some runtimes trap on non-finite
+    // operands. Runtime errors from the comparisons are translated to `no` so
+    // callers can emit their own typed sys_humantime error.
+    to _ht_is_finite_number(value)
+        if not is_number(value) then
+            give back no
+        end
+        set ht_if_finite to no
+        try
+            if value is value and value <= HT_MAX_FINITE and value >= 0 - HT_MAX_FINITE then
+                set ht_if_finite to yes
+            end
+        catch error of Runtime
+            set ht_if_finite to no
+        end
+        give back ht_if_finite
+    end
+    to _ht_strip_bom(text_value)
+        if not is_text(text_value) then
+            give back text_value
+        end
+        if starts_with(text_value, "﻿") then
+            give back text.slice(text_value, 1, length(text_value) - 1)
+        end
+        give back text_value
+    end
+    to _ht_safe_echo(value, max_length)
+        if not is_text(value) then
+            give back ""
+        end
+        set ht_se_limit to max_length
+        if ht_se_limit < 0 then
+            set ht_se_limit to 0
+        end
+        set ht_se_total to length(value)
+        set ht_se_truncated to no
+        if ht_se_total > ht_se_limit then
+            set ht_se_total to ht_se_limit
+            set ht_se_truncated to yes
+        end
+        set ht_se_allowed to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.,:+!µμΜ"
+        set ht_se_result to ""
+        set ht_se_index to 0
+        while ht_se_index < ht_se_total
+            set ht_se_char to text.slice(value, ht_se_index, 1)
+            if text.index_of(ht_se_allowed, ht_se_char) is nothing then
+                set ht_se_char to "?"
+            end
+            set ht_se_result to ht_se_result + ht_se_char
+            set ht_se_index to ht_se_index + 1
+        end
+        if ht_se_truncated then
+            set ht_se_result to ht_se_result + "..."
+        end
+        give back ht_se_result
+    end
+    to _ht_is_plain_number(source)
+        if not is_text(source) then
+            give back no
+        end
+        if length(source) > HT_MAX_TEXT_LENGTH then
+            give back no
+        end
+        set ht_pn_body to _ht_ascii_trim(_ht_strip_bom(source))
+        if ht_pn_body is "" then
+            give back no
+        end
+        if length(ht_pn_body) > HT_MAX_TEXT_LENGTH then
+            give back no
+        end
+        set ht_pn_index to 0
+        if text.slice(ht_pn_body, 0, 1) is "+" then
+            set ht_pn_index to 1
+        end
+        if ht_pn_index > 0 then
+            if ht_pn_index >= length(ht_pn_body) then
+                give back no
+            end
+            if _ht_is_space(text.slice(ht_pn_body, ht_pn_index, 1)) then
+                give back no
+            end
+        end
+        set ht_pn_seen_digit to no
+        set ht_pn_seen_dot to no
+        set ht_pn_length to length(ht_pn_body)
+        while ht_pn_index < ht_pn_length
+            set ht_pn_character to text.slice(ht_pn_body, ht_pn_index, 1)
+            if _ht_is_digit(ht_pn_character) then
+                set ht_pn_seen_digit to yes
+            else if ht_pn_character is "." then
+                if ht_pn_seen_dot then
+                    give back no
+                end
+                set ht_pn_seen_dot to yes
+            else
+                give back no
+            end
+            set ht_pn_index to ht_pn_index + 1
+        end
+        if not ht_pn_seen_digit then
+            give back no
+        end
+        if ht_pn_seen_dot then
+            if text.slice(ht_pn_body, ht_pn_length - 1, 1) is "." then
+                give back no
+            end
+        end
+        give back yes
+    end
+    to _ht_seconds_to_nanos(value)
+        if not is_number(value) then
+            _ht_fail("duration must be text or a number of seconds")
+            give back 0
+        end
+        if not _ht_is_finite_number(value) then
+            _ht_fail("duration must be a finite number")
+            give back 0
+        end
+        if value < 0 then
+            _ht_fail("negative durations are not supported")
+            give back 0
+        end
+        if value is 0 then
+            give back 0
+        end
+        // Evaluate the scaled product inside a trap-translating block so a
+        // host that traps overflowing or non-finite arithmetic still yields a
+        // typed sys_humantime error through every public numeric entry point.
+        set ht_sn_scaled to 0
+        set ht_sn_scaled_ok to no
+        try
+            set ht_sn_scaled to value * HT_NANOS_PER_SECOND
+            set ht_sn_scaled_ok to yes
+        catch error of Runtime
+            set ht_sn_scaled_ok to no
+        end
+        if not ht_sn_scaled_ok then
+            _ht_fail("duration is out of range")
+            give back 0
+        end
+        if not _ht_is_finite_number(ht_sn_scaled) then
+            _ht_fail("duration is out of range")
+            give back 0
+        end
+        if value > HT_MAX_SECONDS then
+            _ht_fail("duration is out of range")
+            give back 0
+        end
+        set ht_sn_rounded to math.round(ht_sn_scaled)
+        if ht_sn_rounded > HT_MAX_SAFE or ht_sn_rounded < 0 then
+            _ht_fail("duration is out of range")
+            give back 0
+        end
+        if ht_sn_rounded is 0 then
+            _ht_fail("duration must be a whole number of nanoseconds")
+            give back 0
+        end
+        // Exact identity: the input double must be precisely the double that
+        // represents this whole nanosecond count. This rejects any value with
+        // a nonzero sub-nanosecond residual instead of silently rounding it.
+        if ht_sn_rounded / HT_NANOS_PER_SECOND is not value then
+            _ht_fail("duration must be a whole number of nanoseconds")
+            give back 0
+        end
+        give back ht_sn_rounded
+    end
+    to _ht_plain_seconds_to_nanos(source)
+        if not _ht_require_text(source, "duration must be text or a number of seconds") then
+            give back 0
+        end
+        if length(source) > HT_MAX_TEXT_LENGTH then
+            _ht_fail("duration text is too long")
+            give back 0
+        end
+        set ht_ps_body to _ht_ascii_trim(_ht_strip_bom(source))
+        if starts_with(ht_ps_body, "+") then
+            set ht_ps_body to text.slice(ht_ps_body, 1, length(ht_ps_body) - 1)
+            if ht_ps_body is not "" then
+                if _ht_is_space(text.slice(ht_ps_body, 0, 1)) then
+                    _ht_fail("duration must not contain whitespace after '+'")
+                    give back 0
+                end
+            end
+        end
+        if ht_ps_body is "" then
+            _ht_fail("duration must include a value")
+            give back 0
+        end
+        if length(ht_ps_body) > HT_MAX_TEXT_LENGTH then
+            _ht_fail("duration text is too long")
+            give back 0
+        end
+        set ht_ps_dot to text.index_of(ht_ps_body, ".")
+        set ht_ps_whole to ht_ps_body
+        set ht_ps_fraction to ""
+        if ht_ps_dot is not nothing then
+            set ht_ps_whole to text.slice(ht_ps_body, 0, ht_ps_dot)
+            set ht_ps_fraction to text.slice(ht_ps_body, ht_ps_dot + 1, length(ht_ps_body) - ht_ps_dot - 1)
+        end
+        set ht_ps_index to 0
+        while ht_ps_index < length(ht_ps_whole)
+            if not _ht_is_digit(text.slice(ht_ps_whole, ht_ps_index, 1)) then
+                _ht_fail("duration contains an invalid number")
+                give back 0
+            end
+            set ht_ps_index to ht_ps_index + 1
+        end
+        set ht_ps_index to 0
+        while ht_ps_index < length(ht_ps_fraction)
+            if not _ht_is_digit(text.slice(ht_ps_fraction, ht_ps_index, 1)) then
+                _ht_fail("duration contains an invalid number")
+                give back 0
+            end
+            set ht_ps_index to ht_ps_index + 1
+        end
+        if ht_ps_whole is "" and ht_ps_fraction is "" then
+            _ht_fail("duration must include a value")
+            give back 0
+        end
+        // Reuse the exact component scaler: plain decimal seconds are a "s"
+        // component, so no binary double conversion can round the fraction.
+        // Any nonzero residual is rejected, matching parse_duration("...s").
+        give back _ht_component_nanos({whole: ht_ps_whole, fraction: ht_ps_fraction, unit: "s"})
+    end
+    // Convert whole nanoseconds to seconds only when the resulting IEEE-754
+    // double maps back to the identical nanosecond count. Near the safe upper
+    // bound several adjacent nanosecond integers collapse onto one seconds
+    // double; reject those durations rather than changing identity later.
+    to _ht_nanos_to_seconds_exact(nanos)
+        if nanos is 0 then
+            give back 0
+        end
+        set ht_ns_seconds to nanos / HT_NANOS_PER_SECOND
+        if not _ht_is_finite_number(ht_ns_seconds) then
+            _ht_fail("duration seconds value is out of range")
+            give back 0
+        end
+        set ht_ns_back to ht_ns_seconds * HT_NANOS_PER_SECOND
+        if not _ht_is_finite_number(ht_ns_back) then
+            _ht_fail("duration cannot be represented exactly as numeric seconds")
+            give back 0
+        end
+        if math.round(ht_ns_back) is not nanos then
+            _ht_fail("duration cannot be represented exactly as numeric seconds")
+            give back 0
+        end
+        give back ht_ns_seconds
+    end
+    to _ht_plain_seconds(source)
+        set ht_pls_nanos to _ht_plain_seconds_to_nanos(source)
+        give back _ht_nanos_to_seconds_exact(ht_pls_nanos)
+    end
+    to _ht_unit_base(name)
+        if name is "ns" or name is "nsec" or name is "nsecs" or name is "nanosecond" or name is "nanoseconds" then
+            give back {base: 1, exp: 0}
+        end
+        if name is "us" or name is "µs" or name is "μs" or name is "usec" or name is "usecs" or name is "microsecond" or name is "microseconds" then
+            give back {base: 1, exp: 3}
+        end
+        if name is "ms" or name is "msec" or name is "msecs" or name is "millisecond" or name is "milliseconds" then
+            give back {base: 1, exp: 6}
+        end
+        if name is "s" or name is "sec" or name is "secs" or name is "second" or name is "seconds" then
+            give back {base: 1, exp: 9}
+        end
+        if name is "m" or name is "min" or name is "mins" or name is "minute" or name is "minutes" then
+            give back {base: 60, exp: 9}
+        end
+        if name is "h" or name is "hr" or name is "hrs" or name is "hour" or name is "hours" then
+            give back {base: 3600, exp: 9}
+        end
+        if name is "d" or name is "day" or name is "days" then
+            give back {base: 86400, exp: 9}
+        end
+        if name is "w" or name is "wk" or name is "wks" or name is "week" or name is "weeks" then
+            give back {base: 604800, exp: 9}
+        end
+        give back nothing
+    end
+    to _ht_unit_hyphen_alias(name)
+        if not is_text(name) then
+            give back nothing
+        end
+        if name is "n-s" then
+            give back "ns"
+        end
+        if name is "n-sec" then
+            give back "nsec"
+        end
+        if name is "n-secs" then
+            give back "nsecs"
+        end
+        if name is "m-sec" then
+            give back "msec"
+        end
+        if name is "m-secs" then
+            give back "msecs"
+        end
+        if name is "micro-second" then
+            give back "microsecond"
+        end
+        if name is "micro-seconds" then
+            give back "microseconds"
+        end
+        if name is "milli-second" then
+            give back "millisecond"
+        end
+        if name is "milli-seconds" then
+            give back "milliseconds"
+        end
+        if name is "nano-second" then
+            give back "nanosecond"
+        end
+        if name is "nano-seconds" then
+            give back "nanoseconds"
+        end
+        give back nothing
+    end
+    to _ht_unit_parts(unit)
+        if not is_text(unit) then
+            _ht_fail("duration unit must be text")
+            give back nothing
+        end
+        if length(unit) > 64 then
+            _ht_fail("duration unit is too long")
+            give back nothing
+        end
+        set ht_up_name to _ht_ascii_lower(_ht_ascii_trim(unit))
+        set ht_up_name to text.replace(ht_up_name, " ", "")
+        set ht_up_name to text.replace(ht_up_name, "_", "")
+        if ht_up_name is "" then
+            _ht_fail("duration component must have a unit")
+            give back nothing
+        end
+        // Hyphens are only normalized inside explicit, recognized hyphenated
+        // aliases such as "n-sec" or "micro-seconds". Leading, trailing and
+        // repeated hyphens are rejected, and a hyphen may not merge two
+        // standalone unit symbols ("m-s" must not silently become "ms").
+        if text.index_of(ht_up_name, "-") is not nothing then
+            set ht_up_alias to _ht_unit_hyphen_alias(ht_up_name)
+            if not is_text(ht_up_alias) then
+                _ht_fail("unknown duration unit '" + _ht_safe_echo(_ht_ascii_trim(unit), 32) + "'")
+                give back nothing
+            end
+            set ht_up_name to ht_up_alias
+        end
+        set ht_up_parts to _ht_unit_base(ht_up_name)
+        if is_record(ht_up_parts) then
+            give back ht_up_parts
+        end
+        _ht_fail("unknown duration unit '" + _ht_safe_echo(_ht_ascii_trim(unit), 32) + "'")
+        give back nothing
+    end
+    to _ht_digits_to_number(digits, label)
+        set ht_dn_length to length(digits)
+        if ht_dn_length is 0 then
+            give back 0
+        end
+        set ht_dn_start to 0
+        while ht_dn_start < ht_dn_length - 1
+            if text.slice(digits, ht_dn_start, 1) is "0" then
+                set ht_dn_start to ht_dn_start + 1
+            else
+                break
+            end
+        end
+        set ht_dn_text to text.slice(digits, ht_dn_start, ht_dn_length - ht_dn_start)
+        if length(ht_dn_text) > 16 then
+            _ht_fail(label + " is out of range")
+            give back 0
+        end
+        set ht_dn_value to to_number(ht_dn_text)
+        if not _ht_is_finite_number(ht_dn_value) then
+            _ht_fail(label + " is out of range")
+            give back 0
+        end
+        if ht_dn_value % 1 is not 0 then
+            _ht_fail(label + " is not a whole number")
+            give back 0
+        end
+        give back ht_dn_value
+    end
+    to _ht_parse_component(source, start_index)
+        set ht_pc_total to length(source)
+        set ht_pc_index to start_index
+        set ht_pc_whole_start to ht_pc_index
+        while ht_pc_index < ht_pc_total
+            if _ht_is_digit(text.slice(source, ht_pc_index, 1)) then
+                set ht_pc_index to ht_pc_index + 1
+            else
+                break
+            end
+        end
+        set ht_pc_whole to text.slice(source, ht_pc_whole_start, ht_pc_index - ht_pc_whole_start)
+        set ht_pc_fraction to ""
+        set ht_pc_has_dot to no
+        if ht_pc_index < ht_pc_total then
+            if text.slice(source, ht_pc_index, 1) is "." then
+                set ht_pc_has_dot to yes
+                set ht_pc_index to ht_pc_index + 1
+                set ht_pc_fraction_start to ht_pc_index
+                while ht_pc_index < ht_pc_total
+                    if _ht_is_digit(text.slice(source, ht_pc_index, 1)) then
+                        set ht_pc_index to ht_pc_index + 1
+                    else
+                        break
+                    end
+                end
+                set ht_pc_fraction to text.slice(source, ht_pc_fraction_start, ht_pc_index - ht_pc_fraction_start)
+            end
+        end
+        if ht_pc_whole is "" and ht_pc_fraction is "" then
+            _ht_fail("duration component must start with a number")
+            give back nothing
+        end
+        if ht_pc_has_dot and ht_pc_fraction is "" then
+            _ht_fail("duration contains an invalid number")
+            give back nothing
+        end
+        while ht_pc_index < ht_pc_total
+            if _ht_is_space(text.slice(source, ht_pc_index, 1)) then
+                set ht_pc_index to ht_pc_index + 1
+            else
+                break
+            end
+        end
+        set ht_pc_unit_start to ht_pc_index
+        while ht_pc_index < ht_pc_total
+            set ht_pc_unit_char to text.slice(source, ht_pc_index, 1)
+            if _ht_is_unit_character(ht_pc_unit_char) then
+                set ht_pc_index to ht_pc_index + 1
+            else if ht_pc_unit_char is "-" and ht_pc_index > ht_pc_unit_start then
+                // A hyphen belongs to the unit token only after at least one
+                // unit character and when followed by another unit character
+                // (for aliases such as "n-sec"). Leading hyphens ("1-s",
+                // "1--days") and hyphens before a digit remain separators or
+                // signs and are never absorbed into the unit token.
+                set ht_pc_hyphen_end to ht_pc_index
+                while ht_pc_hyphen_end < ht_pc_total
+                    if text.slice(source, ht_pc_hyphen_end, 1) is "-" then
+                        set ht_pc_hyphen_end to ht_pc_hyphen_end + 1
+                    else
+                        break
+                    end
+                end
+                if ht_pc_hyphen_end < ht_pc_total then
+                    if _ht_is_unit_character(text.slice(source, ht_pc_hyphen_end, 1)) then
+                        set ht_pc_index to ht_pc_hyphen_end
+                    else
+                        break
+                    end
+                else
+                    break
+                end
+            else
+                break
+            end
+        end
+        set ht_pc_unit to text.slice(source, ht_pc_unit_start, ht_pc_index - ht_pc_unit_start)
+        if ht_pc_unit is "" then
+            _ht_fail("duration component must have a unit")
+            give back nothing
+        end
+        give back {whole: ht_pc_whole, fraction: ht_pc_fraction, unit: ht_pc_unit, finish: ht_pc_index}
+    end
+    to _ht_component_nanos(component)
+        if not is_record(component) then
+            _ht_fail("duration component is malformed")
+            give back 0
+        end
+        if not is_text(component.unit) then
+            _ht_fail("unknown duration unit")
+            give back 0
+        end
+        set ht_cn_parts to _ht_unit_parts(component.unit)
+        if not is_record(ht_cn_parts) then
+            _ht_fail("unknown duration unit")
+            give back 0
+        end
+        // Defensive field validation: a malformed unit record (missing or
+        // non-numeric `base`/`exp`, or an `exp` outside HT_POW10) must raise a
+        // typed sys_humantime error instead of trapping on HT_POW10[nil] or
+        // silently producing a NaN/Infinity multiplier.
+        set ht_cn_exp to ht_cn_parts.exp
+        set ht_cn_base to ht_cn_parts.base
+        if not is_number(ht_cn_exp) or not is_number(ht_cn_base) then
+            _ht_fail("unknown duration unit")
+            give back 0
+        end
+        if ht_cn_exp % 1 is not 0 or ht_cn_exp < 0 or ht_cn_exp >= length(HT_POW10) then
+            _ht_fail("unknown duration unit")
+            give back 0
+        end
+        if ht_cn_base % 1 is not 0 or ht_cn_base <= 0 then
+            _ht_fail("unknown duration unit")
+            give back 0
+        end
+        if not is_text(component.whole) or not is_text(component.fraction) then
+            _ht_fail("duration component is malformed")
+            give back 0
+        end
+        set ht_cn_multiplier to ht_cn_base * HT_POW10[ht_cn_exp]
+        if not _ht_is_finite_number(ht_cn_multiplier) or ht_cn_multiplier <= 0 then
+            _ht_fail("duration unit multiplier is out of range")
+            give back 0
+        end
+        set ht_cn_fraction to component.fraction
+        set ht_cn_fraction_end to length(ht_cn_fraction)
+        while ht_cn_fraction_end > 0
+            if text.slice(ht_cn_fraction, ht_cn_fraction_end - 1, 1) is "0" then
+                set ht_cn_fraction_end to ht_cn_fraction_end - 1
+            else
+                break
+            end
+        end
+        if ht_cn_fraction_end < length(ht_cn_fraction) then
+            set ht_cn_fraction to text.slice(ht_cn_fraction, 0, ht_cn_fraction_end)
+        end
+        set ht_cn_fraction_nanos to 0
+        if ht_cn_fraction is not "" then
+            set ht_cn_fraction_length to length(ht_cn_fraction)
+            if ht_cn_fraction_length <= ht_cn_exp then
+                set ht_cn_fraction_value to _ht_digits_to_number(ht_cn_fraction, "duration fraction")
+                set ht_cn_fraction_nanos to ht_cn_fraction_value * ht_cn_base * HT_POW10[ht_cn_exp - ht_cn_fraction_length]
+            else
+                set ht_cn_extra_digits to ht_cn_fraction_length - ht_cn_exp
+                if ht_cn_extra_digits > 7 then
+                    _ht_fail("fractional duration is not a whole number of nanoseconds")
+                    give back 0
+                end
+                set ht_cn_split to ht_cn_fraction_length - ht_cn_extra_digits
+                set ht_cn_high_text to text.slice(ht_cn_fraction, 0, ht_cn_split)
+                set ht_cn_low_text to text.slice(ht_cn_fraction, ht_cn_split, ht_cn_extra_digits)
+                set ht_cn_high_value to 0
+                if ht_cn_high_text is not "" then
+                    set ht_cn_high_value to _ht_digits_to_number(ht_cn_high_text, "duration fraction")
+                end
+                set ht_cn_low_value to _ht_digits_to_number(ht_cn_low_text, "duration fraction")
+                set ht_cn_divisor to HT_POW10[ht_cn_extra_digits]
+                set ht_cn_low_product to ht_cn_low_value * ht_cn_base
+                set ht_cn_remainder to ht_cn_low_product % ht_cn_divisor
+                if ht_cn_remainder is not 0 then
+                    _ht_fail("fractional duration is not a whole number of nanoseconds")
+                    give back 0
+                end
+                set ht_cn_fraction_nanos to ht_cn_high_value * ht_cn_base + math.floor(ht_cn_low_product / ht_cn_divisor)
+            end
+        end
+        set ht_cn_whole to 0
+        if component.whole is not "" then
+            set ht_cn_whole to _ht_digits_to_number(component.whole, "duration value")
+        end
+        set ht_cn_room to HT_MAX_SAFE - ht_cn_fraction_nanos
+        if ht_cn_room < 0 then
+            _ht_fail("duration is out of range")
+            give back 0
+        end
+        if ht_cn_whole > math.floor(ht_cn_room / ht_cn_multiplier) then
+            _ht_fail("duration is out of range")
+            give back 0
+        end
+        // Translate any host arithmetic trap in the final scaling into a
+        // typed sys_humantime range error rather than leaking a runtime trap.
+        set ht_cn_total to 0
+        set ht_cn_scaled_ok to no
+        try
+            set ht_cn_total to ht_cn_whole * ht_cn_multiplier + ht_cn_fraction_nanos
+            set ht_cn_scaled_ok to yes
+        catch error of Runtime
+            set ht_cn_scaled_ok to no
+        end
+        if not ht_cn_scaled_ok then
+            _ht_fail("duration is out of range")
+            give back 0
+        end
+        if not _ht_is_finite_number(ht_cn_total) or ht_cn_total > HT_MAX_SAFE then
+            _ht_fail("duration is out of range")
+            give back 0
+        end
+        give back ht_cn_total
+    end
+    to parse_duration(source)
+        if not _ht_require_text(source, "duration must be text") then
+            give back 0
+        end
+        if length(source) > HT_MAX_TEXT_LENGTH then
+            _ht_fail("duration text is too long")
+            give back 0
+        end
+        set ht_pd_body to _ht_ascii_trim(_ht_strip_bom(source))
+        if ht_pd_body is "" then
+            _ht_fail("duration must not be empty")
+            give back 0
+        end
+        if length(ht_pd_body) > HT_MAX_TEXT_LENGTH then
+            _ht_fail("duration text is too long")
+            give back 0
+        end
+        set ht_pd_first to text.slice(ht_pd_body, 0, 1)
+        if ht_pd_first is "+" then
+            set ht_pd_body to text.slice(ht_pd_body, 1, length(ht_pd_body) - 1)
+            if ht_pd_body is "" then
+                _ht_fail("duration must include a value")
+                give back 0
+            end
+            if _ht_is_space(text.slice(ht_pd_body, 0, 1)) then
+                _ht_fail("duration must not contain whitespace after '+'")
+                give back 0
+            end
+        end
+        if starts_with(ht_pd_body, "-") then
+            _ht_fail("negative durations are not supported")
+            give back 0
+        end
+        set ht_pd_index to 0
+        set ht_pd_total_length to length(ht_pd_body)
+        set ht_pd_total to 0
+        set ht_pd_seen to no
+        while ht_pd_index < ht_pd_total_length
+            set ht_pd_character to text.slice(ht_pd_body, ht_pd_index, 1)
+            if _ht_is_space(ht_pd_character) then
+                set ht_pd_index to ht_pd_index + 1
+            else if _ht_is_digit(ht_pd_character) or ht_pd_character is "." then
+                set ht_pd_component to _ht_parse_component(ht_pd_body, ht_pd_index)
+                if not is_record(ht_pd_component) then
+                    _ht_fail("duration component could not be parsed")
+                    give back 0
+                end
+                if ht_pd_component.finish <= ht_pd_index then
+                    _ht_fail("duration parser made no progress")
+                    give back 0
+                end
+                set ht_pd_index to ht_pd_component.finish
+                set ht_pd_part to _ht_component_nanos(ht_pd_component)
+                if ht_pd_part > HT_MAX_SAFE - ht_pd_total then
+                    _ht_fail("duration is out of range")
+                    give back 0
+                end
+                set ht_pd_total to ht_pd_total + ht_pd_part
+                set ht_pd_seen to yes
+            else if ht_pd_character is "-" then
+                set ht_pd_negative_sign to no
+                set ht_pd_scan to ht_pd_index + 1
+                while ht_pd_scan < ht_pd_total_length
+                    if _ht_is_space(text.slice(ht_pd_body, ht_pd_scan, 1)) then
+                        set ht_pd_scan to ht_pd_scan + 1
+                    else
+                        break
+                    end
+                end
+                if ht_pd_scan < ht_pd_total_length then
+                    set ht_pd_next to text.slice(ht_pd_body, ht_pd_scan, 1)
+                    if _ht_is_digit(ht_pd_next) or ht_pd_next is "." or ht_pd_next is "-" or ht_pd_next is "+" then
+                        set ht_pd_negative_sign to yes
+                    end
+                end
+                if ht_pd_negative_sign then
+                    _ht_fail("negative durations are not supported")
+                    give back 0
+                end
+                _ht_fail("unexpected character '-' in duration")
+                give back 0
+            else
+                _ht_fail("unexpected character '" + _ht_safe_echo(ht_pd_character, 1) + "' in duration")
+                give back 0
+            end
+        end
+        if not ht_pd_seen then
+            _ht_fail("duration must contain a number")
+            give back 0
+        end
+        give back ht_pd_total
+    end
+    to _ht_require_nanos(value)
+        if not _ht_is_finite_number(value) then
+            _ht_fail("duration nanoseconds must be a finite number")
+            give back 0
+        end
+        if value < 0 then
+            _ht_fail("negative durations are not supported")
+            give back 0
+        end
+        if value % 1 is not 0 then
+            _ht_fail("duration nanoseconds must be a whole number")
+            give back 0
+        end
+        if value > HT_MAX_SAFE then
+            _ht_fail("duration is out of range")
+            give back 0
+        end
+        if value is 0 then
+            give back 0
+        end
+        give back value
+    end
+    to duration_nanos(value)
+        if is_text(value) then
+            _ht_require_text(value, "duration must be text")
+            give back parse_duration(value)
+        end
+        give back _ht_seconds_to_nanos(value)
+    end
+    to parse_secs(source)
+        if is_text(source) then
+            _ht_require_text(source, "duration must be text or a number of seconds")
+            if _ht_is_plain_number(source) then
+                give back _ht_plain_seconds(source)
+            end
+            give back _ht_nanos_to_seconds_exact(parse_duration(source))
+        end
+        if is_number(source) then
+            set ht_psecs_nanos to _ht_seconds_to_nanos(source)
+            give back _ht_nanos_to_seconds_exact(ht_psecs_nanos)
+        end
+        _ht_fail("duration must be text or a number of seconds")
+        give back 0
+    end
+    to format_duration(nanos)
+        set ht_fd_total to _ht_require_nanos(nanos)
+        if ht_fd_total is 0 then
+            give back "0s"
+        end
+        set ht_fd_units to ["w", "d", "h", "m", "s", "ms", "us", "ns"]
+        set ht_fd_factors to [604800000000000, 86400000000000, 3600000000000, 60000000000, 1000000000, 1000000, 1000, 1]
+        set ht_fd_remaining to ht_fd_total
+        set ht_fd_parts to []
+        set ht_fd_result to ""
+        set ht_fd_ok to no
+        // Translate any host arithmetic trap in formatting into a typed
+        // sys_humantime error; the canonical integer decomposition below
+        // stays within the safe range enforced by _ht_require_nanos.
+        try
+            set ht_fd_index to 0
+            while ht_fd_index < length(ht_fd_factors)
+                set ht_fd_factor to ht_fd_factors[ht_fd_index]
+                set ht_fd_count to math.floor(ht_fd_remaining / ht_fd_factor)
+                if ht_fd_count > 0 then
+                    set ht_fd_remaining to ht_fd_remaining - ht_fd_count * ht_fd_factor
+                    set ht_fd_parts to push(ht_fd_parts, to_text(ht_fd_count) + ht_fd_units[ht_fd_index])
+                end
+                set ht_fd_index to ht_fd_index + 1
+            end
+            set ht_fd_result to join(ht_fd_parts, " ")
+            set ht_fd_ok to yes
+        catch error of Runtime
+            set ht_fd_ok to no
+        end
+        if not ht_fd_ok then
+            _ht_fail("duration is out of range")
+            give back ""
+        end
+        give back ht_fd_result
+    end
+    to format_secs(seconds)
+        if is_text(seconds) then
+            _ht_require_text(seconds, "duration must be text or a number of seconds")
+            if _ht_is_plain_number(seconds) then
+                set ht_fs_nanos to _ht_plain_seconds_to_nanos(seconds)
+                _ht_nanos_to_seconds_exact(ht_fs_nanos)
+                give back format_duration(ht_fs_nanos)
+            end
+            set ht_fs_nanos to parse_duration(seconds)
+            _ht_nanos_to_seconds_exact(ht_fs_nanos)
+            give back format_duration(ht_fs_nanos)
+        end
+        give back format_duration(duration_nanos(seconds))
+    end
+    export parse_duration
+    export format_duration
+    export parse_secs
+    export format_secs
+    export duration_nanos
+end
