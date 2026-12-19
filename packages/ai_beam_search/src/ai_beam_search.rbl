@@ -1,0 +1,534 @@
+// ai_beam_search - deterministic beam search over token log-probabilities.
+//
+// A search input is a list of decoding steps. Each step is either a list of
+// numeric log-probabilities (token ids are their positions) or a list of
+// records with `token`/`id` and `logprob`/`log_prob` fields. The decoder keeps
+// at most `beam_width` beams, stops expanding a beam as soon as it emits the
+// configured EOS token, and keeps that EOS token in the final sequence.
+//
+// Final (and intermediate) ordering is by normalized score descending:
+//   normalized = raw_log_probability / (length ** length_penalty)
+// where length includes a preserved EOS token. Equal scores are ordered by the
+// token sequence ascending, so results are fully deterministic.
+//
+// Invalid beam widths, negative lengths, empty vocabularies, and non-finite
+// log-probabilities return structured error records instead of raising.
+//
+// Ported conventions:
+//   Hugging Face Transformers BeamSearchScorer  Apache-2.0
+//   fairseq SequenceGenerator                   MIT
+//   TensorFlow Addons beam search               Apache-2.0
+//   Wu et al. 2016 length penalty               https://arxiv.org/abs/1609.08144
+// The implementation is original pure Redblue with no FFI or copied source.
+
+module ai_beam_search
+    constant ABS_MAX_FINITE to 1.7976931348623157e308
+    constant ABS_MIN_FINITE to 0 - 1.7976931348623157e308
+    constant ABS_MAX_BEAM_WIDTH to 1000000
+    constant ABS_MAX_STEPS to 1000000
+
+    to _abs_error(kind, detail)
+        give back {ok: no, valid: no, kind: kind, error_code: kind, code: kind, error: detail, detail: detail, reason: detail, message: detail, index: nothing, step_index: nothing, token_index: nothing}
+    end
+
+    to _abs_item_error(kind, detail, step_index, token_index)
+        give back {ok: no, valid: no, kind: kind, error_code: kind, code: kind, error: detail, detail: detail, reason: detail, message: detail, index: token_index, step_index: step_index, token_index: token_index}
+    end
+
+    to _abs_is_error(value)
+        if not is_record(value) then
+            give back no
+        end
+        if "ok" is in keys(value) then
+            if value.ok is no then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to _abs_finite(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not value then
+            give back no
+        end
+        if value > ABS_MAX_FINITE then
+            give back no
+        end
+        if value < ABS_MIN_FINITE then
+            give back no
+        end
+        give back yes
+    end
+
+    to _abs_option(options, names)
+        if not is_record(options) then
+            give back nothing
+        end
+        for each name in names
+            if name is in keys(options) then
+                set value to collections.field(options, name)
+                if value is not nothing then
+                    give back value
+                end
+            end
+        end
+        give back nothing
+    end
+
+    to _abs_width(value)
+        if not _abs_finite(value) then
+            give back _abs_error("invalid_beam_width", "beam width must be a finite positive whole number")
+        end
+        if value % 1 is not 0 then
+            give back _abs_error("invalid_beam_width", "beam width must be a whole number")
+        end
+        if value < 1 then
+            give back _abs_error("invalid_beam_width", "beam width must be at least 1")
+        end
+        if value > ABS_MAX_BEAM_WIDTH then
+            give back _abs_error("invalid_beam_width", "beam width must be at most " + to_text(ABS_MAX_BEAM_WIDTH))
+        end
+        give back value
+    end
+
+    to _abs_penalty(value)
+        if value is nothing then
+            give back 0
+        end
+        if not _abs_finite(value) then
+            give back _abs_error("invalid_length_penalty", "length penalty must be a finite number greater than or equal to zero")
+        end
+        if value < 0 then
+            give back _abs_error("invalid_length_penalty", "length penalty must not be negative")
+        end
+        give back value
+    end
+
+    to _abs_length(value)
+        if not _abs_finite(value) then
+            give back _abs_error("invalid_length", "length must be a finite non-negative whole number")
+        end
+        if value % 1 is not 0 then
+            give back _abs_error("invalid_length", "length must be a whole number")
+        end
+        if value < 0 then
+            give back _abs_error("invalid_length", "length must not be negative")
+        end
+        give back value
+    end
+
+    to _abs_token_from_entry(entry, index)
+        if is_number(entry) then
+            give back {token: index, logprob: entry, valid: yes}
+        end
+        if is_record(entry) then
+            set logprob to _abs_option(entry, ["logprob", "log_prob", "logp", "score", "value"])
+            if logprob is nothing then
+                give back {valid: no, kind: "invalid_log_probability", detail: "step entry " + to_text(index) + " is missing a log-probability field"}
+            end
+            set token to _abs_option(entry, ["token", "id", "index", "token_id"])
+            if token is nothing then
+                set token to index
+            end
+            if not is_number(token) and not is_text(token) then
+                give back {valid: no, kind: "invalid_token", detail: "step entry " + to_text(index) + " has a token that is neither a number nor text"}
+            end
+            give back {token: token, logprob: logprob, valid: yes}
+        end
+        give back {valid: no, kind: "invalid_log_probability", detail: "step entry " + to_text(index) + " must be a number or a log-probability record"}
+    end
+
+    to _abs_step_entries(step, step_index)
+        if not is_list(step) then
+            give back _abs_item_error("not_a_list", "step " + to_text(step_index) + " must be a list of token log-probabilities", step_index, nothing)
+        end
+        if length(step) is 0 then
+            give back _abs_item_error("empty_vocabulary", "step " + to_text(step_index) + " must contain at least one token log-probability", step_index, nothing)
+        end
+        set entries to []
+        set token_index to 0
+        while token_index < length(step)
+            set parsed to _abs_token_from_entry(step[token_index], token_index)
+            if parsed.valid is not yes then
+                give back _abs_item_error(parsed.kind, "step " + to_text(step_index) + ", token " + to_text(token_index) + ": " + parsed.detail, step_index, token_index)
+            end
+            if not _abs_finite(parsed.logprob) then
+                give back _abs_item_error("non_finite_log_probability", "step " + to_text(step_index) + ", token " + to_text(token_index) + " log-probability must be finite", step_index, token_index)
+            end
+            append("entries", {token: parsed.token, logprob: parsed.logprob})
+            set token_index to token_index + 1
+        end
+        give back entries
+    end
+
+    to _abs_validate_steps(steps)
+        if not is_list(steps) then
+            give back _abs_error("not_a_list", "log-probabilities must be a list of decoding steps")
+        end
+        if length(steps) is 0 then
+            give back _abs_error("empty_vocabulary", "log-probabilities must contain at least one decoding step")
+        end
+        if length(steps) > ABS_MAX_STEPS then
+            give back _abs_error("too_many_steps", "log-probabilities must contain at most " + to_text(ABS_MAX_STEPS) + " decoding steps")
+        end
+        set parsed_steps to []
+        set step_index to 0
+        while step_index < length(steps)
+            set parsed to _abs_step_entries(steps[step_index], step_index)
+            if is_record(parsed) then
+                give back parsed
+            end
+            append("parsed_steps", parsed)
+            set step_index to step_index + 1
+        end
+        give back parsed_steps
+    end
+
+    to _abs_append_token(tokens, token)
+        set out to []
+        for each existing in tokens
+            append("out", existing)
+        end
+        append("out", token)
+        give back out
+    end
+
+    to _abs_text_less(left, right)
+        if left is right then
+            give back no
+        end
+        set pair to sort([left, right])
+        give back pair[0] is left
+    end
+
+    to _abs_token_less(left, right)
+        if is_number(left) and is_number(right) then
+            give back left < right
+        end
+        give back _abs_text_less(to_text(left), to_text(right))
+    end
+
+    to _abs_sequence_compare(left, right)
+        set index to 0
+        while index < length(left) and index < length(right)
+            if left[index] is not right[index] then
+                if _abs_token_less(left[index], right[index]) then
+                    give back 0 - 1
+                end
+                give back 1
+            end
+            set index to index + 1
+        end
+        if length(left) < length(right) then
+            give back 0 - 1
+        end
+        if length(left) > length(right) then
+            give back 1
+        end
+        give back 0
+    end
+
+    to _abs_make_beam(tokens, score, finished, penalty)
+        set beam_length to length(tokens)
+        set normalized to apply_length_penalty(score, beam_length, penalty)
+        if is_record(normalized) then
+            give back normalized
+        end
+        give back {tokens: tokens, score: score, length: beam_length, normalized_score: normalized, finished: finished}
+    end
+
+    to _abs_beam_before(left, right)
+        if left.normalized_score > right.normalized_score then
+            give back yes
+        end
+        if left.normalized_score < right.normalized_score then
+            give back no
+        end
+        if _abs_sequence_compare(left.tokens, right.tokens) < 0 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _abs_sort_beams(beams)
+        set ordered to []
+        for each beam in beams
+            set placed to no
+            set rebuilt to []
+            for each existing in ordered
+                if placed is no and _abs_beam_before(beam, existing) then
+                    append("rebuilt", beam)
+                    set placed to yes
+                end
+                append("rebuilt", existing)
+            end
+            if placed is no then
+                append("rebuilt", beam)
+            end
+            set ordered to rebuilt
+        end
+        give back ordered
+    end
+
+    to _abs_normalize_beams(beams, penalty)
+        set normalized_beams to []
+        for each beam in beams
+            if not is_record(beam) then
+                give back _abs_error("invalid_beam", "beams must contain records")
+            end
+            set tokens to _abs_option(beam, ["tokens"])
+            if not is_list(tokens) then
+                give back _abs_error("invalid_beam", "each beam must contain a token list")
+            end
+            set score to _abs_option(beam, ["score", "logprob", "log_prob"])
+            if not _abs_finite(score) then
+                give back _abs_error("invalid_beam", "each beam score must be a finite number")
+            end
+            set finished to _abs_option(beam, ["finished", "done", "complete"])
+            if finished is nothing then
+                set finished to no
+            end
+            set normalized to _abs_make_beam(tokens, score, finished, penalty)
+            if _abs_is_error(normalized) then
+                give back normalized
+            end
+            append("normalized_beams", normalized)
+        end
+        give back normalized_beams
+    end
+
+    to apply_length_penalty(score, length_value, penalty)
+        if not _abs_finite(score) then
+            give back _abs_error("non_finite_score", "score must be a finite number")
+        end
+        set checked_length to _abs_length(length_value)
+        if is_record(checked_length) then
+            give back checked_length
+        end
+        set checked_penalty to _abs_penalty(penalty)
+        if is_record(checked_penalty) then
+            give back checked_penalty
+        end
+        if checked_length is 0 then
+            give back score
+        end
+        if checked_penalty is 0 then
+            give back score
+        end
+        set denominator to 1
+        try
+            set denominator to math.pow(checked_length, checked_penalty)
+        catch problem
+            give back _abs_error("length_penalty_overflow", "length penalty produced a non-finite divisor")
+        end
+        if not _abs_finite(denominator) then
+            give back _abs_error("length_penalty_overflow", "length penalty produced a non-finite divisor")
+        end
+        if denominator <= 0 then
+            give back _abs_error("length_penalty_overflow", "length penalty produced a non-positive divisor")
+        end
+        set result to 0
+        try
+            set result to score / denominator
+        catch problem
+            give back _abs_error("length_penalty_overflow", "length penalty normalization failed")
+        end
+        if not _abs_finite(result) then
+            give back _abs_error("length_penalty_overflow", "length penalty produced a non-finite score")
+        end
+        give back result
+    end
+
+    to select_top_beams(beams, beam_width, length_penalty)
+        if beam_width is nothing then
+            if is_list(beams) then
+                set beam_width to length(beams)
+            else
+                set beam_width to 1
+            end
+        end
+        set checked_width to _abs_width(beam_width)
+        if is_record(checked_width) then
+            give back checked_width
+        end
+        set checked_penalty to _abs_penalty(length_penalty)
+        if is_record(checked_penalty) then
+            give back checked_penalty
+        end
+        if not is_list(beams) then
+            give back _abs_error("not_a_list", "beams must be a list")
+        end
+        if length(beams) is 0 then
+            give back []
+        end
+        set normalized_beams to _abs_normalize_beams(beams, checked_penalty)
+        if _abs_is_error(normalized_beams) then
+            give back normalized_beams
+        end
+        set ordered to _abs_sort_beams(normalized_beams)
+        set selected to []
+        set index to 0
+        while index < length(ordered) and index < checked_width
+            append("selected", ordered[index])
+            set index to index + 1
+        end
+        give back selected
+    end
+
+    to expand_beams(beams, step_log_probs, beam_width, eos_token, length_penalty)
+        if beam_width is nothing then
+            set beam_width to 1
+        end
+        set checked_width to _abs_width(beam_width)
+        if is_record(checked_width) then
+            give back checked_width
+        end
+        set checked_penalty to _abs_penalty(length_penalty)
+        if is_record(checked_penalty) then
+            give back checked_penalty
+        end
+        if not is_list(beams) then
+            give back _abs_error("not_a_list", "beams must be a list")
+        end
+        set parsed_step to _abs_step_entries(step_log_probs, 0)
+        if is_record(parsed_step) then
+            give back parsed_step
+        end
+        set candidates to []
+        for each beam in beams
+            if not is_record(beam) then
+                give back _abs_error("invalid_beam", "beams must contain records")
+            end
+            set tokens to _abs_option(beam, ["tokens"])
+            if not is_list(tokens) then
+                give back _abs_error("invalid_beam", "each beam must contain a token list")
+            end
+            set score to _abs_option(beam, ["score", "logprob", "log_prob"])
+            if not _abs_finite(score) then
+                give back _abs_error("invalid_beam", "each beam score must be a finite number")
+            end
+            set finished to _abs_option(beam, ["finished", "done", "complete"])
+            if finished is nothing then
+                set finished to no
+            end
+            if finished is yes then
+                set carried to _abs_make_beam(tokens, score, yes, checked_penalty)
+                if _abs_is_error(carried) then
+                    give back carried
+                end
+                append("candidates", carried)
+            else
+                for each entry in parsed_step
+                    set next_tokens to _abs_append_token(tokens, entry.token)
+                    set next_score to score + entry.logprob
+                    if not _abs_finite(next_score) then
+                        give back _abs_error("overflow", "cumulative beam score must remain finite")
+                    end
+                    set next_finished to no
+                    if eos_token is not nothing then
+                        if entry.token is eos_token then
+                            set next_finished to yes
+                        end
+                    end
+                    set next_beam to _abs_make_beam(next_tokens, next_score, next_finished, checked_penalty)
+                    if _abs_is_error(next_beam) then
+                        give back next_beam
+                    end
+                    append("candidates", next_beam)
+                end
+            end
+        end
+        give back candidates
+    end
+
+    to finalize_beams(beams, beam_width, length_penalty)
+        set selected to select_top_beams(beams, beam_width, length_penalty)
+        if _abs_is_error(selected) then
+            give back selected
+        end
+        give back selected
+    end
+
+    to _abs_resolve_options(options, length_penalty, eos_token)
+        set width to 1
+        set penalty to 0
+        set resolved_eos to nothing
+        if is_record(options) then
+            set width_option to _abs_option(options, ["beam_width", "width", "num_beams", "beams", "k"])
+            if width_option is not nothing then
+                set width to width_option
+            end
+            set penalty_option to _abs_option(options, ["length_penalty", "len_penalty", "penalty", "alpha"])
+            if penalty_option is not nothing then
+                set penalty to penalty_option
+            end
+            set eos_option to _abs_option(options, ["eos_token", "eos", "end_token", "eos_id", "stop_token"])
+            if eos_option is not nothing then
+                set resolved_eos to eos_option
+            end
+        else if options is not nothing then
+            if is_number(options) then
+                set width to options
+            else
+                give back _abs_error("invalid_options", "options must be a record, a beam width number, or nothing")
+            end
+        end
+        if length_penalty is not nothing then
+            set penalty to length_penalty
+        end
+        if eos_token is not nothing then
+            set resolved_eos to eos_token
+        end
+        give back {width: width, penalty: penalty, eos_token: resolved_eos}
+    end
+
+    to beam_search(steps, options, length_penalty, eos_token)
+        set resolved to _abs_resolve_options(options, length_penalty, eos_token)
+        if _abs_is_error(resolved) then
+            give back resolved
+        end
+        set checked_width to _abs_width(resolved.width)
+        if is_record(checked_width) then
+            give back checked_width
+        end
+        set checked_penalty to _abs_penalty(resolved.penalty)
+        if is_record(checked_penalty) then
+            give back checked_penalty
+        end
+        if is_list(steps) and length(steps) > 0 then
+            if not is_list(steps[0]) then
+                set steps to [steps]
+            end
+        end
+        set parsed_steps to _abs_validate_steps(steps)
+        if is_record(parsed_steps) then
+            give back parsed_steps
+        end
+        set beams to [{tokens: [], score: 0, length: 0, normalized_score: 0, finished: no}]
+        for each step in parsed_steps
+            set expanded to expand_beams(beams, step, checked_width, resolved.eos_token, checked_penalty)
+            if _abs_is_error(expanded) then
+                give back expanded
+            end
+            set beams to select_top_beams(expanded, checked_width, checked_penalty)
+            if _abs_is_error(beams) then
+                give back beams
+            end
+            set active to no
+            for each beam in beams
+                if beam.finished is not yes then
+                    set active to yes
+                end
+            end
+            if active is no then
+                give back beams
+            end
+        end
+        give back finalize_beams(beams, checked_width, checked_penalty)
+    end
+
+    export all
+end
