@@ -1,0 +1,101 @@
+# sys_os_release — Implementation Ledger
+
+Package: `packages/sys_os_release` (pkg-sys-249)
+Scope: new pure Redblue package for `/etc/os-release` parsing. No existing
+package source or test was modified, and no C/Rust FFI, shim, placeholder, or
+TODO was introduced.
+
+## Public surface
+
+- `parse_os_release(content)` — parses text into an ordered key/value record.
+- `get_value(release, key, fallback)` — ordered-record lookup with fallback.
+- `parse_line(line, line_number)` — parses one assignment or returns `nothing`
+  for a blank/comment line.
+- `unquote_value(value, line_number)` — unquotes one raw value.
+- `parse_file(path)` — reads a file through `files_read` and parses it.
+- `ordered_keys(release)` and `version()` — metadata helpers.
+
+## Behavior and failure contract
+
+Blank lines and comment lines whose first non-space character is `#` are
+ignored. Each assignment is `KEY=VALUE`; keys are shell-style identifiers.
+Values may be unquoted, single quoted, double quoted, escaped, or adjacent
+combinations. Unquoted backslashes escape the next byte. Double quotes remove
+backslashes before `\`, `"`, `$` and backtick; other backslashes stay literal.
+Single quotes are fully literal. `$()`, backticks and semicolons are never
+executed and remain text.
+
+CRLF input is normalized by stripping the trailing carriage return before
+parsing. Duplicate keys are last-wins while retaining the first occurrence's
+position in the returned ordered record. Malformed quoting, missing `=`,
+invalid names, NUL bytes, oversized lines and message-safe input limits raise
+catchable package-prefixed `Runtime failure`s; line-aware messages include the
+one-based line number.
+
+## Source and layout
+
+- `src/sys_os_release.rbl` — canonical pure Redblue implementation.
+- `modules/sys_os_release.rbl` — package-local module link.
+- `modules/sys_os_release.rbl` at the repository root — root module link used
+  by `rb test packages/sys_os_release/tests/...`.
+- `tests/sys_os_release_test.rbl` — nominal, edge, security and failure tests.
+- `tests/sys_os_release_realworld_test.rbl` — BOM/CRLF/whitespace, real Ubuntu
+  image content, inline-hash literalness, duplicate first-position ordering,
+  list-form lookup, unreadable-file errors and additional shell-literal cases.
+- `package.json`, `rb.toml`, `README.md` — package metadata and documentation.
+
+## Hardening slice (pkg-sys-249)
+
+Existing working source and tests were preserved. Added a byte-length guard to
+`unquote_value` so multi-byte text cannot exceed the per-line byte limit while
+passing the character-count check, and added real-world/adversarial tests for
+BOM-prefixed CRLF input, whitespace around assignments, inline `#` literal
+values, escaped dollar/backtick text, adjacent quoted segments, duplicate-key
+position stability, list-entry lookup, and unreadable-path failures.
+
+## Verification
+
+`ops-core/verify.sh sys_os_release` passes with exit code 0. Coverage includes
+the acceptance examples `ID=debian` and `VERSION="12 (bookworm)"`,
+single/double/unquoted/escaped values, comments, blank lines, CRLF input,
+duplicate last-wins, literal command-substitution text, NUL rejection,
+oversized-line rejection, unterminated quotes with line numbers, and
+`parse_file`.
+
+## Review-fix slice (pkg-sys-249)
+
+Hardened all review findings without removing existing behavior:
+
+- List-entry lookup is last-wins and validates text values; record lookup no
+  longer rebuilds `keys(release)` on every call, and record construction uses a
+  linear unique-key fast path with a duplicate-key fallback.
+- `parse_file` resolves paths, rejects traversal, control characters, oversized
+  paths and `/proc`/`/sys`/`/dev`, distinguishes directories from missing files,
+  and never echoes attacker-controlled paths in errors. Regular-file stat checks
+  remain a caller allowlist responsibility because the runtime exposes no stat
+  builtin.
+- Byte-length limits are authoritative and exact boundaries are tested:
+  `MAX_LINE_BYTES` 1048576/1048577 (including multibyte UTF-8),
+  `MAX_INPUT_BYTES` 8388608/8388609, and `MAX_KEYS` 100000/100001 plus duplicate
+  keys not counting toward the limit.
+- Unicode line separators are rejected; reserved runtime/namedtuple field names
+  are rejected; key trimming and blank/comment detection use ASCII horizontal
+  whitespace only; error fragments are sanitized; `ordered_keys` returns a fresh
+  list; `_osr_fail` has an assertion-independent fail-closed fallback.
+
+No `[BLOCKED_BY_CORE]` item was encountered; the Redblue compiler and stdlib
+provided everything needed for the pure implementation.
+
+## Final review-fix slice (pkg-sys-249)
+
+- Guarded all `collections.namedtuple` record construction with package-prefixed
+  errors and added end-to-end `parse_os_release` coverage for `_A1` and `value`.
+- Validated `line_number` as a positive integer at every public/private entry
+  (`parse_line`, `unquote_value`, `_osr_parse_line`, `_osr_fail_line`).
+- Removed regex-gated control validation; control detection now uses
+  deterministic forbidden-character scans, with pre-counted line splits,
+  multibyte-safe byte trimming, and large (>4096-byte) control tests.
+- Real-world fixture resolution no longer depends on the caller's cwd.
+- Removed the stray package-root benchmark script and tightened `parse_file`
+  size/re-resolution checks; the runtime exposes no stat or nonblocking file
+  reader, so FIFO/pre-read size limits remain bounded by the runtime primitive.
