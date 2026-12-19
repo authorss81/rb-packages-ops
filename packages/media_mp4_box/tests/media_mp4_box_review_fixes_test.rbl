@@ -1,0 +1,247 @@
+// Follow-up review fixes for media_mp4_box.
+//
+// Covers geometry-bound payload revalidation, non-text type_hex errors,
+// conservative Unicode allowlist adversarial vectors, actual alias mutation
+// through returned snapshots, live context-id fabrication, and page-sized
+// streaming without full-buffer copies.
+
+test "fixes: payload revalidation binds offsets and sizes to declared box bounds"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4, 0, 0, 0, 8, 115, 107, 105, 112]
+    set box to M.parse_box_header(data)
+    expect box.payload_offset to be 8
+    expect box.payload_size to be 4
+    expect box.end_offset to be 12
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    // Shift payload into the header while keeping source length unchanged.
+    set header_shift to box
+    set header_shift.payload_offset to 4
+    set header_caught to no
+    try
+        M.payload_slice(header_shift, 0, 4)
+    catch mmb_problem
+        set header_caught to yes
+    end
+    expect header_caught to be yes
+    set zero_shift to box
+    set zero_shift.payload_offset to 0
+    set zero_caught to no
+    try
+        M.payload_page(zero_shift, 0, 4)
+    catch mmb_problem
+        set zero_caught to yes
+    end
+    expect zero_caught to be yes
+    // Enlarge payload into the sibling box without changing source length.
+    set sibling_growth to box
+    set sibling_growth.payload_size to 8
+    set sibling_caught to no
+    try
+        M.payload_view(sibling_growth)
+    catch mmb_problem
+        set sibling_caught to yes
+    end
+    expect sibling_caught to be yes
+    // Shift by one byte inside the payload (in-bounds but not declared body).
+    set inner_shift to box
+    set inner_shift.payload_offset to 9
+    set inner_shift.payload_size to 3
+    set inner_caught to no
+    try
+        M.payload_slice(inner_shift, 0, 3)
+    catch mmb_problem
+        set inner_caught to yes
+    end
+    expect inner_caught to be yes
+    // Fully forged payload_view with in-buffer geometry but no box header.
+    set forged_header to {kind: "payload_view", source_data: data, payload_offset: 0, payload_size: 4}
+    set forged_header_caught to no
+    try
+        M.payload_view(forged_header)
+    catch mmb_problem
+        set forged_header_caught to yes
+    end
+    expect forged_header_caught to be yes
+    set forged_shift to {kind: "payload_view", source_data: data, payload_offset: 4, payload_size: 4}
+    set forged_shift_caught to no
+    try
+        M.payload_slice(forged_shift, 0, 4)
+    catch mmb_problem
+        set forged_shift_caught to yes
+    end
+    expect forged_shift_caught to be yes
+    // Tamper with a parsed view's geometry.
+    set view to M.payload_view(box)
+    set tampered_view to view
+    set tampered_view.payload_offset to 4
+    set view_caught to no
+    try
+        M.payload_slice(tampered_view, 0, 4)
+    catch mmb_problem
+        set view_caught to yes
+    end
+    expect view_caught to be yes
+    set tampered_size to view
+    set tampered_size.payload_size to 8
+    set view_size_caught to no
+    try
+        M.payload_view(tampered_size)
+    catch mmb_problem
+        set view_size_caught to yes
+    end
+    expect view_size_caught to be yes
+end
+
+test "fixes: box_type rejects malformed non-text type_hex without conversion errors"
+    import media_mp4_box to M
+    for each bad_hex in [nothing, 42, [10, 27, 44, 61], {nested: [1, 2, 3, 4]}, yes]
+        set forged to {type: "0x0a1b2c3d", type_hex: bad_hex}
+        set caught to no
+        set message to ""
+        try
+            M.box_type(forged)
+        catch error of Runtime failure
+            set caught to yes
+            set message to failure.message
+        end
+        expect caught to be yes
+        expect text.index_of(message, "exactly four bytes") is not nothing to be yes
+    end
+    expect M.box_type({type: "0x0a1b2c3d", type_hex: "0a1b2c3d"}) to be "0x0a1b2c3d"
+    expect M.box_type({type: "0x0A1B2C3D", type_hex: "0A1B2C3D"}) to be "0x0a1b2c3d"
+end
+
+test "fixes: FourCC Unicode safety uses visible allowlist and rejects default ignorables"
+    import media_mp4_box to M
+    // Khmer inherent vowels U+17B4 / U+17B5 + 'A'.
+    expect M.box_type([225, 158, 180, 65]) to be "0xe19eb441"
+    expect M.box_type([225, 158, 181, 65]) to be "0xe19eb541"
+    // Unassigned/tag range U+E0080..U+E00FF and variation selector supplement.
+    expect M.box_type([243, 160, 130, 128]) to be "0xf3a08280"
+    expect M.box_type([243, 160, 131, 191]) to be "0xf3a083bf"
+    expect M.box_type([243, 160, 132, 128]) to be "0xf3a08480"
+    // Noncharacters U+FDD0, U+FFFE, U+1FFFE.
+    expect M.box_type([239, 183, 144, 65]) to be "0xefb79041"
+    expect M.box_type([239, 191, 190, 65]) to be "0xefbfbe41"
+    expect M.box_type([240, 159, 191, 190]) to be "0xf09fbfbe"
+    // Surrogate UTF-8 encoding U+D800 is not valid visible text.
+    expect M.box_type([237, 160, 128, 65]) to be "0xeda08041"
+    // Existing visible Latin-1 / Unicode text remains readable.
+    expect M.box_type([195, 169, 97, 98]) to be bytes.text([195, 169, 97, 98])
+    expect M.box_type([228, 184, 173, 65]) to be bytes.text([228, 184, 173, 65])
+    expect M._mmb_is_unsafe_code(6068) to be yes
+    expect M._mmb_is_unsafe_code(6069) to be yes
+    expect M._mmb_is_unsafe_code(917632) to be yes
+    expect M._mmb_is_unsafe_code(917759) to be yes
+    expect M._mmb_is_unsafe_code(55296) to be yes
+    expect M._mmb_is_unsafe_code(65024) to be yes
+    expect M._mmb_is_unsafe_code(65279) to be yes
+    expect M._mmb_is_unsafe_code(12644) to be yes
+    expect M._mmb_is_unsafe_code(169) to be no
+    expect M._mmb_is_unsafe_code(233) to be no
+end
+
+test "fixes: returned snapshot aliases cannot mutate trusted box or context state"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set box to M.parse_box_header(data)
+    set leaked_source to box.source_data
+    append("leaked_source", 0)
+    expect length(leaked_source) to be 13
+    expect length(box.source_data) to be 12
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    set view to M.payload_view(box)
+    set leaked_view_source to view.source_data
+    append("leaked_view_source", 255)
+    expect length(view.source_data) to be 12
+    expect M.payload_slice(view, 0, 4) to be [1, 2, 3, 4]
+    set context to M.create_iter_context(box)
+    set leaked_context_data to context.data
+    append("leaked_context_data", 255)
+    expect length(context.data) to be 12
+    set page to M.iter_boxes_page(context, nothing, nothing, nothing, 10)
+    expect page.context_reused to be yes
+    expect page.count to be 1
+    expect page.boxes[0].type to be "free"
+    expect M.payload_slice(page.boxes[0], 0, 4) to be [1, 2, 3, 4]
+    set derived to M.create_iter_context(context)
+    expect derived.context_id to be context.context_id
+    expect derived.reused to be yes
+    set leaked_derived_data to derived.data
+    append("leaked_derived_data", 255)
+    expect length(derived.data) to be 12
+    set page_two to M.iter_boxes_page(derived, nothing, nothing, nothing, 10)
+    expect page_two.count to be 1
+    expect page_two.boxes[0].type to be "free"
+end
+
+test "fixes: live or guessed context ids cannot be forged from another caller"
+    import media_mp4_box to M
+    set first_data to [0, 0, 0, 8, 102, 114, 101, 101]
+    set second_data to [0, 0, 0, 8, 115, 107, 105, 112]
+    set first_context to M.create_iter_context(first_data, 0, 8)
+    set second_context to M.create_iter_context(second_data, 0, 8)
+    expect first_context.context_id is not second_context.context_id to be yes
+    // A caller fabricating a live context_id without its opaque secret fails.
+    set forged_live to {kind: "iter_context", validated: yes, reused: yes, context_id: first_context.context_id, data: second_data, start: 0, limit: 8}
+    set live_caught to no
+    try
+        M.iter_boxes_page(forged_live, nothing, nothing, nothing, 10)
+    catch mmb_problem
+        set live_caught to yes
+    end
+    expect live_caught to be yes
+    // A guessed numeric id 1 is no longer a valid capability.
+    set forged_numeric to {kind: "iter_context", validated: yes, reused: yes, context_id: 1, data: second_data, start: 0, limit: 8}
+    set numeric_caught to no
+    try
+        M.iter_boxes_page(forged_numeric, nothing, nothing, nothing, 10)
+    catch mmb_problem
+        set numeric_caught to yes
+    end
+    expect numeric_caught to be yes
+    // Tampering with exposed records around a live handle still uses the
+    // canonical registered bytes for that handle.
+    set tampered_live to first_context
+    set tampered_live.data to second_data
+    set tampered_live.limit to 8
+    set page to M.iter_boxes_page(tampered_live, nothing, nothing, nothing, 10)
+    expect page.context_reused to be yes
+    expect page.count to be 1
+    expect page.boxes[0].type to be "free"
+end
+
+test "fixes: large payload page and slice calls stay page-sized and fast"
+    import media_mp4_box to M
+    set payload_size to 100000
+    set data to [0, 1, 134, 168, 109, 100, 97, 116]
+    set index to 0
+    while index < payload_size
+        append("data", (index % 251) + 1)
+        set index to index + 1
+    end
+    set box to M.parse_box_header(data)
+    expect box.type to be "mdat"
+    expect box.payload_lazy to be yes
+    expect box.payload_size to be payload_size
+    set cursor to 0
+    set total to 0
+    set pages to 0
+    while cursor < payload_size
+        set page to M.payload_page(box, cursor, 250)
+        expect page.size to be 250
+        expect length(page.data) to be 250
+        expect page.data[0] is not nothing to be yes
+        set total to total + page.size
+        set cursor to page.next_offset
+        set pages to pages + 1
+    end
+    expect total to be payload_size
+    expect pages to be 400
+    set slices to 0
+    while slices < 50
+        set piece to M.payload_slice(box, slices * 2, slices * 2 + 2)
+        expect length(piece) to be 2
+        set slices to slices + 1
+    end
+end
