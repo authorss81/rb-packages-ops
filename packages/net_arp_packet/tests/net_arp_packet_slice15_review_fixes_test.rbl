@@ -1,0 +1,255 @@
+// Slice 15 final hardening for net_arp_packet (pkg-fix-331).
+// Covers error-message sanitization, the complete bare-ARP sender-MAC-tail
+// boundary matrix, zero ARP padding across raw and parsed-record paths, and
+// fail-closed auto+expected checksum structural validation.
+
+test "slice15 parse format errors sanitize attacker-controlled text"
+    import net_arp_packet
+    set long_format to "long_"
+    set repeat_index to 0
+    while repeat_index < 20
+        set long_format to long_format + "0123456789"
+        set repeat_index to repeat_index + 1
+    end
+    set hostile_formats to ["bogus\nINJECT", "bad\r\nline", "x\u0000y\u0007z", "a\tb", long_format]
+    for each hostile in hostile_formats
+        set caught_arp to no
+        set arp_msg to ""
+        try
+            net_arp_packet.parse_arp([0, 1], hostile)
+        catch error of Runtime
+            set caught_arp to yes
+            set arp_msg to to_text(error.message)
+        end
+        expect caught_arp to be yes
+        expect contains(arp_msg, "unsupported ARP parse format") to be yes
+        expect contains(arp_msg, "\n") to be no
+        expect contains(arp_msg, "\r") to be no
+        expect contains(arp_msg, "\t") to be no
+        expect contains(arp_msg, "\u0000") to be no
+        expect contains(arp_msg, "\u0007") to be no
+        expect length(arp_msg) < 220 to be yes
+
+        set caught_eth to no
+        set eth_msg to ""
+        try
+            net_arp_packet.parse_ethernet([0, 1], hostile)
+        catch error of Runtime
+            set caught_eth to yes
+            set eth_msg to to_text(error.message)
+        end
+        expect caught_eth to be yes
+        expect contains(eth_msg, "unsupported Ethernet parse format") to be yes
+        expect contains(eth_msg, "\n") to be no
+        expect contains(eth_msg, "\r") to be no
+        expect contains(eth_msg, "\t") to be no
+        expect contains(eth_msg, "\u0000") to be no
+        expect contains(eth_msg, "\u0007") to be no
+        expect length(eth_msg) < 220 to be yes
+    end
+
+    // Non-text format operands are described without stringifying them.
+    set caught_list to no
+    set list_msg to ""
+    try
+        net_arp_packet.parse_arp([0, 1], [1, 2, 3])
+    catch error of Runtime
+        set caught_list to yes
+        set list_msg to to_text(error.message)
+    end
+    expect caught_list to be yes
+    expect contains(list_msg, "<non-text>") to be yes
+end
+
+test "slice15 bare ARP sender MAC tail matrix across auto APIs"
+    import net_arp_packet
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set same_ip to [10, 0, 0, 2]
+    set allowed_tails to [[0, 0], [0, 1], [4, 5], [5, 220], [5, 221], [5, 255], [6, 0], [18, 52], [128, 53], [136, 168], [136, 204], [255, 255]]
+    for each tail in allowed_tails
+        set mac_s to [0, 1, 2, 3, tail[0], tail[1]]
+        set bare to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: same_ip, target_mac: mac_t, target_ip: same_ip})
+        expect bare[12] to be tail[0]
+        expect bare[13] to be tail[1]
+        set parsed to net_arp_packet.parse_arp(bare)
+        expect parsed.sender_mac to be mac_s
+        expect net_arp_packet.checksum_valid(bare) to be yes
+        expect net_arp_packet.is_gratuitous_arp(bare) to be yes
+    end
+
+    // Known non-ARP protocols that this package interprets (IPv4 and IPv6)
+    // remain fail-closed in checksum/gratuitous auto mode but explicit bare
+    // mode still parses the sender MAC tail as ARP data. Short bare buffers
+    // are not full IPv4/IPv6 frames, so parse_arp auto still parses them.
+    set ip_collision_tails to [[8, 0], [134, 221]]
+    for each tail in ip_collision_tails
+        set mac_s to [0, 1, 2, 3, tail[0], tail[1]]
+        set bare to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: same_ip, target_mac: mac_t, target_ip: same_ip})
+        expect bare[12] to be tail[0]
+        expect bare[13] to be tail[1]
+        set parsed to net_arp_packet.parse_arp(bare)
+        expect parsed.sender_mac to be mac_s
+        expect net_arp_packet.checksum_valid(bare) to be no
+        expect net_arp_packet.is_gratuitous_arp(bare) to be no
+        set explicit to net_arp_packet.parse_arp(bare, "bare")
+        expect explicit.sender_mac to be mac_s
+        expect net_arp_packet.checksum_valid(bare, nothing, "bare") to be yes
+    end
+end
+
+test "slice15 zero ARP padding is enforced on raw and record paths"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 4, 5]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set same to [10, 0, 0, 2]
+    set wire to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: same, target_mac: mac_t, target_ip: same})
+    set frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, payload: wire, min_length: 60})
+
+    // Mutate a middle ARP padding byte (not just the final byte) while the
+    // surrounding padding and trailing byte stay zero.
+    set bad_frame to []
+    set index to 0
+    while index < length(frame)
+        set byte to frame[index]
+        if index is 42 then
+            set byte to 1
+        end
+        set bad_frame to push(bad_frame, byte)
+        set index to index + 1
+    end
+    set parsed_bad to net_arp_packet.parse_ethernet(bad_frame)
+    expect parsed_bad.padding[0] to be 1
+    expect parsed_bad.padding[1] to be 0
+    expect parsed_bad.valid to be no
+    expect parsed_bad.payload_valid to be no
+    expect parsed_bad.truncated to be no
+    expect net_arp_packet.checksum_valid(bad_frame) to be no
+    expect net_arp_packet.checksum_valid(parsed_bad) to be no
+    expect net_arp_packet.is_gratuitous_arp(bad_frame) to be no
+    expect net_arp_packet.is_gratuitous_arp(parsed_bad) to be no
+
+    // A forged record that claims the nonzero-padded frame is valid still
+    // fails checksum and unwrap validation.
+    set forged_record to {destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, payload: parsed_bad.payload, raw: bad_frame, valid: yes}
+    expect net_arp_packet.checksum_valid(forged_record) to be no
+    expect net_arp_packet.is_gratuitous_arp(forged_record) to be no
+
+    // Bare ARP parse reports nonzero padding but marks the record invalid;
+    // zero padding remains valid.
+    set bad_padded_arp to push(wire, 1)
+    set parsed_arp_bad to net_arp_packet.parse_arp(bad_padded_arp)
+    expect parsed_arp_bad.padding to be [1]
+    expect parsed_arp_bad.valid to be no
+    expect net_arp_packet.checksum_valid(bad_padded_arp) to be no
+    expect net_arp_packet.checksum_valid(parsed_arp_bad) to be no
+    set zero_padded_arp to push(wire, 0)
+    set parsed_arp_zero to net_arp_packet.parse_arp(zero_padded_arp)
+    expect parsed_arp_zero.valid to be yes
+    expect net_arp_packet.checksum_valid(zero_padded_arp) to be yes
+    expect net_arp_packet.checksum_valid(parsed_arp_zero) to be yes
+
+    set parsed_good to net_arp_packet.parse_ethernet(frame)
+    expect parsed_good.valid to be yes
+    expect net_arp_packet.checksum_valid(frame) to be yes
+    expect net_arp_packet.checksum_valid(parsed_good) to be yes
+end
+
+test "slice15 auto plus expected checksum is structurally fail-closed"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 4, 5]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set same to [10, 0, 0, 2]
+    set arp to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: same, target_mac: mac_t, target_ip: same})
+    set frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, payload: arp, min_length: 60})
+
+    // Short generic checksum operands (< Ethernet header) remain supported.
+    expect net_arp_packet.checksum_valid([1, 2, 3, 4, 5, 6, 246, 243], 63219) to be yes
+    expect net_arp_packet.checksum_valid({bytes: [1, 2, 3]}, 64509) to be yes
+
+    // Trailing garbage after a bare ARP must not pass auto+expected even when
+    // the expected checksum matches the malformed byte sequence.
+    set trailing to push(arp, 7)
+    set t_sum to 0
+    set i to 0
+    while i + 1 < length(trailing)
+        set t_sum to t_sum + trailing[i] * 256 + trailing[i + 1]
+        set t_sum to (t_sum % 65536) + math.floor(t_sum / 65536)
+        set i to i + 2
+    end
+    if i < length(trailing) then
+        set t_sum to t_sum + trailing[i] * 256
+    end
+    set t_expected to 65535 - t_sum
+    expect net_arp_packet.checksum_valid(trailing, t_expected) to be no
+
+    // Valid bare ARP with matching expected checksum still passes auto.
+    set a_sum to 0
+    set i to 0
+    while i + 1 < length(arp)
+        set a_sum to a_sum + arp[i] * 256 + arp[i + 1]
+        set a_sum to (a_sum % 65536) + math.floor(a_sum / 65536)
+        set i to i + 2
+    end
+    set a_expected to 65535 - a_sum
+    expect net_arp_packet.checksum_valid(arp, a_expected) to be yes
+
+    // Valid ARP Ethernet frame with matching expected checksum passes auto.
+    set f_sum to 0
+    set i to 0
+    while i + 1 < length(frame)
+        set f_sum to f_sum + frame[i] * 256 + frame[i + 1]
+        set f_sum to (f_sum % 65536) + math.floor(f_sum / 65536)
+        set i to i + 2
+    end
+    set f_expected to 65535 - f_sum
+    expect net_arp_packet.checksum_valid(frame, f_expected) to be yes
+    expect net_arp_packet.checksum_valid(frame, f_expected, "ethernet") to be yes
+
+    // Nonzero middle ARP padding in an Ethernet frame fails auto+expected.
+    set bad_frame to []
+    set i to 0
+    while i < length(frame)
+        set b to frame[i]
+        if i is 42 then
+            set b to 1
+        end
+        set bad_frame to push(bad_frame, b)
+        set i to i + 1
+    end
+    set b_sum to 0
+    set i to 0
+    while i + 1 < length(bad_frame)
+        set b_sum to b_sum + bad_frame[i] * 256 + bad_frame[i + 1]
+        set b_sum to (b_sum % 65536) + math.floor(b_sum / 65536)
+        set i to i + 2
+    end
+    set b_expected to 65535 - b_sum
+    expect net_arp_packet.checksum_valid(bad_frame, b_expected) to be no
+    expect net_arp_packet.checksum_valid(bad_frame, b_expected, "ethernet") to be no
+    expect net_arp_packet.checksum_valid(bad_frame, b_expected, "frame") to be no
+
+    // Unknown EtherType frame with matching expected checksum fails auto too.
+    set unknown to net_arp_packet.build_ethernet(mac_t, mac_s, 35000, [1, 2, 3, 4])
+    set u_sum to 0
+    set i to 0
+    while i + 1 < length(unknown)
+        set u_sum to u_sum + unknown[i] * 256 + unknown[i + 1]
+        set u_sum to (u_sum % 65536) + math.floor(u_sum / 65536)
+        set i to i + 2
+    end
+    set u_expected to 65535 - u_sum
+    expect net_arp_packet.checksum_valid(unknown, u_expected) to be no
+    expect net_arp_packet.checksum_valid(unknown, u_expected, "ethernet") to be no
+
+    // Valid IPv4 header with expected checksum still passes auto.
+    set ipv4 to [69, 0, 0, 20, 28, 70, 64, 0, 64, 6, 178, 14, 172, 16, 10, 99, 172, 16, 10, 12]
+    set v_sum to 0
+    set i to 0
+    while i + 1 < length(ipv4)
+        set v_sum to v_sum + ipv4[i] * 256 + ipv4[i + 1]
+        set v_sum to (v_sum % 65536) + math.floor(v_sum / 65536)
+        set i to i + 2
+    end
+    set v_expected to 65535 - v_sum
+    expect net_arp_packet.checksum_valid(ipv4, v_expected) to be yes
+end
