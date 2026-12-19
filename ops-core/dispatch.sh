@@ -9,7 +9,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TRACK="pkg"
-TARGET_REPO="${TARGET_REPO:-$OPS_ROOT/authorss81/rb-packages-ops}"
+TARGET_REPO="${TARGET_REPO:-$OPS_ROOT/target-repo}"
 RB_PKG_DIR="${RB_PKG_DIR:-$OPS_ROOT/rb-pkg}"
 LOG_DIR="$OPS_ROOT/logs"
 mkdir -p "$LOG_DIR" "$OPS_ROOT/phases"
@@ -530,7 +530,7 @@ for p in data.get("phases", []):
         phase_title = p.get("title") or ""
         if inc_attempt == "inc_attempt":
             attempts += 1
-            if attempts >= 3 and status == "pending":
+            if attempts >= 9 and status == "pending":
                 status = "needs_human"
         elif inc_attempt == "inc_defer":
             # An infra deferral is a model/provider problem, not a defect in the
@@ -606,7 +606,7 @@ file_upstream_blocker_issue() {
     local target_name="$2"
     local phase_title="$3"
     local phase_log="$4"
-    local ops_slug="${OPS_REPO_SLUG:-authorss81/rb-packages/ops}"
+    local ops_slug="${OPS_REPO_SLUG:-authorss81/ops}"
     local tag_key="${ops_slug}:${phase_id}"
     local ledger="$TARGET_REPO/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md"
 
@@ -1040,7 +1040,7 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
     else
         local end_fp
         end_fp="$(tree_fingerprint)"
-        if [ "${build_rc:-0}" -ne 0 ] && [ "$gate_ok" -eq 0 ] && [ "$end_fp" = "${start_fp:-}" ]; then
+        if { [ "${build_rc:-0}" -ne 0 ] && [ "$gate_ok" -eq 0 ] && [ "$end_fp" = "${start_fp:-}" ]; } || grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; then
             log "DEFERRED_INFRA: All models exhausted with no workspace changes; recording infra deferral."
             mark_phase_status "$phase_id" "pending" "" "" "inc_defer"
         else
