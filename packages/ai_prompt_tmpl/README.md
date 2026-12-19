@@ -1,0 +1,134 @@
+# ai_prompt_tmpl
+
+A dependency-free, pure-Redblue toolkit for structured LLM prompt templates.
+It renders variables into prompt text, estimates token budgets, truncates text
+to a budget, formats chat transcripts, and discovers template variables.
+
+## Installation
+
+Copy the `ai_prompt_tmpl` package into a Redblue project and import it:
+
+```redblue
+import ai_prompt_tmpl
+```
+
+The package source lives in `src/ai_prompt_tmpl.rb`; the runtime module copy is
+`modules/ai_prompt_tmpl.rb`.
+
+## API
+
+### `extract_vars(template)`
+
+Return the variable names in a template, in first-appearance order, without
+duplicates. Four placeholder forms are recognised:
+
+| Form | Example |
+| --- | --- |
+| Angle | `<<name>>` |
+| Double brace | `{{user.name}}` |
+| Single brace | `{topic}` |
+| Dollar brace | `${extra}` |
+
+```redblue
+set names to ai_prompt_tmpl.extract_vars("Hi <<name>>, about {topic}")
+// ["name", "topic"]
+```
+
+Malformed braces, empty names, and names that do not start with a letter or
+underscore are ignored. A non-text template is refused.
+
+### `render(template, variables, options)`
+
+Replace placeholders with values from a record. Dotted names read nested
+records (`{user.name}`). Missing variables are kept unchanged by default.
+
+`options` is an optional record:
+
+| Option | Meaning |
+| --- | --- |
+| `missing` | `"keep"` (default), `"empty"`, or `"error"` |
+
+```redblue
+set prompt to ai_prompt_tmpl.render("Hello <<name>>", {name: "Ada"})
+// "Hello Ada"
+
+set safe to ai_prompt_tmpl.render("Hello <<name>>", {}, {missing: "empty"})
+// "Hello "
+```
+
+Text values are inserted directly. `nothing` renders as an empty string. Lists
+and records render as JSON; other values use `to_text`.
+
+### `estimate_tokens(value, options)`
+
+Estimate tokens with a deterministic four-characters-per-token approximation
+(the same ratio used by `truncate_budget`). Empty text is `0`.
+
+```redblue
+expect ai_prompt_tmpl.estimate_tokens("hello world") to be 3
+expect ai_prompt_tmpl.estimate_tokens(["hello", "world"]) to be 4
+```
+
+`options` can be a record with `chars_per_token`, or a number used directly as
+the ratio. Records with `content` or `text` fields estimate that field; a list
+sums the estimate of its items.
+
+### `truncate_budget(text, max_tokens, options)`
+
+Return text that fits inside the token budget. Text already inside the budget
+is returned unchanged. The character budget is `max_tokens * chars_per_token`.
+
+`options` is an optional record:
+
+| Option | Meaning |
+| --- | --- |
+| `chars_per_token` | Characters per token, default `4` |
+| `suffix` | Text appended after truncation, kept inside the budget |
+| `keep` | `"start"` (default) or `"end"` |
+
+```redblue
+expect ai_prompt_tmpl.truncate_budget("hello world", 2) to be "hello wo"
+expect ai_prompt_tmpl.truncate_budget("hello world", 2, {suffix: "..."}) to be "hello..."
+```
+
+A budget of zero or less returns an empty string. Non-text input or a missing
+numeric budget is refused.
+
+### `format_chat(messages, options)`
+
+Format chat messages as ChatML by default:
+
+```redblue
+set messages to [
+    {role: "system", content: "Be nice."},
+    {role: "user", content: "Hello"}
+]
+set prompt to ai_prompt_tmpl.format_chat(messages)
+```
+
+Each message may be a record, a `[role, content]` pair, or plain text (treated
+as a user message). Record aliases include `from`/`author` for the role and
+`text`/`message` for the content. A record with a `messages` list is also
+accepted.
+
+`options` is an optional record or style text:
+
+| Option | Meaning |
+| --- | --- |
+| `style` | `"chatml"` (default), `"plain"`, `"text"`, or `"openai"` |
+| `add_generation_prompt` | `yes` to append an assistant turn start |
+
+Plain style produces one `role: content` line per message. Unknown styles and
+malformed messages are refused.
+
+## Tests
+
+Run the package test suite from the package directory:
+
+```sh
+rb test tests/ai_prompt_tmpl_test.rb
+```
+
+## License
+
+MIT
