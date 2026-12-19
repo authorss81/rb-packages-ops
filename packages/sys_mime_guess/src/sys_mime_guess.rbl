@@ -1,0 +1,2245 @@
+// sys_mime_guess — deterministic file-extension to MIME lookup in pure Redblue.
+//
+// The registry is a built-in ordered table backed by a fixed two-character
+// bucket index. Lookups never read the file system, open a socket, invoke a
+// process, or use FFI. Extension matching is case-insensitive. An unknown
+// extension, a hidden file, a trailing dot, an escaping parent traversal, a
+// drive-relative name, or malformed input produces the explicit UNKNOWN_MIME
+// result rather than a guess. Filesystem-path and URL semantics are separate:
+// filesystem paths fail closed on "?", "#", edge ASCII spaces, "://" and
+// drive-relative segments, while mime_by_url accepts only absolute http/https
+// URLs, strips query/fragment text and percent-decodes URL paths before
+// canonicalization. Filesystem paths are never percent-decoded. Paths are
+// canonicalized ("." dropped, ".." pops the previous segment, escape fails
+// closed), Unicode slash lookalikes are rejected, and all inputs are bounded.
+//
+// Precedence rules:
+//   1. For paths, the longest registered compound suffix wins, so
+//      archive.tar.gz uses the tar.gz row instead of the gz row.
+//   2. If two rows register the same extension, the first row in the table
+//      wins. Compound rows are listed before single-extension rows.
+//   3. Direct extension lookups accept bare extension tokens ("html",
+//      "tar.gz") and dotted names such as report.FINAL.PDF, while any
+//      leading-dot input is a hidden filename and fails closed so the
+//      extension and path helpers share one dotfile policy.
+//   4. Printable non-ASCII text is accepted in filename stems. C0/C1
+//      controls, Unicode spaces/separators, zero-width, bidi and other
+//      format characters, malformed UTF-8 and surrogates are rejected.
+//   5. Path inputs reject "?" and "#" and leading/trailing ASCII space rather
+//      than stripping them; URL inputs strip query/fragment explicitly.
+//   6. from_extension_info / mime_by_path_info / guess_mime_info and the URL
+//      info helpers distinguish a known registry hit (such as "bin", whose
+//      MIME equals UNKNOWN_MIME) from a lookup miss in one call.
+//   7. mime_classification / is_active_mime / is_active_extension classify
+//      scriptable or executable types (including wasm and installers) as
+//      active, registered static types as passive, and unregistered,
+//      malformed or octet-stream types as unknown. Both boolean guards fail
+//      closed: they return no only for a known passive extension/MIME and yes
+//      for active or unknown values. Extension classification is path-aware,
+//      so hidden dotfiles such as ".env"/".bin" and compound dotfile names
+//      such as ".config.json"/".secret.txt" are unknown and blocked.
+//      Multi-extension names are also guarded: any active dot-separated
+//      component (for example "shell.php.jpg") classifies the name active.
+module sys_mime_guess
+    constant UNKNOWN_MIME to "application/octet-stream"
+    constant MIME_UNKNOWN to "application/octet-stream"
+    constant MAX_EXTENSION_LENGTH to 64
+    constant MAX_EXTENSION_INPUT to 256
+    constant MAX_BASENAME_LENGTH to 1024
+    constant MAX_PATH_INPUT to 4096
+    constant MAX_URL_INPUT to 4096
+
+    // MIME types that can execute code, carry scriptable markup, or trigger
+    // installation/rendering with active behaviour when served or opened.
+    // Together with the "+xml" suffix rule and JavaScript, these classify as
+    // "active"; other registered static types classify as "passive".
+    constant SMG_ACTIVE_MIMES to [
+        "text/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+        "application/xml",
+        "text/xml",
+        "text/javascript",
+        "application/javascript",
+        "text/css",
+        "text/x-scss",
+        "text/x-sass",
+        "text/x-less",
+        "text/x-stylus",
+        "application/x-httpd-php",
+        "application/x-httpd-php-source",
+        "application/x-shockwave-flash",
+        "application/pdf",
+        "application/postscript",
+        "application/x-msdownload",
+        "application/x-msi",
+        "application/java-archive",
+        "application/vnd.android.package-archive",
+        "application/x-ios-app",
+        "application/x-xpinstall",
+        "application/x-sh",
+        "application/x-csh",
+        "text/x-batch",
+        "text/x-powershell",
+        "text/x-vbscript",
+        "application/x-desktop",
+        "application/x-registry",
+        "application/vnd.ms-word.document.macroEnabled.12",
+        "application/vnd.ms-word.template.macroEnabled.12",
+        "application/vnd.ms-excel.sheet.macroEnabled.12",
+        "application/vnd.ms-excel.template.macroEnabled.12",
+        "application/vnd.ms-excel.addin.macroEnabled.12",
+        "application/vnd.ms-powerpoint.presentation.macroEnabled.12",
+        "application/vnd.ms-powerpoint.template.macroEnabled.12",
+        "application/vnd.ms-powerpoint.addin.macroEnabled.12",
+        "application/vnd.ms-powerpoint.slide.macroEnabled.12",
+        "application/wasm",
+        "application/x-executable",
+        "application/x-elf",
+        "application/x-mach-binary",
+        "application/vnd.microsoft.portable-executable",
+        "application/x-javascript",
+        "application/ecmascript",
+        "application/xhtml",
+        "application/x-bat",
+        "application/x-powershell",
+        "application/x-vbscript",
+        "application/x-debian-package",
+        "application/x-rpm",
+        "application/x-snap",
+        "application/x-apple-diskimage",
+        "application/x-iso9660-image",
+        "application/x-blender",
+        "application/x-ipynb+json",
+        "application/msword",
+        "application/vnd.ms-excel",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.oasis.opendocument.spreadsheet",
+        "application/vnd.oasis.opendocument.presentation",
+        "application/vnd.oasis.opendocument.graphics",
+        "text/x-c",
+        "text/x-c++",
+        "text/x-python",
+        "text/x-ruby",
+        "text/x-perl",
+        "text/x-lua",
+        "text/x-tcl",
+        "text/x-awk",
+        "text/x-sed",
+        "text/x-r",
+        "text/x-julia",
+        "text/x-elixir",
+        "text/x-clojure",
+        "text/x-scala",
+        "text/x-groovy",
+        "text/x-java-source",
+        "text/x-go",
+        "text/x-rust",
+        "text/x-csharp",
+        "text/x-vb",
+        "text/x-swift",
+        "text/x-kotlin",
+        "text/x-haskell",
+        "text/x-erlang",
+        "text/x-dart",
+        "text/x-zig",
+        "text/x-nim",
+        "text/x-lisp",
+        "text/x-scheme",
+        "text/x-fortran",
+        "text/x-pascal",
+        "text/x-asm",
+        "text/x-solidity",
+        "text/x-proto",
+        "text/x-thrift",
+        "text/x-cmake",
+        "text/x-ejs",
+        "text/x-haml",
+        "text/x-handlebars-template",
+        "text/x-mustache-template",
+        "text/x-pug",
+        "text/x-liquid",
+        "text/x-jinja",
+        "text/x-erb",
+        "text/x-slim",
+        "text/x-twig",
+        "text/x-batch",
+        "text/x-powershell",
+        "text/x-vbscript",
+        "application/x-sh",
+        "application/x-csh",
+        "application/x-tex",
+        "application/x-latex",
+        "text/x-org",
+        "application/x-plist",
+        "application/rtf"
+    ]
+
+    constant SMG_TABLE to [
+        {ext: "tar.gz", mime: "application/gzip"},
+        {ext: "tar.bz2", mime: "application/x-bzip2"},
+        {ext: "tar.xz", mime: "application/x-xz"},
+        {ext: "tar.zst", mime: "application/zstd"},
+        {ext: "tar.lzma", mime: "application/x-lzma"},
+        {ext: "tar.lz4", mime: "application/x-lz4"},
+        {ext: "tar.lz", mime: "application/x-lzip"},
+        {ext: "tar.z", mime: "application/x-compress"},
+        {ext: "tar.br", mime: "application/x-brotli"},
+        {ext: "html", mime: "text/html"},
+        {ext: "htm", mime: "text/html"},
+        {ext: "txt", mime: "text/plain"},
+        {ext: "text", mime: "text/plain"},
+        {ext: "log", mime: "text/plain"},
+        {ext: "conf", mime: "text/plain"},
+        {ext: "cfg", mime: "text/plain"},
+        {ext: "properties", mime: "text/plain"},
+        {ext: "env", mime: "text/plain"},
+        {ext: "css", mime: "text/css"},
+        {ext: "csv", mime: "text/csv"},
+        {ext: "tsv", mime: "text/tab-separated-values"},
+        {ext: "js", mime: "text/javascript"},
+        {ext: "mjs", mime: "text/javascript"},
+        {ext: "cjs", mime: "text/javascript"},
+        {ext: "json", mime: "application/json"},
+        {ext: "map", mime: "application/json"},
+        {ext: "jsonld", mime: "application/ld+json"},
+        {ext: "json5", mime: "application/x-json5"},
+        {ext: "jsonl", mime: "application/x-ndjson"},
+        {ext: "ndjson", mime: "application/x-ndjson"},
+        {ext: "geojson", mime: "application/geo+json"},
+        {ext: "topojson", mime: "application/topo+json"},
+        {ext: "webmanifest", mime: "application/manifest+json"},
+        {ext: "ipynb", mime: "application/x-ipynb+json"},
+        {ext: "xml", mime: "application/xml"},
+        {ext: "xhtml", mime: "application/xhtml+xml"},
+        {ext: "atom", mime: "application/atom+xml"},
+        {ext: "rss", mime: "application/rss+xml"},
+        {ext: "kml", mime: "application/vnd.google-earth.kml+xml"},
+        {ext: "kmz", mime: "application/vnd.google-earth.kmz"},
+        {ext: "yaml", mime: "application/yaml"},
+        {ext: "yml", mime: "application/yaml"},
+        {ext: "toml", mime: "application/toml"},
+        {ext: "ini", mime: "text/x-ini"},
+        {ext: "plist", mime: "application/x-plist"},
+        {ext: "md", mime: "text/markdown"},
+        {ext: "markdown", mime: "text/markdown"},
+        {ext: "rst", mime: "text/x-rst"},
+        {ext: "tex", mime: "application/x-tex"},
+        {ext: "latex", mime: "application/x-latex"},
+        {ext: "rtf", mime: "application/rtf"},
+        {ext: "pdf", mime: "application/pdf"},
+        {ext: "ps", mime: "application/postscript"},
+        {ext: "eps", mime: "application/postscript"},
+        {ext: "ai", mime: "application/postscript"},
+        {ext: "dvi", mime: "application/x-dvi"},
+        {ext: "zip", mime: "application/zip"},
+        {ext: "gz", mime: "application/gzip"},
+        {ext: "tgz", mime: "application/gzip"},
+        {ext: "tar", mime: "application/x-tar"},
+        {ext: "7z", mime: "application/x-7z-compressed"},
+        {ext: "rar", mime: "application/vnd.rar"},
+        {ext: "bz", mime: "application/x-bzip"},
+        {ext: "bz2", mime: "application/x-bzip2"},
+        {ext: "tbz2", mime: "application/x-bzip2"},
+        {ext: "xz", mime: "application/x-xz"},
+        {ext: "txz", mime: "application/x-xz"},
+        {ext: "zst", mime: "application/zstd"},
+        {ext: "tzst", mime: "application/zstd"},
+        {ext: "lzma", mime: "application/x-lzma"},
+        {ext: "lz4", mime: "application/x-lz4"},
+        {ext: "lz", mime: "application/x-lzip"},
+        {ext: "lzh", mime: "application/x-lzh-compressed"},
+        {ext: "lha", mime: "application/x-lzh-compressed"},
+        {ext: "ace", mime: "application/x-ace-compressed"},
+        {ext: "cpio", mime: "application/x-cpio"},
+        {ext: "cab", mime: "application/vnd.ms-cab-compressed"},
+        {ext: "z", mime: "application/x-compress"},
+        {ext: "wasm", mime: "application/wasm"},
+        {ext: "bin", mime: "application/octet-stream"},
+        {ext: "exe", mime: "application/x-msdownload"},
+        {ext: "dll", mime: "application/x-msdownload"},
+        {ext: "msi", mime: "application/x-msi"},
+        {ext: "deb", mime: "application/x-debian-package"},
+        {ext: "rpm", mime: "application/x-rpm"},
+        {ext: "jar", mime: "application/java-archive"},
+        {ext: "war", mime: "application/java-archive"},
+        {ext: "ear", mime: "application/java-archive"},
+        {ext: "apk", mime: "application/vnd.android.package-archive"},
+        {ext: "ipa", mime: "application/x-ios-app"},
+        {ext: "xpi", mime: "application/x-xpinstall"},
+        {ext: "snap", mime: "application/x-snap"},
+        {ext: "iso", mime: "application/x-iso9660-image"},
+        {ext: "dmg", mime: "application/x-apple-diskimage"},
+        {ext: "sqlite", mime: "application/vnd.sqlite3"},
+        {ext: "sqlite3", mime: "application/vnd.sqlite3"},
+        {ext: "db", mime: "application/vnd.sqlite3"},
+        {ext: "doc", mime: "application/msword"},
+        {ext: "docx", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+        {ext: "docm", mime: "application/vnd.ms-word.document.macroEnabled.12"},
+        {ext: "dotm", mime: "application/vnd.ms-word.template.macroEnabled.12"},
+        {ext: "xls", mime: "application/vnd.ms-excel"},
+        {ext: "xlsx", mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+        {ext: "xlsm", mime: "application/vnd.ms-excel.sheet.macroEnabled.12"},
+        {ext: "xltm", mime: "application/vnd.ms-excel.template.macroEnabled.12"},
+        {ext: "xlam", mime: "application/vnd.ms-excel.addin.macroEnabled.12"},
+        {ext: "ppt", mime: "application/vnd.ms-powerpoint"},
+        {ext: "pptx", mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation"},
+        {ext: "pptm", mime: "application/vnd.ms-powerpoint.presentation.macroEnabled.12"},
+        {ext: "potm", mime: "application/vnd.ms-powerpoint.template.macroEnabled.12"},
+        {ext: "ppam", mime: "application/vnd.ms-powerpoint.addin.macroEnabled.12"},
+        {ext: "sldm", mime: "application/vnd.ms-powerpoint.slide.macroEnabled.12"},
+        {ext: "odt", mime: "application/vnd.oasis.opendocument.text"},
+        {ext: "ods", mime: "application/vnd.oasis.opendocument.spreadsheet"},
+        {ext: "odp", mime: "application/vnd.oasis.opendocument.presentation"},
+        {ext: "odg", mime: "application/vnd.oasis.opendocument.graphics"},
+        {ext: "epub", mime: "application/epub+zip"},
+        {ext: "mobi", mime: "application/x-mobipocket-ebook"},
+        {ext: "prc", mime: "application/x-mobipocket-ebook"},
+        {ext: "azw", mime: "application/vnd.amazon.ebook"},
+        {ext: "azw3", mime: "application/vnd.amazon.ebook"},
+        {ext: "fb2", mime: "application/x-fictionbook+xml"},
+        {ext: "cbz", mime: "application/vnd.comicbook+zip"},
+        {ext: "cbr", mime: "application/vnd.comicbook-rar"},
+        {ext: "abw", mime: "application/x-abiword"},
+        {ext: "vsd", mime: "application/vnd.visio"},
+        {ext: "vsdx", mime: "application/vnd.visio"},
+        {ext: "mpp", mime: "application/vnd.ms-project"},
+        {ext: "msg", mime: "application/vnd.ms-outlook"},
+        {ext: "pages", mime: "application/vnd.apple.pages"},
+        {ext: "numbers", mime: "application/vnd.apple.numbers"},
+        {ext: "key", mime: "application/vnd.apple.keynote"},
+        {ext: "graphql", mime: "application/graphql"},
+        {ext: "sql", mime: "application/sql"},
+        {ext: "swf", mime: "application/x-shockwave-flash"},
+        {ext: "form", mime: "application/x-www-form-urlencoded"},
+        {ext: "p12", mime: "application/pkcs12"},
+        {ext: "pfx", mime: "application/pkcs12"},
+        {ext: "p7s", mime: "application/pkcs7-signature"},
+        {ext: "cer", mime: "application/x-x509-ca-cert"},
+        {ext: "crt", mime: "application/x-x509-ca-cert"},
+        {ext: "der", mime: "application/x-x509-ca-cert"},
+        {ext: "pem", mime: "application/x-pem-file"},
+        {ext: "sig", mime: "application/pgp-signature"},
+        {ext: "asc", mime: "application/pgp-keys"},
+        {ext: "gpg", mime: "application/gpg-keys"},
+        {ext: "pgp", mime: "application/gpg-keys"},
+        {ext: "pcap", mime: "application/vnd.tcpdump.pcap"},
+        {ext: "cap", mime: "application/vnd.tcpdump.pcap"},
+        {ext: "pcapng", mime: "application/x-pcapng"},
+        {ext: "ics", mime: "text/calendar"},
+        {ext: "vcf", mime: "text/vcard"},
+        {ext: "vtt", mime: "text/vtt"},
+        {ext: "srt", mime: "application/x-subrip"},
+        {ext: "ttml", mime: "application/ttml+xml"},
+        {ext: "man", mime: "text/troff"},
+        {ext: "diff", mime: "text/x-diff"},
+        {ext: "patch", mime: "text/x-patch"},
+        {ext: "sh", mime: "application/x-sh"},
+        {ext: "bash", mime: "application/x-sh"},
+        {ext: "zsh", mime: "application/x-sh"},
+        {ext: "csh", mime: "application/x-csh"},
+        {ext: "bat", mime: "text/x-batch"},
+        {ext: "cmd", mime: "text/x-batch"},
+        {ext: "ps1", mime: "text/x-powershell"},
+        {ext: "psm1", mime: "text/x-powershell"},
+        {ext: "psd1", mime: "text/x-powershell"},
+        {ext: "vbs", mime: "text/x-vbscript"},
+        {ext: "c", mime: "text/x-c"},
+        {ext: "h", mime: "text/x-c"},
+        {ext: "hh", mime: "text/x-c"},
+        {ext: "cpp", mime: "text/x-c++"},
+        {ext: "hpp", mime: "text/x-c++"},
+        {ext: "cc", mime: "text/x-c++"},
+        {ext: "cxx", mime: "text/x-c++"},
+        {ext: "py", mime: "text/x-python"},
+        {ext: "rb", mime: "text/x-ruby"},
+        {ext: "pl", mime: "text/x-perl"},
+        {ext: "pm", mime: "text/x-perl"},
+        {ext: "php", mime: "application/x-httpd-php"},
+        {ext: "php3", mime: "application/x-httpd-php"},
+        {ext: "php4", mime: "application/x-httpd-php"},
+        {ext: "php5", mime: "application/x-httpd-php"},
+        {ext: "phtml", mime: "application/x-httpd-php"},
+        {ext: "phps", mime: "application/x-httpd-php-source"},
+        {ext: "java", mime: "text/x-java-source"},
+        {ext: "go", mime: "text/x-go"},
+        {ext: "rs", mime: "text/x-rust"},
+        {ext: "lua", mime: "text/x-lua"},
+        {ext: "cs", mime: "text/x-csharp"},
+        {ext: "vb", mime: "text/x-vb"},
+        {ext: "swift", mime: "text/x-swift"},
+        {ext: "kt", mime: "text/x-kotlin"},
+        {ext: "kts", mime: "text/x-kotlin"},
+        {ext: "scala", mime: "text/x-scala"},
+        {ext: "clj", mime: "text/x-clojure"},
+        {ext: "cljs", mime: "text/x-clojure"},
+        {ext: "cljc", mime: "text/x-clojure"},
+        {ext: "edn", mime: "text/x-clojure"},
+        {ext: "hs", mime: "text/x-haskell"},
+        {ext: "erl", mime: "text/x-erlang"},
+        {ext: "hrl", mime: "text/x-erlang"},
+        {ext: "ex", mime: "text/x-elixir"},
+        {ext: "exs", mime: "text/x-elixir"},
+        {ext: "jl", mime: "text/x-julia"},
+        {ext: "r", mime: "text/x-r"},
+        {ext: "dart", mime: "text/x-dart"},
+        {ext: "groovy", mime: "text/x-groovy"},
+        {ext: "zig", mime: "text/x-zig"},
+        {ext: "nim", mime: "text/x-nim"},
+        {ext: "lisp", mime: "text/x-lisp"},
+        {ext: "lsp", mime: "text/x-lisp"},
+        {ext: "scm", mime: "text/x-scheme"},
+        {ext: "ss", mime: "text/x-scheme"},
+        {ext: "f", mime: "text/x-fortran"},
+        {ext: "f90", mime: "text/x-fortran"},
+        {ext: "f95", mime: "text/x-fortran"},
+        {ext: "f03", mime: "text/x-fortran"},
+        {ext: "f08", mime: "text/x-fortran"},
+        {ext: "for", mime: "text/x-fortran"},
+        {ext: "pas", mime: "text/x-pascal"},
+        {ext: "asm", mime: "text/x-asm"},
+        {ext: "s", mime: "text/x-asm"},
+        {ext: "sol", mime: "text/x-solidity"},
+        {ext: "proto", mime: "text/x-proto"},
+        {ext: "thrift", mime: "text/x-thrift"},
+        {ext: "tcl", mime: "text/x-tcl"},
+        {ext: "awk", mime: "text/x-awk"},
+        {ext: "sed", mime: "text/x-sed"},
+        {ext: "cmake", mime: "text/x-cmake"},
+        {ext: "scss", mime: "text/x-scss"},
+        {ext: "sass", mime: "text/x-sass"},
+        {ext: "less", mime: "text/x-less"},
+        {ext: "styl", mime: "text/x-stylus"},
+        {ext: "hbs", mime: "text/x-handlebars-template"},
+        {ext: "mustache", mime: "text/x-mustache-template"},
+        {ext: "ejs", mime: "text/x-ejs"},
+        {ext: "pug", mime: "text/x-pug"},
+        {ext: "jade", mime: "text/x-pug"},
+        {ext: "haml", mime: "text/x-haml"},
+        {ext: "slim", mime: "text/x-slim"},
+        {ext: "liquid", mime: "text/x-liquid"},
+        {ext: "twig", mime: "text/x-twig"},
+        {ext: "jinja", mime: "text/x-jinja"},
+        {ext: "jinja2", mime: "text/x-jinja"},
+        {ext: "erb", mime: "text/x-erb"},
+        {ext: "bib", mime: "text/x-bibtex"},
+        {ext: "org", mime: "text/x-org"},
+        {ext: "adoc", mime: "text/x-asciidoc"},
+        {ext: "asciidoc", mime: "text/x-asciidoc"},
+        {ext: "textile", mime: "text/x-textile"},
+        {ext: "wiki", mime: "text/x-mediawiki"},
+        {ext: "hjson", mime: "application/x-hjson"},
+        {ext: "desktop", mime: "application/x-desktop"},
+        {ext: "reg", mime: "application/x-registry"},
+        {ext: "gltf", mime: "model/gltf+json"},
+        {ext: "glb", mime: "model/gltf-binary"},
+        {ext: "obj", mime: "model/obj"},
+        {ext: "stl", mime: "model/stl"},
+        {ext: "usdz", mime: "model/vnd.usdz+zip"},
+        {ext: "blend", mime: "application/x-blender"},
+        {ext: "png", mime: "image/png"},
+        {ext: "apng", mime: "image/apng"},
+        {ext: "jpg", mime: "image/jpeg"},
+        {ext: "jpeg", mime: "image/jpeg"},
+        {ext: "jpe", mime: "image/jpeg"},
+        {ext: "jfif", mime: "image/jpeg"},
+        {ext: "pjpeg", mime: "image/jpeg"},
+        {ext: "pjp", mime: "image/jpeg"},
+        {ext: "gif", mime: "image/gif"},
+        {ext: "webp", mime: "image/webp"},
+        {ext: "avif", mime: "image/avif"},
+        {ext: "heic", mime: "image/heic"},
+        {ext: "heif", mime: "image/heif"},
+        {ext: "jxl", mime: "image/jxl"},
+        {ext: "svg", mime: "image/svg+xml"},
+        {ext: "svgz", mime: "image/svg+xml"},
+        {ext: "bmp", mime: "image/bmp"},
+        {ext: "tif", mime: "image/tiff"},
+        {ext: "tiff", mime: "image/tiff"},
+        {ext: "ico", mime: "image/x-icon"},
+        {ext: "cur", mime: "image/x-icon"},
+        {ext: "psd", mime: "image/vnd.adobe.photoshop"},
+        {ext: "xcf", mime: "image/x-xcf"},
+        {ext: "xbm", mime: "image/x-xbitmap"},
+        {ext: "xpm", mime: "image/x-xpixmap"},
+        {ext: "ppm", mime: "image/x-portable-pixmap"},
+        {ext: "pgm", mime: "image/x-portable-graymap"},
+        {ext: "pbm", mime: "image/x-portable-bitmap"},
+        {ext: "pnm", mime: "image/x-portable-anymap"},
+        {ext: "tga", mime: "image/x-tga"},
+        {ext: "pcx", mime: "image/x-pcx"},
+        {ext: "rgb", mime: "image/x-rgb"},
+        {ext: "ras", mime: "image/x-cmu-raster"},
+        {ext: "dds", mime: "image/vnd.dds"},
+        {ext: "ktx", mime: "image/ktx"},
+        {ext: "ktx2", mime: "image/ktx2"},
+        {ext: "jp2", mime: "image/jp2"},
+        {ext: "jpx", mime: "image/jpx"},
+        {ext: "jpm", mime: "image/jpm"},
+        {ext: "jxr", mime: "image/jxr"},
+        {ext: "exr", mime: "image/x-exr"},
+        {ext: "hdr", mime: "image/x-hdr"},
+        {ext: "icns", mime: "image/x-icns"},
+        {ext: "wmf", mime: "image/wmf"},
+        {ext: "emf", mime: "image/emf"},
+        {ext: "cr2", mime: "image/x-canon-cr2"},
+        {ext: "nef", mime: "image/x-nikon-nef"},
+        {ext: "arw", mime: "image/x-sony-arw"},
+        {ext: "dng", mime: "image/x-adobe-dng"},
+        {ext: "orf", mime: "image/x-olympus-orf"},
+        {ext: "raf", mime: "image/x-fujifilm-raf"},
+        {ext: "mp3", mime: "audio/mpeg"},
+        {ext: "ogg", mime: "audio/ogg"},
+        {ext: "oga", mime: "audio/ogg"},
+        {ext: "spx", mime: "audio/ogg"},
+        {ext: "ogx", mime: "application/ogg"},
+        {ext: "wav", mime: "audio/wav"},
+        {ext: "wave", mime: "audio/wav"},
+        {ext: "weba", mime: "audio/webm"},
+        {ext: "aac", mime: "audio/aac"},
+        {ext: "flac", mime: "audio/flac"},
+        {ext: "m4a", mime: "audio/mp4"},
+        {ext: "m4b", mime: "audio/x-m4b"},
+        {ext: "m4p", mime: "audio/mp4"},
+        {ext: "mid", mime: "audio/midi"},
+        {ext: "midi", mime: "audio/midi"},
+        {ext: "opus", mime: "audio/opus"},
+        {ext: "wma", mime: "audio/x-ms-wma"},
+        {ext: "wax", mime: "audio/x-ms-wax"},
+        {ext: "aiff", mime: "audio/x-aiff"},
+        {ext: "aif", mime: "audio/x-aiff"},
+        {ext: "aifc", mime: "audio/x-aiff"},
+        {ext: "mpc", mime: "audio/x-musepack"},
+        {ext: "ape", mime: "audio/x-ape"},
+        {ext: "wv", mime: "audio/x-wavpack"},
+        {ext: "dsf", mime: "audio/x-dsf"},
+        {ext: "dff", mime: "audio/x-dff"},
+        {ext: "amr", mime: "audio/x-amr"},
+        {ext: "au", mime: "audio/x-au"},
+        {ext: "snd", mime: "audio/x-au"},
+        {ext: "caf", mime: "audio/x-caf"},
+        {ext: "mka", mime: "audio/x-matroska"},
+        {ext: "ra", mime: "audio/x-pn-realaudio"},
+        {ext: "ram", mime: "audio/x-pn-realaudio"},
+        {ext: "m3u", mime: "audio/x-mpegurl"},
+        {ext: "m3u8", mime: "application/vnd.apple.mpegurl"},
+        {ext: "mp4", mime: "video/mp4"},
+        {ext: "webm", mime: "video/webm"},
+        {ext: "ogv", mime: "video/ogg"},
+        {ext: "mpeg", mime: "video/mpeg"},
+        {ext: "mpg", mime: "video/mpeg"},
+        {ext: "mpe", mime: "video/mpeg"},
+        {ext: "m1v", mime: "video/mpeg"},
+        {ext: "m2v", mime: "video/mpeg"},
+        {ext: "mov", mime: "video/quicktime"},
+        {ext: "qt", mime: "video/quicktime"},
+        {ext: "avi", mime: "video/x-msvideo"},
+        {ext: "mkv", mime: "video/x-matroska"},
+        {ext: "3gp", mime: "video/3gpp"},
+        {ext: "3g2", mime: "video/3gpp2"},
+        {ext: "flv", mime: "video/x-flv"},
+        {ext: "ts", mime: "video/mp2t"},
+        {ext: "m2ts", mime: "video/mp2t"},
+        {ext: "mts", mime: "video/mp2t"},
+        {ext: "wmv", mime: "video/x-ms-wmv"},
+        {ext: "m4v", mime: "video/x-m4v"},
+        {ext: "asf", mime: "video/x-ms-asf"},
+        {ext: "vob", mime: "video/x-ms-vob"},
+        {ext: "dv", mime: "video/x-dv"},
+        {ext: "f4v", mime: "video/x-f4v"},
+        {ext: "mng", mime: "video/x-mng"},
+        {ext: "movie", mime: "video/x-sgi-movie"},
+        {ext: "ogm", mime: "video/x-ogm+ogg"},
+        {ext: "woff", mime: "font/woff"},
+        {ext: "woff2", mime: "font/woff2"},
+        {ext: "ttf", mime: "font/ttf"},
+        {ext: "otf", mime: "font/otf"},
+        {ext: "eot", mime: "application/vnd.ms-fontobject"},
+        {ext: "sfnt", mime: "application/font-sfnt"},
+        {ext: "ttc", mime: "font/collection"}
+    ]
+
+    // Single registry source: buckets and MIME indexes are derived lazily
+    // from SMG_TABLE by _smg_derived_index so the table and lookup index can
+    // never silently diverge.
+    set _SMG_DERIVED to nothing
+
+    export guess_mime, guess_mime_info, guess_mime_url, guess_mime_url_info, from_extension, from_extension_info
+    export mime_by_path, mime_by_path_info, mime_by_url, mime_by_url_info, extension_of, is_known_extension
+    export registry_size, registry_snapshot, registry_buckets_snapshot, version
+    export mime_classification, is_active_mime, is_active_extension, extension_classification
+    export unknown_mime, mime_unknown, max_extension_length, max_extension_input, max_basename_length, max_path_input, max_url_input
+    export UNKNOWN_MIME, MIME_UNKNOWN, MAX_EXTENSION_LENGTH, MAX_EXTENSION_INPUT, MAX_BASENAME_LENGTH, MAX_PATH_INPUT, MAX_URL_INPUT
+
+    // True for code points that cannot safely appear in a filename token:
+    // C0/C1 controls, DEL, Unicode spaces and separators, zero-width/bidi
+    // and other format characters, default-ignorable fillers and variation
+    // selectors, tags, noncharacters and private-use planes. Printable
+    // letters, marks, symbols and emoji are safe.
+    to _smg_is_unsafe_codepoint(cp)
+        // C0 controls, DEL and C1 controls.
+        if cp < 32 or (cp >= 127 and cp <= 159) then
+            give back yes
+        end
+        // U+00A0 NBSP, U+00AD SHY, U+034F CGJ, U+061C ALM,
+        // U+115F/U+1160 HANGUL FILLERS.
+        if cp is 160 or cp is 173 or cp is 847 or cp is 1564 or cp is 4447 or cp is 4448 then
+            give back yes
+        end
+        // U+1680 OGHAM SPACE MARK.
+        if cp is 5760 then
+            give back yes
+        end
+        // U+17B4/U+17B5 KHMER INHERENT VOWELS.
+        if cp is 6068 or cp is 6069 then
+            give back yes
+        end
+        // U+180B-U+180F MONGOLIAN VARIATION SELECTORS and MVS.
+        if cp >= 6155 and cp <= 6159 then
+            give back yes
+        end
+        // U+3000 IDEOGRAPHIC SPACE, U+3164 HANGUL FILLER,
+        // U+FEFF ZWNBSP, U+FFA0 HALFWIDTH HANGUL FILLER.
+        if cp is 12288 or cp is 12644 or cp is 65279 or cp is 65440 then
+            give back yes
+        end
+        // U+2000-U+200F spaces and zero-width/bidi format characters.
+        if cp >= 8192 and cp <= 8207 then
+            give back yes
+        end
+        // U+2028-U+202F line/paragraph separators and bidi controls.
+        if cp >= 8232 and cp <= 8239 then
+            give back yes
+        end
+        // U+205F MEDIUM MATHEMATICAL SPACE (White_Space gap).
+        if cp is 8287 then
+            give back yes
+        end
+        // U+0600-U+0605 Arabic number signs, U+06DD, U+070F, U+0890-U+0891,
+        // U+08E2, U+110BD, U+110CD and U+13430-U+1343F Egyptian hieroglyph
+        // format controls; all are Unicode Cf format characters.
+        if cp >= 1536 and cp <= 1541 then
+            give back yes
+        end
+        if cp is 1757 or cp is 1807 or cp is 2274 or cp is 69821 or cp is 69837 then
+            give back yes
+        end
+        if cp >= 2192 and cp <= 2193 then
+            give back yes
+        end
+        if cp >= 78896 and cp <= 78911 then
+            give back yes
+        end
+        // Unicode slash and backslash lookalikes: fraction slash,
+        // division slash, reverse solidus operator, set minus, big solidus,
+        // small/fullwidth slashes.
+        if cp is 8260 or cp is 8725 or cp is 8726 or cp is 10741 or cp is 10744 or cp is 10745 then
+            give back yes
+        end
+        if cp is 65128 or cp is 65295 or cp is 65340 then
+            give back yes
+        end
+        // U+2060-U+206F word joiner, invisible operators and bidi isolates.
+        if cp >= 8288 and cp <= 8303 then
+            give back yes
+        end
+        // U+1BCA0-U+1BCA3 shorthand format controls.
+        if cp >= 113824 and cp <= 113827 then
+            give back yes
+        end
+        // U+1D173-U+1D17A musical symbol format controls.
+        if cp >= 119155 and cp <= 119162 then
+            give back yes
+        end
+        // U+E000-U+F8FF BMP private-use area.
+        if cp >= 57344 and cp <= 63743 then
+            give back yes
+        end
+        // U+FDD0-U+FDEF noncharacters.
+        if cp >= 64976 and cp <= 65007 then
+            give back yes
+        end
+        // U+FE00-U+FE0F variation selectors.
+        if cp >= 65024 and cp <= 65039 then
+            give back yes
+        end
+        // U+FFF0-U+FFFF specials and noncharacters.
+        if cp >= 65520 and cp <= 65535 then
+            give back yes
+        end
+        // U+E0000-U+E007F tags, U+E0100-U+E01EF variation selectors.
+        if cp >= 917504 and cp <= 917999 then
+            give back yes
+        end
+        // Last two code points of every plane are noncharacters
+        // (U+FFFE/U+FFFF, U+1FFFE/U+1FFFF ... U+10FFFE/U+10FFFF).
+        if cp % 65536 >= 65534 then
+            give back yes
+        end
+        // Plane 15/16 private use and noncharacters.
+        if cp >= 983040 then
+            give back yes
+        end
+        give back no
+    end
+
+    // Byte-oriented bounds helper. A cheap character-length check rejects
+    // obviously oversized input before bytes.from_text; values that pass the
+    // character check are then measured in UTF-8 bytes so multibyte input
+    // cannot exceed a byte bound while staying under a character count.
+    // Malformed UTF-8 fails closed as over-limit.
+    to _smg_over_byte_limit(value, limit)
+        if length(value) > limit then
+            give back yes
+        end
+        set smg_obl_bytes to nothing
+        try
+            set smg_obl_bytes to bytes.from_text(value)
+        catch smg_obl_problem
+            give back yes
+        end
+        if length(smg_obl_bytes) > limit then
+            give back yes
+        end
+        give back no
+    end
+
+    // Callers must bound `value` with a length check before calling this
+    // helper so that bytes.from_text never allocates an oversized buffer.
+    // Validates UTF-8 strictly and rejects control, space, format and bidi
+    // code points while accepting printable non-ASCII letters and symbols.
+    to _smg_is_safe_text(value)
+        set smg_safe_bytes to nothing
+        try
+            set smg_safe_bytes to bytes.from_text(value)
+        catch smg_safe_problem
+            give back no
+        end
+        set smg_safe_size to length(smg_safe_bytes)
+        set smg_safe_i to 0
+        while smg_safe_i < smg_safe_size
+            set smg_safe_b0 to smg_safe_bytes[smg_safe_i]
+            if smg_safe_b0 < 128 then
+                if _smg_is_unsafe_codepoint(smg_safe_b0) then
+                    give back no
+                end
+                set smg_safe_i to smg_safe_i + 1
+            else if smg_safe_b0 >= 194 and smg_safe_b0 <= 223 then
+                if smg_safe_i + 1 >= smg_safe_size then
+                    give back no
+                end
+                set smg_safe_b1 to smg_safe_bytes[smg_safe_i + 1]
+                if smg_safe_b1 < 128 or smg_safe_b1 > 191 then
+                    give back no
+                end
+                set smg_safe_cp to (smg_safe_b0 - 192) * 64 + (smg_safe_b1 - 128)
+                if _smg_is_unsafe_codepoint(smg_safe_cp) then
+                    give back no
+                end
+                set smg_safe_i to smg_safe_i + 2
+            else if smg_safe_b0 >= 224 and smg_safe_b0 <= 239 then
+                if smg_safe_i + 2 >= smg_safe_size then
+                    give back no
+                end
+                set smg_safe_b1 to smg_safe_bytes[smg_safe_i + 1]
+                set smg_safe_b2 to smg_safe_bytes[smg_safe_i + 2]
+                if smg_safe_b1 < 128 or smg_safe_b1 > 191 or smg_safe_b2 < 128 or smg_safe_b2 > 191 then
+                    give back no
+                end
+                if smg_safe_b0 is 224 and smg_safe_b1 < 160 then
+                    give back no
+                end
+                if smg_safe_b0 is 237 and smg_safe_b1 > 159 then
+                    give back no
+                end
+                set smg_safe_cp to (smg_safe_b0 - 224) * 4096 + (smg_safe_b1 - 128) * 64 + (smg_safe_b2 - 128)
+                if _smg_is_unsafe_codepoint(smg_safe_cp) then
+                    give back no
+                end
+                set smg_safe_i to smg_safe_i + 3
+            else if smg_safe_b0 >= 240 and smg_safe_b0 <= 244 then
+                if smg_safe_i + 3 >= smg_safe_size then
+                    give back no
+                end
+                set smg_safe_b1 to smg_safe_bytes[smg_safe_i + 1]
+                set smg_safe_b2 to smg_safe_bytes[smg_safe_i + 2]
+                set smg_safe_b3 to smg_safe_bytes[smg_safe_i + 3]
+                if smg_safe_b1 < 128 or smg_safe_b1 > 191 or smg_safe_b2 < 128 or smg_safe_b2 > 191 or smg_safe_b3 < 128 or smg_safe_b3 > 191 then
+                    give back no
+                end
+                if smg_safe_b0 is 240 and smg_safe_b1 < 144 then
+                    give back no
+                end
+                if smg_safe_b0 is 244 and smg_safe_b1 > 143 then
+                    give back no
+                end
+                set smg_safe_cp to (smg_safe_b0 - 240) * 262144 + (smg_safe_b1 - 128) * 4096 + (smg_safe_b2 - 128) * 64 + (smg_safe_b3 - 128)
+                if _smg_is_unsafe_codepoint(smg_safe_cp) then
+                    give back no
+                end
+                set smg_safe_i to smg_safe_i + 4
+            else
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    // Only ASCII spaces are trimmed. Unicode whitespace and C1 controls
+    // (for example U+0085 NEL, U+00A0 NBSP, U+2028, U+3000) are deliberately
+    // left in place so that they can never be stripped into a valid extension.
+    to _smg_trim_spaces(value)
+        set smg_ts_start to 0
+        set smg_ts_total to length(value)
+        while smg_ts_start < smg_ts_total
+            if text.slice(value, smg_ts_start, 1) is not " " then
+                break
+            end
+            set smg_ts_start to smg_ts_start + 1
+        end
+        set smg_ts_end to smg_ts_total
+        while smg_ts_end > smg_ts_start
+            if text.slice(value, smg_ts_end - 1, 1) is not " " then
+                break
+            end
+            set smg_ts_end to smg_ts_end - 1
+        end
+        if smg_ts_start is 0 and smg_ts_end is smg_ts_total then
+            give back value
+        end
+        give back text.slice(value, smg_ts_start, smg_ts_end - smg_ts_start)
+    end
+
+    // A usable extension token is ASCII alphanumeric. This keeps control,
+    // whitespace, separator and non-ASCII code points out of extension_of
+    // results even when they appear after the final dot. This ASCII-only
+    // reporting policy is separate from filename validation, which accepts
+    // printable non-ASCII stems.
+    to _smg_is_ascii_token(value)
+        if value is "" then
+            give back no
+        end
+        set smg_at_bytes to nothing
+        try
+            set smg_at_bytes to bytes.from_text(value)
+        catch smg_at_problem
+            give back no
+        end
+        for each smg_at_byte in smg_at_bytes
+            set smg_at_ok to (smg_at_byte >= 48 and smg_at_byte <= 57) or (smg_at_byte >= 65 and smg_at_byte <= 90) or (smg_at_byte >= 97 and smg_at_byte <= 122)
+            if not smg_at_ok then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    // ASCII letters, digits and dots only, checked before any case fold.
+    // This prevents non-ASCII code points whose lowercase form happens to be
+    // an ASCII letter (for example U+212A KELVIN SIGN -> "k") from being
+    // treated as an extension token.
+    to _smg_is_ascii_dotted_token(value)
+        if value is "" then
+            give back no
+        end
+        set smg_ad_bytes to nothing
+        try
+            set smg_ad_bytes to bytes.from_text(value)
+        catch smg_ad_problem
+            give back no
+        end
+        for each smg_ad_byte in smg_ad_bytes
+            set smg_ad_ok to (smg_ad_byte >= 48 and smg_ad_byte <= 57) or (smg_ad_byte >= 65 and smg_ad_byte <= 90) or (smg_ad_byte >= 97 and smg_ad_byte <= 122) or smg_ad_byte is 46
+            if not smg_ad_ok then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to _smg_basename(value)
+        set smg_bn_slash to text.last_index_of(value, "/")
+        set smg_bn_backslash to text.last_index_of(value, "\\")
+        set smg_bn_separator to smg_bn_slash
+        if smg_bn_backslash is not nothing then
+            if smg_bn_separator is nothing then
+                set smg_bn_separator to smg_bn_backslash
+            else if smg_bn_backslash > smg_bn_separator then
+                set smg_bn_separator to smg_bn_backslash
+            end
+        end
+        if smg_bn_separator is nothing then
+            give back value
+        end
+        give back text.slice(value, smg_bn_separator + 1, length(value) - smg_bn_separator - 1)
+    end
+
+    // Returns yes when a path segment is drive-relative with extra
+    // characters after the drive colon (for example "C:.bashrc", "C:.." or
+    // "D:secret.html"). A bare drive prefix ("C:") is only a root designator
+    // and is not drive-relative by itself.
+    to _smg_is_drive_relative_segment(seg)
+        set smg_dr_bytes to nothing
+        try
+            set smg_dr_bytes to bytes.from_text(seg)
+        catch smg_dr_problem
+            give back yes
+        end
+        if length(smg_dr_bytes) <= 2 then
+            give back no
+        end
+        set smg_dr_b0 to smg_dr_bytes[0]
+        set smg_dr_letter to (smg_dr_b0 >= 65 and smg_dr_b0 <= 90) or (smg_dr_b0 >= 97 and smg_dr_b0 <= 122)
+        if smg_dr_letter and smg_dr_bytes[1] is 58 then
+            give back yes
+        end
+        give back no
+    end
+
+    // A Windows drive root is exactly one ASCII letter followed by a colon
+    // ("C:"). It is the only segment form in which a colon is allowed; every
+    // other colon is treated as an NTFS alternate data stream (ADS)
+    // separator and fails closed.
+    to _smg_is_drive_root_segment(seg)
+        if length(seg) is not 2 then
+            give back no
+        end
+        set smg_drt_bytes to nothing
+        try
+            set smg_drt_bytes to bytes.from_text(seg)
+        catch smg_drt_problem
+            give back no
+        end
+        if length(smg_drt_bytes) is not 2 or smg_drt_bytes[1] is not 58 then
+            give back no
+        end
+        set smg_drt_b0 to smg_drt_bytes[0]
+        if (smg_drt_b0 >= 65 and smg_drt_b0 <= 90) or (smg_drt_b0 >= 97 and smg_drt_b0 <= 122) then
+            give back yes
+        end
+        give back no
+    end
+
+    // Canonicalizes a filesystem path by splitting on both "/" and "\\",
+    // dropping harmless "." and empty segments and resolving ".." by popping
+    // the previous normal segment. A ".." that would escape above the path
+    // root fails closed, as do trailing separators (directory paths),
+    // malformed input and drive-relative segments such as "C:.bashrc".
+    // Returns the canonical path using "/" separators, or nothing.
+    to _smg_canonical_path(value)
+        if type_of(value) is not "text" then
+            give back nothing
+        end
+        if _smg_over_byte_limit(value, MAX_PATH_INPUT) then
+            give back nothing
+        end
+        if not _smg_is_safe_text(value) then
+            give back nothing
+        end
+        if value is "" then
+            give back nothing
+        end
+        set smg_cp_total to length(value)
+        set smg_cp_last to text.slice(value, smg_cp_total - 1, 1)
+        if smg_cp_last is "/" or smg_cp_last is "\\" then
+            give back nothing
+        end
+        // A terminal "." or ".." component is a directory alias (the POSIX
+        // and Win32 equivalent of a trailing separator) and fails closed.
+        // Interior "." markers ("dir/./file.css") stay harmless.
+        if ends_with(value, "/.") or ends_with(value, "\\.") or ends_with(value, "/..") or ends_with(value, "\\..") then
+            give back nothing
+        end
+        set smg_cp_stack to nothing
+        set smg_cp_start to 0
+        set smg_cp_i to 0
+        while smg_cp_i <= smg_cp_total
+            set smg_cp_is_sep to no
+            if smg_cp_i is smg_cp_total then
+                set smg_cp_is_sep to yes
+            else
+                set smg_cp_char to text.slice(value, smg_cp_i, 1)
+                if smg_cp_char is "/" or smg_cp_char is "\\" then
+                    set smg_cp_is_sep to yes
+                end
+            end
+            if smg_cp_is_sep then
+                set smg_cp_seg to text.slice(value, smg_cp_start, smg_cp_i - smg_cp_start)
+                if smg_cp_seg is not "" and smg_cp_seg is not "." then
+                    // Win32/NTFS strips trailing spaces and dots per path
+                    // component, so reject such segments (for example
+                    // ".. ", "dir...", "file. ") instead of canonicalizing
+                    // them as ordinary names that could alias traversal.
+                    if smg_cp_seg is not ".." then
+                        set smg_cp_seg_last to text.slice(smg_cp_seg, length(smg_cp_seg) - 1, 1)
+                        if smg_cp_seg_last is " " or smg_cp_seg_last is "." then
+                            give back nothing
+                        end
+                    end
+                    if smg_cp_seg is ".." then
+                        if smg_cp_stack is nothing then
+                            give back nothing
+                        end
+                        if smg_cp_stack.root is yes then
+                            give back nothing
+                        end
+                        // O(1) pop: the stack is a linked chain of segment
+                        // records, so a long "a/../a/.." path stays linear
+                        // instead of copying the whole stack on every pop.
+                        set smg_cp_stack to smg_cp_stack.prev
+                    else
+                        if _smg_is_drive_relative_segment(smg_cp_seg) then
+                            give back nothing
+                        end
+                        // A drive root is only valid as the first segment;
+                        // "C:/D:/file.html" and later drive roots fail closed.
+                        set smg_cp_is_drive_root to no
+                        if smg_cp_stack is nothing then
+                            set smg_cp_is_drive_root to _smg_is_drive_root_segment(smg_cp_seg)
+                        end
+                        // Any colon that is not a bare drive root is an NTFS
+                        // alternate data stream separator ("shell.php:image.jpg")
+                        // and must never be treated as an ordinary filename.
+                        if not smg_cp_is_drive_root and text.index_of(smg_cp_seg, ":") is not nothing then
+                            give back nothing
+                        end
+                        set smg_cp_stack to {seg: smg_cp_seg, prev: smg_cp_stack, root: smg_cp_is_drive_root}
+                    end
+                end
+                set smg_cp_start to smg_cp_i + 1
+            end
+            set smg_cp_i to smg_cp_i + 1
+        end
+        if smg_cp_stack is nothing then
+            give back nothing
+        end
+        set smg_cp_parts to []
+        set smg_cp_node to smg_cp_stack
+        while smg_cp_node is not nothing
+            set smg_cp_parts to push(smg_cp_parts, smg_cp_node.seg)
+            set smg_cp_node to smg_cp_node.prev
+        end
+        give back text.join(reverse(smg_cp_parts), "/")
+    end
+
+    to _smg_byte_slot(byte)
+        if byte >= 48 and byte <= 57 then
+            give back byte - 48
+        end
+        if byte >= 97 and byte <= 122 then
+            give back byte - 87
+        end
+        give back -1
+    end
+
+    // Builds the bucket index, known-MIME set and active-MIME set from the
+    // single SMG_TABLE / SMG_ACTIVE_MIMES sources once per module instance.
+    to _smg_derived_index()
+        if _SMG_DERIVED is not nothing then
+            give back _SMG_DERIVED
+        end
+        set smg_di_buckets to []
+        set smg_di_oi to 0
+        while smg_di_oi < 36
+            set smg_di_inner to []
+            set smg_di_ii to 0
+            while smg_di_ii < 37
+                set smg_di_inner to push(smg_di_inner, [])
+                set smg_di_ii to smg_di_ii + 1
+            end
+            set smg_di_buckets to push(smg_di_buckets, smg_di_inner)
+            set smg_di_oi to smg_di_oi + 1
+        end
+        set smg_di_known to collections.defaultdict(no)
+        for each smg_di_row in SMG_TABLE
+            set smg_di_bytes to bytes.from_text(smg_di_row.ext)
+            set smg_di_s1 to _smg_byte_slot(smg_di_bytes[0])
+            set smg_di_s2 to 36
+            if length(smg_di_bytes) > 1 then
+                set smg_di_s2 to _smg_byte_slot(smg_di_bytes[1])
+            end
+            set smg_di_outer to smg_di_buckets[smg_di_s1]
+            set smg_di_bucket to smg_di_outer[smg_di_s2]
+            set smg_di_bucket to push(smg_di_bucket, {ext: smg_di_row.ext, mime: smg_di_row.mime})
+            set smg_di_outer_new to []
+            set smg_di_ii to 0
+            while smg_di_ii < length(smg_di_outer)
+                if smg_di_ii is smg_di_s2 then
+                    set smg_di_outer_new to push(smg_di_outer_new, smg_di_bucket)
+                else
+                    set smg_di_outer_new to push(smg_di_outer_new, smg_di_outer[smg_di_ii])
+                end
+                set smg_di_ii to smg_di_ii + 1
+            end
+            set smg_di_buckets_new to []
+            set smg_di_oi2 to 0
+            while smg_di_oi2 < length(smg_di_buckets)
+                if smg_di_oi2 is smg_di_s1 then
+                    set smg_di_buckets_new to push(smg_di_buckets_new, smg_di_outer_new)
+                else
+                    set smg_di_buckets_new to push(smg_di_buckets_new, smg_di_buckets[smg_di_oi2])
+                end
+                set smg_di_oi2 to smg_di_oi2 + 1
+            end
+            set smg_di_buckets to smg_di_buckets_new
+            set smg_di_lmime to lowercase(smg_di_row.mime)
+            if smg_di_lmime is not UNKNOWN_MIME then
+                set smg_di_known to collections.put(smg_di_known, smg_di_lmime, yes)
+            end
+        end
+        set smg_di_active to collections.defaultdict(no)
+        for each smg_di_am in SMG_ACTIVE_MIMES
+            set smg_di_active to collections.put(smg_di_active, lowercase(smg_di_am), yes)
+        end
+        set _SMG_DERIVED to {buckets: smg_di_buckets, known_mimes: smg_di_known, active_mimes: smg_di_active}
+        give back _SMG_DERIVED
+    end
+
+    // Lower-case registry lookup through the fixed two-character bucket
+    // index. Each bucket holds at most 10 rows, so a hit or miss never scans
+    // the full registry and never allocates more than a bounded byte view.
+    to _smg_lookup_lower(key)
+        if key is "" then
+            give back nothing
+        end
+        if _smg_over_byte_limit(key, MAX_EXTENSION_LENGTH) then
+            give back nothing
+        end
+        if starts_with(key, ".") or ends_with(key, ".") then
+            give back nothing
+        end
+        if text.index_of(key, "..") is not nothing then
+            give back nothing
+        end
+        set smg_ll_bytes to nothing
+        try
+            set smg_ll_bytes to bytes.from_text(key)
+        catch smg_ll_problem
+            give back nothing
+        end
+        for each smg_ll_byte in smg_ll_bytes
+            if not ((smg_ll_byte >= 48 and smg_ll_byte <= 57) or (smg_ll_byte >= 97 and smg_ll_byte <= 122) or smg_ll_byte is 46) then
+                give back nothing
+            end
+        end
+        set smg_ll_idx to _smg_derived_index()
+        set smg_ll_buckets to smg_ll_idx.buckets
+        set smg_ll_s1 to _smg_byte_slot(smg_ll_bytes[0])
+        if smg_ll_s1 < 0 or smg_ll_s1 >= length(smg_ll_buckets) then
+            give back nothing
+        end
+        set smg_ll_s2 to 36
+        if length(smg_ll_bytes) > 1 then
+            set smg_ll_s2 to _smg_byte_slot(smg_ll_bytes[1])
+            if smg_ll_s2 < 0 then
+                give back nothing
+            end
+        end
+        set smg_ll_outer to smg_ll_buckets[smg_ll_s1]
+        if smg_ll_s2 >= length(smg_ll_outer) then
+            give back nothing
+        end
+        set smg_ll_bucket to smg_ll_outer[smg_ll_s2]
+        for each smg_ll_row in smg_ll_bucket
+            if smg_ll_row.ext is key then
+                give back smg_ll_row
+            end
+        end
+        give back nothing
+    end
+
+    // Tests only the dot positions that can start a suffix of at most
+    // MAX_EXTENSION_LENGTH UTF-8 bytes, in ascending order so the longest
+    // eligible suffix is tried first. Candidates are validated as ASCII
+    // before case folding so non-ASCII fold-to-ASCII code points never match.
+    to _smg_scan_suffix(value, first_position)
+        set smg_ss_total to length(value)
+        set smg_ss_pos to first_position
+        if smg_ss_pos < 0 then
+            set smg_ss_pos to 0
+        end
+        while smg_ss_pos < smg_ss_total - 1
+            if text.slice(value, smg_ss_pos, 1) is "." then
+                set smg_ss_len to smg_ss_total - smg_ss_pos - 1
+                if smg_ss_len > 0 and smg_ss_len <= MAX_EXTENSION_LENGTH then
+                    set smg_ss_candidate to text.slice(value, smg_ss_pos + 1, smg_ss_len)
+                    if _smg_over_byte_limit(smg_ss_candidate, MAX_EXTENSION_LENGTH) then
+                        set smg_ss_candidate to ""
+                    end
+                    if smg_ss_candidate is not "" and _smg_is_ascii_dotted_token(smg_ss_candidate) then
+                        set smg_ss_hit to _smg_lookup_lower(lowercase(smg_ss_candidate))
+                        if smg_ss_hit is not nothing then
+                            give back smg_ss_hit
+                        end
+                    end
+                end
+            end
+            set smg_ss_pos to smg_ss_pos + 1
+        end
+        give back nothing
+    end
+
+    // Shared clean-name path lookup. Callers have already validated text,
+    // path bounds, segments and filesystem-vs-URL syntax.
+    to _smg_path_row_clean(clean)
+        if clean is "" then
+            give back nothing
+        end
+        set smg_pr_name to _smg_basename(clean)
+        if smg_pr_name is "" or smg_pr_name is "." or smg_pr_name is ".." then
+            give back nothing
+        end
+        if _smg_over_byte_limit(smg_pr_name, MAX_BASENAME_LENGTH) then
+            give back nothing
+        end
+        // Defense in depth: a basename carrying a colon is an ADS reference
+        // even when a caller bypassed path canonicalization.
+        if text.index_of(smg_pr_name, ":") is not nothing then
+            give back nothing
+        end
+        if text.index_of(smg_pr_name, "..") is not nothing then
+            give back nothing
+        end
+        // Any leading dot is a hidden name. Compound dotfile forms such as
+        // ".config.json", ".secret.txt" and ".tar.gz" fail closed too.
+        if starts_with(smg_pr_name, ".") then
+            give back nothing
+        end
+        // Try a dotted whole basename before any suffix scan so bare compound
+        // tokens ("tar.gz") resolve to the same row as from_extension and
+        // longer suffixes ("archive.tar.gz") still win over their short tail.
+        // Dotless names ("html" as a path) still require an extension dot.
+        if text.index_of(smg_pr_name, ".") is not nothing and _smg_is_ascii_dotted_token(smg_pr_name) then
+            set smg_pr_hit to _smg_lookup_lower(lowercase(smg_pr_name))
+            if smg_pr_hit is not nothing then
+                give back smg_pr_hit
+            end
+        end
+        set smg_pr_total to length(smg_pr_name)
+        set smg_pr_start to smg_pr_total - MAX_EXTENSION_LENGTH - 1
+        if smg_pr_start < 0 then
+            set smg_pr_start to 0
+        end
+        give back _smg_scan_suffix(smg_pr_name, smg_pr_start)
+    end
+
+    to _smg_find_extension_clean(value)
+        if value is "" then
+            give back nothing
+        end
+        if _smg_over_byte_limit(value, MAX_EXTENSION_INPUT) then
+            give back nothing
+        end
+        if text.index_of(value, "/") is not nothing then
+            give back nothing
+        end
+        if text.index_of(value, "\\") is not nothing then
+            give back nothing
+        end
+        if text.index_of(value, "?") is not nothing then
+            give back nothing
+        end
+        if text.index_of(value, "#") is not nothing then
+            give back nothing
+        end
+        // A colon anywhere in a bare extension token is a drive designator or
+        // an NTFS ADS separator; neither is a valid extension name.
+        if text.index_of(value, ":") is not nothing then
+            give back nothing
+        end
+        if _smg_is_drive_relative_segment(value) then
+            give back nothing
+        end
+        // A leading dot denotes a hidden filename, not an extension token.
+        // Direct extension lookups never strip the dot, so dotfiles such as
+        // ".env", ".secret.txt" and ".config.json" fail closed consistently
+        // with the path helpers. Bare tokens ("html", "tar.gz") and dotted
+        // names ("report.final.PDF") remain supported.
+        if starts_with(value, ".") then
+            give back nothing
+        end
+        set smg_ec_v to value
+        if smg_ec_v is "" then
+            give back nothing
+        end
+        if ends_with(smg_ec_v, ".") then
+            give back nothing
+        end
+        if text.index_of(smg_ec_v, "..") is not nothing then
+            give back nothing
+        end
+        if _smg_is_ascii_dotted_token(smg_ec_v) then
+            set smg_ec_hit to _smg_lookup_lower(lowercase(smg_ec_v))
+            if smg_ec_hit is not nothing then
+                give back smg_ec_hit
+            end
+        end
+        set smg_ec_total to length(smg_ec_v)
+        set smg_ec_start to smg_ec_total - MAX_EXTENSION_LENGTH - 1
+        if smg_ec_start < 0 then
+            set smg_ec_start to 0
+        end
+        give back _smg_scan_suffix(smg_ec_v, smg_ec_start)
+    end
+
+    to _smg_find_extension(value)
+        if type_of(value) is not "text" then
+            give back nothing
+        end
+        // The bound is enforced in UTF-8 bytes before trimming and before
+        // any semantic scan; a cheap character check rejects obvious
+        // oversized values without allocating a byte buffer.
+        if _smg_over_byte_limit(value, MAX_EXTENSION_INPUT) then
+            give back nothing
+        end
+        if not _smg_is_safe_text(value) then
+            give back nothing
+        end
+        set smg_fe_v to _smg_trim_spaces(value)
+        if smg_fe_v is "" then
+            give back nothing
+        end
+        give back _smg_find_extension_clean(smg_fe_v)
+    end
+
+    // Strict filesystem-path preprocessing. Path input is never trimmed:
+    // leading or trailing ASCII space, "?" or "#", and URL "://" syntax all
+    // fail closed. The UTF-8 byte bound and text-safety checks run before
+    // any segment or dot scan.
+    to _smg_prepare_path(value)
+        if type_of(value) is not "text" then
+            give back nothing
+        end
+        if _smg_over_byte_limit(value, MAX_PATH_INPUT) then
+            give back nothing
+        end
+        if not _smg_is_safe_text(value) then
+            give back nothing
+        end
+        if value is "" then
+            give back nothing
+        end
+        if starts_with(value, " ") or ends_with(value, " ") then
+            give back nothing
+        end
+        if text.index_of(value, "?") is not nothing then
+            give back nothing
+        end
+        if text.index_of(value, "#") is not nothing then
+            give back nothing
+        end
+        if text.index_of(value, "://") is not nothing then
+            give back nothing
+        end
+        // Semicolon path parameters are a parser-differential delimiter
+        // ("file.php;.jpg" vs "file.jpg;.php"), so paths fail closed on them.
+        if text.index_of(value, ";") is not nothing then
+            give back nothing
+        end
+        give back _smg_canonical_path(value)
+    end
+
+    to _smg_hex_value(ch)
+        set smg_hx_b to nothing
+        try
+            set smg_hx_b to bytes.from_text(ch)
+        catch smg_hx_problem
+            give back -1
+        end
+        if length(smg_hx_b) is not 1 then
+            give back -1
+        end
+        set smg_hx_v to smg_hx_b[0]
+        if smg_hx_v >= 48 and smg_hx_v <= 57 then
+            give back smg_hx_v - 48
+        end
+        if smg_hx_v >= 65 and smg_hx_v <= 70 then
+            give back smg_hx_v - 55
+        end
+        if smg_hx_v >= 97 and smg_hx_v <= 102 then
+            give back smg_hx_v - 87
+        end
+        give back -1
+    end
+
+    // Percent-decodes a URL path strictly. The scan walks character indexes
+    // (not UTF-8 byte offsets) so raw multibyte characters never misalign hex
+    // extraction. Raw characters are re-encoded to UTF-8 bytes and escapes
+    // contribute single bytes, so percent-encoded UTF-8 sequences decode
+    // correctly. The accumulated bytes must form valid UTF-8, and any
+    // residual "%" after one decode pass fails closed: that rejects
+    // double-encoded separators such as "%252e%252e%252f" instead of
+    // accepting them as ordinary filename text.
+    to _smg_percent_decode(value)
+        set smg_pd_out to []
+        set smg_pd_i to 0
+        set smg_pd_n to length(value)
+        while smg_pd_i < smg_pd_n
+            set smg_pd_ch to text.slice(value, smg_pd_i, 1)
+            if smg_pd_ch is "%" then
+                if smg_pd_i + 2 >= smg_pd_n then
+                    give back nothing
+                end
+                set smg_pd_hi to _smg_hex_value(text.slice(value, smg_pd_i + 1, 1))
+                set smg_pd_lo to _smg_hex_value(text.slice(value, smg_pd_i + 2, 1))
+                if smg_pd_hi < 0 or smg_pd_lo < 0 then
+                    give back nothing
+                end
+                set smg_pd_out to push(smg_pd_out, smg_pd_hi * 16 + smg_pd_lo)
+                set smg_pd_i to smg_pd_i + 3
+            else
+                set smg_pd_ch_bytes to nothing
+                try
+                    set smg_pd_ch_bytes to bytes.from_text(smg_pd_ch)
+                catch smg_pd_ch_problem
+                    give back nothing
+                end
+                for each smg_pd_ch_byte in smg_pd_ch_bytes
+                    set smg_pd_out to push(smg_pd_out, smg_pd_ch_byte)
+                end
+                set smg_pd_i to smg_pd_i + 1
+            end
+        end
+        set smg_pd_text to nothing
+        try
+            set smg_pd_text to bytes.text(smg_pd_out)
+        catch smg_pd_text_problem
+            give back nothing
+        end
+        // Re-encode and require byte-for-byte equality. A lenient decoder
+        // that substitutes U+FFFD for malformed UTF-8 would change the byte
+        // sequence, so invalid UTF-8 fails closed here.
+        set smg_pd_round to nothing
+        try
+            set smg_pd_round to bytes.from_text(smg_pd_text)
+        catch smg_pd_round_problem
+            give back nothing
+        end
+        if length(smg_pd_round) is not length(smg_pd_out) then
+            give back nothing
+        end
+        set smg_pd_k to 0
+        while smg_pd_k < length(smg_pd_out)
+            if smg_pd_round[smg_pd_k] is not smg_pd_out[smg_pd_k] then
+                give back nothing
+            end
+            set smg_pd_k to smg_pd_k + 1
+        end
+        // A literal percent from "%25" is allowed (for example "100%25.html"
+        // becomes "100%.html"), but it must not form another percent escape
+        // after decoding, which would hide double-encoded separators such as
+        // "%252e%252e%252f" or "%2525".
+        if text.index_of(smg_pd_text, "%") is not nothing then
+            set smg_pd_scan to smg_pd_text
+            set smg_pd_k to 0
+            while smg_pd_k < length(smg_pd_scan)
+                if text.slice(smg_pd_scan, smg_pd_k, 1) is "%" then
+                    if smg_pd_k + 2 < length(smg_pd_scan) then
+                        if _smg_hex_value(text.slice(smg_pd_scan, smg_pd_k + 1, 1)) >= 0 and _smg_hex_value(text.slice(smg_pd_scan, smg_pd_k + 2, 1)) >= 0 then
+                            give back nothing
+                        end
+                    end
+                end
+                set smg_pd_k to smg_pd_k + 1
+            end
+        end
+        give back smg_pd_text
+    end
+
+    // Strict DNS host validation for URL authorities: ASCII letters,
+    // digits and "-" separated by single dots, non-empty labels of at most
+    // 63 bytes, no leading/trailing hyphen, and no underscore. A host made
+    // only of digits and dots must be a valid four-octet IPv4 literal; numeric
+    // shorthand such as "1.2.3" or "999.999.999.999" fails closed.
+    to _smg_is_valid_host(host)
+        if host is "" then
+            give back no
+        end
+        set smg_vh_bytes to nothing
+        try
+            set smg_vh_bytes to bytes.from_text(host)
+        catch smg_vh_problem
+            give back no
+        end
+        if length(smg_vh_bytes) > 253 then
+            give back no
+        end
+        set smg_vh_label to 0
+        set smg_vh_last to 0
+        set smg_vh_numeric_only to yes
+        for each smg_vh_byte in smg_vh_bytes
+            if smg_vh_byte is 46 then
+                if smg_vh_label is 0 then
+                    give back no
+                end
+                if smg_vh_last is 45 then
+                    give back no
+                end
+                set smg_vh_label to 0
+            else
+                set smg_vh_digit to smg_vh_byte >= 48 and smg_vh_byte <= 57
+                set smg_vh_ok to smg_vh_digit or (smg_vh_byte >= 65 and smg_vh_byte <= 90) or (smg_vh_byte >= 97 and smg_vh_byte <= 122) or smg_vh_byte is 45
+                if not smg_vh_ok then
+                    give back no
+                end
+                if smg_vh_label is 0 and smg_vh_byte is 45 then
+                    give back no
+                end
+                if not smg_vh_digit then
+                    set smg_vh_numeric_only to no
+                end
+                set smg_vh_label to smg_vh_label + 1
+                if smg_vh_label > 63 then
+                    give back no
+                end
+                set smg_vh_last to smg_vh_byte
+            end
+        end
+        if smg_vh_label is 0 or smg_vh_last is 45 then
+            give back no
+        end
+        if smg_vh_numeric_only is yes then
+            if not _smg_is_valid_ipv4_literal(host) then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to _smg_is_valid_port(port)
+        if port is "" then
+            give back no
+        end
+        set smg_vp_bytes to nothing
+        try
+            set smg_vp_bytes to bytes.from_text(port)
+        catch smg_vp_problem
+            give back no
+        end
+        if length(smg_vp_bytes) > 5 then
+            give back no
+        end
+        set smg_vp_value to 0
+        for each smg_vp_byte in smg_vp_bytes
+            if smg_vp_byte < 48 or smg_vp_byte > 57 then
+                give back no
+            end
+            set smg_vp_value to smg_vp_value * 10 + (smg_vp_byte - 48)
+        end
+        if smg_vp_value > 65535 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _smg_is_valid_ipv4_literal(host)
+        if host is "" then
+            give back no
+        end
+        set smg_v4_parts to text.split(host, ".")
+        if length(smg_v4_parts) is not 4 then
+            give back no
+        end
+        for each smg_v4_part in smg_v4_parts
+            if smg_v4_part is "" or length(smg_v4_part) > 3 then
+                give back no
+            end
+            if length(smg_v4_part) > 1 and starts_with(smg_v4_part, "0") then
+                give back no
+            end
+            set smg_v4_bytes to nothing
+            try
+                set smg_v4_bytes to bytes.from_text(smg_v4_part)
+            catch smg_v4_problem
+                give back no
+            end
+            set smg_v4_value to 0
+            for each smg_v4_byte in smg_v4_bytes
+                if smg_v4_byte < 48 or smg_v4_byte > 57 then
+                    give back no
+                end
+                set smg_v4_value to smg_v4_value * 10 + (smg_v4_byte - 48)
+            end
+            if smg_v4_value > 255 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    // Counts 16-bit groups in one side of an IPv6 literal. Returns -1 on any
+    // malformed token. A dotted token is accepted only when allow_ipv4 is yes
+    // and it is the final token of the side, counting as two groups.
+    to _smg_ipv6_count_side(side, allow_ipv4)
+        if side is "" then
+            give back 0
+        end
+        set smg_v6s_parts to text.split(side, ":")
+        set smg_v6s_count to 0
+        set smg_v6s_i to 0
+        while smg_v6s_i < length(smg_v6s_parts)
+            set smg_v6s_tok to smg_v6s_parts[smg_v6s_i]
+            if smg_v6s_tok is "" then
+                give back -1
+            end
+            set smg_v6s_last to smg_v6s_i is length(smg_v6s_parts) - 1
+            if text.index_of(smg_v6s_tok, ".") is not nothing then
+                if not allow_ipv4 or not smg_v6s_last then
+                    give back -1
+                end
+                if not _smg_is_valid_ipv4_literal(smg_v6s_tok) then
+                    give back -1
+                end
+                set smg_v6s_count to smg_v6s_count + 2
+            else
+                set smg_v6s_b to nothing
+                try
+                    set smg_v6s_b to bytes.from_text(smg_v6s_tok)
+                catch smg_v6s_problem
+                    give back -1
+                end
+                if length(smg_v6s_b) < 1 or length(smg_v6s_b) > 4 then
+                    give back -1
+                end
+                for each smg_v6s_byte in smg_v6s_b
+                    set smg_v6s_ok to (smg_v6s_byte >= 48 and smg_v6s_byte <= 57) or (smg_v6s_byte >= 65 and smg_v6s_byte <= 70) or (smg_v6s_byte >= 97 and smg_v6s_byte <= 102)
+                    if not smg_v6s_ok then
+                        give back -1
+                    end
+                end
+                set smg_v6s_count to smg_v6s_count + 1
+            end
+            set smg_v6s_i to smg_v6s_i + 1
+        end
+        give back smg_v6s_count
+    end
+
+    // Strict bracketed IPv6 literal validation: hex groups of 1-4 digits,
+    // exactly eight 16-bit groups unless a single "::" compresses one or
+    // more groups, at most one "::", and an embedded IPv4 tail only at the
+    // end with valid decimal octets.
+    to _smg_is_valid_ipv6_literal(host)
+        if host is "" then
+            give back no
+        end
+        set smg_v6_bytes to nothing
+        try
+            set smg_v6_bytes to bytes.from_text(host)
+        catch smg_v6_problem
+            give back no
+        end
+        if length(smg_v6_bytes) > 45 then
+            give back no
+        end
+        for each smg_v6_byte in smg_v6_bytes
+            set smg_v6_ok to (smg_v6_byte >= 48 and smg_v6_byte <= 57) or (smg_v6_byte >= 65 and smg_v6_byte <= 70) or (smg_v6_byte >= 97 and smg_v6_byte <= 102) or smg_v6_byte is 58 or smg_v6_byte is 46
+            if not smg_v6_ok then
+                give back no
+            end
+        end
+        if text.index_of(host, ":::") is not nothing then
+            give back no
+        end
+        set smg_v6_dc to text.index_of(host, "::")
+        if smg_v6_dc is nothing then
+            set smg_v6_count to _smg_ipv6_count_side(host, yes)
+            if smg_v6_count is 8 then
+                give back yes
+            end
+            give back no
+        end
+        set smg_v6_left to text.slice(host, 0, smg_v6_dc)
+        set smg_v6_right_len to length(host) - smg_v6_dc - 2
+        set smg_v6_right to text.slice(host, smg_v6_dc + 2, smg_v6_right_len)
+        if text.index_of(smg_v6_right, "::") is not nothing then
+            give back no
+        end
+        // Embedded IPv4 is only legal as the final 32 bits of the whole
+        // address, so the left side of "::" never accepts an IPv4 token.
+        set smg_v6_left_count to _smg_ipv6_count_side(smg_v6_left, no)
+        if smg_v6_left_count < 0 then
+            give back no
+        end
+        set smg_v6_right_count to _smg_ipv6_count_side(smg_v6_right, yes)
+        if smg_v6_right_count < 0 then
+            give back no
+        end
+        if smg_v6_left_count + smg_v6_right_count >= 8 then
+            give back no
+        end
+        give back yes
+    end
+
+    // Validates the authority component of an absolute URL. Userinfo ("@"),
+    // empty hosts, empty/non-numeric/out-of-range ports and malformed IPv6
+    // brackets all fail closed so parser differentials cannot confuse the
+    // host that the path is attributed to.
+    to _smg_is_valid_authority(auth)
+        if auth is "" then
+            give back no
+        end
+        if text.index_of(auth, "@") is not nothing then
+            give back no
+        end
+        set smg_va_bytes to nothing
+        try
+            set smg_va_bytes to bytes.from_text(auth)
+        catch smg_va_problem
+            give back no
+        end
+        for each smg_va_byte in smg_va_bytes
+            set smg_va_ok to (smg_va_byte >= 48 and smg_va_byte <= 57) or (smg_va_byte >= 65 and smg_va_byte <= 90) or (smg_va_byte >= 97 and smg_va_byte <= 122) or smg_va_byte is 45 or smg_va_byte is 46 or smg_va_byte is 95 or smg_va_byte is 58 or smg_va_byte is 91 or smg_va_byte is 93
+            if not smg_va_ok then
+                give back no
+            end
+        end
+        if starts_with(auth, "[") then
+            set smg_va_close to text.index_of(auth, "]")
+            if smg_va_close is nothing then
+                give back no
+            end
+            set smg_va_host6 to text.slice(auth, 1, smg_va_close - 1)
+            if not _smg_is_valid_ipv6_literal(smg_va_host6) then
+                give back no
+            end
+            set smg_va_after to text.slice(auth, smg_va_close + 1, length(auth) - smg_va_close - 1)
+            if smg_va_after is "" then
+                give back yes
+            end
+            if not starts_with(smg_va_after, ":") then
+                give back no
+            end
+            set smg_va_port to text.slice(smg_va_after, 1, length(smg_va_after) - 1)
+            if text.index_of(smg_va_port, ":") is not nothing then
+                give back no
+            end
+            give back _smg_is_valid_port(smg_va_port)
+        end
+        set smg_va_colon to text.index_of(auth, ":")
+        if smg_va_colon is nothing then
+            give back _smg_is_valid_host(auth)
+        end
+        set smg_va_host to text.slice(auth, 0, smg_va_colon)
+        set smg_va_port to text.slice(auth, smg_va_colon + 1, length(auth) - smg_va_colon - 1)
+        if text.index_of(smg_va_port, ":") is not nothing then
+            give back no
+        end
+        if not _smg_is_valid_host(smg_va_host) then
+            give back no
+        end
+        give back _smg_is_valid_port(smg_va_port)
+    end
+
+    // Parses an absolute URL with an explicit scheme://authority prefix and
+    // returns its path with query and fragment removed, or nothing when the
+    // input is not a valid absolute URL. URL semantics are separate from
+    // filesystem-path semantics: backslashes, spaces, empty authorities and
+    // missing paths fail closed, while percent escapes are decoded once
+    // before canonicalization.
+    to _smg_url_path(value)
+        if type_of(value) is not "text" then
+            give back nothing
+        end
+        if _smg_over_byte_limit(value, MAX_URL_INPUT) then
+            give back nothing
+        end
+        if not _smg_is_safe_text(value) then
+            give back nothing
+        end
+        if value is "" then
+            give back nothing
+        end
+        if text.index_of(value, " ") is not nothing then
+            give back nothing
+        end
+        if text.index_of(value, "\\") is not nothing then
+            give back nothing
+        end
+        set smg_up_scheme_end to text.index_of(value, "://")
+        if smg_up_scheme_end is nothing then
+            give back nothing
+        end
+        if smg_up_scheme_end < 1 then
+            give back nothing
+        end
+        set smg_up_scheme to text.slice(value, 0, smg_up_scheme_end)
+        set smg_up_scheme_bytes to nothing
+        try
+            set smg_up_scheme_bytes to bytes.from_text(smg_up_scheme)
+        catch smg_up_problem
+            give back nothing
+        end
+        set smg_up_si to 0
+        for each smg_up_byte in smg_up_scheme_bytes
+            set smg_up_ok to no
+            if smg_up_si is 0 then
+                set smg_up_ok to (smg_up_byte >= 65 and smg_up_byte <= 90) or (smg_up_byte >= 97 and smg_up_byte <= 122)
+            else
+                set smg_up_ok to (smg_up_byte >= 65 and smg_up_byte <= 90) or (smg_up_byte >= 97 and smg_up_byte <= 122) or (smg_up_byte >= 48 and smg_up_byte <= 57) or smg_up_byte is 43 or smg_up_byte is 45 or smg_up_byte is 46
+            end
+            if not smg_up_ok then
+                give back nothing
+            end
+            set smg_up_si to smg_up_si + 1
+        end
+        set smg_up_scheme_lower to lowercase(smg_up_scheme)
+        if smg_up_scheme_lower is not "http" and smg_up_scheme_lower is not "https" then
+            give back nothing
+        end
+        set smg_up_rest_start to smg_up_scheme_end + 3
+        set smg_up_rest_len to length(value) - smg_up_rest_start
+        if smg_up_rest_len <= 0 then
+            give back nothing
+        end
+        set smg_up_rest to text.slice(value, smg_up_rest_start, smg_up_rest_len)
+        // Query and fragment begin at the earliest "?" or "#" in the rest.
+        set smg_up_stop to length(smg_up_rest)
+        set smg_up_q to text.index_of(smg_up_rest, "?")
+        if smg_up_q is not nothing then
+            if smg_up_q < smg_up_stop then
+                set smg_up_stop to smg_up_q
+            end
+        end
+        set smg_up_h to text.index_of(smg_up_rest, "#")
+        if smg_up_h is not nothing then
+            if smg_up_h < smg_up_stop then
+                set smg_up_stop to smg_up_h
+            end
+        end
+        set smg_up_before to text.slice(smg_up_rest, 0, smg_up_stop)
+        set smg_up_slash to text.index_of(smg_up_before, "/")
+        if smg_up_slash is nothing then
+            give back nothing
+        end
+        if smg_up_slash < 1 then
+            give back nothing
+        end
+        set smg_up_authority to text.slice(smg_up_before, 0, smg_up_slash)
+        if not _smg_is_valid_authority(smg_up_authority) then
+            give back nothing
+        end
+        set smg_up_path to text.slice(smg_up_before, smg_up_slash, length(smg_up_before) - smg_up_slash)
+        if smg_up_path is "" then
+            give back nothing
+        end
+        set smg_up_decoded to _smg_percent_decode(smg_up_path)
+        if smg_up_decoded is nothing then
+            give back nothing
+        end
+        if smg_up_decoded is "" then
+            give back nothing
+        end
+        if text.index_of(smg_up_decoded, " ") is not nothing or text.index_of(smg_up_decoded, "\\") is not nothing or text.index_of(smg_up_decoded, "?") is not nothing or text.index_of(smg_up_decoded, "#") is not nothing then
+            give back nothing
+        end
+        give back _smg_prepare_path(smg_up_decoded)
+    end
+
+    to _smg_mime_for_path(value)
+        set smg_mp_v to _smg_prepare_path(value)
+        if smg_mp_v is nothing then
+            give back nothing
+        end
+        give back _smg_path_row_clean(smg_mp_v)
+    end
+
+    to _smg_mime_for_url(value)
+        set smg_mu_path to _smg_url_path(value)
+        if smg_mu_path is nothing then
+            give back nothing
+        end
+        set smg_mu_row to _smg_path_row_clean(smg_mu_path)
+        if smg_mu_row is nothing then
+            // A hidden name such as "/.bashrc" yields no row; still fail closed.
+            give back nothing
+        end
+        give back smg_mu_row
+    end
+
+    to _smg_guess_row(value)
+        set smg_gm_text to _smg_prepare_path(value)
+        if smg_gm_text is nothing then
+            give back nothing
+        end
+        set smg_gm_has_sep to text.index_of(smg_gm_text, "/") is not nothing or text.index_of(smg_gm_text, "\\") is not nothing
+        // A bare name is an extension input, so it uses the same
+        // MAX_EXTENSION_INPUT bound as from_extension. Only values with a
+        // separator get the larger path/basename bounds. This keeps
+        // guess_mime and from_extension in agreement for the same token.
+        if not smg_gm_has_sep then
+            if _smg_over_byte_limit(smg_gm_text, MAX_EXTENSION_INPUT) then
+                give back nothing
+            end
+        end
+        set smg_gm_hit to _smg_path_row_clean(smg_gm_text)
+        if smg_gm_hit is not nothing then
+            give back smg_gm_hit
+        end
+        // A leading-dot bare name is a hidden filename, matching
+        // mime_by_path: ".bashrc", ".json", ".html" and compound dotfiles
+        // such as ".config.json" all fail closed.
+        if starts_with(smg_gm_text, ".") then
+            give back nothing
+        end
+        if smg_gm_has_sep then
+            give back nothing
+        end
+        give back _smg_find_extension_clean(smg_gm_text)
+    end
+
+    to _smg_info_unknown()
+        give back {known: no, mime: UNKNOWN_MIME, extension: ""}
+    end
+
+    to _smg_info_from_row(row)
+        give back {known: yes, mime: row.mime, extension: row.ext}
+    end
+
+    to guess_mime(value)
+        set smg_g_hit to _smg_guess_row(value)
+        if smg_g_hit is nothing then
+            give back UNKNOWN_MIME
+        end
+        give back smg_g_hit.mime
+    end
+
+    to guess_mime_info(value)
+        set smg_gi_hit to _smg_guess_row(value)
+        if smg_gi_hit is nothing then
+            give back _smg_info_unknown()
+        end
+        give back _smg_info_from_row(smg_gi_hit)
+    end
+
+    to from_extension(value)
+        set smg_fx_hit to _smg_find_extension(value)
+        if smg_fx_hit is nothing then
+            give back UNKNOWN_MIME
+        end
+        give back smg_fx_hit.mime
+    end
+
+    to from_extension_info(value)
+        set smg_fi_hit to _smg_find_extension(value)
+        if smg_fi_hit is nothing then
+            give back _smg_info_unknown()
+        end
+        give back _smg_info_from_row(smg_fi_hit)
+    end
+
+    to mime_by_path(value)
+        set smg_mbp_hit to _smg_mime_for_path(value)
+        if smg_mbp_hit is nothing then
+            give back UNKNOWN_MIME
+        end
+        give back smg_mbp_hit.mime
+    end
+
+    to mime_by_path_info(value)
+        set smg_mbi_hit to _smg_mime_for_path(value)
+        if smg_mbi_hit is nothing then
+            give back _smg_info_unknown()
+        end
+        give back _smg_info_from_row(smg_mbi_hit)
+    end
+
+    to mime_by_url(value)
+        set smg_mbu_hit to _smg_mime_for_url(value)
+        if smg_mbu_hit is nothing then
+            give back UNKNOWN_MIME
+        end
+        give back smg_mbu_hit.mime
+    end
+
+    to mime_by_url_info(value)
+        set smg_mbui_hit to _smg_mime_for_url(value)
+        if smg_mbui_hit is nothing then
+            give back _smg_info_unknown()
+        end
+        give back _smg_info_from_row(smg_mbui_hit)
+    end
+
+    to guess_mime_url(value)
+        give back mime_by_url(value)
+    end
+
+    to guess_mime_url_info(value)
+        give back mime_by_url_info(value)
+    end
+
+    to extension_of(value)
+        set smg_eo_v to _smg_prepare_path(value)
+        if smg_eo_v is nothing then
+            give back ""
+        end
+        set smg_eo_row to _smg_path_row_clean(smg_eo_v)
+        if smg_eo_row is not nothing then
+            give back smg_eo_row.ext
+        end
+        set smg_eo_name to _smg_basename(smg_eo_v)
+        if smg_eo_name is "" or smg_eo_name is "." or smg_eo_name is ".." then
+            give back ""
+        end
+        if _smg_over_byte_limit(smg_eo_name, MAX_BASENAME_LENGTH) then
+            give back ""
+        end
+        if text.index_of(smg_eo_name, "..") is not nothing then
+            give back ""
+        end
+        if starts_with(smg_eo_name, ".") then
+            give back ""
+        end
+        set smg_eo_dot to text.last_index_of(smg_eo_name, ".")
+        if smg_eo_dot is nothing then
+            give back ""
+        end
+        if smg_eo_dot is 0 then
+            give back ""
+        end
+        set smg_eo_rest to length(smg_eo_name) - smg_eo_dot - 1
+        if smg_eo_rest < 1 or smg_eo_rest > MAX_EXTENSION_LENGTH then
+            give back ""
+        end
+        set smg_eo_ext to text.slice(smg_eo_name, smg_eo_dot + 1, smg_eo_rest)
+        if _smg_over_byte_limit(smg_eo_ext, MAX_EXTENSION_LENGTH) then
+            give back ""
+        end
+        if not _smg_is_ascii_token(smg_eo_ext) then
+            give back ""
+        end
+        give back lowercase(smg_eo_ext)
+    end
+
+    to _smg_normalize_mime(value)
+        if type_of(value) is not "text" then
+            give back ""
+        end
+        if _smg_over_byte_limit(value, MAX_EXTENSION_INPUT) then
+            give back ""
+        end
+        if not _smg_is_safe_text(value) then
+            give back ""
+        end
+        set smg_nm_v to _smg_trim_spaces(value)
+        if smg_nm_v is "" then
+            give back ""
+        end
+        set smg_nm_semi to text.index_of(smg_nm_v, ";")
+        if smg_nm_semi is not nothing then
+            set smg_nm_v to text.slice(smg_nm_v, 0, smg_nm_semi)
+        end
+        set smg_nm_v to _smg_trim_spaces(smg_nm_v)
+        if smg_nm_v is "" or starts_with(smg_nm_v, "/") or ends_with(smg_nm_v, "/") then
+            give back ""
+        end
+        if _smg_over_byte_limit(smg_nm_v, MAX_EXTENSION_INPUT) then
+            give back ""
+        end
+        set smg_nm_bytes to nothing
+        try
+            set smg_nm_bytes to bytes.from_text(smg_nm_v)
+        catch smg_nm_problem
+            give back ""
+        end
+        set smg_nm_has_slash to no
+        // MIME syntax is ASCII. Reject non-ASCII bytes before case folding
+        // so a code point such as U+212A KELVIN SIGN can never lowercase
+        // into an ASCII "k" and turn a lookalike into an active type.
+        for each smg_nm_byte in smg_nm_bytes
+            if smg_nm_byte >= 128 then
+                give back ""
+            end
+            set smg_nm_ok to (smg_nm_byte >= 65 and smg_nm_byte <= 90) or (smg_nm_byte >= 97 and smg_nm_byte <= 122) or (smg_nm_byte >= 48 and smg_nm_byte <= 57) or smg_nm_byte is 47 or smg_nm_byte is 43 or smg_nm_byte is 45 or smg_nm_byte is 46
+            if not smg_nm_ok then
+                give back ""
+            end
+            if smg_nm_byte is 47 then
+                set smg_nm_has_slash to yes
+            end
+        end
+        if not smg_nm_has_slash then
+            give back ""
+        end
+        give back lowercase(smg_nm_v)
+    end
+
+    to _smg_is_active_mime_base(mime)
+        set smg_am_mime to lowercase(mime)
+        set smg_am_idx to _smg_derived_index()
+        if collections.get(smg_am_idx.active_mimes, smg_am_mime).value is yes then
+            give back yes
+        end
+        if ends_with(smg_am_mime, "+xml") then
+            give back yes
+        end
+        give back no
+    end
+
+    to _smg_is_known_registry_mime(mime)
+        set smg_rm_mime to lowercase(mime)
+        if smg_rm_mime is UNKNOWN_MIME then
+            give back no
+        end
+        set smg_rm_idx to _smg_derived_index()
+        if collections.get(smg_rm_idx.known_mimes, smg_rm_mime).value is yes then
+            give back yes
+        end
+        give back no
+    end
+
+    // Classifies a MIME type as "active" (scriptable/executable/installer
+    // content), "passive" (a registered static type) or "unknown"
+    // (unregistered, malformed or the octet-stream sentinel). Parameters
+    // after ";" are ignored.
+    to mime_classification(value)
+        set smg_mc_mime to _smg_normalize_mime(value)
+        if smg_mc_mime is "" then
+            give back "unknown"
+        end
+        if _smg_is_active_mime_base(smg_mc_mime) then
+            give back "active"
+        end
+        if _smg_is_known_registry_mime(smg_mc_mime) then
+            give back "passive"
+        end
+        give back "unknown"
+    end
+
+    to is_active_mime(value)
+        if mime_classification(value) is "passive" then
+            give back no
+        end
+        give back yes
+    end
+
+    // Detects an active registered extension in any dot-separated component
+    // of the basename, so multi-extension names such as "shell.php.jpg",
+    // "payload.html.png" or "macro.docm.txt" are never reported passive.
+    to _smg_has_active_component(value)
+        set smg_hac_path to _smg_prepare_path(value)
+        if smg_hac_path is nothing then
+            give back no
+        end
+        set smg_hac_name to _smg_basename(smg_hac_path)
+        if smg_hac_name is "" then
+            give back no
+        end
+        set smg_hac_parts to text.split(smg_hac_name, ".")
+        for each smg_hac_part in smg_hac_parts
+            if smg_hac_part is not "" then
+                if not starts_with(smg_hac_part, ".") then
+                    set smg_hac_hit to _smg_lookup_lower(lowercase(smg_hac_part))
+                    if smg_hac_hit is not nothing then
+                        if mime_classification(smg_hac_hit.mime) is "active" then
+                            give back yes
+                        end
+                    end
+                end
+            end
+        end
+        give back no
+    end
+
+    // Tri-state extension classification. Unlike is_active_extension this
+    // reports "unknown" for malformed, hidden or unregistered names instead
+    // of collapsing them into a boolean, so callers can apply their own
+    // policy. Path semantics run first, so hidden dotfiles such as ".env"
+    // are unknown; bare extension tokens and paths are both accepted.
+    to extension_classification(value)
+        set smg_ecx_row to _smg_guess_row(value)
+        if smg_ecx_row is nothing then
+            give back "unknown"
+        end
+        set smg_ecx_cls to mime_classification(smg_ecx_row.mime)
+        if smg_ecx_cls is "passive" and _smg_has_active_component(value) then
+            give back "active"
+        end
+        give back smg_ecx_cls
+    end
+
+    // Fail-closed guard: only a known passive extension is safe. Active and
+    // unknown/malformed/hidden names (including paths) are both rejected, so
+    // an unregistered extension can never slip past the guard. Use
+    // extension_classification when the active/passive/unknown distinction
+    // matters.
+    to is_active_extension(value)
+        if extension_classification(value) is "passive" then
+            give back no
+        end
+        give back yes
+    end
+
+    to is_known_extension(value)
+        if _smg_guess_row(value) is nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    to registry_size()
+        give back length(SMG_TABLE)
+    end
+
+    // Returns a fresh copy of the ordered registry rows so callers and tests
+    // can inspect it without any way to mutate the module constants.
+    to registry_snapshot()
+        set smg_rs_out to []
+        for each smg_rs_row in SMG_TABLE
+            set smg_rs_out to push(smg_rs_out, {ext: smg_rs_row.ext, mime: smg_rs_row.mime})
+        end
+        give back smg_rs_out
+    end
+
+    // Returns a deep fresh copy of the derived bucket index (outer rows,
+    // second-character lists and row maps) so tests can verify table/bucket
+    // consistency and mutate the copy without touching module constants.
+    to registry_buckets_snapshot()
+        set smg_rb_idx to _smg_derived_index()
+        set smg_rb_out to []
+        for each smg_rb_outer in smg_rb_idx.buckets
+            set smg_rb_outer_out to []
+            for each smg_rb_bucket in smg_rb_outer
+                set smg_rb_bucket_out to []
+                for each smg_rb_entry in smg_rb_bucket
+                    set smg_rb_bucket_out to push(smg_rb_bucket_out, {ext: smg_rb_entry.ext, mime: smg_rb_entry.mime})
+                end
+                set smg_rb_outer_out to push(smg_rb_outer_out, smg_rb_bucket_out)
+            end
+            set smg_rb_out to push(smg_rb_out, smg_rb_outer_out)
+        end
+        give back smg_rb_out
+    end
+
+    to version()
+        give back "0.1.0"
+    end
+
+    to unknown_mime()
+        give back UNKNOWN_MIME
+    end
+
+    to mime_unknown()
+        give back MIME_UNKNOWN
+    end
+
+    to max_extension_length()
+        give back MAX_EXTENSION_LENGTH
+    end
+
+    to max_extension_input()
+        give back MAX_EXTENSION_INPUT
+    end
+
+    to max_basename_length()
+        give back MAX_BASENAME_LENGTH
+    end
+
+    to max_path_input()
+        give back MAX_PATH_INPUT
+    end
+
+    to max_url_input()
+        give back MAX_URL_INPUT
+    end
+end
