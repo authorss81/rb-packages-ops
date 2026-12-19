@@ -1,0 +1,252 @@
+// Hardening regression tests for the round-8 review findings.
+//
+// Covers O(1) decode over large byte lists, exact position arithmetic around
+// 2^53, UTF-8 byte-bound pre-checks before conversion, forged marker-inclusive
+// Element ID records, and contradictory derived record metadata.
+
+test "large byte lists decode in one validation pass and reject malformed tails"
+    import media_ebml_varint to E
+    set count to 1024
+    set buffer to []
+    set index to 0
+    while index < count
+        append("buffer", 128)
+        set index to index + 1
+    end
+    set offset to 0
+    set total to 0
+    set reads to 0
+    while reads < 100
+        set at to E.read_vint_at(buffer, offset)
+        expect at.value to be 0
+        expect at.width to be 1
+        set total to total + 1
+        set offset to offset + 1
+        if offset >= count then
+            set offset to 0
+        end
+        set reads to reads + 1
+    end
+    expect total to be 100
+    // Buffer validation is unified at every size: a malformed byte anywhere
+    // in a large buffer fails closed before any index is touched.
+    set sparse to []
+    set index to 0
+    while index < 1024
+        if index is 1000 then
+            append("sparse", 999)
+        else
+            append("sparse", 128)
+        end
+        set index to index + 1
+    end
+    set caught to no
+    try
+        E.read_vint_at(sparse, 0)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "index 1000") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        E.read_vint_at(sparse, 1000)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+    end
+    expect caught to be yes
+end
+
+test "positions and records reject precision loss at the exact-integer boundary"
+    import media_ebml_varint to E
+    // 2^53 and anything above it are rejected for record positions.
+    set bad_positions to [
+        {unknown: no, value: 126, width: 1, start: 9007199254740992, next: 9007199254740992},
+        {unknown: no, value: 126, width: 1, start: 9007199254740992, next: 9007199254740993},
+        {unknown: no, value: 126, width: 1, start: -1},
+        {unknown: no, value: 126, width: 1, next: 9007199254740992}
+    ]
+    for each candidate in bad_positions
+        set caught to no
+        try
+            E.is_unknown_size(candidate)
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+        end
+        expect caught to be yes
+    end
+    // start + width must be exact; 2^53 - 1 + 1 cannot alias back to itself.
+    set caught to no
+    try
+        E.is_unknown_size({unknown: no, value: 126, width: 1, start: 9007199254740991, next: 9007199254740991})
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    // The largest exact pair below 2^53 agrees.
+    expect E.is_unknown_size({unknown: yes, value: 127, width: 1, start: 9007199254740990, next: 9007199254740991}) to be yes
+    // Mirror the impossible record from the review: start = next = 2^53 is
+    // no longer accepted as if 2^53 + 1 rounded back to 2^53.
+    set caught to no
+    try
+        E.is_unknown_size({kind: "size", value: 127, width: 1, start: 9007199254740992, next: 9007199254740992})
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    // Inferred-width records must revalidate next == start + width and the
+    // exact-position ceiling just like records with an explicit width.
+    set bad_inferred_positions to [
+        {raw: 255, start: 5, next: 999},
+        {raw: 32767, start: 5, next: 999},
+        {raw: 255, start: 5, next: 7},
+        {start: 9007199254740991, next: 9007199254740991, raw: 255},
+        {start: 9007199254740991, raw: 255},
+        {start: 9007199254740990, next: 9007199254740990, raw: 255},
+        {bytes: [255], start: 1, next: 3},
+        {bytes: [255], start: 9007199254740991, next: 9007199254740991}
+    ]
+    for each candidate in bad_inferred_positions
+        set caught to no
+        try
+            E.is_unknown_size(candidate)
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+        end
+        expect caught to be yes
+    end
+    // Matching inferred-width positions remain accepted.
+    expect E.is_unknown_size({raw: 255, start: 5, next: 6}) to be yes
+    expect E.is_unknown_size({raw: 32767, start: 5, next: 7}) to be yes
+    expect E.is_unknown_size({raw: 255, start: 9007199254740990, next: 9007199254740991}) to be yes
+    expect E.is_unknown_size({bytes: [255], start: 0, next: 1}) to be yes
+end
+
+test "UTF-8 byte limits are enforced before full conversion at the boundary"
+    import media_ebml_varint to E
+    // 524288 two-byte code points are exactly 1 MiB of UTF-8 and accepted.
+    set exact to "\u0080"
+    set step to 0
+    while step < 19
+        set exact to exact + exact
+        set step to step + 1
+    end
+    expect length(exact) to be 524288
+    set at to E.read_vint_at(exact, 0)
+    expect at.value to be 66
+    expect length(at.bytes) to be 1
+    // One more two-byte code point exceeds 1 MiB of UTF-8 bytes.
+    set over to exact + "\u0080"
+    set caught to no
+    set message to ""
+    try
+        E.read_vint(over)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "media_ebml_varint:") to be yes
+    expect contains(message, "UTF-8 byte input limit") to be yes
+    // A four-byte scalar expanded past the byte bound is rejected early too.
+    set emoji to "😀"
+    set step to 0
+    while step < 19
+        set emoji to emoji + emoji
+        set step to step + 1
+    end
+    expect length(emoji) to be 524288
+    set caught to no
+    set message to ""
+    try
+        E.read_vint(emoji)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "UTF-8 byte input limit") to be yes
+end
+
+test "forged marker-inclusive records enforce Element ID rules and never say unknown"
+    import media_ebml_varint to E
+    set forged to [
+        {kind: "element_id", marker_included: yes, value: 255, raw: 255, width: 1},
+        {kind: "element_id", marker_included: yes, value: 255, width: 1},
+        {kind: "element_id", marker_included: yes, value: 128, raw: 128, width: 1},
+        {kind: "element_id", marker_included: yes, data: 0, width: 1},
+        {kind: "element_id", marker_included: yes, raw: 32767, width: 2},
+        {kind: "element_id", marker_included: yes, value: 16384, width: 2},
+        {kind: "element_id", marker_included: yes, value: 16385, raw: 16385, width: 2},
+        {kind: "element_id", marker_included: yes, value: 34359738369, width: 5},
+        {marker_included: yes, value: 255, raw: 255, width: 1},
+        {marker_included: yes, raw: 32767, width: 2},
+        // No-width marker-inclusive records with sentinel-form payloads must
+        // fail closed instead of falling through to size-sentinel derivation.
+        {kind: "element_id", marker_included: yes, value: 127},
+        {marker_included: yes, value: 127},
+        {kind: "element_id", marker_included: yes, raw: 127},
+        {marker_included: yes, raw: 127},
+        {kind: "element_id", marker_included: yes, value: 16383},
+        {marker_included: yes, value: 16383},
+        {kind: "element_id", marker_included: yes, value: 32767},
+        {marker_included: yes, raw: 32767},
+        {kind: "element_id", marker_included: yes, value: 65535},
+        {marker_included: yes, value: decimal.from_text("127")},
+        // Marker-inclusive records still require an actual value/raw witness.
+        {kind: "element_id", marker_included: yes, bytes: [191]}
+    ]
+    for each candidate in forged
+        set caught to no
+        try
+            E.is_unknown_size(candidate)
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+        end
+        expect caught to be yes
+    end
+    // Valid Element ID records still report no, including with minimal yes.
+    expect E.is_unknown_size({kind: "element_id", marker_included: yes, value: 191, raw: 191, data: 63, width: 1}) to be no
+    expect E.is_unknown_size({kind: "element_id", marker_included: yes, value: 191, raw: 191, data: 63, width: 1, minimal: yes}) to be no
+    set caught to no
+    try
+        E.is_unknown_size({kind: "element_id", marker_included: yes, value: 191, raw: 191, data: 63, width: 1, minimal: no})
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "contradictory derived record metadata fails closed"
+    import media_ebml_varint to E
+    set contradictions to [
+        {unknown: no, value: 2, width: 2, minimal: yes},
+        {value: 2, width: 2, minimal: yes},
+        {value: 127, width: 1, minimal: no},
+        {minimal: yes},
+        {allow_unknown: no, unknown: yes, value: 127, width: 1},
+        {allow_unknown: no, value: 127, width: 1},
+        {kind: "element_id", marker_included: yes, value: 191, raw: 191, data: 63, width: 1, allow_unknown: yes},
+        {kind: "element_id", marker_included: yes, value: 16511, raw: 16511, width: 2, max_id_length: 1},
+        {kind: "element_id", marker_included: yes, value: 16511, raw: 16511, width: 2, max_id_length: 5}
+    ]
+    for each candidate in contradictions
+        set caught to no
+        try
+            E.is_unknown_size(candidate)
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+        end
+        expect caught to be yes
+    end
+    // Matching derived flags remain accepted.
+    expect E.is_unknown_size({unknown: no, value: 2, width: 2, minimal: no}) to be no
+    expect E.is_unknown_size({unknown: yes, value: 127, width: 1, minimal: yes}) to be yes
+    expect E.is_unknown_size({allow_unknown: no, unknown: yes, raw: 255, width: 1}) to be yes
+    expect E.is_unknown_size({kind: "element_id", marker_included: yes, value: 16511, raw: 16511, width: 2, max_id_length: 2}) to be no
+end
