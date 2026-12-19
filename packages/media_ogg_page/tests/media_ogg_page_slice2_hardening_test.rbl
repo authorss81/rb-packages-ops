@@ -1,0 +1,190 @@
+// Round-2 review hardening: granule-position sentinel/EOS/monotonicity
+// invariants, unified empty-chunk semantics, pending-buffer immutability, and
+// independent CRC table views with full correctness validation.
+
+test "stream validation enforces granule sentinel, EOS granule, and monotonic u64 positions"
+    import media_ogg_page to P
+    set body255 to []
+    set index to 0
+    while index < 255
+        append("body255", index % 256)
+        set index to index + 1
+    end
+    set body10 to [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    set open_stream_page to P.build_page({body: body255, segments: [255], granule_position: -1, bos: yes, sequence: 0, serial: 77})
+    set close_stream_page to P.build_page({body: body10, segments: [10], continued: yes, granule_position: 5, eos: yes, sequence: 1, serial: 77})
+    expect P.validate_stream([open_stream_page, close_stream_page]) to be yes
+
+    set bad_open to P.build_page({body: body255, segments: [255], granule_position: 0, bos: yes, sequence: 0, serial: 78})
+    expect P.validate_stream([bad_open], {require_eos: no}) to be no
+    set eos_unset to P.build_page({body: [1], segments: [1], granule_position: -1, bos: yes, eos: yes, sequence: 0, serial: 79})
+    expect P.validate_stream([eos_unset]) to be no
+    set packet_unset to P.build_page({body: [1], segments: [1], granule_position: -1, bos: yes, sequence: 0, serial: 80})
+    expect P.validate_stream([packet_unset], {require_eos: no}) to be no
+
+    set first10 to P.build_page({body: body10, segments: [10], granule_position: 10, bos: yes, sequence: 0, serial: 81})
+    set second5 to P.build_page({body: body10, segments: [10], granule_position: 5, eos: yes, sequence: 1, serial: 81})
+    set second10 to P.build_page({body: body10, segments: [10], granule_position: 10, eos: yes, sequence: 1, serial: 81})
+    expect P.validate_stream([first10, second5]) to be no
+    expect P.validate_stream([first10, second10]) to be yes
+
+    // Interpret two's-complement granule fields as unsigned u64 values across
+    // the 2^63 boundary instead of comparing parsed signed numbers.
+    set max_signed to decimal.from_text("9223372036854775807")
+    set high_unsigned to decimal.from_text("9223372036854775808")
+    set near_max to decimal.from_text("18446744073709551614")
+    set hi0 to P.build_page({body: [1], segments: [1], granule_position: max_signed, bos: yes, sequence: 0, serial: 82})
+    set hi1 to P.build_page({body: [1], segments: [1], granule_position: high_unsigned, sequence: 1, serial: 82})
+    expect P.validate_stream([hi0, hi1], {require_eos: no}) to be yes
+    set hi2_regress to P.build_page({body: [1], segments: [1], granule_position: max_signed, eos: yes, sequence: 2, serial: 82})
+    expect P.validate_stream([hi0, hi1, hi2_regress]) to be no
+    set hi2_near to P.build_page({body: [1], segments: [1], granule_position: near_max, eos: yes, sequence: 2, serial: 82})
+    expect P.validate_stream([hi0, hi1, hi2_near]) to be yes
+
+    // A -1 sentinel continuation page must not reset the monotonic baseline.
+    set sent0 to P.build_page({body: body10, segments: [10], granule_position: 10, bos: yes, sequence: 0, serial: 83})
+    set sent1 to P.build_page({body: body255, segments: [255], granule_position: -1, sequence: 1, serial: 83})
+    set sent2 to P.build_page({body: body10, segments: [10], continued: yes, granule_position: 10, eos: yes, sequence: 2, serial: 83})
+    set sent2_regress to P.build_page({body: body10, segments: [10], continued: yes, granule_position: 9, eos: yes, sequence: 2, serial: 83})
+    expect P.validate_stream([sent0, sent1, sent2]) to be yes
+    expect P.validate_stream([sent0, sent1, sent2_regress]) to be no
+end
+
+test "validate_crc_chunks and validate_stream_chunks share empty-chunk semantics"
+    import media_ogg_page to P
+    set page to P.build_page({body: [1], segments: [1], bos: yes, eos: yes, sequence: 0, serial: 5})
+    expect P.validate_crc_chunks([page, [], "", []]) to be yes
+    expect P.validate_stream_chunks([page, [], "", []]) to be yes
+    expect P.validate_crc_chunks([[], ""]) to be no
+    expect P.validate_stream_chunks([[], ""]) to be no
+    expect P.validate_crc_chunks([]) to be no
+    expect P.validate_stream_chunks([]) to be no
+end
+
+test "stream chunk assembly does not mutate caller pending buffers"
+    import media_ogg_page to P
+    set page to P.build_page({body: [1, 2], segments: [2], bos: yes, eos: yes, sequence: 0, serial: 5})
+    set rest to []
+    set index to 1
+    while index < length(page)
+        append("rest", page[index])
+        set index to index + 1
+    end
+    set tables to P._mop_crc_tables()
+
+    set bare to [page[0]]
+    set state_one to {serials: [], last: collections.defaultdict(nothing)}
+    set checked_bare to P._mop_stream_check_chunk(rest, tables, state_one, bare)
+    expect checked_bare.ok to be yes
+    expect length(bare) to be 1
+    expect bare[0] to be page[0]
+
+    set pending_buf to [page[0]]
+    set pending_record to {buf: pending_buf, need: 0}
+    set state_two to {serials: [], last: collections.defaultdict(nothing)}
+    set checked_record to P._mop_stream_check_chunk(rest, tables, state_two, pending_record)
+    expect checked_record.ok to be yes
+    expect length(pending_buf) to be 1
+    expect length(pending_record.buf) to be 1
+    expect pending_record.buf[0] to be page[0]
+    expect pending_record.need to be 0
+    expect length(checked_record.pending.buf) to be 0
+end
+
+test "CRC table views are independent and correctness-checked"
+    import media_ogg_page to P
+    set tables to P._mop_crc_tables()
+    expect P._mop_crc_update(0, [1, 2, 3], tables) to be P.compute_crc32([1, 2, 3], no)
+    expect length(tables.t0) to be 256
+    expect length(tables.m00) to be 256
+
+    set missing_t0 to P._mop_crc_tables()
+    set missing_t0.t0 to [1, 2]
+    set caught to no
+    try
+        P._mop_crc_update(0, [1], missing_t0)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+
+    set forged_nibble to P._mop_crc_tables()
+    set bad_nibble to []
+    set index to 0
+    while index < 256
+        if index is 0 then
+            append("bad_nibble", 1)
+        else
+            append("bad_nibble", forged_nibble.nibble[index])
+        end
+        set index to index + 1
+    end
+    set forged_nibble.nibble to bad_nibble
+    set caught to no
+    try
+        P._mop_crc_update(0, [1], forged_nibble)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+
+    set forged_m to P._mop_crc_tables()
+    set bad_m to []
+    set index to 0
+    while index < 256
+        set value to forged_m.m00[index]
+        if index is 1 then
+            set value to (value + 1) % 256
+        end
+        append("bad_m", value)
+        set index to index + 1
+    end
+    set forged_m.m00 to bad_m
+    set caught to no
+    try
+        P._mop_crc_update(0, [1], forged_m)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+
+    set forged_t to P._mop_crc_tables()
+    set bad_t to []
+    set index to 0
+    while index < 256
+        set value to forged_t.t0[index]
+        if index is 0 then
+            set value to (value + 1) % 256
+        end
+        append("bad_t", value)
+        set index to index + 1
+    end
+    set forged_t.t0 to bad_t
+    set caught to no
+    try
+        P._mop_crc_update(0, [1], forged_t)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+
+    set forged_table to P._mop_crc_tables()
+    set bad_table to []
+    set index to 0
+    while index < 256
+        if index is 1 then
+            append("bad_table", forged_table.table[index] + 1)
+        else
+            append("bad_table", forged_table.table[index])
+        end
+        set index to index + 1
+    end
+    set forged_table.table to bad_table
+    set caught to no
+    try
+        P._mop_crc_update(0, [1], forged_table)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+end
