@@ -1,0 +1,982 @@
+// media_ebml_varint - pure Redblue EBML variable-length integers (VINTs).
+//
+// EBML (Extensible Binary Meta Language, RFC 8794) encodes both Element IDs
+// and Element Data Sizes as Variable-Size Integers. The first set bit in the
+// first octet is the VINT_MARKER; the number of leading zero bits plus the
+// marker give the encoded width from one to eight octets. Element IDs keep the
+// marker bit (the decoded value is the raw octet value), while Element Data
+// Sizes strip it. A size whose VINT_DATA is all ones is the reserved
+// unknown-size sentinel.
+//
+// RFC 8794 section 6.1 explicitly permits Element Data Sizes that use a
+// wider-than-needed encoding, so padded sizes are accepted by default. Callers
+// that want a canonical-only reader may pass {strict: yes} (or
+// {allow_non_minimal: no}). Element IDs, in contrast, must use their shortest
+// valid width and are limited to four octets by default (section 5); a document
+// that declares a larger EBMLMaxIDLength may opt in with {max_id_length: n}.
+//
+// Every read is bounds checked before it touches the buffer. Zero markers,
+// truncated values, over-wide writes, all-zero or all-one Element IDs,
+// non-minimal Element IDs, and contradictory options raise a catchable package
+// Runtime error instead of wrapping or panicking. An unknown-size VINT is never
+// returned as if it were a real length: read_vint gives back nothing and
+// read_vint_at reports unknown: yes with a numeric sentinel_value. Callers that
+// deliberately want the raw all-ones payload can pass {allow_unknown: yes}.
+//
+// Public API:
+//   read_vint(data, offset, options)       decoded Element Data Size or nothing
+//   read_vint_at(data, offset, options)    record with value/raw/width/unknown
+//   write_vint(value, width, options)      encode an Element Data Size VINT
+//   write_unknown_size(width)              encode the unknown-size sentinel
+//   read_element_id(data, offset, options) decoded Element ID (marker kept)
+//   read_element_id_at(data, offset, options) record with value/raw/width
+//   read_uint(data, offset, length)        big-endian unsigned integer
+//   is_unknown_size(value, width)          sentinel predicate (accepts forms)
+//
+// The algorithms are an original pure Redblue implementation of the public
+// EBML format described by RFC 8794 and the Matroska specification. No
+// upstream source code, FFI, or native shim is used.
+module media_ebml_varint
+    set _mev_zero to decimal.from_text("0")
+    set _mev_one to decimal.from_text("1")
+    set _mev_two to decimal.from_text("2")
+    set _mev_eight to decimal.from_text("8")
+    set _mev_256 to decimal.from_text("256")
+    set _mev_safe_int to decimal.from_text("9007199254740992")
+    set _mev_max_vint to decimal.from_text("72057594037927934")
+    set _mev_max_decimal to decimal.from_text("18446744073709551616")
+    set _mev_byte_max to decimal.from_text("255")
+    set _mev_max_id_length to 4
+
+    // One-entry cache for the text-to-UTF-8-bytes convenience path. Without
+    // it, scanning an N-byte text document rebuilt the entire byte list on
+    // every element and turned a linear walk into O(N^2) work.
+    set _mev_text_cache_source to nothing
+    set _mev_text_cache_bytes to nothing
+
+    to _mev_fail(reason)
+        assert(no, "media_ebml_varint: " + reason)
+        give back nothing
+    end
+
+    to _mev_pow2(exponent)
+        set mev_p_value to _mev_one
+        set mev_p_step to 0
+        while mev_p_step < exponent
+            set mev_p_value to mev_p_value * _mev_two
+            set mev_p_step to mev_p_step + 1
+        end
+        give back mev_p_value
+    end
+
+    to _mev_output(value)
+        if value >= _mev_zero then
+            if value <= _mev_safe_int then
+                give back decimal.to_number(value)
+            end
+        else
+            if value >= _mev_zero - _mev_safe_int then
+                give back decimal.to_number(value)
+            end
+        end
+        give back value
+    end
+
+    to _mev_is_finite_number(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not value then
+            give back no
+        end
+        if value - value is not 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    // Numeric text is bounded before it reaches the arbitrary-precision
+    // decimal parser: at most 40 characters, at most 20 digits, one optional
+    // sign, and at most one decimal point. This keeps a hostile megabyte-long
+    // digit string from triggering unbounded big-number work.
+    to _mev_text_number_ok(value)
+        set mev_tn_length to length(value)
+        if mev_tn_length is 0 or mev_tn_length > 40 then
+            give back no
+        end
+        set mev_tn_index to 0
+        set mev_tn_first to text.slice(value, 0, 1)
+        if mev_tn_first is "+" or mev_tn_first is "-" then
+            set mev_tn_index to 1
+        end
+        set mev_tn_digits to 0
+        set mev_tn_points to 0
+        while mev_tn_index < mev_tn_length
+            set mev_tn_char to text.slice(value, mev_tn_index, 1)
+            if mev_tn_char is "." then
+                set mev_tn_points to mev_tn_points + 1
+                if mev_tn_points > 1 then
+                    give back no
+                end
+            else
+                if text.index_of("0123456789", mev_tn_char) is nothing then
+                    give back no
+                end
+                set mev_tn_digits to mev_tn_digits + 1
+                if mev_tn_digits > 20 then
+                    give back no
+                end
+            end
+            set mev_tn_index to mev_tn_index + 1
+        end
+        if mev_tn_digits is 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    // Every numeric input is bounded before any decimal arithmetic or
+    // decimal.to_text formatting. The bound is 2^56, one above the largest
+    // value the EBML format can express, so legitimate sentinel inspection
+    // still works while a million-digit decimal cannot trigger unbounded
+    // expansion in an error message.
+    to _mev_to_whole(value, label)
+        if type_of(value) is "decimal" then
+            if value > _mev_max_decimal or value < _mev_zero - _mev_max_decimal then
+                _mev_fail(label + " magnitude is too large")
+            end
+            if value % _mev_one is not _mev_zero then
+                _mev_fail(label + " must be a whole number")
+            end
+            give back value
+        end
+        if is_number(value) then
+            if not _mev_is_finite_number(value) then
+                _mev_fail(label + " must be a finite number")
+            end
+            if value > 18446744073709551616 or value < 0 - 18446744073709551616 then
+                _mev_fail(label + " magnitude is too large")
+            end
+            if value is not math.floor(value) then
+                _mev_fail(label + " must be a whole number")
+            end
+            give back decimal.from_number(value)
+        end
+        if is_text(value) then
+            set mev_w_text to text.trim(value)
+            if length(mev_w_text) is 0 then
+                _mev_fail(label + " must not be empty")
+            end
+            if not _mev_text_number_ok(mev_w_text) then
+                _mev_fail(label + " must be a plain decimal number with at most 20 digits")
+            end
+            set mev_w_value to decimal.from_text(mev_w_text)
+            if mev_w_value > _mev_max_decimal or mev_w_value < _mev_zero - _mev_max_decimal then
+                _mev_fail(label + " magnitude is too large")
+            end
+            if mev_w_value % _mev_one is not _mev_zero then
+                _mev_fail(label + " must be a whole number")
+            end
+            give back mev_w_value
+        end
+        _mev_fail(label + " must be a number or decimal")
+        give back _mev_zero
+    end
+
+    to _mev_count(value, label, fallback)
+        if value is nothing then
+            give back fallback
+        end
+        set mev_c_value to _mev_to_whole(value, label)
+        if mev_c_value < _mev_zero then
+            _mev_fail(label + " must not be negative")
+        end
+        if mev_c_value > _mev_safe_int then
+            _mev_fail(label + " is too large")
+        end
+        give back decimal.to_number(mev_c_value)
+    end
+
+    to _mev_width(value, label, fallback)
+        set mev_aw_width to _mev_count(value, label, fallback)
+        if mev_aw_width < 1 or mev_aw_width > 8 then
+            _mev_fail(label + " must be from 1 to 8")
+        end
+        give back mev_aw_width
+    end
+
+    to _mev_is_byte(value)
+        if is_number(value) then
+            if not _mev_is_finite_number(value) then
+                give back no
+            end
+            if value is not math.floor(value) then
+                give back no
+            end
+            if value < 0 or value > 255 then
+                give back no
+            end
+            give back yes
+        end
+        if type_of(value) is "decimal" then
+            if value < _mev_zero or value > _mev_byte_max then
+                give back no
+            end
+            if value % _mev_one is not _mev_zero then
+                give back no
+            end
+            give back yes
+        end
+        give back no
+    end
+
+    // A view keeps the caller's list by reference. Bytes are validated only
+    // when the decoder actually touches them, so scanning an N-element EBML
+    // document costs O(N) work instead of copying and validating the whole
+    // remaining buffer on every element. Text is converted once and cached so
+    // repeated reads against the same text buffer do not rebuild it.
+    to _mev_view(value, label)
+        if is_text(value) then
+            if _mev_text_cache_source is not nothing then
+                if length(_mev_text_cache_source) is length(value) then
+                    if _mev_text_cache_source is value then
+                        give back {data: _mev_text_cache_bytes, length: length(_mev_text_cache_bytes)}
+                    end
+                end
+            end
+            set mev_v_data to nothing
+            try
+                set mev_v_data to bytes.from_text(value)
+            catch mev_v_problem
+                _mev_fail(label + " text could not be encoded as UTF-8 bytes")
+            end
+            set _mev_text_cache_source to value
+            set _mev_text_cache_bytes to mev_v_data
+            give back {data: mev_v_data, length: length(mev_v_data)}
+        end
+        if not is_list(value) then
+            _mev_fail(label + " must be text or a list of byte values")
+        end
+        give back {data: value, length: length(value)}
+    end
+
+    to _mev_byte_at(view, index)
+        if index < 0 or index >= view.length then
+            _mev_fail("byte at index " + to_text(index) + " is outside the buffer")
+        end
+        set mev_ba_item to view.data[index]
+        if not _mev_is_byte(mev_ba_item) then
+            _mev_fail("byte at index " + to_text(index) + " must be a whole number from 0 to 255")
+        end
+        if type_of(mev_ba_item) is "decimal" then
+            give back decimal.to_number(mev_ba_item)
+        end
+        give back mev_ba_item
+    end
+
+    to _mev_option_bool(value, label)
+        if value is yes then
+            give back yes
+        end
+        if value is no then
+            give back no
+        end
+        _mev_fail("option " + label + " must be yes or no")
+        give back no
+    end
+
+    // Option keys come from caller-controlled records. Only a small ASCII
+    // alphabet is echoed into error text so control characters cannot be
+    // injected into logs or terminal output.
+    to _mev_safe_key(name)
+        if not is_text(name) then
+            give back "<non-text>"
+        end
+        set mev_sk_out to ""
+        set mev_sk_index to 0
+        set mev_sk_limit to length(name)
+        if mev_sk_limit > 32 then
+            set mev_sk_limit to 32
+        end
+        while mev_sk_index < mev_sk_limit
+            set mev_sk_char to text.slice(name, mev_sk_index, 1)
+            if text.index_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-", mev_sk_char) is nothing then
+                set mev_sk_out to mev_sk_out + "?"
+            else
+                set mev_sk_out to mev_sk_out + mev_sk_char
+            end
+            set mev_sk_index to mev_sk_index + 1
+        end
+        if length(name) > 32 then
+            set mev_sk_out to mev_sk_out + "..."
+        end
+        give back mev_sk_out
+    end
+
+    to _mev_validate_keys(value, allowed, label)
+        for each mev_vk_name in keys(value)
+            if not (mev_vk_name is in allowed) then
+                _mev_fail("option " + label + " has unsupported key '" + _mev_safe_key(mev_vk_name) + "'")
+            end
+        end
+    end
+
+    to _mev_bool(value)
+        if value is yes then
+            give back yes
+        end
+        if value is no then
+            give back no
+        end
+        if value is nothing then
+            give back no
+        end
+        if is_number(value) then
+            if value is 0 then
+                give back no
+            end
+            give back yes
+        end
+        give back no
+    end
+
+    to _mev_note_bool(current, candidate, label)
+        if candidate is nothing then
+            give back current
+        end
+        if current is nothing then
+            give back candidate
+        end
+        if current is not candidate then
+            _mev_fail("contradictory " + label + " options")
+        end
+        give back current
+    end
+
+    to _mev_record_lenient(options)
+        if options is nothing then
+            give back nothing
+        end
+        set mev_rl_value to nothing
+        if "allow_non_minimal" is in keys(options) then
+            set mev_rl_value to _mev_note_bool(mev_rl_value, _mev_option_bool(collections.field(options, "allow_non_minimal"), "allow_non_minimal"), "non-minimal")
+        end
+        if "lenient" is in keys(options) then
+            set mev_rl_value to _mev_note_bool(mev_rl_value, _mev_option_bool(collections.field(options, "lenient"), "lenient"), "non-minimal")
+        end
+        if "strict" is in keys(options) then
+            set mev_rl_strict to _mev_option_bool(collections.field(options, "strict"), "strict")
+            set mev_rl_lenient to yes
+            if mev_rl_strict is yes then
+                set mev_rl_lenient to no
+            end
+            set mev_rl_value to _mev_note_bool(mev_rl_value, mev_rl_lenient, "non-minimal")
+        end
+        give back mev_rl_value
+    end
+
+    to _mev_record_allow_unknown(options)
+        if options is nothing then
+            give back nothing
+        end
+        if "allow_unknown" is in keys(options) then
+            give back _mev_option_bool(collections.field(options, "allow_unknown"), "allow_unknown")
+        end
+        give back nothing
+    end
+
+    to _mev_record_max_id(options)
+        if options is nothing then
+            give back nothing
+        end
+        if "max_id_length" is in keys(options) then
+            give back _mev_width(collections.field(options, "max_id_length"), "max_id_length", _mev_max_id_length)
+        end
+        give back nothing
+    end
+
+    // Resolves the positional offset and the one or two option records into a
+    // single canonical set of settings. Records are never merged blindly:
+    // duplicate or contradictory declarations fail closed.
+    to _mev_read_args(offset, options, allowed, default_lenient, default_unknown, default_id)
+        set mev_ra_first to nothing
+        set mev_ra_second to nothing
+        set mev_ra_start to offset
+        if is_record(offset) then
+            _mev_validate_keys(offset, allowed, "options")
+            set mev_ra_first to offset
+            set mev_ra_start to nothing
+            if "offset" is in keys(offset) then
+                set mev_ra_start to collections.field(offset, "offset")
+            end
+        end
+        if options is not nothing then
+            if not is_record(options) then
+                _mev_fail("options must be a record")
+            end
+            _mev_validate_keys(options, allowed, "options")
+            set mev_ra_second to options
+            if "offset" is in keys(options) then
+                set mev_ra_opt_start to collections.field(options, "offset")
+                if mev_ra_start is not nothing then
+                    if _mev_to_whole(mev_ra_start, "offset") is not _mev_to_whole(mev_ra_opt_start, "offset") then
+                        _mev_fail("contradictory offset options")
+                    end
+                end
+                set mev_ra_start to mev_ra_opt_start
+            end
+        end
+        set mev_ra_lenient to _mev_note_bool(_mev_record_lenient(mev_ra_first), _mev_record_lenient(mev_ra_second), "non-minimal")
+        if mev_ra_lenient is nothing then
+            set mev_ra_lenient to default_lenient
+        end
+        set mev_ra_unknown to _mev_note_bool(_mev_record_allow_unknown(mev_ra_first), _mev_record_allow_unknown(mev_ra_second), "allow_unknown")
+        if mev_ra_unknown is nothing then
+            set mev_ra_unknown to default_unknown
+        end
+        set mev_ra_id to _mev_note_bool(_mev_record_max_id(mev_ra_first), _mev_record_max_id(mev_ra_second), "max_id_length")
+        if mev_ra_id is nothing then
+            set mev_ra_id to default_id
+        end
+        give back {offset: mev_ra_start, lenient: mev_ra_lenient, allow_unknown: mev_ra_unknown, max_id_length: mev_ra_id}
+    end
+
+    to _mev_marker_width(first)
+        if first >= 128 then
+            give back 1
+        end
+        if first >= 64 then
+            give back 2
+        end
+        if first >= 32 then
+            give back 3
+        end
+        if first >= 16 then
+            give back 4
+        end
+        if first >= 8 then
+            give back 5
+        end
+        if first >= 4 then
+            give back 6
+        end
+        if first >= 2 then
+            give back 7
+        end
+        if first >= 1 then
+            give back 8
+        end
+        _mev_fail("zero-length marker: no set bit in the first byte")
+        give back 0
+    end
+
+    to _mev_read_raw(data, offset, label)
+        set mev_rr_view to _mev_view(data, label)
+        set mev_rr_start to _mev_count(offset, "offset", 0)
+        if mev_rr_start >= mev_rr_view.length then
+            _mev_fail("data ends before the vint begins")
+        end
+        set mev_rr_first to _mev_byte_at(mev_rr_view, mev_rr_start)
+        set mev_rr_width to _mev_marker_width(mev_rr_first)
+        if mev_rr_start + mev_rr_width > mev_rr_view.length then
+            _mev_fail("vint is truncated before its declared " + to_text(mev_rr_width) + "-byte width")
+        end
+        set mev_rr_raw to _mev_zero
+        set mev_rr_index to 0
+        while mev_rr_index < mev_rr_width
+            set mev_rr_raw to mev_rr_raw * _mev_256 + decimal.from_number(_mev_byte_at(mev_rr_view, mev_rr_start + mev_rr_index))
+            set mev_rr_index to mev_rr_index + 1
+        end
+        give back {bytes: mev_rr_view.data, start: mev_rr_start, offset: mev_rr_start, width: mev_rr_width, raw: mev_rr_raw, first: mev_rr_first, next: mev_rr_start + mev_rr_width, end_offset: mev_rr_start + mev_rr_width, size: mev_rr_width, length: mev_rr_width}
+    end
+
+    to _mev_size_at(data, offset, options)
+        set mev_sa_args to _mev_read_args(offset, options, ["allow_non_minimal", "lenient", "strict", "offset", "allow_unknown"], yes, no, _mev_max_id_length)
+        set mev_sa_raw to _mev_read_raw(data, mev_sa_args.offset, "data")
+        set mev_sa_marker to _mev_pow2(7 * mev_sa_raw.width)
+        set mev_sa_value to mev_sa_raw.raw - mev_sa_marker
+        set mev_sa_max to mev_sa_marker - _mev_one
+        set mev_sa_unknown to no
+        set mev_sa_minimal to yes
+        if mev_sa_value is mev_sa_max then
+            set mev_sa_unknown to yes
+        else
+            if mev_sa_raw.width > 1 then
+                set mev_sa_prev_max to _mev_pow2(7 * (mev_sa_raw.width - 1)) - _mev_two
+                if mev_sa_value <= mev_sa_prev_max then
+                    set mev_sa_minimal to no
+                    if mev_sa_args.lenient is no then
+                        _mev_fail("non-minimal size vint: value " + decimal.to_text(mev_sa_value) + " fits a shorter width")
+                    end
+                end
+            end
+        end
+        set mev_sa_value_out to _mev_output(mev_sa_value)
+        set mev_sa_value_decimal to mev_sa_value
+        if mev_sa_unknown is yes then
+            if mev_sa_args.allow_unknown is no then
+                set mev_sa_value_out to nothing
+                set mev_sa_value_decimal to nothing
+            end
+        end
+        give back {
+            value: mev_sa_value_out,
+            value_decimal: mev_sa_value_decimal,
+            sentinel_value: _mev_output(mev_sa_max),
+            raw: _mev_output(mev_sa_raw.raw),
+            raw_decimal: mev_sa_raw.raw,
+            width: mev_sa_raw.width,
+            size: mev_sa_raw.width,
+            length: mev_sa_raw.width,
+            start: mev_sa_raw.start,
+            offset: mev_sa_raw.start,
+            next: mev_sa_raw.next,
+            end_offset: mev_sa_raw.next,
+            marker: _mev_output(mev_sa_marker),
+            max: _mev_output(mev_sa_max),
+            unknown: mev_sa_unknown,
+            is_unknown: mev_sa_unknown,
+            unknown_size: mev_sa_unknown,
+            sentinel: mev_sa_unknown,
+            all_ones: mev_sa_unknown,
+            minimal: mev_sa_minimal,
+            allow_unknown: mev_sa_args.allow_unknown,
+            bytes: mev_sa_raw.bytes
+        }
+    end
+
+    to read_vint(data, offset, options)
+        give back _mev_size_at(data, offset, options).value
+    end
+
+    to read_vint_at(data, offset, options)
+        give back _mev_size_at(data, offset, options)
+    end
+
+    to _mev_element_id_at(data, offset, options)
+        set mev_ea_args to _mev_read_args(offset, options, ["offset", "max_id_length"], yes, no, _mev_max_id_length)
+        set mev_ea_raw to _mev_read_raw(data, mev_ea_args.offset, "element ID data")
+        if mev_ea_raw.width > mev_ea_args.max_id_length then
+            _mev_fail("element ID width " + to_text(mev_ea_raw.width) + " exceeds the maximum of " + to_text(mev_ea_args.max_id_length) + " octets")
+        end
+        set mev_ea_marker to _mev_pow2(7 * mev_ea_raw.width)
+        set mev_ea_value to mev_ea_raw.raw - mev_ea_marker
+        if mev_ea_value is _mev_zero then
+            _mev_fail("element ID VINT_DATA must not be all zero")
+        end
+        if mev_ea_value is mev_ea_marker - _mev_one then
+            _mev_fail("element ID VINT_DATA must not be all one")
+        end
+        if mev_ea_raw.width > 1 then
+            set mev_ea_prev_max to _mev_pow2(7 * (mev_ea_raw.width - 1)) - _mev_two
+            if mev_ea_value <= mev_ea_prev_max then
+                _mev_fail("element ID is not encoded at its shortest valid width")
+            end
+        end
+        give back {
+            value: _mev_output(mev_ea_raw.raw),
+            value_decimal: mev_ea_raw.raw,
+            id: _mev_output(mev_ea_raw.raw),
+            raw: _mev_output(mev_ea_raw.raw),
+            raw_decimal: mev_ea_raw.raw,
+            data: _mev_output(mev_ea_value),
+            data_decimal: mev_ea_value,
+            width: mev_ea_raw.width,
+            size: mev_ea_raw.width,
+            length: mev_ea_raw.width,
+            start: mev_ea_raw.start,
+            offset: mev_ea_raw.start,
+            next: mev_ea_raw.next,
+            end_offset: mev_ea_raw.next,
+            max_id_length: mev_ea_args.max_id_length,
+            bytes: mev_ea_raw.bytes
+        }
+    end
+
+    to read_element_id(data, offset, options)
+        give back _mev_element_id_at(data, offset, options).value
+    end
+
+    to read_element_id_at(data, offset, options)
+        give back _mev_element_id_at(data, offset, options)
+    end
+
+    to read_uint(data, offset, length)
+        set mev_ru_view to _mev_view(data, "unsigned integer data")
+        set mev_ru_start to _mev_count(offset, "offset", 0)
+        set mev_ru_count to 0
+        if length is nothing then
+            if mev_ru_start < mev_ru_view.length then
+                set mev_ru_count to mev_ru_view.length - mev_ru_start
+            end
+        else
+            set mev_ru_count to _mev_count(length, "length", 0)
+        end
+        if mev_ru_count > 8 then
+            _mev_fail("unsigned integer length " + to_text(mev_ru_count) + " exceeds 64 bits")
+        end
+        if mev_ru_start > mev_ru_view.length then
+            _mev_fail("offset is past the end of the data")
+        end
+        if mev_ru_start + mev_ru_count > mev_ru_view.length then
+            _mev_fail("unsigned integer is truncated")
+        end
+        set mev_ru_value to _mev_zero
+        set mev_ru_index to 0
+        while mev_ru_index < mev_ru_count
+            set mev_ru_value to mev_ru_value * _mev_256 + decimal.from_number(_mev_byte_at(mev_ru_view, mev_ru_start + mev_ru_index))
+            set mev_ru_index to mev_ru_index + 1
+        end
+        give back _mev_output(mev_ru_value)
+    end
+
+    to _mev_raw_bytes(raw, width)
+        set mev_rb_out to []
+        set mev_rb_index to width - 1
+        while mev_rb_index >= 0
+            set mev_rb_divisor to _mev_pow2(8 * mev_rb_index)
+            set mev_rb_digit to (raw - raw % mev_rb_divisor) / mev_rb_divisor
+            set mev_rb_digit to mev_rb_digit % _mev_256
+            append("mev_rb_out", decimal.to_number(mev_rb_digit))
+            set mev_rb_index to mev_rb_index - 1
+        end
+        give back mev_rb_out
+    end
+
+    to write_vint(value, width, options)
+        set mev_wv_value to _mev_to_whole(value, "value")
+        if mev_wv_value < _mev_zero then
+            _mev_fail("value must not be negative")
+        end
+        if mev_wv_value > _mev_max_vint then
+            _mev_fail("value exceeds the 56-bit EBML known-size maximum")
+        end
+        set mev_wv_width to width
+        if is_record(width) then
+            _mev_validate_keys(width, ["width"], "write width")
+            set mev_wv_width to nothing
+            if "width" is in keys(width) then
+                set mev_wv_width to collections.field(width, "width")
+            end
+        end
+        if options is not nothing then
+            if not is_record(options) then
+                _mev_fail("write options must be a record")
+            end
+            _mev_validate_keys(options, ["width"], "write options")
+            if "width" is in keys(options) then
+                set mev_wv_extra_width to collections.field(options, "width")
+                if mev_wv_width is not nothing then
+                    if _mev_to_whole(mev_wv_width, "width") is not _mev_to_whole(mev_wv_extra_width, "width") then
+                        _mev_fail("contradictory width options")
+                    end
+                end
+                set mev_wv_width to mev_wv_extra_width
+            end
+        end
+        if mev_wv_width is nothing then
+            set mev_wv_try to 1
+            set mev_wv_chosen to nothing
+            while mev_wv_try <= 8
+                set mev_wv_known_max to _mev_pow2(7 * mev_wv_try) - _mev_two
+                if mev_wv_value <= mev_wv_known_max then
+                    set mev_wv_chosen to mev_wv_try
+                    set mev_wv_try to 9
+                else
+                    set mev_wv_try to mev_wv_try + 1
+                end
+            end
+            if mev_wv_chosen is nothing then
+                _mev_fail("value does not fit a known 64-bit EBML size vint")
+            end
+            set mev_wv_width to mev_wv_chosen
+        else
+            set mev_wv_width to _mev_width(mev_wv_width, "width", 1)
+            set mev_wv_capacity to _mev_pow2(7 * mev_wv_width) - _mev_two
+            if mev_wv_value > mev_wv_capacity then
+                _mev_fail("value " + decimal.to_text(mev_wv_value) + " does not fit a " + to_text(mev_wv_width) + "-byte known-size vint (all-ones is reserved for the unknown-size sentinel)")
+            end
+        end
+        set mev_wv_marker to _mev_pow2(7 * mev_wv_width)
+        give back _mev_raw_bytes(mev_wv_marker + mev_wv_value, mev_wv_width)
+    end
+
+    to write_unknown_size(width)
+        set mev_wu_width to _mev_width(width, "width", 1)
+        set mev_wu_marker to _mev_pow2(7 * mev_wu_width)
+        give back _mev_raw_bytes(mev_wu_marker + (mev_wu_marker - _mev_one), mev_wu_width)
+    end
+
+    to _mev_is_sentinel(value, width)
+        set mev_is_width to _mev_width(width, "width", 1)
+        // Width is validated first, then out-of-range magnitudes are simply
+        // not sentinels instead of being expanded into decimal arithmetic.
+        if is_number(value) then
+            if not _mev_is_finite_number(value) then
+                give back no
+            end
+            if value < 0 or value > 72057594037927935 then
+                give back no
+            end
+        end
+        if type_of(value) is "decimal" then
+            if value < _mev_zero or value > _mev_max_vint + _mev_one then
+                give back no
+            end
+        end
+        set mev_is_value to _mev_to_whole(value, "value")
+        set mev_is_sentinel_value to _mev_pow2(7 * mev_is_width) - _mev_one
+        if mev_is_value is mev_is_sentinel_value then
+            give back yes
+        end
+        give back no
+    end
+
+    to _mev_bytes_unknown(value, width)
+        set mev_iu_offset to 0
+        if width is not nothing then
+            if is_record(width) then
+                _mev_validate_keys(width, ["offset"], "width")
+                if "offset" is in keys(width) then
+                    set mev_iu_offset to collections.field(width, "offset")
+                end
+            else
+                set mev_iu_offset to width
+            end
+        end
+        set mev_iu_ok to yes
+        set mev_iu_raw to nothing
+        try
+            set mev_iu_raw to _mev_read_raw(value, mev_iu_offset, "data")
+        catch mev_iu_problem
+            set mev_iu_ok to no
+        end
+        if mev_iu_ok is no then
+            give back no
+        end
+        set mev_iu_marker to _mev_pow2(7 * mev_iu_raw.width)
+        if mev_iu_raw.raw is mev_iu_marker * _mev_two - _mev_one then
+            give back yes
+        end
+        give back no
+    end
+
+    // Every field present on a record must agree with every other field. The
+    // flag, width, VINT_DATA value, raw vint (marker included) and bytes/data
+    // buffer are all cross-checked so no single field can bypass sentinel
+    // verification, whether or not a width was supplied.
+    to _mev_agree(current, candidate, reason)
+        if current is nothing then
+            give back candidate
+        end
+        if current is not candidate then
+            _mev_fail(reason)
+        end
+        give back current
+    end
+
+    // Records supplied by callers are checked rather than trusted. A flag that
+    // claims an unknown size must agree with the record's own value/raw fields,
+    // and a record without enough information to verify the claim is rejected.
+    to _mev_record_unknown(value, width)
+        set mev_ro_flag to nothing
+        for each mev_ro_name in ["unknown", "is_unknown", "unknown_size", "sentinel", "all_ones"]
+            if mev_ro_name is in keys(value) then
+                set mev_ro_item to collections.field(value, mev_ro_name)
+                if mev_ro_item is not yes and mev_ro_item is not no then
+                    _mev_fail("record field " + mev_ro_name + " must be yes or no")
+                end
+                set mev_ro_flag to _mev_note_bool(mev_ro_flag, mev_ro_item, "unknown-size flag")
+            end
+        end
+        set mev_ro_width to nothing
+        if "width" is in keys(value) then
+            set mev_ro_width to _mev_width(collections.field(value, "width"), "width", 1)
+        end
+        // An explicit width/offset argument to is_unknown_size(record, arg) is
+        // honoured rather than ignored, and must not contradict the record.
+        set mev_ro_arg_width to nothing
+        if width is not nothing then
+            if is_record(width) then
+                _mev_validate_keys(width, ["width"], "width")
+                if "width" is in keys(width) then
+                    set mev_ro_arg_width to _mev_width(collections.field(width, "width"), "width", 1)
+                end
+            else
+                set mev_ro_arg_width to _mev_width(width, "width", 1)
+            end
+        end
+        if mev_ro_arg_width is not nothing then
+            if mev_ro_width is not nothing then
+                if mev_ro_width is not mev_ro_arg_width then
+                    _mev_fail("record width contradicts its width argument")
+                end
+            else
+                set mev_ro_width to mev_ro_arg_width
+            end
+        end
+        set mev_ro_value to nothing
+        if "value" is in keys(value) then
+            if collections.field(value, "value") is not nothing then
+                set mev_ro_value to _mev_to_whole(collections.field(value, "value"), "value")
+            end
+        end
+        set mev_ro_raw to nothing
+        if "raw" is in keys(value) then
+            if collections.field(value, "raw") is not nothing then
+                set mev_ro_raw to _mev_to_whole(collections.field(value, "raw"), "raw")
+            end
+        end
+        // Byte buffers are parsed once and treated as another independent
+        // witness of the unknown-size claim, whatever else the record holds.
+        set mev_ro_data to nothing
+        for each mev_ro_name in ["bytes", "data"]
+            if mev_ro_name is in keys(value) then
+                set mev_ro_buffer to collections.field(value, mev_ro_name)
+                if is_list(mev_ro_buffer) or is_text(mev_ro_buffer) then
+                    if mev_ro_data is not nothing then
+                        _mev_fail("record supplies both bytes and data")
+                    end
+                    set mev_ro_data to mev_ro_buffer
+                end
+            end
+        end
+        set mev_ro_derived to nothing
+        if mev_ro_width is not nothing then
+            set mev_ro_marker to _mev_pow2(7 * mev_ro_width)
+            set mev_ro_sentinel to mev_ro_marker - _mev_one
+            if mev_ro_raw is not nothing then
+                if mev_ro_raw < mev_ro_marker or mev_ro_raw >= mev_ro_marker * _mev_two then
+                    _mev_fail("record raw value is outside the declared width")
+                end
+                set mev_ro_raw_value to mev_ro_raw - mev_ro_marker
+                if mev_ro_value is not nothing then
+                    if mev_ro_value is not mev_ro_raw_value then
+                        _mev_fail("record value and raw fields contradict each other")
+                    end
+                end
+                set mev_ro_derived to no
+                if mev_ro_raw_value is mev_ro_sentinel then
+                    set mev_ro_derived to yes
+                end
+            else
+                if mev_ro_value is not nothing then
+                    set mev_ro_derived to no
+                    if mev_ro_value is mev_ro_sentinel then
+                        set mev_ro_derived to yes
+                    end
+                end
+            end
+        else
+            // Without a declared width, sentinel-ness is derived from the
+            // fields themselves: value must be an all-ones VINT_DATA and raw
+            // must be an all-ones vint (2^(7i+1)-1), not a raw byte mask.
+            if mev_ro_value is not nothing then
+                set mev_ro_value_unknown to no
+                set mev_ro_index to 1
+                while mev_ro_index <= 8
+                    if mev_ro_value is _mev_pow2(7 * mev_ro_index) - _mev_one then
+                        set mev_ro_value_unknown to yes
+                    end
+                    set mev_ro_index to mev_ro_index + 1
+                end
+                set mev_ro_derived to _mev_agree(mev_ro_derived, mev_ro_value_unknown, "record fields contradict each other")
+            end
+            if mev_ro_raw is not nothing then
+                set mev_ro_raw_width to 0
+                set mev_ro_raw_unknown to no
+                set mev_ro_index to 1
+                while mev_ro_index <= 8
+                    if mev_ro_raw >= _mev_pow2(7 * mev_ro_index) and mev_ro_raw < _mev_pow2(8 * mev_ro_index) then
+                        if mev_ro_raw_width is 0 then
+                            set mev_ro_raw_width to mev_ro_index
+                        end
+                    end
+                    if mev_ro_raw is _mev_pow2(7 * mev_ro_index + 1) - _mev_one then
+                        set mev_ro_raw_unknown to yes
+                    end
+                    set mev_ro_index to mev_ro_index + 1
+                end
+                if mev_ro_raw_width is 0 then
+                    _mev_fail("record raw value is not a valid vint")
+                end
+                set mev_ro_derived to _mev_agree(mev_ro_derived, mev_ro_raw_unknown, "record fields contradict each other")
+            end
+            if mev_ro_value is not nothing and mev_ro_raw is not nothing then
+                set mev_ro_pair_ok to no
+                set mev_ro_index to 1
+                while mev_ro_index <= 8
+                    if mev_ro_raw is _mev_pow2(7 * mev_ro_index) + mev_ro_value then
+                        set mev_ro_pair_ok to yes
+                    end
+                    set mev_ro_index to mev_ro_index + 1
+                end
+                if mev_ro_pair_ok is no then
+                    _mev_fail("record value and raw fields contradict each other")
+                end
+            end
+        end
+        if mev_ro_data is not nothing then
+            set mev_ro_data_unknown to _mev_bytes_unknown(mev_ro_data, 0)
+            if mev_ro_width is not nothing then
+                set mev_ro_data_width to 0
+                set mev_ro_data_ok to yes
+                try
+                    set mev_ro_data_width to _mev_read_raw(mev_ro_data, 0, "data").width
+                catch mev_ro_problem
+                    set mev_ro_data_ok to no
+                end
+                if mev_ro_data_ok is no then
+                    _mev_fail("record bytes do not contain a valid vint")
+                end
+                if mev_ro_data_width is not mev_ro_width then
+                    _mev_fail("record bytes do not match the declared width")
+                end
+            end
+            set mev_ro_derived to _mev_agree(mev_ro_derived, mev_ro_data_unknown, "record fields contradict each other")
+        end
+        if mev_ro_derived is nothing then
+            if mev_ro_flag is yes then
+                _mev_fail("record claims an unknown size but has no value, raw or bytes field to verify it")
+            end
+            give back no
+        end
+        if mev_ro_flag is not nothing then
+            if mev_ro_flag is not mev_ro_derived then
+                _mev_fail("record unknown-size flag contradicts its value")
+            end
+        end
+        give back mev_ro_derived
+    end
+
+    to is_unknown_size(value, width)
+        if is_record(value) then
+            give back _mev_record_unknown(value, width)
+        end
+        if is_text(value) or is_list(value) then
+            give back _mev_bytes_unknown(value, width)
+        end
+        if is_number(value) or type_of(value) is "decimal" then
+            set mev_iu_width to width
+            if is_record(width) then
+                _mev_validate_keys(width, ["width"], "width")
+                set mev_iu_width to nothing
+                if "width" is in keys(width) then
+                    set mev_iu_width to collections.field(width, "width")
+                end
+            end
+            if mev_iu_width is nothing then
+                set mev_iu_index to 1
+                while mev_iu_index <= 8
+                    if _mev_is_sentinel(value, mev_iu_index) is yes then
+                        give back yes
+                    end
+                    set mev_iu_index to mev_iu_index + 1
+                end
+                give back no
+            end
+            give back _mev_is_sentinel(value, mev_iu_width)
+        end
+        give back no
+    end
+end
