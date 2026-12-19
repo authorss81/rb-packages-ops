@@ -1,0 +1,793 @@
+// web_httparse - pure Redblue HTTP/1.x request-line, status-line, and header
+// parser. Behaviour is ported from the httparse Rust crate (MIT/Apache-2.0),
+// with compatibility notes from picohttpparser (MIT), Go net/http (BSD-3-Clause),
+// llhttp (MIT), and Python h11 (MIT).
+//
+// The parser never raises on malformed input. Every public entry point returns a
+// result record whose `status` is "complete", "partial", or "error". A hard
+// error carries a structured `error` record and an `error_code`; a partial
+// result means more bytes are required and is never reported as an error.
+// Header names and values are exposed both as byte spans and as decoded text.
+//
+// Redblue assignment searches live scopes for a binding before writing, so all
+// non-parameter locals carry a function-specific `whp_` prefix.
+
+module web_httparse
+    export parse_request_line, parse_status_line, parse_headers, find_header, header_values, validate_token
+    export MAX_HEADERS, MAX_HEADER_COUNT, MAX_INPUT_LENGTH
+
+    // The default header-list cap mirrors httparse's documented parser limit.
+    // Callers may pass a larger explicit limit up to MAX_HEADER_COUNT.
+    constant MAX_HEADERS to 1024
+    constant MAX_HEADER_COUNT to 65536
+    constant MAX_INPUT_LENGTH to 16777216
+
+    to _whp_bytes(input)
+        set whp_b to []
+        if is_text(input) then
+            set whp_b to bytes.from_text(input)
+            give back whp_b
+        end
+        if is_list(input) then
+            for each whp_item in input
+                if is_number(whp_item) then
+                    set whp_num to math.floor(whp_item)
+                    if whp_num >= 0 and whp_num <= 255 then
+                        set whp_b to push(whp_b, whp_num)
+                    else
+                        set whp_b to push(whp_b, 63)
+                    end
+                else if is_text(whp_item) then
+                    for each whp_sub_byte in bytes.from_text(whp_item)
+                        set whp_b to push(whp_b, whp_sub_byte)
+                    end
+                else
+                    set whp_b to push(whp_b, 63)
+                end
+            end
+        end
+        give back whp_b
+    end
+
+    to _whp_text(seq, start, finish)
+        set whp_begin to start
+        set whp_end to finish
+        if whp_begin < 0 then
+            set whp_begin to 0
+        end
+        if whp_end < whp_begin then
+            set whp_end to whp_begin
+        end
+        if whp_end > length(seq) then
+            set whp_end to length(seq)
+        end
+        set whp_part to []
+        set whp_i to whp_begin
+        while whp_i < whp_end
+            set whp_part to push(whp_part, seq[whp_i])
+            set whp_i to whp_i + 1
+        end
+        set whp_out to ""
+        try
+            set whp_out to bytes.text(whp_part)
+        catch whp_text_error
+            set whp_out to ""
+        end
+        give back whp_out
+    end
+
+    to _whp_span(start, finish)
+        give back {start: start, stop: finish, finish: finish, length: finish - start}
+    end
+
+    to _whp_is_token_byte(byte)
+        if byte >= 48 and byte <= 57 then
+            give back yes
+        end
+        if byte >= 65 and byte <= 90 then
+            give back yes
+        end
+        if byte >= 97 and byte <= 122 then
+            give back yes
+        end
+        if byte is 33 then
+            give back yes
+        end
+        if byte is 35 or byte is 36 or byte is 37 or byte is 38 then
+            give back yes
+        end
+        if byte is 39 or byte is 42 or byte is 43 or byte is 45 then
+            give back yes
+        end
+        if byte is 46 or byte is 94 or byte is 95 or byte is 96 then
+            give back yes
+        end
+        if byte is 124 or byte is 126 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _whp_is_ows(byte)
+        if byte is 32 or byte is 9 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _whp_is_digit(byte)
+        if byte >= 48 and byte <= 57 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _whp_is_vchar(byte)
+        if byte >= 33 and byte <= 126 then
+            give back yes
+        end
+        if byte >= 128 and byte <= 255 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _whp_has_text_key(record, key)
+        if not is_record(record) then
+            give back no
+        end
+        give back key is in keys(record)
+    end
+
+    to _whp_error(code, message, position, consumed, headers, count)
+        give back {
+            status: "error",
+            state: "error",
+            ok: no,
+            complete: no,
+            partial: no,
+            error: {code: code, message: message, reason: message, position: position, detail: code},
+            error_code: code,
+            error_message: message,
+            message: message,
+            position: position,
+            consumed: consumed,
+            headers: headers,
+            count: count,
+            header_count: count
+        }
+    end
+
+    to _whp_partial(message, consumed, headers, count)
+        give back {
+            status: "partial",
+            state: "partial",
+            ok: no,
+            complete: no,
+            partial: yes,
+            error: nothing,
+            error_code: nothing,
+            error_message: nothing,
+            message: message,
+            position: consumed,
+            consumed: consumed,
+            headers: headers,
+            count: count,
+            header_count: count
+        }
+    end
+
+    // Locate the next line terminator. A lone CR is a hard error while a CR at
+    // the end of the available buffer is partial because its LF may follow.
+    to _whp_line_end(seq, start)
+        set whp_scan to start
+        set whp_size to length(seq)
+        while whp_scan < whp_size
+            set whp_byte to seq[whp_scan]
+            if whp_byte is 10 then
+                give back {kind: "lf", line_end: whp_scan, next: whp_scan + 1}
+            end
+            if whp_byte is 13 then
+                if whp_scan + 1 >= whp_size then
+                    give back {kind: "partial", line_end: whp_scan, next: whp_scan + 1}
+                end
+                if seq[whp_scan + 1] is 10 then
+                    give back {kind: "crlf", line_end: whp_scan, next: whp_scan + 2}
+                end
+                give back {kind: "bare_cr", line_end: whp_scan, next: whp_scan + 1}
+            end
+            set whp_scan to whp_scan + 1
+        end
+        give back {kind: "partial", line_end: whp_size, next: whp_size}
+    end
+
+    to _whp_token_bad(seq, start, finish)
+        set whp_bad_i to start
+        while whp_bad_i < finish
+            if not _whp_is_token_byte(seq[whp_bad_i]) then
+                give back whp_bad_i
+            end
+            set whp_bad_i to whp_bad_i + 1
+        end
+        give back nothing
+    end
+
+    to _whp_trim_ows(seq, start, finish)
+        set whp_lo to start
+        set whp_hi to finish
+        while whp_lo < whp_hi and _whp_is_ows(seq[whp_lo])
+            set whp_lo to whp_lo + 1
+        end
+        while whp_hi > whp_lo and _whp_is_ows(seq[whp_hi - 1])
+            set whp_hi to whp_hi - 1
+        end
+        give back [whp_lo, whp_hi]
+    end
+
+    // Validate the bytes of a header value. HTAB, SP, VCHAR, and obs-text are
+    // accepted; NUL, other C0 controls, and DEL are rejected.
+    to _whp_value_bad(seq, start, finish)
+        set whp_val_i to start
+        while whp_val_i < finish
+            set whp_val_byte to seq[whp_val_i]
+            if whp_val_byte is 9 then
+                set whp_val_i to whp_val_i + 1
+            else if whp_val_byte is 32 then
+                set whp_val_i to whp_val_i + 1
+            else if _whp_is_vchar(whp_val_byte) then
+                set whp_val_i to whp_val_i + 1
+            else
+                give back whp_val_i
+            end
+        end
+        give back nothing
+    end
+
+    to _whp_parse_version(seq, start, finish)
+        if finish - start is not 8 then
+            give back {ok: no, bad: start, major: 0, minor: 0}
+        end
+        if seq[start] is not 72 then
+            give back {ok: no, bad: start, major: 0, minor: 0}
+        end
+        if seq[start + 1] is not 84 then
+            give back {ok: no, bad: start + 1, major: 0, minor: 0}
+        end
+        if seq[start + 2] is not 84 then
+            give back {ok: no, bad: start + 2, major: 0, minor: 0}
+        end
+        if seq[start + 3] is not 80 then
+            give back {ok: no, bad: start + 3, major: 0, minor: 0}
+        end
+        if seq[start + 4] is not 47 then
+            give back {ok: no, bad: start + 4, major: 0, minor: 0}
+        end
+        if not _whp_is_digit(seq[start + 5]) then
+            give back {ok: no, bad: start + 5, major: 0, minor: 0}
+        end
+        if seq[start + 5] is not 49 then
+            give back {ok: no, bad: start + 5, major: 0, minor: 0}
+        end
+        if seq[start + 6] is not 46 then
+            give back {ok: no, bad: start + 6, major: 0, minor: 0}
+        end
+        if not _whp_is_digit(seq[start + 7]) then
+            give back {ok: no, bad: start + 7, major: 0, minor: 0}
+        end
+        give back {ok: yes, bad: nothing, major: 1, minor: seq[start + 7] - 48}
+    end
+
+    to _whp_three_digits(seq, start, finish)
+        if finish - start is not 3 then
+            give back {ok: no, value: 0, bad: start}
+        end
+        set whp_d0 to seq[start]
+        set whp_d1 to seq[start + 1]
+        set whp_d2 to seq[start + 2]
+        if not _whp_is_digit(whp_d0) then
+            give back {ok: no, value: 0, bad: start}
+        end
+        if not _whp_is_digit(whp_d1) then
+            give back {ok: no, value: 0, bad: start + 1}
+        end
+        if not _whp_is_digit(whp_d2) then
+            give back {ok: no, value: 0, bad: start + 2}
+        end
+        give back {ok: yes, value: (whp_d0 - 48) * 100 + (whp_d1 - 48) * 10 + (whp_d2 - 48), bad: nothing}
+    end
+
+    to _whp_target_bad(seq, start, finish)
+        if start >= finish then
+            give back {bad: start, detail: "empty"}
+        end
+        set whp_tgt_i to start
+        while whp_tgt_i < finish
+            set whp_tgt_byte to seq[whp_tgt_i]
+            if whp_tgt_byte is 32 or whp_tgt_byte is 9 then
+                give back {bad: whp_tgt_i, detail: "space"}
+            end
+            if whp_tgt_byte < 32 or whp_tgt_byte is 127 then
+                give back {bad: whp_tgt_i, detail: "control"}
+            end
+            set whp_tgt_i to whp_tgt_i + 1
+        end
+        give back {bad: nothing, detail: ""}
+    end
+
+    // Validate an HTTP token. Returns yes or no; it never raises, including for
+    // hostile byte lists, NULs, control characters, spaces, and colons.
+    to validate_token(value)
+        set whp_tok_bytes to _whp_bytes(value)
+        if length(whp_tok_bytes) is 0 then
+            give back no
+        end
+        if _whp_token_bad(whp_tok_bytes, 0, length(whp_tok_bytes)) is nothing then
+            give back yes
+        end
+        give back no
+    end
+
+    to parse_request_line(input)
+        set whp_req to _whp_bytes(input)
+        set whp_req_size to length(whp_req)
+        set whp_empty_headers to []
+        if whp_req_size is 0 then
+            give back _whp_partial("incomplete request line", 0, whp_empty_headers, 0)
+        end
+        set whp_req_line to _whp_line_end(whp_req, 0)
+        if whp_req_line.kind is "partial" then
+            give back _whp_partial("incomplete request line", 0, whp_empty_headers, 0)
+        end
+        if whp_req_line.kind is "bare_cr" then
+            give back _whp_error("bare_cr", "bare CR in request line", whp_req_line.line_end, 0, whp_empty_headers, 0)
+        end
+        set whp_req_end to whp_req_line.line_end
+        if whp_req_end is 0 then
+            give back _whp_error("empty_request_line", "empty request line", 0, 0, whp_empty_headers, 0)
+        end
+
+        set whp_method_sep to 0
+        while whp_method_sep < whp_req_end and whp_req[whp_method_sep] is not 32
+            set whp_method_sep to whp_method_sep + 1
+        end
+        if whp_method_sep >= whp_req_end then
+            give back _whp_error("missing_space", "request line has no method separator", whp_req_end, 0, whp_empty_headers, 0)
+        end
+        if whp_method_sep is 0 then
+            give back _whp_error("invalid_method", "empty method token", 0, 0, whp_empty_headers, 0)
+        end
+        set whp_method_bad to _whp_token_bad(whp_req, 0, whp_method_sep)
+        if whp_method_bad is not nothing then
+            give back _whp_error("invalid_method", "method is not a valid token", whp_method_bad, 0, whp_empty_headers, 0)
+        end
+        set whp_method to _whp_text(whp_req, 0, whp_method_sep)
+
+        set whp_target_start to whp_method_sep + 1
+        set whp_target_sep to whp_target_start
+        while whp_target_sep < whp_req_end and whp_req[whp_target_sep] is not 32
+            set whp_target_sep to whp_target_sep + 1
+        end
+        if whp_target_sep >= whp_req_end then
+            give back _whp_error("missing_version", "request line has no HTTP version", whp_req_end, 0, whp_empty_headers, 0)
+        end
+        set whp_target_check to _whp_target_bad(whp_req, whp_target_start, whp_target_sep)
+        if whp_target_check.bad is not nothing then
+            give back _whp_error("invalid_target", "invalid request target", whp_target_check.bad, 0, whp_empty_headers, 0)
+        end
+        set whp_target to _whp_text(whp_req, whp_target_start, whp_target_sep)
+
+        set whp_version_start to whp_target_sep + 1
+        set whp_version to _whp_parse_version(whp_req, whp_version_start, whp_req_end)
+        if whp_version.ok is no then
+            give back _whp_error("invalid_version", "request line has an invalid HTTP version", whp_version.bad, 0, whp_empty_headers, 0)
+        end
+        set whp_version_text to _whp_text(whp_req, whp_version_start, whp_req_end)
+
+        give back {
+            status: "complete",
+            state: "complete",
+            ok: yes,
+            complete: yes,
+            partial: no,
+            error: nothing,
+            error_code: nothing,
+            error_message: nothing,
+            message: "complete",
+            consumed: whp_req_line.next,
+            method: whp_method,
+            method_span: _whp_span(0, whp_method_sep),
+            path: whp_target,
+            target: whp_target,
+            uri: whp_target,
+            path_span: _whp_span(whp_target_start, whp_target_sep),
+            target_span: _whp_span(whp_target_start, whp_target_sep),
+            uri_span: _whp_span(whp_target_start, whp_target_sep),
+            version: whp_version_text,
+            version_major: whp_version.major,
+            version_minor: whp_version.minor,
+            major: whp_version.major,
+            minor: whp_version.minor,
+            headers: whp_empty_headers,
+            count: 0,
+            header_count: 0
+        }
+    end
+
+    to parse_status_line(input)
+        set whp_sta to _whp_bytes(input)
+        set whp_sta_size to length(whp_sta)
+        set whp_sta_headers to []
+        if whp_sta_size is 0 then
+            give back _whp_partial("incomplete status line", 0, whp_sta_headers, 0)
+        end
+        set whp_sta_line to _whp_line_end(whp_sta, 0)
+        if whp_sta_line.kind is "partial" then
+            give back _whp_partial("incomplete status line", 0, whp_sta_headers, 0)
+        end
+        if whp_sta_line.kind is "bare_cr" then
+            give back _whp_error("bare_cr", "bare CR in status line", whp_sta_line.line_end, 0, whp_sta_headers, 0)
+        end
+        set whp_sta_end to whp_sta_line.line_end
+        if whp_sta_end is 0 then
+            give back _whp_error("empty_status_line", "empty status line", 0, 0, whp_sta_headers, 0)
+        end
+
+        set whp_sta_space_1 to 0
+        while whp_sta_space_1 < whp_sta_end and whp_sta[whp_sta_space_1] is not 32
+            set whp_sta_space_1 to whp_sta_space_1 + 1
+        end
+        if whp_sta_space_1 >= whp_sta_end then
+            give back _whp_error("missing_space", "status line has no version separator", whp_sta_end, 0, whp_sta_headers, 0)
+        end
+        set whp_sta_version to _whp_parse_version(whp_sta, 0, whp_sta_space_1)
+        if whp_sta_version.ok is no then
+            give back _whp_error("invalid_version", "status line has an invalid HTTP version", whp_sta_version.bad, 0, whp_sta_headers, 0)
+        end
+        set whp_sta_code_start to whp_sta_space_1 + 1
+        if whp_sta_code_start + 3 > whp_sta_end then
+            give back _whp_error("invalid_status_code", "status code must be three digits", whp_sta_code_start, 0, whp_sta_headers, 0)
+        end
+        set whp_sta_code to _whp_three_digits(whp_sta, whp_sta_code_start, whp_sta_code_start + 3)
+        if whp_sta_code.ok is no then
+            give back _whp_error("invalid_status_code", "status code must be three digits", whp_sta_code.bad, 0, whp_sta_headers, 0)
+        end
+        if whp_sta_code.value < 100 or whp_sta_code.value > 999 then
+            give back _whp_error("invalid_status_code", "status code is outside 100..999", whp_sta_code_start, 0, whp_sta_headers, 0)
+        end
+        set whp_sta_after_code to whp_sta_code_start + 3
+        if whp_sta_after_code < whp_sta_end and whp_sta[whp_sta_after_code] is not 32 then
+            give back _whp_error("invalid_status_code", "status code must be followed by a space", whp_sta_after_code, 0, whp_sta_headers, 0)
+        end
+        set whp_sta_reason_start to whp_sta_after_code
+        if whp_sta_reason_start < whp_sta_end then
+            set whp_sta_reason_start to whp_sta_reason_start + 1
+        end
+        set whp_sta_reason_bad to _whp_value_bad(whp_sta, whp_sta_reason_start, whp_sta_end)
+        if whp_sta_reason_bad is not nothing then
+            give back _whp_error("invalid_reason", "reason phrase contains a control character", whp_sta_reason_bad, 0, whp_sta_headers, 0)
+        end
+        set whp_sta_reason to _whp_text(whp_sta, whp_sta_reason_start, whp_sta_end)
+        set whp_sta_version_text to _whp_text(whp_sta, 0, whp_sta_space_1)
+
+        give back {
+            status: "complete",
+            state: "complete",
+            ok: yes,
+            complete: yes,
+            partial: no,
+            error: nothing,
+            error_code: nothing,
+            error_message: nothing,
+            message: "complete",
+            consumed: whp_sta_line.next,
+            version: whp_sta_version_text,
+            version_major: whp_sta_version.major,
+            version_minor: whp_sta_version.minor,
+            major: whp_sta_version.major,
+            minor: whp_sta_version.minor,
+            code: whp_sta_code.value,
+            status_code: whp_sta_code.value,
+            reason: whp_sta_reason,
+            reason_phrase: whp_sta_reason,
+            code_span: _whp_span(whp_sta_code_start, whp_sta_code_start + 3),
+            reason_span: _whp_span(whp_sta_reason_start, whp_sta_end),
+            headers: whp_sta_headers,
+            count: 0,
+            header_count: 0
+        }
+    end
+
+    to _whp_replace_last(items, replacement)
+        set whp_rep_out to []
+        set whp_rep_i to 0
+        set whp_rep_last to length(items) - 1
+        while whp_rep_i < length(items)
+            if whp_rep_i is whp_rep_last then
+                set whp_rep_out to push(whp_rep_out, replacement)
+            else
+                set whp_rep_out to push(whp_rep_out, items[whp_rep_i])
+            end
+            set whp_rep_i to whp_rep_i + 1
+        end
+        give back whp_rep_out
+    end
+
+    to _whp_header_name_bad(seq, start, finish)
+        if start >= finish then
+            give back {bad: start, detail: "empty"}
+        end
+        set whp_hn_i to start
+        while whp_hn_i < finish
+            set whp_hn_byte to seq[whp_hn_i]
+            if whp_hn_byte is 0 then
+                give back {bad: whp_hn_i, detail: "nul"}
+            end
+            if whp_hn_byte is 32 or whp_hn_byte is 9 then
+                give back {bad: whp_hn_i, detail: "space"}
+            end
+            if whp_hn_byte is 58 then
+                give back {bad: whp_hn_i, detail: "colon"}
+            end
+            if not _whp_is_token_byte(whp_hn_byte) then
+                give back {bad: whp_hn_i, detail: "invalid_token"}
+            end
+            set whp_hn_i to whp_hn_i + 1
+        end
+        give back {bad: nothing, detail: ""}
+    end
+
+    to _whp_headers_list(headers)
+        if is_list(headers) then
+            give back headers
+        end
+        if is_record(headers) then
+            if _whp_has_text_key(headers, "headers") then
+                set whp_hl_inner to collections.field(headers, "headers")
+                if is_list(whp_hl_inner) then
+                    give back whp_hl_inner
+                end
+            end
+        end
+        give back []
+    end
+
+    to find_header(headers, name)
+        if not is_text(name) then
+            give back nothing
+        end
+        set whp_find_list to _whp_headers_list(headers)
+        set whp_find_name to lowercase(name)
+        for each whp_find_header in whp_find_list
+            if is_record(whp_find_header) then
+                if _whp_has_text_key(whp_find_header, "name") then
+                    if lowercase(to_text(collections.field(whp_find_header, "name"))) is whp_find_name then
+                        give back whp_find_header
+                    end
+                end
+            end
+        end
+        give back nothing
+    end
+
+    to header_values(headers, name)
+        set whp_vals to []
+        if not is_text(name) then
+            give back whp_vals
+        end
+        set whp_vals_list to _whp_headers_list(headers)
+        set whp_vals_name to lowercase(name)
+        for each whp_vals_header in whp_vals_list
+            if is_record(whp_vals_header) then
+                if _whp_has_text_key(whp_vals_header, "name") and _whp_has_text_key(whp_vals_header, "value") then
+                    if lowercase(to_text(collections.field(whp_vals_header, "name"))) is whp_vals_name then
+                        set whp_vals to push(whp_vals, collections.field(whp_vals_header, "value"))
+                    end
+                end
+            end
+        end
+        give back whp_vals
+    end
+
+    to _whp_header_limit(limit)
+        set whp_lim_input to limit
+        if is_record(limit) then
+            if _whp_has_text_key(limit, "max_headers") then
+                set whp_lim_input to collections.field(limit, "max_headers")
+            else if _whp_has_text_key(limit, "limit") then
+                set whp_lim_input to collections.field(limit, "limit")
+            end
+        end
+        if is_number(whp_lim_input) then
+            set whp_lim to math.floor(whp_lim_input)
+            if whp_lim < 0 then
+                give back 0
+            end
+            if whp_lim > MAX_HEADER_COUNT then
+                give back MAX_HEADER_COUNT
+            end
+            give back whp_lim
+        end
+        give back MAX_HEADERS
+    end
+
+    // Allow parse_headers to be called on a complete HTTP message as well as a
+    // bare header block. Only a syntactically valid request-line or status-line
+    // is skipped, so a malformed first header line still produces its own error.
+    to _whp_start_line_next(seq)
+        set whp_sl_size to length(seq)
+        if whp_sl_size is 0 then
+            give back 0
+        end
+        set whp_sl_line to _whp_line_end(seq, 0)
+        if whp_sl_line.kind is "partial" or whp_sl_line.kind is "bare_cr" then
+            give back 0
+        end
+        set whp_sl_end to whp_sl_line.line_end
+        if whp_sl_end >= 8 then
+            set whp_sl_version to _whp_parse_version(seq, 0, 8)
+            if whp_sl_version.ok is yes and whp_sl_end > 8 and seq[8] is 32 then
+                give back whp_sl_line.next
+            end
+        end
+        set whp_sl_first to 0
+        while whp_sl_first < whp_sl_end and seq[whp_sl_first] is not 32
+            set whp_sl_first to whp_sl_first + 1
+        end
+        if whp_sl_first is 0 or whp_sl_first >= whp_sl_end then
+            give back 0
+        end
+        if _whp_token_bad(seq, 0, whp_sl_first) is not nothing then
+            give back 0
+        end
+        set whp_sl_second to whp_sl_first + 1
+        while whp_sl_second < whp_sl_end and seq[whp_sl_second] is not 32
+            set whp_sl_second to whp_sl_second + 1
+        end
+        if whp_sl_second >= whp_sl_end or whp_sl_second is whp_sl_first + 1 then
+            give back 0
+        end
+        set whp_sl_target to _whp_target_bad(seq, whp_sl_first + 1, whp_sl_second)
+        if whp_sl_target.bad is not nothing then
+            give back 0
+        end
+        set whp_sl_ver2 to _whp_parse_version(seq, whp_sl_second + 1, whp_sl_end)
+        if whp_sl_ver2.ok is yes then
+            give back whp_sl_line.next
+        end
+        give back 0
+    end
+
+    to parse_headers(input, limit)
+        set whp_hdr to _whp_bytes(input)
+        set whp_hdr_size to length(whp_hdr)
+        set whp_hdr_max to _whp_header_limit(limit)
+        set whp_hdr_list to []
+        set whp_hdr_count to 0
+        set whp_hdr_pos to _whp_start_line_next(whp_hdr)
+        if whp_hdr_size > MAX_INPUT_LENGTH then
+            give back _whp_error("input_too_large", "header block exceeds the input size limit", MAX_INPUT_LENGTH, 0, whp_hdr_list, 0)
+        end
+
+        while whp_hdr_pos < whp_hdr_size
+            set whp_hdr_line to _whp_line_end(whp_hdr, whp_hdr_pos)
+            if whp_hdr_line.kind is "partial" then
+                give back _whp_partial("incomplete header block", whp_hdr_pos, whp_hdr_list, whp_hdr_count)
+            end
+            if whp_hdr_line.kind is "bare_cr" then
+                give back _whp_error("bare_cr", "bare CR in header block", whp_hdr_line.line_end, whp_hdr_pos, whp_hdr_list, whp_hdr_count)
+            end
+            set whp_hdr_start to whp_hdr_pos
+            set whp_hdr_end to whp_hdr_line.line_end
+            set whp_hdr_next to whp_hdr_line.next
+
+            if whp_hdr_start is whp_hdr_end then
+                give back {
+                    status: "complete",
+                    state: "complete",
+                    ok: yes,
+                    complete: yes,
+                    partial: no,
+                    error: nothing,
+                    error_code: nothing,
+                    error_message: nothing,
+                    message: "complete",
+                    consumed: whp_hdr_next,
+                    headers: whp_hdr_list,
+                    count: whp_hdr_count,
+                    header_count: whp_hdr_count
+                }
+            end
+
+            set whp_hdr_first to whp_hdr[whp_hdr_start]
+            if whp_hdr_first is 32 or whp_hdr_first is 9 then
+                if whp_hdr_count is 0 then
+                    give back _whp_error("invalid_obs_fold", "header continuation has no previous header", whp_hdr_start, whp_hdr_pos, whp_hdr_list, whp_hdr_count)
+                end
+                set whp_fold_range to _whp_trim_ows(whp_hdr, whp_hdr_start, whp_hdr_end)
+                set whp_fold_start to whp_fold_range[0]
+                set whp_fold_end to whp_fold_range[1]
+                set whp_fold_bad to _whp_value_bad(whp_hdr, whp_fold_start, whp_fold_end)
+                if whp_fold_bad is not nothing then
+                    give back _whp_error("invalid_header_value", "header continuation contains a control character", whp_fold_bad, whp_hdr_pos, whp_hdr_list, whp_hdr_count)
+                end
+                set whp_fold_text to _whp_text(whp_hdr, whp_fold_start, whp_fold_end)
+                set whp_fold_prev to whp_hdr_list[whp_hdr_count - 1]
+                set whp_fold_prev_value to collections.field(whp_fold_prev, "value")
+                if whp_fold_text is not "" then
+                    if whp_fold_prev_value is not "" then
+                        set whp_fold_value to whp_fold_prev_value + " " + whp_fold_text
+                    else
+                        set whp_fold_value to whp_fold_text
+                    end
+                    set whp_fold_span to _whp_span(collections.field(whp_fold_prev, "value_start"), whp_fold_end)
+                    set whp_fold_updated to {
+                        name: collections.field(whp_fold_prev, "name"),
+                        value: whp_fold_value,
+                        name_span: collections.field(whp_fold_prev, "name_span"),
+                        value_span: whp_fold_span,
+                        name_start: collections.field(whp_fold_prev, "name_start"),
+                        name_end: collections.field(whp_fold_prev, "name_end"),
+                        value_start: collections.field(whp_fold_prev, "value_start"),
+                        value_end: whp_fold_end,
+                        index: collections.field(whp_fold_prev, "index"),
+                        line: collections.field(whp_fold_prev, "line"),
+                        folded: yes
+                    }
+                    set whp_hdr_list to _whp_replace_last(whp_hdr_list, whp_fold_updated)
+                end
+                set whp_hdr_pos to whp_hdr_next
+            else
+                if whp_hdr_count >= whp_hdr_max then
+                    give back _whp_error("too_many_headers", "header count exceeds the configured limit", whp_hdr_start, whp_hdr_pos, whp_hdr_list, whp_hdr_count)
+                end
+                set whp_colon to whp_hdr_start
+                while whp_colon < whp_hdr_end and whp_hdr[whp_colon] is not 58
+                    set whp_colon to whp_colon + 1
+                end
+                if whp_colon >= whp_hdr_end then
+                    give back _whp_error("missing_colon", "header line has no colon", whp_hdr_start, whp_hdr_pos, whp_hdr_list, whp_hdr_count)
+                end
+                set whp_name_bad to _whp_header_name_bad(whp_hdr, whp_hdr_start, whp_colon)
+                if whp_name_bad.bad is not nothing then
+                    set whp_name_code to "invalid_header_name"
+                    set whp_name_msg to "header name is not a valid token"
+                    if whp_name_bad.detail is "space" then
+                        set whp_name_msg to "header name contains whitespace"
+                    else if whp_name_bad.detail is "nul" then
+                        set whp_name_msg to "header name contains NUL"
+                    else if whp_name_bad.detail is "colon" then
+                        set whp_name_msg to "header name contains colon"
+                    else if whp_name_bad.detail is "empty" then
+                        set whp_name_msg to "header name is empty"
+                    end
+                    give back _whp_error(whp_name_code, whp_name_msg, whp_name_bad.bad, whp_hdr_pos, whp_hdr_list, whp_hdr_count)
+                end
+                set whp_value_range to _whp_trim_ows(whp_hdr, whp_colon + 1, whp_hdr_end)
+                set whp_value_start to whp_value_range[0]
+                set whp_value_end to whp_value_range[1]
+                set whp_value_bad to _whp_value_bad(whp_hdr, whp_value_start, whp_value_end)
+                if whp_value_bad is not nothing then
+                    give back _whp_error("invalid_header_value", "header value contains a control character", whp_value_bad, whp_hdr_pos, whp_hdr_list, whp_hdr_count)
+                end
+                set whp_header to {
+                    name: _whp_text(whp_hdr, whp_hdr_start, whp_colon),
+                    value: _whp_text(whp_hdr, whp_value_start, whp_value_end),
+                    name_span: _whp_span(whp_hdr_start, whp_colon),
+                    value_span: _whp_span(whp_value_start, whp_value_end),
+                    name_start: whp_hdr_start,
+                    name_end: whp_colon,
+                    value_start: whp_value_start,
+                    value_end: whp_value_end,
+                    index: whp_hdr_count,
+                    line: whp_hdr_count,
+                    folded: no
+                }
+                set whp_hdr_list to push(whp_hdr_list, whp_header)
+                set whp_hdr_count to whp_hdr_count + 1
+                set whp_hdr_pos to whp_hdr_next
+            end
+        end
+
+        give back _whp_partial("incomplete header block", whp_hdr_pos, whp_hdr_list, whp_hdr_count)
+    end
+end
