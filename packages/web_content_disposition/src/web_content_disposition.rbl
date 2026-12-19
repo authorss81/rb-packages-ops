@@ -1,0 +1,761 @@
+// web_content_disposition - pure Redblue Content-Disposition parser and writer.
+//
+// Implements RFC 6266 Content-Disposition with RFC 5987 extended parameters.
+// The parser prefers filename* over filename, strictly percent-decodes the
+// extended value, rejects CR/LF/NUL injection and invalid UTF-8, and strips
+// directory components from every filename. The formatter emits an ASCII
+// fallback together with filename* whenever the filename is non-ASCII.
+//
+// Behaviour is modelled on jshttp/content-disposition (MIT) and RFC 6266 /
+// RFC 5987. This is an original pure Redblue implementation with no FFI.
+
+module web_content_disposition
+    export parse_content_disposition, format_content_disposition, encode_filename, decode_filename, get_filename, is_attachment
+
+    set wcd_max_header_length to 65536
+    set wcd_max_parameters to 128
+    set wcd_max_filename_length to 4096
+
+    to _wcd_fail(reason)
+        assert(no, "web_content_disposition: " + reason)
+        give back nothing
+    end
+
+    to _wcd_as_text(value, fallback)
+        if value is nothing then
+            give back fallback
+        end
+        if is_text(value) then
+            give back value
+        end
+        give back to_text(value)
+    end
+
+    to _wcd_field(record, key, fallback)
+        if is_record(record) then
+            if key is in keys(record) then
+                give back collections.field(record, key)
+            end
+        end
+        give back fallback
+    end
+
+    to _wcd_has_char(value, needle)
+        if text.index_of(value, needle) is not nothing then
+            give back yes
+        end
+        give back no
+    end
+
+    to _wcd_has_forbidden_controls(value)
+        if _wcd_has_char(value, "\r") then
+            give back yes
+        end
+        if _wcd_has_char(value, "\n") then
+            give back yes
+        end
+        if _wcd_has_char(value, bytes.text([0])) then
+            give back yes
+        end
+        give back no
+    end
+
+    to _wcd_is_alpha(ch)
+        if ch is nothing then
+            give back no
+        end
+        set wcd_ia_lower to lowercase(ch)
+        if wcd_ia_lower is "a" or wcd_ia_lower is "b" or wcd_ia_lower is "c" or wcd_ia_lower is "d" or wcd_ia_lower is "e" or wcd_ia_lower is "f" or wcd_ia_lower is "g" or wcd_ia_lower is "h" or wcd_ia_lower is "i" or wcd_ia_lower is "j" or wcd_ia_lower is "k" or wcd_ia_lower is "l" or wcd_ia_lower is "m" or wcd_ia_lower is "n" or wcd_ia_lower is "o" or wcd_ia_lower is "p" or wcd_ia_lower is "q" or wcd_ia_lower is "r" or wcd_ia_lower is "s" or wcd_ia_lower is "t" or wcd_ia_lower is "u" or wcd_ia_lower is "v" or wcd_ia_lower is "w" or wcd_ia_lower is "x" or wcd_ia_lower is "y" or wcd_ia_lower is "z" then
+            give back yes
+        end
+        give back no
+    end
+
+    to _wcd_is_digit(ch)
+        if ch is "0" or ch is "1" or ch is "2" or ch is "3" or ch is "4" or ch is "5" or ch is "6" or ch is "7" or ch is "8" or ch is "9" then
+            give back yes
+        end
+        give back no
+    end
+
+    to _wcd_is_token_char(ch)
+        if _wcd_is_alpha(ch) then
+            give back yes
+        end
+        if _wcd_is_digit(ch) then
+            give back yes
+        end
+        if ch is "!" or ch is "#" or ch is "$" or ch is "%" or ch is "&" or ch is "'" or ch is "*" or ch is "+" or ch is "-" or ch is "." or ch is "^" or ch is "_" or ch is "`" or ch is "|" or ch is "~" then
+            give back yes
+        end
+        give back no
+    end
+
+    to _wcd_is_token(value)
+        if not is_text(value) then
+            give back no
+        end
+        if value is "" then
+            give back no
+        end
+        set wcd_it_index to 0
+        while wcd_it_index < length(value)
+            if not _wcd_is_token_char(text.slice(value, wcd_it_index, 1)) then
+                give back no
+            end
+            set wcd_it_index to wcd_it_index + 1
+        end
+        give back yes
+    end
+
+    to _wcd_hex_byte(byte)
+        if byte is greater than or equal to 48 and byte is less than or equal to 57 then
+            give back byte - 48
+        end
+        if byte is greater than or equal to 65 and byte is less than or equal to 70 then
+            give back byte - 55
+        end
+        if byte is greater than or equal to 97 and byte is less than or equal to 102 then
+            give back byte - 87
+        end
+        give back nothing
+    end
+
+    to _wcd_percent_decode_bytes(value)
+        set wcd_pdb_input to nothing
+        try
+            set wcd_pdb_input to bytes.from_text(value)
+        catch error
+            _wcd_fail("filename* is not valid UTF-8 text")
+        end
+        set wcd_pdb_output to []
+        set wcd_pdb_index to 0
+        set wcd_pdb_total to length(wcd_pdb_input)
+        while wcd_pdb_index < wcd_pdb_total
+            set wcd_pdb_byte to wcd_pdb_input[wcd_pdb_index]
+            if wcd_pdb_byte is 37 then
+                if wcd_pdb_index + 2 is greater than or equal to wcd_pdb_total then
+                    _wcd_fail("malformed percent escape in filename*")
+                end
+                set wcd_pdb_high to _wcd_hex_byte(wcd_pdb_input[wcd_pdb_index + 1])
+                set wcd_pdb_low to _wcd_hex_byte(wcd_pdb_input[wcd_pdb_index + 2])
+                if wcd_pdb_high is nothing or wcd_pdb_low is nothing then
+                    _wcd_fail("malformed percent escape in filename*")
+                end
+                set wcd_pdb_output to push(wcd_pdb_output, wcd_pdb_high * 16 + wcd_pdb_low)
+                set wcd_pdb_index to wcd_pdb_index + 3
+            else
+                set wcd_pdb_output to push(wcd_pdb_output, wcd_pdb_byte)
+                set wcd_pdb_index to wcd_pdb_index + 1
+            end
+        end
+        give back wcd_pdb_output
+    end
+
+    to _wcd_latin1_text(byte_list)
+        set wcd_l1_output to []
+        for each wcd_l1_byte in byte_list
+            if wcd_l1_byte < 128 then
+                set wcd_l1_output to push(wcd_l1_output, wcd_l1_byte)
+            else
+                set wcd_l1_output to push(wcd_l1_output, 192 + math.floor(wcd_l1_byte / 64))
+                set wcd_l1_output to push(wcd_l1_output, 128 + (wcd_l1_byte % 64))
+            end
+        end
+        set wcd_l1_text to nothing
+        try
+            set wcd_l1_text to bytes.text(wcd_l1_output)
+        catch error
+            _wcd_fail("filename* could not be decoded")
+        end
+        give back wcd_l1_text
+    end
+
+    to _wcd_utf8_text(byte_list)
+        set wcd_u8_text to nothing
+        try
+            set wcd_u8_text to bytes.text(byte_list)
+        catch error
+            _wcd_fail("filename* contains invalid UTF-8")
+        end
+        give back wcd_u8_text
+    end
+
+    to _wcd_ascii_text(byte_list)
+        for each wcd_as_byte in byte_list
+            if wcd_as_byte >= 128 then
+                _wcd_fail("filename* contains a non-ASCII byte for US-ASCII")
+            end
+        end
+        give back _wcd_utf8_text(byte_list)
+    end
+
+    to _wcd_is_path_lead(ch)
+        if _wcd_is_alpha(ch) or _wcd_is_digit(ch) then
+            give back yes
+        end
+        if ch is "." or ch is "/" or ch is "_" or ch is "-" or ch is "~" then
+            give back yes
+        end
+        give back no
+    end
+
+    to _wcd_decode_ext_value(value)
+        if not is_text(value) then
+            _wcd_fail("filename* must be text")
+        end
+        set wcd_dev_first to text.index_of(value, "'")
+        if wcd_dev_first is nothing then
+            _wcd_fail("filename* is missing its charset delimiter")
+        end
+        set wcd_dev_rest to text.slice(value, wcd_dev_first + 1, length(value) - wcd_dev_first - 1)
+        set wcd_dev_second_rel to text.index_of(wcd_dev_rest, "'")
+        if wcd_dev_second_rel is nothing then
+            _wcd_fail("filename* is missing its language delimiter")
+        end
+        set wcd_dev_second to wcd_dev_first + 1 + wcd_dev_second_rel
+        set wcd_dev_charset to lowercase(trim(text.slice(value, 0, wcd_dev_first)))
+        set wcd_dev_encoded to text.slice(value, wcd_dev_second + 1, length(value) - wcd_dev_second - 1)
+        if wcd_dev_charset is "" then
+            set wcd_dev_charset to "utf-8"
+        end
+        set wcd_dev_bytes to _wcd_percent_decode_bytes(wcd_dev_encoded)
+        if wcd_dev_charset is "utf-8" or wcd_dev_charset is "utf8" then
+            give back _wcd_utf8_text(wcd_dev_bytes)
+        end
+        if wcd_dev_charset is "iso-8859-1" or wcd_dev_charset is "iso8859-1" or wcd_dev_charset is "latin1" or wcd_dev_charset is "latin-1" then
+            give back _wcd_latin1_text(wcd_dev_bytes)
+        end
+        if wcd_dev_charset is "us-ascii" or wcd_dev_charset is "ascii" then
+            give back _wcd_ascii_text(wcd_dev_bytes)
+        end
+        _wcd_fail("unsupported filename* charset '" + wcd_dev_charset + "'")
+        give back ""
+    end
+
+    to _wcd_sanitize_filename(value)
+        if value is nothing then
+            give back ""
+        end
+        set wcd_sf_text to _wcd_as_text(value, "")
+        if _wcd_has_forbidden_controls(wcd_sf_text) then
+            _wcd_fail("filename contains CR, LF, or NUL")
+        end
+        if length(wcd_sf_text) > wcd_max_filename_length then
+            _wcd_fail("filename is too long")
+        end
+        set wcd_sf_normalized to ""
+        set wcd_sf_index to 0
+        while wcd_sf_index < length(wcd_sf_text)
+            set wcd_sf_ch to text.slice(wcd_sf_text, wcd_sf_index, 1)
+            if wcd_sf_ch is "\\" then
+                set wcd_sf_normalized to wcd_sf_normalized + "/"
+            else
+                set wcd_sf_normalized to wcd_sf_normalized + wcd_sf_ch
+            end
+            set wcd_sf_index to wcd_sf_index + 1
+        end
+        set wcd_sf_last to -1
+        set wcd_sf_pos to 0
+        while wcd_sf_pos < length(wcd_sf_normalized)
+            if text.slice(wcd_sf_normalized, wcd_sf_pos, 1) is "/" then
+                set wcd_sf_last to wcd_sf_pos
+            end
+            set wcd_sf_pos to wcd_sf_pos + 1
+        end
+        if wcd_sf_last >= 0 then
+            set wcd_sf_normalized to text.slice(wcd_sf_normalized, wcd_sf_last + 1, length(wcd_sf_normalized) - wcd_sf_last - 1)
+        end
+        if wcd_sf_normalized is "." or wcd_sf_normalized is ".." then
+            give back ""
+        end
+        give back wcd_sf_normalized
+    end
+
+    to _wcd_unquote(value)
+        set wcd_uq_text to trim(value)
+        if wcd_uq_text is "" then
+            give back ""
+        end
+        if not starts_with(wcd_uq_text, "\"") then
+            if _wcd_has_char(wcd_uq_text, "\"") then
+                _wcd_fail("malformed quoted parameter")
+            end
+            give back wcd_uq_text
+        end
+        if length(wcd_uq_text) < 2 then
+            _wcd_fail("unterminated quoted parameter")
+        end
+        if not ends_with(wcd_uq_text, "\"") then
+            _wcd_fail("unterminated quoted parameter")
+        end
+        set wcd_uq_inner to text.slice(wcd_uq_text, 1, length(wcd_uq_text) - 2)
+        set wcd_uq_output to ""
+        set wcd_uq_index to 0
+        while wcd_uq_index < length(wcd_uq_inner)
+            set wcd_uq_ch to text.slice(wcd_uq_inner, wcd_uq_index, 1)
+            if wcd_uq_ch is "\\" then
+                if wcd_uq_index + 1 >= length(wcd_uq_inner) then
+                    _wcd_fail("dangling backslash in quoted parameter")
+                end
+                set wcd_uq_next to text.slice(wcd_uq_inner, wcd_uq_index + 1, 1)
+                if wcd_uq_next is "\"" or wcd_uq_next is "\\" then
+                    set wcd_uq_output to wcd_uq_output + wcd_uq_next
+                    set wcd_uq_index to wcd_uq_index + 2
+                else if _wcd_is_path_lead(wcd_uq_next) then
+                    set wcd_uq_output to wcd_uq_output + "\\"
+                    set wcd_uq_index to wcd_uq_index + 1
+                else
+                    set wcd_uq_output to wcd_uq_output + wcd_uq_next
+                    set wcd_uq_index to wcd_uq_index + 2
+                end
+            else
+                set wcd_uq_output to wcd_uq_output + wcd_uq_ch
+                set wcd_uq_index to wcd_uq_index + 1
+            end
+        end
+        give back wcd_uq_output
+    end
+
+    to _wcd_split_parameters(value)
+        set wcd_sp_parts to []
+        set wcd_sp_current to ""
+        set wcd_sp_in_quote to no
+        set wcd_sp_escaped to no
+        set wcd_sp_index to 0
+        while wcd_sp_index < length(value)
+            set wcd_sp_ch to text.slice(value, wcd_sp_index, 1)
+            if wcd_sp_escaped then
+                set wcd_sp_current to wcd_sp_current + wcd_sp_ch
+                set wcd_sp_escaped to no
+            else if wcd_sp_in_quote then
+                if wcd_sp_ch is "\\" then
+                    set wcd_sp_current to wcd_sp_current + wcd_sp_ch
+                    set wcd_sp_escaped to yes
+                else if wcd_sp_ch is "\"" then
+                    set wcd_sp_current to wcd_sp_current + wcd_sp_ch
+                    set wcd_sp_in_quote to no
+                else
+                    set wcd_sp_current to wcd_sp_current + wcd_sp_ch
+                end
+            else if wcd_sp_ch is "\"" then
+                set wcd_sp_current to wcd_sp_current + wcd_sp_ch
+                set wcd_sp_in_quote to yes
+            else if wcd_sp_ch is ";" then
+                set wcd_sp_parts to push(wcd_sp_parts, wcd_sp_current)
+                set wcd_sp_current to ""
+            else
+                set wcd_sp_current to wcd_sp_current + wcd_sp_ch
+            end
+            set wcd_sp_index to wcd_sp_index + 1
+        end
+        if wcd_sp_in_quote then
+            _wcd_fail("unterminated quoted string in header")
+        end
+        set wcd_sp_parts to push(wcd_sp_parts, wcd_sp_current)
+        give back wcd_sp_parts
+    end
+
+    to _wcd_put_entry(entries, key, value)
+        set wcd_pe_result to []
+        set wcd_pe_found to no
+        for each wcd_pe_entry in entries
+            if wcd_pe_entry.key is key then
+                set wcd_pe_result to push(wcd_pe_result, {key: key, value: value})
+                set wcd_pe_found to yes
+            else
+                set wcd_pe_result to push(wcd_pe_result, wcd_pe_entry)
+            end
+        end
+        if wcd_pe_found is no then
+            set wcd_pe_result to push(wcd_pe_result, {key: key, value: value})
+        end
+        give back wcd_pe_result
+    end
+
+    to _wcd_get_entry(entries, key)
+        for each wcd_ge_entry in entries
+            if wcd_ge_entry.key is key then
+                give back wcd_ge_entry.value
+            end
+        end
+        give back nothing
+    end
+
+    to _wcd_entries_record(entries)
+        set wcd_er_names to []
+        set wcd_er_values to []
+        for each wcd_er_entry in entries
+            set wcd_er_names to push(wcd_er_names, wcd_er_entry.key)
+            set wcd_er_values to push(wcd_er_values, wcd_er_entry.value)
+        end
+        set wcd_er_record to nothing
+        try
+            set wcd_er_record to collections.namedtuple(wcd_er_names, wcd_er_values)
+        catch error
+            _wcd_fail("could not build parameter record")
+        end
+        give back wcd_er_record
+    end
+
+    to _wcd_empty_result()
+        give back {
+            type: "",
+            disposition: "",
+            parameters: _wcd_entries_record([]),
+            filename: "",
+            filename_extended: "",
+            filename_star: "",
+            filename_raw: "",
+            extended: no
+        }
+    end
+
+    to _wcd_header_value(header)
+        if header is nothing then
+            give back ""
+        end
+        set wcd_hv_text to _wcd_as_text(header, "")
+        if _wcd_has_forbidden_controls(wcd_hv_text) then
+            _wcd_fail("header contains CR, LF, or NUL")
+        end
+        if length(wcd_hv_text) > wcd_max_header_length then
+            _wcd_fail("header is too long")
+        end
+        set wcd_hv_trimmed to trim(wcd_hv_text)
+        if wcd_hv_trimmed is "" then
+            give back ""
+        end
+        set wcd_hv_colon to text.index_of(wcd_hv_trimmed, ":")
+        if wcd_hv_colon is not nothing then
+            set wcd_hv_label to lowercase(trim(text.slice(wcd_hv_trimmed, 0, wcd_hv_colon)))
+            if wcd_hv_label is "content-disposition" then
+                give back trim(text.slice(wcd_hv_trimmed, wcd_hv_colon + 1, length(wcd_hv_trimmed) - wcd_hv_colon - 1))
+            end
+        end
+        give back wcd_hv_trimmed
+    end
+
+    // Parse a Content-Disposition header into a record with type, parameters,
+    // the effective filename, and the decoded extended filename.
+    to parse_content_disposition(header)
+        set wcd_parse_text to _wcd_header_value(header)
+        if wcd_parse_text is "" then
+            give back _wcd_empty_result()
+        end
+        set wcd_parse_semi to text.index_of(wcd_parse_text, ";")
+        set wcd_parse_type_raw to wcd_parse_text
+        set wcd_parse_rest to ""
+        if wcd_parse_semi is not nothing then
+            set wcd_parse_type_raw to text.slice(wcd_parse_text, 0, wcd_parse_semi)
+            set wcd_parse_rest to text.slice(wcd_parse_text, wcd_parse_semi + 1, length(wcd_parse_text) - wcd_parse_semi - 1)
+        end
+        set wcd_parse_type to lowercase(trim(wcd_parse_type_raw))
+        if not _wcd_is_token(wcd_parse_type) then
+            _wcd_fail("invalid disposition type")
+        end
+        set wcd_parse_entries to []
+        if trim(wcd_parse_rest) is not "" then
+            set wcd_parse_segments to _wcd_split_parameters(wcd_parse_rest)
+            set wcd_parse_count to 0
+            for each wcd_parse_segment in wcd_parse_segments
+                set wcd_parse_segment_text to trim(wcd_parse_segment)
+                if wcd_parse_segment_text is not "" then
+                    set wcd_parse_count to wcd_parse_count + 1
+                    if wcd_parse_count > wcd_max_parameters then
+                        _wcd_fail("too many parameters")
+                    end
+                    set wcd_parse_eq to text.index_of(wcd_parse_segment_text, "=")
+                    if wcd_parse_eq is nothing then
+                        _wcd_fail("parameter is missing '='")
+                    end
+                    set wcd_parse_name to lowercase(trim(text.slice(wcd_parse_segment_text, 0, wcd_parse_eq)))
+                    if not _wcd_is_token(wcd_parse_name) then
+                        _wcd_fail("invalid parameter name")
+                    end
+                    set wcd_parse_value_raw to trim(text.slice(wcd_parse_segment_text, wcd_parse_eq + 1, length(wcd_parse_segment_text) - wcd_parse_eq - 1))
+                    set wcd_parse_value to _wcd_unquote(wcd_parse_value_raw)
+                    if _wcd_has_forbidden_controls(wcd_parse_value) then
+                        _wcd_fail("parameter contains CR, LF, or NUL")
+                    end
+                    set wcd_parse_entries to _wcd_put_entry(wcd_parse_entries, wcd_parse_name, wcd_parse_value)
+                end
+            end
+        end
+        set wcd_parse_raw to _wcd_get_entry(wcd_parse_entries, "filename")
+        set wcd_parse_star to _wcd_get_entry(wcd_parse_entries, "filename*")
+        set wcd_parse_fallback to ""
+        if wcd_parse_raw is not nothing then
+            set wcd_parse_fallback to _wcd_sanitize_filename(wcd_parse_raw)
+            set wcd_parse_entries to _wcd_put_entry(wcd_parse_entries, "filename", wcd_parse_fallback)
+        end
+        set wcd_parse_extended to ""
+        set wcd_parse_has_extended to no
+        set wcd_parse_effective to wcd_parse_fallback
+        if wcd_parse_star is not nothing then
+            set wcd_parse_extended to _wcd_sanitize_filename(_wcd_decode_ext_value(wcd_parse_star))
+            set wcd_parse_effective to wcd_parse_extended
+            set wcd_parse_has_extended to yes
+        end
+        give back {
+            type: wcd_parse_type,
+            disposition: wcd_parse_type,
+            parameters: _wcd_entries_record(wcd_parse_entries),
+            filename: wcd_parse_effective,
+            filename_extended: wcd_parse_extended,
+            filename_star: _wcd_as_text(wcd_parse_star, ""),
+            filename_raw: wcd_parse_fallback,
+            extended: wcd_parse_has_extended
+        }
+    end
+
+    to _wcd_attr_char(byte)
+        if byte is greater than or equal to 65 and byte is less than or equal to 90 then
+            give back yes
+        end
+        if byte is greater than or equal to 97 and byte is less than or equal to 122 then
+            give back yes
+        end
+        if byte is greater than or equal to 48 and byte is less than or equal to 57 then
+            give back yes
+        end
+        if byte is 33 or byte is 35 or byte is 36 or byte is 38 or byte is 43 or byte is 45 or byte is 46 or byte is 94 or byte is 95 or byte is 96 or byte is 124 or byte is 126 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _wcd_percent_encode_text(value)
+        set wcd_pet_text to _wcd_as_text(value, "")
+        set wcd_pet_bytes to nothing
+        try
+            set wcd_pet_bytes to bytes.from_text(wcd_pet_text)
+        catch error
+            _wcd_fail("filename is not valid UTF-8 text")
+        end
+        set wcd_pet_parts to []
+        for each wcd_pet_byte in wcd_pet_bytes
+            if _wcd_attr_char(wcd_pet_byte) then
+                set wcd_pet_parts to push(wcd_pet_parts, bytes.text([wcd_pet_byte]))
+            else
+                set wcd_pet_parts to push(wcd_pet_parts, "%" + uppercase(hex.encode([wcd_pet_byte])))
+            end
+        end
+        give back text.join(wcd_pet_parts, "")
+    end
+
+    to _wcd_is_ascii(value)
+        set wcd_ia_bytes to nothing
+        try
+            set wcd_ia_bytes to bytes.from_text(value)
+        catch error
+            give back no
+        end
+        for each wcd_ia_byte in wcd_ia_bytes
+            if wcd_ia_byte >= 128 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to _wcd_ascii_fallback(value)
+        set wcd_af_output to ""
+        set wcd_af_index to 0
+        while wcd_af_index < length(value)
+            set wcd_af_ch to text.slice(value, wcd_af_index, 1)
+            set wcd_af_bytes to nothing
+            try
+                set wcd_af_bytes to bytes.from_text(wcd_af_ch)
+            catch error
+                set wcd_af_bytes to []
+            end
+            set wcd_af_ok to no
+            if length(wcd_af_bytes) is 1 then
+                if wcd_af_bytes[0] >= 32 and wcd_af_bytes[0] <= 126 then
+                    set wcd_af_ok to yes
+                end
+            end
+            if wcd_af_ok then
+                set wcd_af_output to wcd_af_output + wcd_af_ch
+            else
+                set wcd_af_output to wcd_af_output + "?"
+            end
+            set wcd_af_index to wcd_af_index + 1
+        end
+        if wcd_af_output is "" then
+            give back "download"
+        end
+        give back wcd_af_output
+    end
+
+    to _wcd_quote(value)
+        set wcd_q_output to ""
+        set wcd_q_index to 0
+        while wcd_q_index < length(value)
+            set wcd_q_ch to text.slice(value, wcd_q_index, 1)
+            if wcd_q_ch is "\\" or wcd_q_ch is "\"" then
+                set wcd_q_output to wcd_q_output + "\\" + wcd_q_ch
+            else
+                set wcd_q_output to wcd_q_output + wcd_q_ch
+            end
+            set wcd_q_index to wcd_q_index + 1
+        end
+        give back wcd_q_output
+    end
+
+    to _wcd_known_type(value)
+        if not is_text(value) then
+            give back no
+        end
+        set wcd_kt_type to lowercase(trim(value))
+        if wcd_kt_type is "attachment" or wcd_kt_type is "inline" or wcd_kt_type is "form-data" then
+            give back yes
+        end
+        give back no
+    end
+
+    // Serialize a disposition. Accepts (filename), (type, filename),
+    // (record), or (filename, options) with an optional fallback third argument.
+    to format_content_disposition(first, second, third)
+        set wcd_fmt_type to "attachment"
+        set wcd_fmt_filename to ""
+        set wcd_fmt_fallback to nothing
+        set wcd_fmt_has_fallback to no
+
+        if is_record(first) then
+            set wcd_fmt_type to _wcd_as_text(_wcd_field(first, "type", _wcd_field(first, "disposition", "attachment")), "attachment")
+            set wcd_fmt_filename to _wcd_as_text(_wcd_field(first, "filename", ""), "")
+            if _wcd_field(first, "fallback", nothing) is not nothing then
+                set wcd_fmt_fallback to _wcd_as_text(_wcd_field(first, "fallback", ""), "")
+                set wcd_fmt_has_fallback to yes
+            end
+        else if is_record(second) then
+            if _wcd_known_type(first) and _wcd_field(second, "filename", nothing) is not nothing then
+                set wcd_fmt_type to _wcd_as_text(first, "attachment")
+                set wcd_fmt_filename to _wcd_as_text(_wcd_field(second, "filename", ""), "")
+            else
+                set wcd_fmt_filename to _wcd_as_text(first, "")
+                set wcd_fmt_type to _wcd_as_text(_wcd_field(second, "type", "attachment"), "attachment")
+            end
+            if _wcd_field(second, "fallback", nothing) is not nothing then
+                set wcd_fmt_fallback to _wcd_as_text(_wcd_field(second, "fallback", ""), "")
+                set wcd_fmt_has_fallback to yes
+            end
+        else if second is nothing then
+            if _wcd_known_type(first) then
+                set wcd_fmt_type to _wcd_as_text(first, "attachment")
+            else
+                set wcd_fmt_filename to _wcd_as_text(first, "")
+            end
+        else
+            set wcd_fmt_type to _wcd_as_text(first, "attachment")
+            set wcd_fmt_filename to _wcd_as_text(second, "")
+            if third is not nothing then
+                set wcd_fmt_fallback to _wcd_as_text(third, "")
+                set wcd_fmt_has_fallback to yes
+            end
+        end
+
+        if not _wcd_is_token(wcd_fmt_type) then
+            _wcd_fail("invalid disposition type")
+        end
+        set wcd_fmt_type to lowercase(wcd_fmt_type)
+        set wcd_fmt_safe to _wcd_sanitize_filename(wcd_fmt_filename)
+        if wcd_fmt_safe is "" then
+            give back wcd_fmt_type
+        end
+        set wcd_fmt_extended to "UTF-8''" + _wcd_percent_encode_text(wcd_fmt_safe)
+        set wcd_fmt_fallback_text to ""
+        if wcd_fmt_has_fallback then
+            set wcd_fmt_fallback_text to _wcd_sanitize_filename(wcd_fmt_fallback)
+        else
+            set wcd_fmt_fallback_text to _wcd_ascii_fallback(wcd_fmt_safe)
+        end
+        if wcd_fmt_fallback_text is "" then
+            set wcd_fmt_fallback_text to "download"
+        end
+        set wcd_fmt_quoted to _wcd_quote(wcd_fmt_fallback_text)
+        if _wcd_is_ascii(wcd_fmt_safe) and wcd_fmt_has_fallback is no then
+            give back wcd_fmt_type + "; filename=\"" + wcd_fmt_quoted + "\""
+        end
+        give back wcd_fmt_type + "; filename=\"" + wcd_fmt_quoted + "\"; filename*=" + wcd_fmt_extended
+    end
+
+    // Encode a filename as an RFC 5987 ext-value: UTF-8''percent-encoded.
+    to encode_filename(filename)
+        set wcd_enc_text to _wcd_as_text(filename, "")
+        if _wcd_has_forbidden_controls(wcd_enc_text) then
+            _wcd_fail("filename contains CR, LF, or NUL")
+        end
+        give back "UTF-8''" + _wcd_percent_encode_text(wcd_enc_text)
+    end
+
+    // Decode a filename* ext-value. Also accepts a bare percent-encoded value.
+    to decode_filename(value)
+        if value is nothing then
+            give back ""
+        end
+        set wcd_dec_text to _wcd_as_text(value, "")
+        if _wcd_has_forbidden_controls(wcd_dec_text) then
+            _wcd_fail("filename* contains CR, LF, or NUL")
+        end
+        set wcd_dec_first to text.index_of(wcd_dec_text, "'")
+        set wcd_dec_second to nothing
+        if wcd_dec_first is not nothing then
+            set wcd_dec_rest to text.slice(wcd_dec_text, wcd_dec_first + 1, length(wcd_dec_text) - wcd_dec_first - 1)
+            set wcd_dec_second_rel to text.index_of(wcd_dec_rest, "'")
+            if wcd_dec_second_rel is not nothing then
+                set wcd_dec_second to wcd_dec_first + 1 + wcd_dec_second_rel
+            end
+        end
+        set wcd_dec_decoded to ""
+        if wcd_dec_first is not nothing and wcd_dec_second is not nothing then
+            set wcd_dec_decoded to _wcd_decode_ext_value(wcd_dec_text)
+        else
+            set wcd_dec_decoded to _wcd_utf8_text(_wcd_percent_decode_bytes(wcd_dec_text))
+        end
+        give back _wcd_sanitize_filename(wcd_dec_decoded)
+    end
+
+    // Return the effective filename from a parsed record or raw header.
+    to get_filename(input, fallback)
+        set wcd_gf_result to ""
+        if is_record(input) then
+            set wcd_gf_result to _wcd_as_text(_wcd_field(input, "filename", ""), "")
+            if wcd_gf_result is "" then
+                set wcd_gf_params to _wcd_field(input, "parameters", nothing)
+                if is_record(wcd_gf_params) then
+                    set wcd_gf_result to _wcd_as_text(_wcd_field(wcd_gf_params, "filename", ""), "")
+                end
+            end
+        else if input is not nothing then
+            set wcd_gf_parsed to parse_content_disposition(input)
+            set wcd_gf_result to _wcd_as_text(_wcd_field(wcd_gf_parsed, "filename", ""), "")
+        end
+        if wcd_gf_result is "" and fallback is not nothing then
+            set wcd_gf_result to _wcd_as_text(fallback, "")
+        end
+        give back wcd_gf_result
+    end
+
+    // True when the disposition type is "attachment".
+    to is_attachment(input)
+        set wcd_ia_result to no
+        if is_record(input) then
+            set wcd_ia_type to _wcd_as_text(_wcd_field(input, "type", _wcd_field(input, "disposition", "")), "")
+            if lowercase(trim(wcd_ia_type)) is "attachment" then
+                set wcd_ia_result to yes
+            end
+            give back wcd_ia_result
+        end
+        if input is nothing then
+            give back no
+        end
+        set wcd_ia_parsed to parse_content_disposition(input)
+        if _wcd_field(wcd_ia_parsed, "type", "") is "attachment" then
+            give back yes
+        end
+        give back no
+    end
+end
