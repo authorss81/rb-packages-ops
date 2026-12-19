@@ -926,6 +926,13 @@ PY
     }
 
     sweep_scratch
+    if [ "${build_rc:-0}" -ne 0 ] && grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; then
+        log "DEFERRED_QUOTA: build hit quota/rate limit; skipping gate/review on exhausted VM to checkpoint WIP and respawn immediately."
+        mark_phase_status "$phase_id" "pending" "" "" "inc_defer"
+        stop_checkpoint_loop 1
+        trap - EXIT INT TERM
+        return 1
+    fi
     log "[GATE 1] Running delta verification gate for $target_name..."
     local gate_ok=0
     "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" && gate_ok=1 || gate_ok=0
