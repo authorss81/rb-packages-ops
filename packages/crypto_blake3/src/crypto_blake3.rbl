@@ -1,0 +1,2506 @@
+module crypto_blake3
+    // BLAKE3 tree hashing, following the BLAKE3 specification and the
+    // reference implementation in BLAKE3-team/BLAKE3 (CC0-1.0 / Apache-2.0).
+    // The API is modeled on the Rust blake3 crate and the BLAKE3 C API.
+
+    constant B3_CHUNK_LEN to 1024
+    constant B3_BLOCK_LEN to 64
+    constant B3_OUT_LEN to 32
+    constant B3_CHUNK_START to 1
+    constant B3_CHUNK_END to 2
+    constant B3_PARENT to 4
+    constant B3_ROOT to 8
+    // Practical output window: 64 KiB is far beyond BLAKE3's 32-byte digest,
+    // keeps a single XOF call bounded in memory, and is no longer a 4 KiB trap.
+    constant B3_MAX_OUTPUT_BYTES to 65536
+    // Output seeks are limited by the exact-integer range of Redblue numbers
+    // (2^53 - 1). BLAKE3 itself allows seeks up to 2^64 - 1.
+    constant B3_MAX_SEEK to 9007199254740991
+    constant B3_KEY_LEN to 32
+    constant B3_KEYED_HASH to 16
+    constant B3_DERIVE_KEY_CONTEXT to 32
+    constant B3_DERIVE_KEY_MATERIAL to 64
+    constant B3_U32_MAX to 4294967295
+    constant B3_U32_SPAN to 4294967296
+    // Key handles are accounted per owner label and expire after a positive
+    // TTL. When an owner reaches its label cap, only that owner's oldest handle
+    // is recycled; the global backstop likewise evicts only the requesting
+    // owner's oldest handles and fails closed rather than touching another
+    // owner's live handles. TTLs are positive, capped, and measured on a
+    // non-decreasing clock so entries cannot live forever.
+    constant B3_KEY_REGISTRY_MAX to 512
+    constant B3_KEY_OWNER_MAX to 256
+    constant B3_KEY_TTL_SECONDS to 300
+    constant B3_KEY_TTL_MAX_SECONDS to 3600
+
+    set B3_IV to [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+    // The state "seal" field is a full keyed BLAKE3 MAC (eight 32-bit words)
+    // over a canonical byte encoding of every public state field, including
+    // the complete pending buffer bytes. The secret MAC key and the per-owner
+    // handle registry live in a private top-level vault closure: public state
+    // records carry an opaque `key_token` and never raw key words, and no
+    // exported property or callable factory can address the secret or forge a
+    // valid seal from read state fields or a tampered record.
+    set B3_STATE_FIELDS to ["kind", "key_token", "chunk_counter_low", "chunk_counter_high", "cv_stack", "buffer", "seal"]
+    set B3_STATE_KINDS to ["blake3_state", "blake3_keyed", "blake3_derive", "blake3_context"]
+    set B3_POW2 to [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648, 4294967296]
+    set B3_MSG_SCHEDULE to [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8], [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1], [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6], [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4], [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7], [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13]]
+    set _b3_iv_token to "iv"
+    // 16x16 nibble XOR table (constant data, no secret-indexed table in the
+    // original branchless path; lookup form is used to stay within the VM
+    // step budget for full BLAKE3 compression).
+    set B3_XOR_NIBBLE to [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11, 5, 4, 7, 6, 1, 0, 3, 2, 13, 12, 15, 14, 9, 8, 11, 10, 6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6, 10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3, 13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2, 14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+    // Module-private vault (secret key + per-owner handle registry). Created
+    // once at module load; no callable factory or property exposes it.
+    // Closures cannot be instantiated externally, so consumers cannot reset
+    // the secret or mint states accepted by the real vault.
+    set b3_nv_registry to []
+    set b3_nv_count to 0
+    set b3_nv_serial to 0
+    set b3_nv_last_now to 0
+    // CSPRNG key material is initialized below after helper definitions.
+    set b3_nv_seal_key to []
+    // Scoped seal/verification cache. Entries never retain canonical state
+    // bytes or pending-buffer plaintext: each entry stores only the opaque
+    // key token, a secret-keyed polynomial fingerprint of the canonical bytes,
+    // the public seal, and the keyed MAC progress checkpoint. Entries are
+    // scrubbed whenever their token expires, is evicted, or is invalidated.
+    set b3_nv_seal_cache to []
+    // Earliest known handle expiry; lets the registry skip full sweeps while
+    // every live entry is still valid.
+    set b3_nv_next_expiry to 0
+    set _b3_vault to to (req)
+        if not is_record(req) or not ("op" is in keys(req)) then
+            _b3_fail("internal_state", "vault operation requires a request record")
+        end
+        _b3_ensure_seal_key()
+        // A local closure keeps the MAC key out of every externally callable
+        // helper; only this vault can compute or verify the state seal.
+        set b3_nvc_state_bytes to to (b3_nvcs_state)
+            if not is_record(b3_nvcs_state) then
+                _b3_fail("internal_state", "state seal requires a record")
+            end
+            if not ("kind" is in keys(b3_nvcs_state)) or not is_text(b3_nvcs_state.kind) then
+                _b3_fail("internal_state", "state seal requires a text kind")
+            end
+            if not ("key_token" is in keys(b3_nvcs_state)) or not is_text(b3_nvcs_state.key_token) then
+                _b3_fail("internal_state", "state seal requires a text key handle")
+            end
+            if not ("chunk_counter_low" is in keys(b3_nvcs_state)) or not _b3_is_u32(b3_nvcs_state.chunk_counter_low) then
+                _b3_fail("internal_state", "state seal requires a 32-bit chunk counter low word")
+            end
+            if not ("chunk_counter_high" is in keys(b3_nvcs_state)) or not _b3_is_u32(b3_nvcs_state.chunk_counter_high) then
+                _b3_fail("internal_state", "state seal requires a 32-bit chunk counter high word")
+            end
+            if not ("cv_stack" is in keys(b3_nvcs_state)) or not is_list(b3_nvcs_state.cv_stack) then
+                _b3_fail("internal_state", "state seal requires a chaining-value stack")
+            end
+            if not ("buffer" is in keys(b3_nvcs_state)) or not is_list(b3_nvcs_state.buffer) then
+                _b3_fail("internal_state", "state seal requires a byte-list buffer")
+            end
+            // Compact canonical encoding: 3-byte magic, one-byte kind code,
+            // byte-length-prefixed UTF-8 handle, counters, stack, and the raw
+            // pending buffer. Keeping the header and kind compact lets an
+            // ordinary fresh keyed state's seal fit in one 64-byte BLAKE3
+            // block, which halves registry-heavy workloads.
+            set b3_nvcs_kind_code to -1
+            if b3_nvcs_state.kind is "blake3_state" then
+                set b3_nvcs_kind_code to 1
+            end
+            if b3_nvcs_state.kind is "blake3_keyed" then
+                set b3_nvcs_kind_code to 2
+            end
+            if b3_nvcs_state.kind is "blake3_derive" then
+                set b3_nvcs_kind_code to 3
+            end
+            if b3_nvcs_state.kind is "blake3_context" then
+                set b3_nvcs_kind_code to 4
+            end
+            if b3_nvcs_kind_code < 0 then
+                _b3_fail("internal_state", "state seal requires a supported state kind")
+            end
+            set b3_nvcs_token to _b3_to_bytes(b3_nvcs_state.key_token, "key_token")
+            set b3_nvcs_bytes to [98, 51, 4, b3_nvcs_kind_code]
+            set b3_nvcs_bytes to _b3_append_u32(b3_nvcs_bytes, length(b3_nvcs_token))
+            set b3_nvcs_bytes to chain(b3_nvcs_bytes, b3_nvcs_token)
+            set b3_nvcs_bytes to _b3_append_u32(b3_nvcs_bytes, b3_nvcs_state.chunk_counter_low)
+            set b3_nvcs_bytes to _b3_append_u32(b3_nvcs_bytes, b3_nvcs_state.chunk_counter_high)
+            set b3_nvcs_bytes to _b3_append_u32(b3_nvcs_bytes, length(b3_nvcs_state.cv_stack))
+            set b3_nvcs_index to 0
+            while b3_nvcs_index < length(b3_nvcs_state.cv_stack)
+                set b3_nvcs_cv to b3_nvcs_state.cv_stack[b3_nvcs_index]
+                if not is_list(b3_nvcs_cv) or length(b3_nvcs_cv) is not 8 then
+                    _b3_fail("internal_state", "state seal stack entries must contain eight words")
+                end
+                set b3_nvcs_word_index to 0
+                while b3_nvcs_word_index < 8
+                    set b3_nvcs_word to b3_nvcs_cv[b3_nvcs_word_index]
+                    if not _b3_is_u32(b3_nvcs_word) then
+                        _b3_fail("internal_state", "state seal stack words must be 32-bit unsigned integers")
+                    end
+                    set b3_nvcs_bytes to _b3_append_u32(b3_nvcs_bytes, b3_nvcs_word)
+                    set b3_nvcs_word_index to b3_nvcs_word_index + 1
+                end
+                set b3_nvcs_index to b3_nvcs_index + 1
+            end
+            if not _b3_buffer_valid(b3_nvcs_state.buffer) then
+                _b3_fail("internal_state", "state seal requires a valid byte-list buffer")
+            end
+            // Buffer bytes extend the canonical message directly; the total
+            // message length defines the boundary, which lets the vault reuse
+            // BLAKE3 block progress across sequential buffer appends.
+            set b3_nvcs_index to 0
+            while b3_nvcs_index < length(b3_nvcs_state.buffer)
+                set b3_nvcs_bytes to push(b3_nvcs_bytes, b3_nvcs_state.buffer[b3_nvcs_index])
+                set b3_nvcs_index to b3_nvcs_index + 1
+            end
+            give back b3_nvcs_bytes
+        end
+        set b3_nvc_fingerprint to to (b3_nvfp_bytes)
+            // Secret-keyed polynomial fingerprint over all canonical bytes.
+            // Four independent 24-bit rolling hashes avoid retaining any raw
+            // canonical data while making cache-index collisions infeasible.
+            set b3_nvfp_mod to 16777213
+            set b3_nvfp_b0 to (b3_nv_seal_key[0] % 16776000) + 1009
+            set b3_nvfp_b1 to (b3_nv_seal_key[1] % 16776000) + 1013
+            set b3_nvfp_b2 to (b3_nv_seal_key[2] % 16776000) + 1019
+            set b3_nvfp_b3 to (b3_nv_seal_key[3] % 16776000) + 1021
+            set b3_nvfp_h0 to b3_nv_seal_key[4] % b3_nvfp_mod
+            set b3_nvfp_h1 to b3_nv_seal_key[5] % b3_nvfp_mod
+            set b3_nvfp_h2 to b3_nv_seal_key[6] % b3_nvfp_mod
+            set b3_nvfp_h3 to b3_nv_seal_key[7] % b3_nvfp_mod
+            set b3_nvfp_i to 0
+            while b3_nvfp_i < length(b3_nvfp_bytes)
+                set b3_nvfp_byte to b3_nvfp_bytes[b3_nvfp_i]
+                set b3_nvfp_h0 to (b3_nvfp_h0 * b3_nvfp_b0 + b3_nvfp_byte + 7) % b3_nvfp_mod
+                set b3_nvfp_h1 to (b3_nvfp_h1 * b3_nvfp_b1 + b3_nvfp_byte + 11) % b3_nvfp_mod
+                set b3_nvfp_h2 to (b3_nvfp_h2 * b3_nvfp_b2 + b3_nvfp_byte + 13) % b3_nvfp_mod
+                set b3_nvfp_h3 to (b3_nvfp_h3 * b3_nvfp_b3 + b3_nvfp_byte + 17) % b3_nvfp_mod
+                set b3_nvfp_i to b3_nvfp_i + 1
+            end
+            set b3_nvfp_len to length(b3_nvfp_bytes)
+            set b3_nvfp_h0 to (b3_nvfp_h0 * b3_nvfp_b0 + b3_nvfp_len) % b3_nvfp_mod
+            set b3_nvfp_h1 to (b3_nvfp_h1 * b3_nvfp_b1 + b3_nvfp_len) % b3_nvfp_mod
+            set b3_nvfp_h2 to (b3_nvfp_h2 * b3_nvfp_b2 + b3_nvfp_len) % b3_nvfp_mod
+            set b3_nvfp_h3 to (b3_nvfp_h3 * b3_nvfp_b3 + b3_nvfp_len) % b3_nvfp_mod
+            give back [b3_nvfp_h0, b3_nvfp_h1, b3_nvfp_h2, b3_nvfp_h3]
+        end
+        set b3_nvc_scrub_cache_entry to to (b3_nvsce_entry)
+            if not is_record(b3_nvsce_entry) then
+                give back {token: "", fp: [0, 0, 0, 0], seal: [0, 0, 0, 0, 0, 0, 0, 0], progress: {}}
+            end
+            set b3_nvsce_entry.token to ""
+            set b3_nvsce_entry.fp to [0, 0, 0, 0]
+            set b3_nvsce_entry.seal to [0, 0, 0, 0, 0, 0, 0, 0]
+            set b3_nvsce_entry.progress to {}
+            give back b3_nvsce_entry
+        end
+        set b3_nvc_cache_store to to (b3_nvcs_token, b3_nvcs_fp, b3_nvcs_seal, b3_nvcs_progress)
+            // Cache entries are keyed by (token, fingerprint). Replace an exact
+            // match in place and bound entries per token so repeated verifies
+            // of one live state cannot evict every other token's cached entry.
+            set b3_nvcs_rebuilt to []
+            set b3_nvcs_token_count to 0
+            set b3_nvcs_i to 0
+            while b3_nvcs_i < length(b3_nv_seal_cache)
+                set b3_nvcs_entry to b3_nv_seal_cache[b3_nvcs_i]
+                set b3_nvcs_tmatch to _b3_ct_equal_text(b3_nvcs_entry.token, b3_nvcs_token)
+                set b3_nvcs_fmatch to 0
+                if b3_nvc_fp_diff(b3_nvcs_entry.fp, b3_nvcs_fp) is 0 then
+                    set b3_nvcs_fmatch to 1
+                end
+                if b3_nvcs_tmatch is 1 and b3_nvcs_fmatch is 1 then
+                    set b3_nvcs_entry to b3_nvc_scrub_cache_entry(b3_nvcs_entry)
+                else
+                    if b3_nvcs_tmatch is 1 then
+                        set b3_nvcs_token_count to b3_nvcs_token_count + 1
+                    end
+                    set b3_nvcs_rebuilt to push(b3_nvcs_rebuilt, b3_nvcs_entry)
+                end
+                set b3_nvcs_i to b3_nvcs_i + 1
+            end
+            set b3_nvcs_trimmed to []
+            set b3_nvcs_removed to 0
+            set b3_nvcs_i to 0
+            while b3_nvcs_i < length(b3_nvcs_rebuilt)
+                set b3_nvcs_entry to b3_nvcs_rebuilt[b3_nvcs_i]
+                if _b3_ct_equal_text(b3_nvcs_entry.token, b3_nvcs_token) is 1 and b3_nvcs_token_count - b3_nvcs_removed >= 4 then
+                    set b3_nvcs_removed to b3_nvcs_removed + 1
+                    set b3_nvcs_entry to b3_nvc_scrub_cache_entry(b3_nvcs_entry)
+                else
+                    set b3_nvcs_trimmed to push(b3_nvcs_trimmed, b3_nvcs_entry)
+                end
+                set b3_nvcs_i to b3_nvcs_i + 1
+            end
+            if length(b3_nvcs_trimmed) >= 16 then
+                set b3_nvcs_evicted to b3_nvc_scrub_cache_entry(b3_nvcs_trimmed[0])
+                set b3_nvcs_kept to []
+                set b3_nvcs_i to 1
+                while b3_nvcs_i < length(b3_nvcs_trimmed)
+                    set b3_nvcs_kept to push(b3_nvcs_kept, b3_nvcs_trimmed[b3_nvcs_i])
+                    set b3_nvcs_i to b3_nvcs_i + 1
+                end
+                set b3_nvcs_trimmed to b3_nvcs_kept
+            end
+            set b3_nv_seal_cache to push(b3_nvcs_trimmed, {token: b3_nvcs_token, fp: _b3_copy_words(b3_nvcs_fp), seal: _b3_copy_words(b3_nvcs_seal), progress: b3_nvcs_progress})
+            give back nothing
+        end
+        set b3_nvc_fp_diff to to (b3_nvfd_a, b3_nvfd_b)
+            if not is_list(b3_nvfd_a) or not is_list(b3_nvfd_b) or length(b3_nvfd_a) is not 4 or length(b3_nvfd_b) is not 4 then
+                give back 1
+            end
+            set b3_nvfd_sum to 0
+            set b3_nvfd_i to 0
+            while b3_nvfd_i < 4
+                set b3_nvfd_delta to b3_nvfd_a[b3_nvfd_i] - b3_nvfd_b[b3_nvfd_i]
+                set b3_nvfd_sum to b3_nvfd_sum + b3_nvfd_delta * b3_nvfd_delta
+                set b3_nvfd_i to b3_nvfd_i + 1
+            end
+            give back b3_nvfd_sum
+        end
+        set b3_nvc_cache_lookup to to (b3_nvcl_token, b3_nvcl_fp)
+            // Scan every cache slot; entries are bound to (token, fingerprint)
+            // and neither comparison short-circuits or exits early.
+            set b3_nvcl_found to 0
+            set b3_nvcl_sel to -1
+            set b3_nvcl_i to 0
+            while b3_nvcl_i < length(b3_nv_seal_cache)
+                set b3_nvcl_entry to b3_nv_seal_cache[b3_nvcl_i]
+                set b3_nvcl_fmatch to 0
+                if b3_nvc_fp_diff(b3_nvcl_entry.fp, b3_nvcl_fp) is 0 then
+                    set b3_nvcl_fmatch to 1
+                end
+                set b3_nvcl_eq to _b3_ct_equal_text(b3_nvcl_entry.token, b3_nvcl_token) * b3_nvcl_fmatch
+                set b3_nvcl_found to b3_nvcl_found + b3_nvcl_eq
+                set b3_nvcl_sel to b3_nvcl_sel + (b3_nvcl_i - b3_nvcl_sel) * b3_nvcl_eq
+                set b3_nvcl_i to b3_nvcl_i + 1
+            end
+            if b3_nvcl_found > 0 and b3_nvcl_sel >= 0 and b3_nvcl_sel < length(b3_nv_seal_cache) then
+                set b3_nvcl_hit to b3_nv_seal_cache[b3_nvcl_sel]
+                give back {found: 1, seal: _b3_copy_words(b3_nvcl_hit.seal), progress: b3_nvcl_hit.progress, token: b3_nvcl_hit.token}
+            end
+            give back {found: 0, seal: [], progress: nothing, token: ""}
+        end
+        set b3_nvc_cache_scrub_token to to (b3_nvcst_token)
+            // Scrub every cache slot tied to an invalidated/expired token.
+            set b3_nvcst_kept to []
+            set b3_nvcst_i to 0
+            while b3_nvcst_i < length(b3_nv_seal_cache)
+                set b3_nvcst_entry to b3_nv_seal_cache[b3_nvcst_i]
+                if _b3_ct_equal_text(b3_nvcst_entry.token, b3_nvcst_token) is 1 then
+                    set b3_nvcst_entry to b3_nvc_scrub_cache_entry(b3_nvcst_entry)
+                else
+                    set b3_nvcst_kept to push(b3_nvcst_kept, b3_nvcst_entry)
+                end
+                set b3_nvcst_i to b3_nvcst_i + 1
+            end
+            set b3_nv_seal_cache to b3_nvcst_kept
+            give back nothing
+        end
+        set b3_nvc_seal_info to to (b3_nvcs_state, b3_nvcs_resume, b3_nvcs_commit)
+            set b3_nvcs_bytes to b3_nvc_state_bytes(b3_nvcs_state)
+            set b3_nvcs_fp to b3_nvc_fingerprint(b3_nvcs_bytes)
+            set b3_nvcs_hit to b3_nvc_cache_lookup(b3_nvcs_state.key_token, b3_nvcs_fp)
+            if b3_nvcs_hit.found is 1 then
+                give back {seal: b3_nvcs_hit.seal, progress: b3_nvcs_hit.progress, total: length(b3_nvcs_bytes), fp: b3_nvcs_fp}
+            end
+            set b3_nvcs_result to _b3_digest_with_progress(b3_nvcs_bytes, b3_nv_seal_key, B3_KEYED_HASH, b3_nvcs_resume)
+            set b3_nvcs_seal to _b3_bytes_to_words(b3_nvcs_result.bytes)
+            if b3_nvcs_commit is 1 then
+                b3_nvc_cache_store(b3_nvcs_state.key_token, b3_nvcs_fp, b3_nvcs_seal, b3_nvcs_result.progress)
+            end
+            give back {seal: _b3_copy_words(b3_nvcs_seal), progress: b3_nvcs_result.progress, total: length(b3_nvcs_bytes), fp: b3_nvcs_fp}
+        end
+        set b3_nvc_seal_words to to (b3_nvcw_state)
+            set b3_nvcw_info to b3_nvc_seal_info(b3_nvcw_state, nothing, 1)
+            give back b3_nvcw_info.seal
+        end
+        set b3_nvc_seal_words_resume to to (b3_nvcr_state, b3_nvcr_resume)
+            set b3_nvcr_info to b3_nvc_seal_info(b3_nvcr_state, b3_nvcr_resume, 1)
+            give back b3_nvcr_info.seal
+        end
+        set b3_nvc_scrub_entry to to (b3_nvce_entry)
+            // Records are value-like in Redblue lists; return a zeroed copy so
+            // the caller can commit the scrubbed record before delisting it.
+            if not is_record(b3_nvce_entry) then
+                give back {token: "", mode: "", words: [0, 0, 0, 0, 0, 0, 0, 0], expires_at: 0}
+            end
+            set b3_nvce_entry.words to [0, 0, 0, 0, 0, 0, 0, 0]
+            set b3_nvce_entry.token to ""
+            set b3_nvce_entry.mode to ""
+            set b3_nvce_entry.expires_at to 0
+            give back b3_nvce_entry
+        end
+        set b3_nvc_sweep to to (b3_nvcsw_now)
+            if b3_nv_count is 0 then
+                set b3_nv_next_expiry to 0
+                give back nothing
+            end
+            if b3_nv_next_expiry > 0 and b3_nvcsw_now < b3_nv_next_expiry then
+                give back nothing
+            end
+            set b3_nvcsw_buckets to []
+            set b3_nvcsw_count to 0
+            set b3_nvcsw_i to 0
+            while b3_nvcsw_i < length(b3_nv_registry)
+                set b3_nvcsw_bucket to b3_nv_registry[b3_nvcsw_i]
+                set b3_nvcsw_entries to []
+                set b3_nvcsw_j to 0
+                while b3_nvcsw_j < length(b3_nvcsw_bucket.entries)
+                    set b3_nvcsw_entry to b3_nvcsw_bucket.entries[b3_nvcsw_j]
+                    if b3_nvcsw_entry.expires_at > b3_nvcsw_now then
+                        set b3_nvcsw_entries to push(b3_nvcsw_entries, b3_nvcsw_entry)
+                        set b3_nvcsw_count to b3_nvcsw_count + 1
+                    else
+                        b3_nvc_cache_scrub_token(b3_nvcsw_entry.token)
+                        set b3_nvcsw_entry to b3_nvc_scrub_entry(b3_nvcsw_entry)
+                    end
+                    set b3_nvcsw_j to b3_nvcsw_j + 1
+                end
+                if length(b3_nvcsw_entries) > 0 then
+                    set b3_nvcsw_buckets to push(b3_nvcsw_buckets, {owner: b3_nvcsw_bucket.owner, entries: b3_nvcsw_entries})
+                end
+                set b3_nvcsw_i to b3_nvcsw_i + 1
+            end
+            set b3_nv_registry to b3_nvcsw_buckets
+            set b3_nv_count to b3_nvcsw_count
+            set b3_nv_next_expiry to 0
+            set b3_nvcsw_b to 0
+            while b3_nvcsw_b < length(b3_nv_registry)
+                set b3_nvcsw_entries to b3_nv_registry[b3_nvcsw_b].entries
+                set b3_nvcsw_e to 0
+                while b3_nvcsw_e < length(b3_nvcsw_entries)
+                    set b3_nvcsw_exp to b3_nvcsw_entries[b3_nvcsw_e].expires_at
+                    if b3_nv_next_expiry is 0 or b3_nvcsw_exp < b3_nv_next_expiry then
+                        set b3_nv_next_expiry to b3_nvcsw_exp
+                    end
+                    set b3_nvcsw_e to b3_nvcsw_e + 1
+                end
+                set b3_nvcsw_b to b3_nvcsw_b + 1
+            end
+            give back nothing
+        end
+        set b3_nvc_find_bucket to to (b3_nvfb_bucket_id)
+            set b3_nvfb_index to -1
+            set b3_nvfb_i to 0
+            while b3_nvfb_i < length(b3_nv_registry)
+                if b3_nv_registry[b3_nvfb_i].owner is b3_nvfb_bucket_id then
+                    set b3_nvfb_index to b3_nvfb_i
+                end
+                set b3_nvfb_i to b3_nvfb_i + 1
+            end
+            give back b3_nvfb_index
+        end
+        set b3_nvc_evict_oldest to to (b3_nvce_owner_id)
+            // Owner-scoped eviction: scrub and remove only the oldest live
+            // handle belonging to the supplied owner label. Never touches
+            // another owner's entries.
+            set b3_nvce_removed to no
+            set b3_nvce_buckets to []
+            set b3_nvce_i to 0
+            while b3_nvce_i < length(b3_nv_registry)
+                set b3_nvce_bucket to b3_nv_registry[b3_nvce_i]
+                if b3_nvce_removed is no and b3_nvce_bucket.owner is b3_nvce_owner_id and length(b3_nvce_bucket.entries) > 0 then
+                    set b3_nvce_victim to b3_nvce_bucket.entries[0]
+                    b3_nvc_cache_scrub_token(b3_nvce_victim.token)
+                    set b3_nvce_victim to b3_nvc_scrub_entry(b3_nvce_victim)
+                    set b3_nvce_kept to []
+                    set b3_nvce_j to 1
+                    while b3_nvce_j < length(b3_nvce_bucket.entries)
+                        set b3_nvce_kept to push(b3_nvce_kept, b3_nvce_bucket.entries[b3_nvce_j])
+                        set b3_nvce_j to b3_nvce_j + 1
+                    end
+                    set b3_nvce_removed to yes
+                    if length(b3_nvce_kept) > 0 then
+                        set b3_nvce_buckets to push(b3_nvce_buckets, {owner: b3_nvce_bucket.owner, entries: b3_nvce_kept})
+                    end
+                else
+                    set b3_nvce_buckets to push(b3_nvce_buckets, b3_nvce_bucket)
+                end
+                set b3_nvce_i to b3_nvce_i + 1
+            end
+            if b3_nvce_removed then
+                set b3_nv_registry to b3_nvce_buckets
+                if b3_nv_count > 0 then
+                    set b3_nv_count to b3_nv_count - 1
+                end
+                set b3_nv_next_expiry to 0
+            end
+            give back b3_nvce_removed
+        end
+        set b3_nvc_op to req.op
+        if b3_nvc_op is "mint" then
+            set b3_nvc_base to {kind: req.kind, key_token: req.key_token, chunk_counter_low: req.low, chunk_counter_high: req.high, cv_stack: req.stack, buffer: req.buffer}
+            if "resume" is in keys(req) and req.resume is not nothing then
+                set b3_nvc_seal to b3_nvc_seal_words_resume(b3_nvc_base, req.resume)
+            else
+                set b3_nvc_seal to b3_nvc_seal_words(b3_nvc_base)
+            end
+            give back {kind: req.kind, key_token: req.key_token, chunk_counter_low: req.low, chunk_counter_high: req.high, cv_stack: _b3_copy_stack(req.stack), buffer: _b3_copy_words(req.buffer), seal: b3_nvc_seal}
+        end
+        if b3_nvc_op is "verify" then
+            if not is_record(req.state) then
+                give back {ok: no, progress: nothing, total: 0}
+            end
+            if not is_list(req.state.seal) or length(req.state.seal) is not 8 then
+                give back {ok: no, progress: nothing, total: 0}
+            end
+            set b3_nvc_verify_info to b3_nvc_seal_info(req.state, nothing, 0)
+            set b3_nvc_verify_ok to _b3_ct_equal_words8(req.state.seal, b3_nvc_verify_info.seal)
+            if b3_nvc_verify_ok then
+                b3_nvc_cache_store(req.state.key_token, b3_nvc_verify_info.fp, b3_nvc_verify_info.seal, b3_nvc_verify_info.progress)
+            end
+            give back {ok: b3_nvc_verify_ok, progress: b3_nvc_verify_info.progress, total: b3_nvc_verify_info.total}
+        end
+        if b3_nvc_op is "register" then
+            if not is_text(req.mode) then
+                _b3_fail("internal_state", "key mode must be text")
+            end
+            if not is_text(req.owner) or length(req.owner) is 0 or length(req.owner) > 128 then
+                _b3_fail("invalid_owner", "key handle owner must be non-empty text of at most 128 characters")
+            end
+            if not _b3_is_finite(req.ttl_seconds) or req.ttl_seconds <= 0 then
+                _b3_fail("invalid_ttl", "key handle TTL must be a positive finite number of seconds")
+            end
+            if req.ttl_seconds > B3_KEY_TTL_MAX_SECONDS then
+                _b3_fail("invalid_ttl", "key handle TTL must not exceed " + to_text(B3_KEY_TTL_MAX_SECONDS) + " seconds")
+            end
+            set b3_nvc_now to _b3_now_seconds()
+            b3_nvc_sweep(b3_nvc_now)
+            // Accounting is aggregated per owner label (independent of key
+            // material). At the owner cap, recycle only that owner's oldest
+            // handle; at global pressure, likewise recycle only the requesting
+            // owner's oldest handle and fail closed if the requester owns none.
+            set b3_nvc_bucket_id to _b3_key_bucket(req.owner, req.words)
+            set b3_nvc_bucket_index to b3_nvc_find_bucket(b3_nvc_bucket_id)
+            if b3_nvc_bucket_index >= 0 then
+                if length(b3_nv_registry[b3_nvc_bucket_index].entries) >= B3_KEY_OWNER_MAX then
+                    b3_nvc_evict_oldest(b3_nvc_bucket_id)
+                    set b3_nvc_bucket_index to b3_nvc_find_bucket(b3_nvc_bucket_id)
+                end
+            end
+            if b3_nv_count >= B3_KEY_REGISTRY_MAX then
+                set b3_nvc_evicted to b3_nvc_evict_oldest(b3_nvc_bucket_id)
+                if b3_nvc_evicted is no then
+                    _b3_fail("key_registry_limit", "key handle registry is full; invalidate unused states or wait for TTL expiry")
+                end
+                set b3_nvc_bucket_index to b3_nvc_find_bucket(b3_nvc_bucket_id)
+            end
+            set b3_nvc_token to "k:" + uuid.generate() + ":" + to_text(b3_nv_serial)
+            set b3_nv_serial to b3_nv_serial + 1
+            set b3_nvc_words to _b3_copy_words(req.words)
+            set req.words to [0, 0, 0, 0, 0, 0, 0, 0]
+            set b3_nvc_new_entry to {token: b3_nvc_token, mode: req.mode, words: b3_nvc_words, expires_at: b3_nvc_now + req.ttl_seconds}
+            if b3_nv_next_expiry is 0 or b3_nvc_new_entry.expires_at < b3_nv_next_expiry then
+                set b3_nv_next_expiry to b3_nvc_new_entry.expires_at
+            end
+            if b3_nvc_bucket_index >= 0 then
+                set b3_nvc_bucket to b3_nv_registry[b3_nvc_bucket_index]
+                set b3_nvc_bucket_entries to push(b3_nvc_bucket.entries, b3_nvc_new_entry)
+                set b3_nvc_updated_buckets to []
+                set b3_nvc_i to 0
+                while b3_nvc_i < length(b3_nv_registry)
+                    if b3_nvc_i is b3_nvc_bucket_index then
+                        set b3_nvc_updated_buckets to push(b3_nvc_updated_buckets, {owner: b3_nvc_bucket.owner, entries: b3_nvc_bucket_entries})
+                    else
+                        set b3_nvc_updated_buckets to push(b3_nvc_updated_buckets, b3_nv_registry[b3_nvc_i])
+                    end
+                    set b3_nvc_i to b3_nvc_i + 1
+                end
+                set b3_nv_registry to b3_nvc_updated_buckets
+            else
+                set b3_nv_registry to push(b3_nv_registry, {owner: b3_nvc_bucket_id, entries: [b3_nvc_new_entry]})
+            end
+            set b3_nv_count to b3_nv_count + 1
+            give back b3_nvc_token
+        end
+        if b3_nvc_op is "resolve" then
+            if not is_text(req.token) then
+                give back nothing
+            end
+            if _b3_ct_equal_text(req.token, _b3_iv_token) is 1 then
+                if req.mode is "blake3_state" or req.mode is "blake3_context" then
+                    give back _b3_copy_words(B3_IV)
+                end
+                give back nothing
+            end
+            set b3_nvc_res_now to _b3_now_seconds()
+            // Scan the entire registry in a fixed order and compare tokens
+            // with a full-width, non-short-circuiting byte comparison. The
+            // selected key words are accumulated arithmetically so handle
+            // position, membership, mode, and expiry do not cause an early
+            // return or a registry-size-dependent error path.
+            set b3_nvc_sel0 to 0
+            set b3_nvc_sel1 to 0
+            set b3_nvc_sel2 to 0
+            set b3_nvc_sel3 to 0
+            set b3_nvc_sel4 to 0
+            set b3_nvc_sel5 to 0
+            set b3_nvc_sel6 to 0
+            set b3_nvc_sel7 to 0
+            set b3_nvc_found to 0
+            set b3_nvc_i to 0
+            while b3_nvc_i < length(b3_nv_registry)
+                set b3_nvc_bucket to b3_nv_registry[b3_nvc_i]
+                set b3_nvc_j to 0
+                while b3_nvc_j < length(b3_nvc_bucket.entries)
+                    set b3_nvc_entry to b3_nvc_bucket.entries[b3_nvc_j]
+                    set b3_nvc_token_match to _b3_ct_equal_text(b3_nvc_entry.token, req.token)
+                    set b3_nvc_mode_match to _b3_ct_equal_text(b3_nvc_entry.mode, req.mode)
+                    set b3_nvc_live to 0
+                    if b3_nvc_entry.expires_at > b3_nvc_res_now then
+                        set b3_nvc_live to 1
+                    end
+                    set b3_nvc_valid to b3_nvc_token_match * b3_nvc_mode_match * b3_nvc_live
+                    set b3_nvc_found to b3_nvc_found + b3_nvc_valid
+                    set b3_nvc_sel0 to b3_nvc_sel0 + (b3_nvc_entry.words[0] - b3_nvc_sel0) * b3_nvc_valid
+                    set b3_nvc_sel1 to b3_nvc_sel1 + (b3_nvc_entry.words[1] - b3_nvc_sel1) * b3_nvc_valid
+                    set b3_nvc_sel2 to b3_nvc_sel2 + (b3_nvc_entry.words[2] - b3_nvc_sel2) * b3_nvc_valid
+                    set b3_nvc_sel3 to b3_nvc_sel3 + (b3_nvc_entry.words[3] - b3_nvc_sel3) * b3_nvc_valid
+                    set b3_nvc_sel4 to b3_nvc_sel4 + (b3_nvc_entry.words[4] - b3_nvc_sel4) * b3_nvc_valid
+                    set b3_nvc_sel5 to b3_nvc_sel5 + (b3_nvc_entry.words[5] - b3_nvc_sel5) * b3_nvc_valid
+                    set b3_nvc_sel6 to b3_nvc_sel6 + (b3_nvc_entry.words[6] - b3_nvc_sel6) * b3_nvc_valid
+                    set b3_nvc_sel7 to b3_nvc_sel7 + (b3_nvc_entry.words[7] - b3_nvc_sel7) * b3_nvc_valid
+                    set b3_nvc_j to b3_nvc_j + 1
+                end
+                set b3_nvc_i to b3_nvc_i + 1
+            end
+            if b3_nvc_found > 0 then
+                give back [b3_nvc_sel0, b3_nvc_sel1, b3_nvc_sel2, b3_nvc_sel3, b3_nvc_sel4, b3_nvc_sel5, b3_nvc_sel6, b3_nvc_sel7]
+            end
+            give back nothing
+        end
+        if b3_nvc_op is "remove" then
+            if not is_text(req.token) or _b3_ct_equal_text(req.token, _b3_iv_token) is 1 then
+                give back no
+            end
+            set b3_nvc_removed to no
+            // First commit a scrubbed copy of every matching entry into the
+            // registry, then delist the scrubbed records.
+            set b3_nvc_scrub_buckets to []
+            set b3_nvc_i to 0
+            while b3_nvc_i < length(b3_nv_registry)
+                set b3_nvc_bucket to b3_nv_registry[b3_nvc_i]
+                set b3_nvc_scrub_entries to []
+                set b3_nvc_j to 0
+                while b3_nvc_j < length(b3_nvc_bucket.entries)
+                    set b3_nvc_entry to b3_nvc_bucket.entries[b3_nvc_j]
+                    if _b3_ct_equal_text(b3_nvc_entry.token, req.token) is 1 then
+                        set b3_nvc_removed to yes
+                        set b3_nvc_entry to b3_nvc_scrub_entry(b3_nvc_entry)
+                    end
+                    set b3_nvc_scrub_entries to push(b3_nvc_scrub_entries, b3_nvc_entry)
+                    set b3_nvc_j to b3_nvc_j + 1
+                end
+                if length(b3_nvc_scrub_entries) > 0 then
+                    set b3_nvc_scrub_buckets to push(b3_nvc_scrub_buckets, {owner: b3_nvc_bucket.owner, entries: b3_nvc_scrub_entries})
+                end
+                set b3_nvc_i to b3_nvc_i + 1
+            end
+            set b3_nv_registry to b3_nvc_scrub_buckets
+            set b3_nvc_delist_buckets to []
+            set b3_nvc_i to 0
+            while b3_nvc_i < length(b3_nv_registry)
+                set b3_nvc_bucket to b3_nv_registry[b3_nvc_i]
+                set b3_nvc_kept to []
+                set b3_nvc_j to 0
+                while b3_nvc_j < length(b3_nvc_bucket.entries)
+                    set b3_nvc_entry to b3_nvc_bucket.entries[b3_nvc_j]
+                    if b3_nvc_entry.token is not "" then
+                        set b3_nvc_kept to push(b3_nvc_kept, b3_nvc_entry)
+                    end
+                    set b3_nvc_j to b3_nvc_j + 1
+                end
+                if length(b3_nvc_kept) > 0 then
+                    set b3_nvc_delist_buckets to push(b3_nvc_delist_buckets, {owner: b3_nvc_bucket.owner, entries: b3_nvc_kept})
+                end
+                set b3_nvc_i to b3_nvc_i + 1
+            end
+            set b3_nv_registry to b3_nvc_delist_buckets
+            set b3_nv_count to 0
+            set b3_nvc_i to 0
+            while b3_nvc_i < length(b3_nv_registry)
+                set b3_nv_count to b3_nv_count + length(b3_nv_registry[b3_nvc_i].entries)
+                set b3_nvc_i to b3_nvc_i + 1
+            end
+            // Force the next sweep to recompute the earliest expiry after
+            // removals, since the removed entry may have been the minimum,
+            // and scrub any cached seal/progress state for the token.
+            set b3_nv_next_expiry to 0
+            b3_nvc_cache_scrub_token(req.token)
+            give back b3_nvc_removed
+        end
+        if b3_nvc_op is "scrub_cache" then
+            if is_text(req.token) then
+                b3_nvc_cache_scrub_token(req.token)
+            end
+            give back nothing
+        end
+        if b3_nvc_op is "size" then
+            b3_nvc_sweep(_b3_now_seconds())
+            give back b3_nv_count
+        end
+        _b3_fail("internal_state", "unknown vault operation")
+        give back nothing
+    end
+
+
+    to _b3_fail(kind, detail)
+        assert(no, "crypto_blake3: " + kind + ": " + detail)
+        give back nothing
+    end
+
+    to _b3_ok(bytes)
+        give back {ok: yes, kind: "ok", detail: "", bytes: bytes}
+    end
+
+    to _b3_err(kind, detail)
+        give back {ok: no, kind: kind, detail: detail, bytes: []}
+    end
+
+    to _b3_is_finite(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not value then
+            give back no
+        end
+        if value - value is not 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _b3_is_u32(value)
+        if not _b3_is_finite(value) then
+            give back no
+        end
+        if value is not math.floor(value) then
+            give back no
+        end
+        if value < 0 or value > B3_U32_MAX then
+            give back no
+        end
+        give back yes
+    end
+
+    to _b3_is_byte(value)
+        if not _b3_is_finite(value) then
+            give back no
+        end
+        if value is not math.floor(value) then
+            give back no
+        end
+        if value < 0 or value > 255 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _b3_kind_flags(kind)
+        if kind is "blake3_keyed" then
+            give back B3_KEYED_HASH
+        end
+        if kind is "blake3_derive" then
+            give back B3_DERIVE_KEY_MATERIAL
+        end
+        if kind is "blake3_context" then
+            give back B3_DERIVE_KEY_CONTEXT
+        end
+        give back 0
+    end
+
+    to _b3_is_state_kind(kind)
+        set b3_sk_index to 0
+        while b3_sk_index < length(B3_STATE_KINDS)
+            if B3_STATE_KINDS[b3_sk_index] is kind then
+                give back yes
+            end
+            set b3_sk_index to b3_sk_index + 1
+        end
+        give back no
+    end
+
+    to _b3_bytes_to_words(values)
+        if not is_list(values) then
+            _b3_fail("internal_state", "byte list is required to build chaining words")
+        end
+        if length(values) % 4 is not 0 then
+            _b3_fail("internal_state", "byte list length must be a multiple of four")
+        end
+        set b3_bw_out to []
+        set b3_bw_pos to 0
+        while b3_bw_pos < length(values)
+            set b3_bw_word to 0
+            set b3_bw_off to 0
+            while b3_bw_off < 4
+                set b3_bw_word to b3_bw_word + values[b3_bw_pos + b3_bw_off] * B3_POW2[b3_bw_off * 8]
+                set b3_bw_off to b3_bw_off + 1
+            end
+            set b3_bw_out to push(b3_bw_out, b3_bw_word)
+            set b3_bw_pos to b3_bw_pos + 4
+        end
+        give back b3_bw_out
+    end
+
+    to _b3_to_bytes_result(value, label)
+        if is_text(value) then
+            try
+                set b3_tbr_encoded to bytes.from_text(value)
+                // Redblue text is Unicode scalar based, so this only rejects a
+                // value that reached us through a host boundary with an
+                // unpaired surrogate (which encodes as U+FFFD and would not
+                // round-trip).
+                if bytes.text(b3_tbr_encoded) is not value then
+                    give back _b3_err("invalid_data", label + " text contains an unpaired surrogate")
+                end
+                give back _b3_ok(b3_tbr_encoded)
+            catch error of Runtime failure
+                give back _b3_err("invalid_data", label + " text could not be encoded as UTF-8 bytes")
+            end
+        end
+        if not is_list(value) then
+            give back _b3_err("invalid_data", label + " must be text or a list of byte values")
+        end
+        set b3_tbr_index to 0
+        while b3_tbr_index < length(value)
+            set b3_tbr_item to value[b3_tbr_index]
+            if not _b3_is_byte(b3_tbr_item) then
+                give back _b3_err("invalid_byte", label + " byte at index " + to_text(b3_tbr_index) + " must be a whole number between 0 and 255")
+            end
+            set b3_tbr_index to b3_tbr_index + 1
+        end
+        give back _b3_ok(value)
+    end
+
+    to _b3_to_bytes(value, label)
+        set b3_tb_checked to _b3_to_bytes_result(value, label)
+        if b3_tb_checked.ok is no then
+            _b3_fail(b3_tb_checked.kind, b3_tb_checked.detail)
+        end
+        give back b3_tb_checked.bytes
+    end
+
+    to _b3_xor4(left, right)
+        // Nibble XOR via the constant 16x16 table.
+        give back B3_XOR_NIBBLE[(left % 16) * 16 + right % 16]
+    end
+
+    to _b3_xor8(left, right)
+        set b3_x8_lo to B3_XOR_NIBBLE[(left % 16) * 16 + right % 16]
+        set b3_x8_hi to B3_XOR_NIBBLE[(math.floor(left / 16) % 16) * 16 + math.floor(right / 16) % 16]
+        give back b3_x8_lo + b3_x8_hi * 16
+    end
+
+    to _b3_xor32(left, right)
+        set b3_x32_l to left
+        set b3_x32_r to right
+        set b3_x32_out to B3_XOR_NIBBLE[(b3_x32_l % 16) * 16 + b3_x32_r % 16]
+        set b3_x32_l to math.floor(b3_x32_l / 16)
+        set b3_x32_r to math.floor(b3_x32_r / 16)
+        set b3_x32_out to b3_x32_out + B3_XOR_NIBBLE[(b3_x32_l % 16) * 16 + b3_x32_r % 16] * 16
+        set b3_x32_l to math.floor(b3_x32_l / 16)
+        set b3_x32_r to math.floor(b3_x32_r / 16)
+        set b3_x32_out to b3_x32_out + B3_XOR_NIBBLE[(b3_x32_l % 16) * 16 + b3_x32_r % 16] * 256
+        set b3_x32_l to math.floor(b3_x32_l / 16)
+        set b3_x32_r to math.floor(b3_x32_r / 16)
+        set b3_x32_out to b3_x32_out + B3_XOR_NIBBLE[(b3_x32_l % 16) * 16 + b3_x32_r % 16] * 4096
+        set b3_x32_l to math.floor(b3_x32_l / 16)
+        set b3_x32_r to math.floor(b3_x32_r / 16)
+        set b3_x32_out to b3_x32_out + B3_XOR_NIBBLE[(b3_x32_l % 16) * 16 + b3_x32_r % 16] * 65536
+        set b3_x32_l to math.floor(b3_x32_l / 16)
+        set b3_x32_r to math.floor(b3_x32_r / 16)
+        set b3_x32_out to b3_x32_out + B3_XOR_NIBBLE[(b3_x32_l % 16) * 16 + b3_x32_r % 16] * 1048576
+        set b3_x32_l to math.floor(b3_x32_l / 16)
+        set b3_x32_r to math.floor(b3_x32_r / 16)
+        set b3_x32_out to b3_x32_out + B3_XOR_NIBBLE[(b3_x32_l % 16) * 16 + b3_x32_r % 16] * 16777216
+        set b3_x32_l to math.floor(b3_x32_l / 16)
+        set b3_x32_r to math.floor(b3_x32_r / 16)
+        set b3_x32_out to b3_x32_out + B3_XOR_NIBBLE[(b3_x32_l % 16) * 16 + b3_x32_r % 16] * 268435456
+        give back b3_x32_out
+    end
+
+    to _b3_add32(left, right)
+        give back (left + right) % B3_U32_SPAN
+    end
+
+    to _b3_rotr(value, count)
+        if count is 0 then
+            give back value
+        end
+        give back math.floor(value / B3_POW2[count]) + value % B3_POW2[count] * B3_POW2[32 - count]
+    end
+
+    to _b3_g(a, b, c, d, mx, my)
+        set b3_g_a to _b3_add32(_b3_add32(a, b), mx)
+        set b3_g_d to _b3_rotr(_b3_xor32(d, b3_g_a), 16)
+        set b3_g_c to _b3_add32(c, b3_g_d)
+        set b3_g_b to _b3_rotr(_b3_xor32(b, b3_g_c), 12)
+        set b3_g_a to _b3_add32(_b3_add32(b3_g_a, b3_g_b), my)
+        set b3_g_d to _b3_rotr(_b3_xor32(b3_g_d, b3_g_a), 8)
+        set b3_g_c to _b3_add32(b3_g_c, b3_g_d)
+        set b3_g_b to _b3_rotr(_b3_xor32(b3_g_b, b3_g_c), 7)
+        give back [b3_g_a, b3_g_b, b3_g_c, b3_g_d]
+    end
+
+    to _b3_round(s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, block, schedule)
+        // Inlined G rounds avoid per-G function call and list allocation overhead.
+        set b3_r_a to s0
+        set b3_r_b to s4
+        set b3_r_c to s8
+        set b3_r_d to s12
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[0]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 65536) + b3_r_x % 65536 * 65536
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 4096) + b3_r_x % 4096 * 1048576
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[1]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 256) + b3_r_x % 256 * 16777216
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 128) + b3_r_x % 128 * 33554432
+        set s0 to b3_r_a
+        set s4 to b3_r_b
+        set s8 to b3_r_c
+        set s12 to b3_r_d
+        set b3_r_a to s1
+        set b3_r_b to s5
+        set b3_r_c to s9
+        set b3_r_d to s13
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[2]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 65536) + b3_r_x % 65536 * 65536
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 4096) + b3_r_x % 4096 * 1048576
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[3]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 256) + b3_r_x % 256 * 16777216
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 128) + b3_r_x % 128 * 33554432
+        set s1 to b3_r_a
+        set s5 to b3_r_b
+        set s9 to b3_r_c
+        set s13 to b3_r_d
+        set b3_r_a to s2
+        set b3_r_b to s6
+        set b3_r_c to s10
+        set b3_r_d to s14
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[4]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 65536) + b3_r_x % 65536 * 65536
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 4096) + b3_r_x % 4096 * 1048576
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[5]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 256) + b3_r_x % 256 * 16777216
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 128) + b3_r_x % 128 * 33554432
+        set s2 to b3_r_a
+        set s6 to b3_r_b
+        set s10 to b3_r_c
+        set s14 to b3_r_d
+        set b3_r_a to s3
+        set b3_r_b to s7
+        set b3_r_c to s11
+        set b3_r_d to s15
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[6]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 65536) + b3_r_x % 65536 * 65536
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 4096) + b3_r_x % 4096 * 1048576
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[7]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 256) + b3_r_x % 256 * 16777216
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 128) + b3_r_x % 128 * 33554432
+        set s3 to b3_r_a
+        set s7 to b3_r_b
+        set s11 to b3_r_c
+        set s15 to b3_r_d
+        set b3_r_a to s0
+        set b3_r_b to s5
+        set b3_r_c to s10
+        set b3_r_d to s15
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[8]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 65536) + b3_r_x % 65536 * 65536
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 4096) + b3_r_x % 4096 * 1048576
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[9]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 256) + b3_r_x % 256 * 16777216
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 128) + b3_r_x % 128 * 33554432
+        set s0 to b3_r_a
+        set s5 to b3_r_b
+        set s10 to b3_r_c
+        set s15 to b3_r_d
+        set b3_r_a to s1
+        set b3_r_b to s6
+        set b3_r_c to s11
+        set b3_r_d to s12
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[10]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 65536) + b3_r_x % 65536 * 65536
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 4096) + b3_r_x % 4096 * 1048576
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[11]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 256) + b3_r_x % 256 * 16777216
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 128) + b3_r_x % 128 * 33554432
+        set s1 to b3_r_a
+        set s6 to b3_r_b
+        set s11 to b3_r_c
+        set s12 to b3_r_d
+        set b3_r_a to s2
+        set b3_r_b to s7
+        set b3_r_c to s8
+        set b3_r_d to s13
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[12]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 65536) + b3_r_x % 65536 * 65536
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 4096) + b3_r_x % 4096 * 1048576
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[13]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 256) + b3_r_x % 256 * 16777216
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 128) + b3_r_x % 128 * 33554432
+        set s2 to b3_r_a
+        set s7 to b3_r_b
+        set s8 to b3_r_c
+        set s13 to b3_r_d
+        set b3_r_a to s3
+        set b3_r_b to s4
+        set b3_r_c to s9
+        set b3_r_d to s14
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[14]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 65536) + b3_r_x % 65536 * 65536
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 4096) + b3_r_x % 4096 * 1048576
+        set b3_r_a to (b3_r_a + b3_r_b + block[schedule[15]]) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_d, b3_r_a)
+        set b3_r_d to math.floor(b3_r_x / 256) + b3_r_x % 256 * 16777216
+        set b3_r_c to (b3_r_c + b3_r_d) % B3_U32_SPAN
+        set b3_r_x to _b3_xor32(b3_r_b, b3_r_c)
+        set b3_r_b to math.floor(b3_r_x / 128) + b3_r_x % 128 * 33554432
+        set s3 to b3_r_a
+        set s4 to b3_r_b
+        set s9 to b3_r_c
+        set s14 to b3_r_d
+        give back [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15]
+    end
+
+    to _b3_compress(cv, block, counter_low, counter_high, block_len, flags)
+        set b3_c_state to [cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7], B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3], counter_low, counter_high, block_len, flags]
+        set b3_c_round to 0
+        while b3_c_round < 7
+            set b3_c_state to _b3_round(b3_c_state[0], b3_c_state[1], b3_c_state[2], b3_c_state[3], b3_c_state[4], b3_c_state[5], b3_c_state[6], b3_c_state[7], b3_c_state[8], b3_c_state[9], b3_c_state[10], b3_c_state[11], b3_c_state[12], b3_c_state[13], b3_c_state[14], b3_c_state[15], block, B3_MSG_SCHEDULE[b3_c_round])
+            set b3_c_round to b3_c_round + 1
+        end
+        set b3_c_out to []
+        set b3_c_index to 0
+        while b3_c_index < 8
+            set b3_c_out to push(b3_c_out, _b3_xor32(b3_c_state[b3_c_index], b3_c_state[b3_c_index + 8]))
+            set b3_c_index to b3_c_index + 1
+        end
+        set b3_c_index to 0
+        while b3_c_index < 8
+            set b3_c_out to push(b3_c_out, _b3_xor32(b3_c_state[b3_c_index + 8], cv[b3_c_index]))
+            set b3_c_index to b3_c_index + 1
+        end
+        give back b3_c_out
+    end
+
+    to _b3_block_words(data, offset, block_len)
+        if not is_list(data) then
+            _b3_fail("internal_state", "_b3_block_words requires a byte list")
+        end
+        if not _b3_is_u32(offset) then
+            _b3_fail("internal_state", "_b3_block_words offset must be a non-negative 32-bit whole number")
+        end
+        if not _b3_is_finite(block_len) or block_len is not math.floor(block_len) or block_len < 0 then
+            _b3_fail("internal_state", "_b3_block_words block length must be a non-negative whole number")
+        end
+        if offset > length(data) then
+            _b3_fail("internal_state", "_b3_block_words offset exceeds the data length")
+        end
+        set b3_bw_len to block_len
+        if b3_bw_len > B3_BLOCK_LEN then
+            set b3_bw_len to B3_BLOCK_LEN
+        end
+        if b3_bw_len > length(data) - offset then
+            set b3_bw_len to length(data) - offset
+        end
+        set b3_bw_words to []
+        set b3_bw_index to 0
+        while b3_bw_index < 16
+            set b3_bw_base to b3_bw_index * 4
+            set b3_bw_word to 0
+            set b3_bw_byte to 0
+            while b3_bw_byte < 4
+                set b3_bw_pos to b3_bw_base + b3_bw_byte
+                if b3_bw_pos < b3_bw_len then
+                    set b3_bw_word to b3_bw_word + data[offset + b3_bw_pos] * B3_POW2[b3_bw_byte * 8]
+                end
+                set b3_bw_byte to b3_bw_byte + 1
+            end
+            set b3_bw_words to push(b3_bw_words, b3_bw_word)
+            set b3_bw_index to b3_bw_index + 1
+        end
+        give back b3_bw_words
+    end
+
+    to _b3_block_words_full(data, offset)
+        // Fast path for a complete 64-byte block; avoids per-byte branches and
+        // pow-table lookups on the hot compression path.
+        set b3_bwf_out to []
+        set b3_bwf_index to 0
+        while b3_bwf_index < 16
+            set b3_bwf_base to offset + b3_bwf_index * 4
+            set b3_bwf_word to data[b3_bwf_base] + data[b3_bwf_base + 1] * 256 + data[b3_bwf_base + 2] * 65536 + data[b3_bwf_base + 3] * 16777216
+            set b3_bwf_out to push(b3_bwf_out, b3_bwf_word)
+            set b3_bwf_index to b3_bwf_index + 1
+        end
+        give back b3_bwf_out
+    end
+
+    to _b3_first8(words)
+        give back [words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]]
+    end
+
+    to _b3_chunk_output_keyed(chunk_bytes, counter_low, counter_high, key_words, base_flags)
+        set b3_co_total to length(chunk_bytes)
+        set b3_co_blocks to 1
+        if b3_co_total > 0 then
+            set b3_co_blocks to math.floor((b3_co_total - 1) / B3_BLOCK_LEN) + 1
+        end
+        set b3_co_cv to key_words
+        set b3_co_index to 0
+        while b3_co_index < b3_co_blocks
+            set b3_co_start to b3_co_index * B3_BLOCK_LEN
+            set b3_co_block_len to b3_co_total - b3_co_start
+            if b3_co_block_len > B3_BLOCK_LEN then
+                set b3_co_block_len to B3_BLOCK_LEN
+            end
+            if b3_co_block_len is B3_BLOCK_LEN then
+                set b3_co_words to _b3_block_words_full(chunk_bytes, b3_co_start)
+            else
+                set b3_co_words to _b3_block_words(chunk_bytes, b3_co_start, b3_co_block_len)
+            end
+            set b3_co_flags to base_flags
+            if b3_co_index is 0 then
+                set b3_co_flags to b3_co_flags + B3_CHUNK_START
+            end
+            if b3_co_index is b3_co_blocks - 1 then
+                give back {input_cv: b3_co_cv, block_words: b3_co_words, counter_low: counter_low, counter_high: counter_high, block_len: b3_co_block_len, flags: b3_co_flags + B3_CHUNK_END}
+            end
+            set b3_co_compressed to _b3_compress(b3_co_cv, b3_co_words, counter_low, counter_high, b3_co_block_len, b3_co_flags)
+            set b3_co_cv to _b3_first8(b3_co_compressed)
+            set b3_co_index to b3_co_index + 1
+        end
+        give back {input_cv: b3_co_cv, block_words: _b3_block_words(chunk_bytes, 0, 0), counter_low: counter_low, counter_high: counter_high, block_len: 0, flags: base_flags + B3_CHUNK_START + B3_CHUNK_END}
+    end
+
+    to _b3_chunk_output(chunk_bytes, counter_low, counter_high)
+        give back _b3_chunk_output_keyed(chunk_bytes, counter_low, counter_high, B3_IV, 0)
+    end
+
+    to _b3_output_cv(output)
+        set b3_oc_words to _b3_compress(output.input_cv, output.block_words, output.counter_low, output.counter_high, output.block_len, output.flags)
+        give back _b3_first8(b3_oc_words)
+    end
+
+    to _b3_parent_output_keyed(left_cv, right_cv, key_words, base_flags)
+        set b3_po_words to []
+        set b3_po_index to 0
+        while b3_po_index < 8
+            set b3_po_words to push(b3_po_words, left_cv[b3_po_index])
+            set b3_po_index to b3_po_index + 1
+        end
+        set b3_po_index to 0
+        while b3_po_index < 8
+            set b3_po_words to push(b3_po_words, right_cv[b3_po_index])
+            set b3_po_index to b3_po_index + 1
+        end
+        give back {input_cv: key_words, block_words: b3_po_words, counter_low: 0, counter_high: 0, block_len: B3_BLOCK_LEN, flags: B3_PARENT + base_flags}
+    end
+
+    to _b3_parent_output(left_cv, right_cv)
+        give back _b3_parent_output_keyed(left_cv, right_cv, B3_IV, 0)
+    end
+
+    to _b3_increment_counter(low, high, kind)
+        if low >= B3_U32_MAX and high >= B3_U32_MAX then
+            _b3_fail(kind, "64-bit counter would overflow")
+        end
+        if low >= B3_U32_MAX then
+            give back [0, high + 1]
+        end
+        give back [low + 1, high]
+    end
+
+    to _b3_halve_counter(low, high)
+        give back [math.floor(low / 2) + (high % 2) * 2147483648, math.floor(high / 2)]
+    end
+
+    to _b3_push_stack(stack, cv)
+        give back push(stack, cv)
+    end
+
+    to _b3_pop_stack(stack)
+        if length(stack) is 0 then
+            _b3_fail("internal_state", "cannot pop an empty chaining-value stack")
+        end
+        set b3_ps_out to []
+        set b3_ps_index to 0
+        while b3_ps_index < length(stack) - 1
+            set b3_ps_out to push(b3_ps_out, stack[b3_ps_index])
+            set b3_ps_index to b3_ps_index + 1
+        end
+        give back {stack: b3_ps_out, value: stack[length(stack) - 1]}
+    end
+
+    to _b3_add_chunk_cv_keyed(stack, new_cv, total_low, total_high, key_words, base_flags)
+        set b3_ac_stack to stack
+        set b3_ac_cv to new_cv
+        set b3_ac_low to total_low
+        set b3_ac_high to total_high
+        while b3_ac_low % 2 is 0
+            set b3_ac_popped to _b3_pop_stack(b3_ac_stack)
+            set b3_ac_stack to b3_ac_popped.stack
+            set b3_ac_cv to _b3_output_cv(_b3_parent_output_keyed(b3_ac_popped.value, b3_ac_cv, key_words, base_flags))
+            set b3_ac_halved to _b3_halve_counter(b3_ac_low, b3_ac_high)
+            set b3_ac_low to b3_ac_halved[0]
+            set b3_ac_high to b3_ac_halved[1]
+        end
+        give back _b3_push_stack(b3_ac_stack, b3_ac_cv)
+    end
+
+    to _b3_add_chunk_cv(stack, new_cv, total_low, total_high)
+        give back _b3_add_chunk_cv_keyed(stack, new_cv, total_low, total_high, B3_IV, 0)
+    end
+
+    to _b3_slice_bytes(values, start, count)
+        if not is_list(values) then
+            _b3_fail("internal_state", "_b3_slice_bytes requires a list")
+        end
+        if not _b3_is_finite(start) or start is not math.floor(start) then
+            _b3_fail("internal_state", "_b3_slice_bytes start must be a whole number")
+        end
+        if not _b3_is_finite(count) or count is not math.floor(count) then
+            _b3_fail("internal_state", "_b3_slice_bytes count must be a whole number")
+        end
+        set b3_sl_out to []
+        set b3_sl_start to start
+        set b3_sl_count to count
+        if b3_sl_start < 0 then
+            set b3_sl_start to 0
+        end
+        if b3_sl_count < 0 then
+            set b3_sl_count to 0
+        end
+        set b3_sl_end to b3_sl_start + b3_sl_count
+        if b3_sl_end > length(values) then
+            set b3_sl_end to length(values)
+        end
+        set b3_sl_index to b3_sl_start
+        while b3_sl_index < b3_sl_end
+            set b3_sl_out to push(b3_sl_out, values[b3_sl_index])
+            set b3_sl_index to b3_sl_index + 1
+        end
+        give back b3_sl_out
+    end
+
+    to _b3_append_u32(bytes, word)
+        set b3_au_out to bytes
+        set b3_au_word to word
+        if not _b3_is_u32(b3_au_word) then
+            _b3_fail("internal_state", "cannot encode a non-u32 word into the state seal")
+        end
+        set b3_au_shift to 0
+        while b3_au_shift < 32
+            set b3_au_out to push(b3_au_out, math.floor(b3_au_word / B3_POW2[b3_au_shift]) % 256)
+            set b3_au_shift to b3_au_shift + 8
+        end
+        give back b3_au_out
+    end
+
+    to _b3_copy_words(values)
+        if not is_list(values) then
+            give back []
+        end
+        give back chain([], values)
+    end
+
+    to _b3_buffer_valid(values)
+        if not is_list(values) then
+            give back no
+        end
+        set b3_bv_i to 0
+        set b3_bv_n to length(values)
+        while b3_bv_i < b3_bv_n
+            set b3_bv_v to values[b3_bv_i]
+            if not is_number(b3_bv_v) then
+                give back no
+            end
+            if b3_bv_v is not b3_bv_v or b3_bv_v - b3_bv_v is not 0 then
+                give back no
+            end
+            if b3_bv_v is not math.floor(b3_bv_v) or b3_bv_v < 0 or b3_bv_v > 255 then
+                give back no
+            end
+            set b3_bv_i to b3_bv_i + 1
+        end
+        give back yes
+    end
+
+    to _b3_ct_equal_text(left, right)
+        // Best-effort constant-time token equality returning numeric 1 or 0:
+        // encode both values, pad both to one shared width, then scan every
+        // byte with no early exit and fold the length difference into the
+        // accumulator. No per-byte or per-prefix short-circuit is taken.
+        if not is_text(left) or not is_text(right) then
+            give back 0
+        end
+        set b3_ctt_left to bytes.from_text(left)
+        set b3_ctt_right to bytes.from_text(right)
+        set b3_ctt_len_diff to length(b3_ctt_left) - length(b3_ctt_right)
+        set b3_ctt_width to length(b3_ctt_left)
+        if length(b3_ctt_right) > b3_ctt_width then
+            set b3_ctt_width to length(b3_ctt_right)
+        end
+        while length(b3_ctt_left) < b3_ctt_width
+            append("b3_ctt_left", 0)
+        end
+        while length(b3_ctt_right) < b3_ctt_width
+            append("b3_ctt_right", 0)
+        end
+        set b3_ctt_diff to b3_ctt_len_diff * b3_ctt_len_diff
+        set b3_ctt_i to 0
+        while b3_ctt_i < b3_ctt_width
+            set b3_ctt_delta to b3_ctt_left[b3_ctt_i] - b3_ctt_right[b3_ctt_i]
+            set b3_ctt_diff to b3_ctt_diff + b3_ctt_delta * b3_ctt_delta
+            set b3_ctt_i to b3_ctt_i + 1
+        end
+        if b3_ctt_diff is 0 then
+            give back 1
+        end
+        give back 0
+    end
+
+    to _b3_ct_equal_words8(left, right)
+        // Branchless arithmetic comparison over all eight 32-bit words (32
+        // bytes): no secret-dependent branches or lookups inside the loop.
+        // Interpreter dispatch, GC, and allocation can still leak timing, so
+        // this is only a best-effort constant-time primitive.
+        if not is_list(left) or not is_list(right) then
+            give back no
+        end
+        if length(left) is not 8 or length(right) is not 8 then
+            give back no
+        end
+        set b3_cew_diff to 0
+        set b3_cew_i to 0
+        while b3_cew_i < 8
+            set b3_cew_a to left[b3_cew_i]
+            set b3_cew_b to right[b3_cew_i]
+            set b3_cew_byte to 0
+            while b3_cew_byte < 4
+                set b3_cew_delta to (b3_cew_a % 256) - (b3_cew_b % 256)
+                set b3_cew_diff to b3_cew_diff + b3_cew_delta * b3_cew_delta
+                set b3_cew_a to math.floor(b3_cew_a / 256)
+                set b3_cew_b to math.floor(b3_cew_b / 256)
+                set b3_cew_byte to b3_cew_byte + 1
+            end
+            set b3_cew_i to b3_cew_i + 1
+        end
+        give back b3_cew_diff is 0
+    end
+
+    to _b3_copy_stack(stack)
+        set b3_cs_out to []
+        if is_list(stack) then
+            set b3_cs_i to 0
+            while b3_cs_i < length(stack)
+                set b3_cs_out to push(b3_cs_out, _b3_copy_words(stack[b3_cs_i]))
+                set b3_cs_i to b3_cs_i + 1
+            end
+        end
+        give back b3_cs_out
+    end
+
+    to _b3_digest_bytes(msg_bytes, key_words, base_flags)
+        // Complete BLAKE3 hash over arbitrary bytes using the caller-supplied
+        // eight-word key and mode flags (0 for unkeyed, B3_KEYED_HASH for
+        // keyed). Used for the keyed state-seal MAC and the context-owner
+        // label. It is a real tree hash, not an affine or rolling checksum.
+        if not is_list(msg_bytes) then
+            _b3_fail("internal_state", "digest requires a byte list")
+        end
+        if not is_list(key_words) or length(key_words) is not 8 then
+            _b3_fail("internal_state", "digest requires an eight-word key")
+        end
+        set b3_kdb_total to length(msg_bytes)
+        set b3_kdb_offset to 0
+        set b3_kdb_low to 0
+        set b3_kdb_high to 0
+        set b3_kdb_stack to []
+        while b3_kdb_total - b3_kdb_offset > B3_CHUNK_LEN
+            set b3_kdb_chunk to _b3_slice_bytes(msg_bytes, b3_kdb_offset, B3_CHUNK_LEN)
+            set b3_kdb_offset to b3_kdb_offset + B3_CHUNK_LEN
+            set b3_kdb_out to _b3_chunk_output_keyed(b3_kdb_chunk, b3_kdb_low, b3_kdb_high, key_words, base_flags)
+            set b3_kdb_cv to _b3_output_cv(b3_kdb_out)
+            set b3_kdb_next to _b3_increment_counter(b3_kdb_low, b3_kdb_high, "internal_counter_overflow")
+            set b3_kdb_stack to _b3_add_chunk_cv_keyed(b3_kdb_stack, b3_kdb_cv, b3_kdb_next[0], b3_kdb_next[1], key_words, base_flags)
+            set b3_kdb_low to b3_kdb_next[0]
+            set b3_kdb_high to b3_kdb_next[1]
+        end
+        set b3_kdb_last to _b3_slice_bytes(msg_bytes, b3_kdb_offset, b3_kdb_total - b3_kdb_offset)
+        set b3_kdb_out to _b3_chunk_output_keyed(b3_kdb_last, b3_kdb_low, b3_kdb_high, key_words, base_flags)
+        set b3_kdb_index to length(b3_kdb_stack) - 1
+        while b3_kdb_index >= 0
+            set b3_kdb_out to _b3_parent_output_keyed(b3_kdb_stack[b3_kdb_index], _b3_output_cv(b3_kdb_out), key_words, base_flags)
+            set b3_kdb_index to b3_kdb_index - 1
+        end
+        set b3_kdb_root to _b3_compress(b3_kdb_out.input_cv, b3_kdb_out.block_words, 0, 0, b3_kdb_out.block_len, b3_kdb_out.flags + B3_ROOT)
+        set b3_kdb_bytes to []
+        set b3_kdb_word_index to 0
+        while b3_kdb_word_index < 8
+            set b3_kdb_bytes to _b3_append_u32(b3_kdb_bytes, b3_kdb_root[b3_kdb_word_index])
+            set b3_kdb_word_index to b3_kdb_word_index + 1
+        end
+        give back b3_kdb_bytes
+    end
+
+    to _b3_digest_with_progress(msg_bytes, key_words, base_flags, resume)
+        // Complete keyed BLAKE3 digest that also returns a safe resumable
+        // compression checkpoint for the exact message prefix. Callers only
+        // reuse a checkpoint after verifying that the cached prefix bytes match
+        // the full message byte-for-byte, so this is pure incremental hashing.
+        if not is_list(msg_bytes) then
+            _b3_fail("internal_state", "digest requires a byte list")
+        end
+        if not is_list(key_words) or length(key_words) is not 8 then
+            _b3_fail("internal_state", "digest requires an eight-word key")
+        end
+        set b3_dwp_total to length(msg_bytes)
+        set b3_dwp_offset to 0
+        set b3_dwp_low to 0
+        set b3_dwp_high to 0
+        set b3_dwp_stack to []
+        set b3_dwp_cv to _b3_copy_words(key_words)
+        set b3_dwp_chunk_len to 0
+        if resume is not nothing then
+            if not is_record(resume) or not ("offset" is in keys(resume)) or not ("low" is in keys(resume)) or not ("high" is in keys(resume)) or not ("stack" is in keys(resume)) or not ("cv" is in keys(resume)) or not ("chunk_len" is in keys(resume)) then
+                _b3_fail("internal_state", "digest progress checkpoint is malformed")
+            end
+            if length(keys(resume)) is not 6 then
+                _b3_fail("internal_state", "digest progress checkpoint contains unexpected fields")
+            end
+            if not _b3_is_u32(resume.offset) or not _b3_is_u32(resume.low) or not _b3_is_u32(resume.high) or not _b3_is_u32(resume.chunk_len) then
+                _b3_fail("internal_state", "digest progress checkpoint counters must be 32-bit unsigned integers")
+            end
+            if resume.offset > b3_dwp_total then
+                _b3_fail("internal_state", "digest progress checkpoint exceeds the message length")
+            end
+            if resume.offset % B3_BLOCK_LEN is not 0 then
+                _b3_fail("internal_state", "digest progress checkpoint offset must be block-aligned")
+            end
+            if resume.chunk_len > B3_CHUNK_LEN or resume.chunk_len is not resume.offset % B3_CHUNK_LEN then
+                _b3_fail("internal_state", "digest progress checkpoint chunk length does not match its offset")
+            end
+            set b3_dwp_expected_chunk to math.floor(resume.offset / B3_CHUNK_LEN)
+            set b3_dwp_expected_low to b3_dwp_expected_chunk % B3_U32_SPAN
+            set b3_dwp_expected_high to math.floor(b3_dwp_expected_chunk / B3_U32_SPAN)
+            if resume.low is not b3_dwp_expected_low or resume.high is not b3_dwp_expected_high then
+                _b3_fail("internal_state", "digest progress checkpoint counter does not match its offset")
+            end
+            if not is_list(resume.stack) or length(resume.stack) > 64 then
+                _b3_fail("internal_state", "digest progress checkpoint stack is malformed")
+            end
+            set b3_dwp_popcount to 0
+            set b3_dwp_bits_low to b3_dwp_expected_low
+            set b3_dwp_bits_high to b3_dwp_expected_high
+            set b3_dwp_bit to 0
+            while b3_dwp_bit < 32
+                if b3_dwp_bits_low % 2 is 1 then
+                    set b3_dwp_popcount to b3_dwp_popcount + 1
+                end
+                if b3_dwp_bits_high % 2 is 1 then
+                    set b3_dwp_popcount to b3_dwp_popcount + 1
+                end
+                set b3_dwp_bits_low to math.floor(b3_dwp_bits_low / 2)
+                set b3_dwp_bits_high to math.floor(b3_dwp_bits_high / 2)
+                set b3_dwp_bit to b3_dwp_bit + 1
+            end
+            if length(resume.stack) is not b3_dwp_popcount then
+                _b3_fail("internal_state", "digest progress checkpoint stack depth does not match its counter")
+            end
+            set b3_dwp_stack_index to 0
+            while b3_dwp_stack_index < length(resume.stack)
+                set b3_dwp_stack_cv to resume.stack[b3_dwp_stack_index]
+                if not is_list(b3_dwp_stack_cv) or length(b3_dwp_stack_cv) is not 8 then
+                    _b3_fail("internal_state", "digest progress checkpoint stack entries must contain eight words")
+                end
+                set b3_dwp_word_index to 0
+                while b3_dwp_word_index < 8
+                    if not _b3_is_u32(b3_dwp_stack_cv[b3_dwp_word_index]) then
+                        _b3_fail("internal_state", "digest progress checkpoint stack words must be 32-bit unsigned integers")
+                    end
+                    set b3_dwp_word_index to b3_dwp_word_index + 1
+                end
+                set b3_dwp_stack_index to b3_dwp_stack_index + 1
+            end
+            if not is_list(resume.cv) or length(resume.cv) is not 8 then
+                _b3_fail("internal_state", "digest progress checkpoint CV must contain eight words")
+            end
+            set b3_dwp_word_index to 0
+            while b3_dwp_word_index < 8
+                if not _b3_is_u32(resume.cv[b3_dwp_word_index]) then
+                    _b3_fail("internal_state", "digest progress checkpoint CV words must be 32-bit unsigned integers")
+                end
+                set b3_dwp_word_index to b3_dwp_word_index + 1
+            end
+            set b3_dwp_offset to resume.offset
+            set b3_dwp_low to resume.low
+            set b3_dwp_high to resume.high
+            set b3_dwp_stack to _b3_copy_stack(resume.stack)
+            set b3_dwp_cv to _b3_copy_words(resume.cv)
+            set b3_dwp_chunk_len to resume.chunk_len
+        end
+        // Complete any chunk that is definitely followed by at least one more
+        // byte of input. Full chunks are pushed onto the tree's CV stack.
+        while b3_dwp_chunk_len + (b3_dwp_total - b3_dwp_offset) > B3_CHUNK_LEN
+            while b3_dwp_chunk_len < B3_CHUNK_LEN
+                set b3_dwp_block to _b3_block_words_full(msg_bytes, b3_dwp_offset)
+                set b3_dwp_flags to base_flags
+                if b3_dwp_chunk_len is 0 then
+                    set b3_dwp_flags to b3_dwp_flags + B3_CHUNK_START
+                end
+                if b3_dwp_chunk_len + B3_BLOCK_LEN is B3_CHUNK_LEN then
+                    set b3_dwp_flags to b3_dwp_flags + B3_CHUNK_END
+                end
+                set b3_dwp_compressed to _b3_compress(b3_dwp_cv, b3_dwp_block, b3_dwp_low, b3_dwp_high, B3_BLOCK_LEN, b3_dwp_flags)
+                set b3_dwp_cv to _b3_first8(b3_dwp_compressed)
+                set b3_dwp_offset to b3_dwp_offset + B3_BLOCK_LEN
+                set b3_dwp_chunk_len to b3_dwp_chunk_len + B3_BLOCK_LEN
+            end
+            set b3_dwp_next to _b3_increment_counter(b3_dwp_low, b3_dwp_high, "internal_counter_overflow")
+            set b3_dwp_stack to _b3_add_chunk_cv_keyed(b3_dwp_stack, b3_dwp_cv, b3_dwp_next[0], b3_dwp_next[1], key_words, base_flags)
+            set b3_dwp_low to b3_dwp_next[0]
+            set b3_dwp_high to b3_dwp_next[1]
+            set b3_dwp_cv to _b3_copy_words(key_words)
+            set b3_dwp_chunk_len to 0
+        end
+        // Within the last (or only remaining) chunk, leave the final block or
+        // partial block uncompressed for finalization; earlier full blocks can
+        // be committed incrementally because they neither start nor end.
+        while b3_dwp_total - b3_dwp_offset > B3_BLOCK_LEN
+            set b3_dwp_block to _b3_block_words_full(msg_bytes, b3_dwp_offset)
+            set b3_dwp_flags to base_flags
+            if b3_dwp_chunk_len is 0 then
+                set b3_dwp_flags to b3_dwp_flags + B3_CHUNK_START
+            end
+            set b3_dwp_compressed to _b3_compress(b3_dwp_cv, b3_dwp_block, b3_dwp_low, b3_dwp_high, B3_BLOCK_LEN, b3_dwp_flags)
+            set b3_dwp_cv to _b3_first8(b3_dwp_compressed)
+            set b3_dwp_offset to b3_dwp_offset + B3_BLOCK_LEN
+            set b3_dwp_chunk_len to b3_dwp_chunk_len + B3_BLOCK_LEN
+        end
+        set b3_dwp_block_len to b3_dwp_total - b3_dwp_offset
+        set b3_dwp_block to _b3_block_words(msg_bytes, b3_dwp_offset, b3_dwp_block_len)
+        set b3_dwp_flags to base_flags + B3_CHUNK_END
+        if b3_dwp_chunk_len is 0 then
+            set b3_dwp_flags to b3_dwp_flags + B3_CHUNK_START
+        end
+        set b3_dwp_out to {input_cv: b3_dwp_cv, block_words: b3_dwp_block, counter_low: b3_dwp_low, counter_high: b3_dwp_high, block_len: b3_dwp_block_len, flags: b3_dwp_flags}
+        set b3_dwp_index to length(b3_dwp_stack) - 1
+        while b3_dwp_index >= 0
+            set b3_dwp_out to _b3_parent_output_keyed(b3_dwp_stack[b3_dwp_index], _b3_output_cv(b3_dwp_out), key_words, base_flags)
+            set b3_dwp_index to b3_dwp_index - 1
+        end
+        set b3_dwp_root to _b3_compress(b3_dwp_out.input_cv, b3_dwp_out.block_words, 0, 0, b3_dwp_out.block_len, b3_dwp_out.flags + B3_ROOT)
+        set b3_dwp_bytes to []
+        set b3_dwp_word_index to 0
+        while b3_dwp_word_index < 8
+            set b3_dwp_bytes to _b3_append_u32(b3_dwp_bytes, b3_dwp_root[b3_dwp_word_index])
+            set b3_dwp_word_index to b3_dwp_word_index + 1
+        end
+        set b3_dwp_progress to {offset: b3_dwp_offset, low: b3_dwp_low, high: b3_dwp_high, stack: _b3_copy_stack(b3_dwp_stack), cv: _b3_copy_words(b3_dwp_cv), chunk_len: b3_dwp_chunk_len}
+        give back {bytes: b3_dwp_bytes, progress: b3_dwp_progress, output: b3_dwp_out}
+    end
+
+    to _b3_keyed_xof_bytes(key_words, msg_bytes, output_length, seek)
+        // Stateless keyed XOF: no key handle is registered, so verification,
+        // one-shot hashing, and derive-key paths never consume registry
+        // capacity and cannot be denied by a full registry.
+        set b3_kxb_result to _b3_digest_with_progress(msg_bytes, key_words, B3_KEYED_HASH, nothing)
+        give back _b3_root_bytes(b3_kxb_result.output, output_length, seek)
+    end
+
+    to _b3_derive_key_bytes(context_bytes, material_bytes)
+        // Stateless derive_key: context key = BLAKE3(context, flags=32), then
+        // keyed BLAKE3(material, key=context_key, flags=64).
+        set b3_dkb_context_key to _b3_digest_bytes(context_bytes, B3_IV, B3_DERIVE_KEY_CONTEXT)
+        give back _b3_digest_bytes(material_bytes, _b3_bytes_to_words(b3_dkb_context_key), B3_DERIVE_KEY_MATERIAL)
+    end
+
+    to _b3_derive_key_xof_bytes(context_bytes, material_bytes, output_length, seek)
+        set b3_dkxb_context_key to _b3_digest_bytes(context_bytes, B3_IV, B3_DERIVE_KEY_CONTEXT)
+        set b3_dkxb_result to _b3_digest_with_progress(material_bytes, _b3_bytes_to_words(b3_dkxb_context_key), B3_DERIVE_KEY_MATERIAL, nothing)
+        give back _b3_root_bytes(b3_dkxb_result.output, output_length, seek)
+    end
+
+    to _b3_hex_nibble(code)
+        if code >= 48 and code <= 57 then
+            give back code - 48
+        end
+        if code >= 97 and code <= 102 then
+            give back code - 87
+        end
+        if code >= 65 and code <= 70 then
+            give back code - 55
+        end
+        give back -1
+    end
+
+    to _b3_is_uuid_v4_text(value)
+        // Validate the canonical 8-4-4-4-12 form, version nibble 4 and RFC
+        // variant nibble 8..11 before accepting host entropy material.
+        if not is_text(value) or length(value) is not 36 then
+            give back no
+        end
+        set b3_iu_data to bytes.from_text(value)
+        if length(b3_iu_data) is not 36 then
+            give back no
+        end
+        set b3_iu_i to 0
+        while b3_iu_i < 36
+            set b3_iu_code to b3_iu_data[b3_iu_i]
+            if b3_iu_i is 8 or b3_iu_i is 13 or b3_iu_i is 18 or b3_iu_i is 23 then
+                if b3_iu_code is not 45 then
+                    give back no
+                end
+            else
+                set b3_iu_nib to _b3_hex_nibble(b3_iu_code)
+                if b3_iu_nib < 0 then
+                    give back no
+                end
+                if b3_iu_i is 14 and b3_iu_nib is not 4 then
+                    give back no
+                end
+                if b3_iu_i is 19 and (b3_iu_nib < 8 or b3_iu_nib > 11) then
+                    give back no
+                end
+            end
+            set b3_iu_i to b3_iu_i + 1
+        end
+        give back yes
+    end
+
+    to _b3_secure_random_check(uuids)
+        // Validate a deterministic host-sample seam: exactly three canonical
+        // v4 UUIDs, all distinct even across case variants, then hash their
+        // canonical text bytes into a uniform 32-byte key.
+        if not is_list(uuids) or length(uuids) is not 3 then
+            give back {ok: 0, bytes: []}
+        end
+        set b3_src_seen to []
+        set b3_src_material to []
+        set b3_src_i to 0
+        while b3_src_i < 3
+            set b3_src_uuid to uuids[b3_src_i]
+            if not _b3_is_uuid_v4_text(b3_src_uuid) then
+                give back {ok: 0, bytes: []}
+            end
+            set b3_src_lower to lowercase(b3_src_uuid)
+            set b3_src_j to 0
+            while b3_src_j < length(b3_src_seen)
+                if b3_src_seen[b3_src_j] is b3_src_lower then
+                    give back {ok: 0, bytes: []}
+                end
+                set b3_src_j to b3_src_j + 1
+            end
+            set b3_src_seen to push(b3_src_seen, b3_src_lower)
+            set b3_src_material to chain(b3_src_material, bytes.from_text(b3_src_lower))
+            set b3_src_i to b3_src_i + 1
+        end
+        set b3_src_key to _b3_digest_bytes(b3_src_material, B3_IV, 0)
+        if length(b3_src_key) is not B3_KEY_LEN then
+            give back {ok: 0, bytes: []}
+        end
+        give back {ok: 1, bytes: b3_src_key}
+    end
+
+    to _b3_secure_random_from(uuids)
+        set b3_srf_result to _b3_secure_random_check(uuids)
+        if b3_srf_result.ok is not 1 then
+            _b3_fail("internal_state", "operating system random source returned malformed, repeated, or insufficient v4 UUIDs")
+        end
+        give back b3_srf_result.bytes
+    end
+
+    to _b3_secure_random_bytes()
+        // uuid.generate() is the runtime's OS CSPRNG-backed v4 UUID source.
+        // Collect three validated, distinct values and hash them instead of
+        // string-slicing raw UUID text into key material. Retry a bounded
+        // number of times and fail closed on a faulty host source.
+        set b3_srb_attempt to 0
+        while b3_srb_attempt < 4
+            set b3_srb_uuids to [uuid.generate(), uuid.generate(), uuid.generate()]
+            set b3_srb_result to _b3_secure_random_check(b3_srb_uuids)
+            if b3_srb_result.ok is 1 then
+                give back b3_srb_result.bytes
+            end
+            set b3_srb_attempt to b3_srb_attempt + 1
+        end
+        _b3_fail("internal_state", "operating system random source failed to provide three distinct v4 UUIDs")
+        give back []
+    end
+
+    to _b3_ensure_seal_key()
+        // Lazily initialize the private state-seal key from the validated OS
+        // CSPRNG path. No intermediate text copy of raw key material is made.
+        if length(b3_nv_seal_key) is not 8 then
+            set b3_nv_seal_key to _b3_bytes_to_words(_b3_secure_random_bytes())
+        end
+        give back nothing
+    end
+
+    to _b3_now_seconds()
+        // Redblue exposes wall-clock time; clamp it to a non-decreasing module
+        // clock so a backward clock adjustment cannot revive expired handles or
+        // extend a handle's TTL. Forward clock jumps only expire handles early.
+        set b3_ns_wall to time.now()
+        set b3_ns_now to b3_ns_wall.seconds + b3_ns_wall.nanoseconds / 1000000000
+        if b3_ns_now < b3_nv_last_now then
+            set b3_ns_now to b3_nv_last_now
+        else
+            set b3_nv_last_now to b3_ns_now
+        end
+        give back b3_ns_now
+    end
+
+    to _b3_boot_vault()
+        // The private vault is initialized once at module load. This helper
+        // remains as a harmless no-op for internal call sites; it cannot reset
+        // the vault, secret key, or handle registry.
+        give back nothing
+    end
+
+    to _b3_mint_state(vault, kind, key_token, low, high, stack, buffer)
+        give back vault({op: "mint", kind: kind, key_token: key_token, low: low, high: high, stack: stack, buffer: buffer, rh: nothing})
+    end
+
+    to _b3_mint_state_resume(vault, kind, key_token, low, high, stack, buffer, resume)
+        give back vault({op: "mint", kind: kind, key_token: key_token, low: low, high: high, stack: stack, buffer: buffer, resume: resume})
+    end
+
+    to _b3_register_key(vault, mode, key_words, owner, ttl_seconds)
+        give back vault({op: "register", mode: mode, words: key_words, owner: owner, ttl_seconds: ttl_seconds})
+    end
+
+    to _b3_vault_resolve_key(vault, token, mode)
+        give back vault({op: "resolve", token: token, mode: mode})
+    end
+
+    to _b3_vault_remove_key(vault, token)
+        give back vault({op: "remove", token: token})
+    end
+
+    to _b3_vault_scrub_cache(vault, token)
+        give back vault({op: "scrub_cache", token: token})
+    end
+
+    to _b3_vault_size(vault)
+        give back vault({op: "size"})
+    end
+
+    to _b3_vault_verify(vault, state)
+        give back vault({op: "verify", state: state})
+    end
+
+    to _b3_release_key(vault, state)
+        if is_record(state) and "key_token" is in keys(state) then
+            _b3_vault_remove_key(vault, state.key_token)
+        end
+        give back nothing
+    end
+
+    to _b3_key_owner(key_words)
+        // Canonical owner label from key words, independent of numeric
+        // representation (for example integer 1 versus float 1.0).
+        if not is_list(key_words) then
+            _b3_fail("internal_state", "key owner requires a word list")
+        end
+        set b3_ko_bytes to []
+        set b3_ko_i to 0
+        while b3_ko_i < length(key_words)
+            set b3_ko_word to key_words[b3_ko_i]
+            if not _b3_is_u32(b3_ko_word) then
+                _b3_fail("internal_state", "key owner words must be 32-bit unsigned integers")
+            end
+            set b3_ko_bytes to _b3_append_u32(b3_ko_bytes, math.floor(b3_ko_word))
+            set b3_ko_i to b3_ko_i + 1
+        end
+        give back "key:" + hex.encode(b3_ko_bytes)
+    end
+
+    to _b3_key_bucket(owner, key_words)
+        // Accounting is per caller owner label, independent of key material,
+        // so a single identity cannot obtain multiple quotas by varying keys.
+        if not is_text(owner) or length(owner) is 0 or length(owner) > 128 then
+            _b3_fail("invalid_owner", "key handle owner must be non-empty text of at most 128 characters")
+        end
+        give back "owner:" + owner
+    end
+
+    to _b3_context_owner(context_bytes)
+        // Derive an opaque, fixed-size, collision-resistant owner label from
+        // the full context bytes. Hash the raw bytes directly (never hex-encode
+        // an unbounded context first), so long contexts cost O(n) memory and
+        // cannot collide via a truncated prefix.
+        give back "ctx:" + hex.encode(_b3_digest_bytes(context_bytes, B3_IV, 0))
+    end
+
+    to _b3_iv_words()
+        // Always hand out a defensive copy: callers must never be able to
+        // mutate the module's IV table through an aliased return value.
+        give back _b3_copy_words(B3_IV)
+    end
+
+    to _b3_make_unkeyed_state(vault, kind)
+        give back _b3_mint_state(vault, kind, _b3_iv_token, 0, 0, [], [])
+    end
+
+    to _b3_make_state(vault)
+        give back _b3_make_unkeyed_state(vault, "blake3_state")
+    end
+
+    to _b3_make_keyed_state(vault, kind, key_words, owner, ttl_seconds)
+        set b3_mks_token to _b3_register_key(vault, kind, key_words, owner, ttl_seconds)
+        set b3_mks_state to nothing
+        try
+            set b3_mks_state to _b3_mint_state(vault, kind, b3_mks_token, 0, 0, [], [])
+        finally
+            if b3_mks_state is nothing then
+                _b3_vault_remove_key(vault, b3_mks_token)
+            end
+        end
+        give back b3_mks_state
+    end
+
+    to _b3_internal_state(kind, key_token, key_words, low, high, stack, buffer)
+        // Internal-only record returned by the guard. It never escapes an
+        // exported API: public state records continue to carry only the opaque
+        // key_token. Lists are copied so no returned record aliases caller or
+        // module-owned tables.
+        give back {kind: kind, key_token: key_token, key_words: _b3_copy_words(key_words), chunk_counter_low: low, chunk_counter_high: high, cv_stack: _b3_copy_stack(stack), buffer: _b3_copy_words(buffer)}
+    end
+
+    to _b3_state_guard_result(state)
+        _b3_boot_vault()
+        if state is nothing then
+            give back _b3_err("invalid_state", "state must be a hasher state record; nothing is not accepted as a state")
+        end
+        if not is_record(state) then
+            give back _b3_err("invalid_state", "state must be a record returned by blake3_init or blake3_update")
+        end
+        set b3_sg_state_keys to keys(state)
+        if "key" is in b3_sg_state_keys then
+            give back _b3_err("invalid_state", "state records must not contain raw key material")
+        end
+        if not ("kind" is in b3_sg_state_keys) or not ("buffer" is in b3_sg_state_keys) or not ("cv_stack" is in b3_sg_state_keys) or not ("chunk_counter_low" is in b3_sg_state_keys) or not ("chunk_counter_high" is in b3_sg_state_keys) or not ("key_token" is in b3_sg_state_keys) or not ("seal" is in b3_sg_state_keys) then
+            give back _b3_err("invalid_state", "state is missing required fields")
+        end
+        if length(b3_sg_state_keys) is not length(B3_STATE_FIELDS) then
+            give back _b3_err("invalid_state", "state contains unexpected fields")
+        end
+        set b3_sg_key_index to 0
+        while b3_sg_key_index < length(b3_sg_state_keys)
+            if not (b3_sg_state_keys[b3_sg_key_index] is in B3_STATE_FIELDS) then
+                give back _b3_err("invalid_state", "state contains an unexpected field")
+            end
+            set b3_sg_key_index to b3_sg_key_index + 1
+        end
+        if not _b3_is_state_kind(state.kind) then
+            give back _b3_err("invalid_state", "state is not a live blake3 hasher")
+        end
+        if not is_list(state.buffer) or not is_list(state.cv_stack) then
+            give back _b3_err("invalid_state", "state buffers must be lists")
+        end
+        if length(state.buffer) > B3_CHUNK_LEN then
+            give back _b3_err("invalid_state", "state buffer exceeds one chunk")
+        end
+        if not _b3_buffer_valid(state.buffer) then
+            give back _b3_err("invalid_state", "state buffer contains a non-byte value")
+        end
+        if not is_text(state.key_token) then
+            give back _b3_err("invalid_state", "state key handle must be text")
+        end
+        if length(state.key_token) > 128 then
+            give back _b3_err("invalid_state", "state key handle must be text")
+        end
+        set b3_sg_key_mode_is_iv to state.kind is "blake3_state" or state.kind is "blake3_context"
+        set b3_sg_token_is_iv to _b3_ct_equal_text(state.key_token, _b3_iv_token) is 1
+        if b3_sg_key_mode_is_iv and not b3_sg_token_is_iv then
+            give back _b3_err("invalid_state", "state key handle does not match the supported BLAKE3 IV mode")
+        end
+        if not b3_sg_key_mode_is_iv and b3_sg_token_is_iv then
+            give back _b3_err("invalid_state", "keyed state must not use the unkeyed IV key handle")
+        end
+        // Validate every structural bound (seal shape, chaining-value depth and
+        // content, counters, chunk boundary) before touching the secret key
+        // registry. A malformed record must not be able to exercise
+        // secret-dependent registry timing or allocate canonicalisation work.
+        if not is_list(state.seal) or length(state.seal) is not 8 then
+            give back _b3_err("invalid_state", "state seal must contain eight words")
+        end
+        set b3_sg_index to 0
+        while b3_sg_index < 8
+            if not _b3_is_u32(state.seal[b3_sg_index]) then
+                give back _b3_err("invalid_state", "state seal words must be 32-bit unsigned integers")
+            end
+            set b3_sg_index to b3_sg_index + 1
+        end
+        if length(state.cv_stack) > 64 then
+            give back _b3_err("invalid_state", "state chaining-value stack exceeds the maximum depth")
+        end
+        set b3_sg_index to 0
+        while b3_sg_index < length(state.cv_stack)
+            set b3_sg_cv to state.cv_stack[b3_sg_index]
+            if not is_list(b3_sg_cv) then
+                give back _b3_err("invalid_state", "state chaining-value stack entries must contain eight words")
+            end
+            if length(b3_sg_cv) is not 8 then
+                give back _b3_err("invalid_state", "state chaining-value stack entries must contain eight words")
+            end
+            set b3_sg_word_index to 0
+            while b3_sg_word_index < 8
+                set b3_sg_word to b3_sg_cv[b3_sg_word_index]
+                if not _b3_is_u32(b3_sg_word) then
+                    give back _b3_err("invalid_state", "state chaining-value words must be 32-bit unsigned integers")
+                end
+                set b3_sg_word_index to b3_sg_word_index + 1
+            end
+            set b3_sg_index to b3_sg_index + 1
+        end
+        if not _b3_is_finite(state.chunk_counter_low) or not _b3_is_finite(state.chunk_counter_high) then
+            give back _b3_err("invalid_state", "state counter must be finite numbers")
+        end
+        if not _b3_is_u32(state.chunk_counter_low) then
+            give back _b3_err("invalid_state", "state counter low word is out of range")
+        end
+        if not _b3_is_u32(state.chunk_counter_high) then
+            give back _b3_err("invalid_state", "state counter high word is out of range")
+        end
+        set b3_sg_popcount to 0
+        set b3_sg_low_bits to state.chunk_counter_low
+        set b3_sg_high_bits to state.chunk_counter_high
+        set b3_sg_bit to 0
+        while b3_sg_bit < 32
+            if b3_sg_low_bits % 2 is 1 then
+                set b3_sg_popcount to b3_sg_popcount + 1
+            end
+            if b3_sg_high_bits % 2 is 1 then
+                set b3_sg_popcount to b3_sg_popcount + 1
+            end
+            set b3_sg_low_bits to math.floor(b3_sg_low_bits / 2)
+            set b3_sg_high_bits to math.floor(b3_sg_high_bits / 2)
+            set b3_sg_bit to b3_sg_bit + 1
+        end
+        if length(state.cv_stack) is not b3_sg_popcount then
+            give back _b3_err("invalid_state", "state chaining-value stack does not match its chunk counter")
+        end
+        set b3_sg_verified to _b3_vault_verify(_b3_vault, state)
+        if b3_sg_verified.ok is no then
+            give back _b3_err("invalid_state", "state authentication tag does not match state contents")
+        end
+        // Only authenticated records reach the secret registry. Resolution
+        // scans the entire registry with full-width comparisons.
+        set b3_sg_key_words to _b3_vault_resolve_key(_b3_vault, state.key_token, state.kind)
+        if b3_sg_key_words is nothing then
+            give back _b3_err("invalid_state", "state key handle is unknown, expired, or bound to a different mode")
+        end
+        set b3_sg_internal to _b3_internal_state(state.kind, state.key_token, b3_sg_key_words, state.chunk_counter_low, state.chunk_counter_high, state.cv_stack, state.buffer)
+        set b3_sg_internal.seal_progress to b3_sg_verified.progress
+        set b3_sg_internal.seal_total to b3_sg_verified.total
+        give back _b3_ok(b3_sg_internal)
+    end
+
+    to _b3_state_guard(state)
+        set b3_sg_checked to _b3_state_guard_result(state)
+        if b3_sg_checked.ok is no then
+            _b3_fail(b3_sg_checked.kind, b3_sg_checked.detail)
+        end
+        give back b3_sg_checked.bytes
+    end
+
+    to blake3_limits()
+        // Return defensive copies of every list: callers must not be able to
+        // mutate the module's state-field or state-kind tables process-wide.
+        give back {max_output_bytes: B3_MAX_OUTPUT_BYTES, max_seek: B3_MAX_SEEK, key_length: B3_KEY_LEN, state_fields: _b3_copy_words(B3_STATE_FIELDS), state_kinds: _b3_copy_words(B3_STATE_KINDS), key_registry_max: B3_KEY_REGISTRY_MAX, key_owner_max: B3_KEY_OWNER_MAX, key_ttl_seconds: B3_KEY_TTL_SECONDS, key_ttl_max_seconds: B3_KEY_TTL_MAX_SECONDS, keyed_hash_flag: B3_KEYED_HASH, derive_key_context_flag: B3_DERIVE_KEY_CONTEXT, derive_key_material_flag: B3_DERIVE_KEY_MATERIAL}
+    end
+
+    to blake3_init()
+        _b3_boot_vault()
+        give back _b3_make_state(_b3_vault)
+    end
+
+    to _b3_validate_key_result(key)
+        set b3_vk_bytes to _b3_to_bytes_result(key, "key")
+        if b3_vk_bytes.ok is no then
+            give back b3_vk_bytes
+        end
+        if length(b3_vk_bytes.bytes) is not B3_KEY_LEN then
+            give back _b3_err("invalid_key", "key must be exactly 32 bytes")
+        end
+        give back b3_vk_bytes
+    end
+
+    to _b3_validate_owner(owner)
+        if not is_text(owner) or length(owner) is 0 or length(owner) > 128 then
+            _b3_fail("invalid_owner", "key handle owner must be non-empty text of at most 128 characters")
+        end
+    end
+
+    to _b3_validate_ttl(ttl_seconds)
+        if not _b3_is_finite(ttl_seconds) or ttl_seconds <= 0 then
+            _b3_fail("invalid_ttl", "key handle TTL must be a positive finite number of seconds")
+        end
+        if ttl_seconds > B3_KEY_TTL_MAX_SECONDS then
+            _b3_fail("invalid_ttl", "key handle TTL must not exceed " + to_text(B3_KEY_TTL_MAX_SECONDS) + " seconds")
+        end
+    end
+
+    to blake3_keyed_init(key)
+        _b3_boot_vault()
+        set b3_ki_key to _b3_validate_key_result(key)
+        if b3_ki_key.ok is no then
+            _b3_fail(b3_ki_key.kind, b3_ki_key.detail)
+        end
+        set b3_ki_words to _b3_bytes_to_words(b3_ki_key.bytes)
+        give back _b3_make_keyed_state(_b3_vault, "blake3_keyed", b3_ki_words, _b3_key_owner(b3_ki_words), B3_KEY_TTL_SECONDS)
+    end
+
+    to blake3_keyed_init_owned(key, owner)
+        _b3_boot_vault()
+        set b3_kio_key to _b3_validate_key_result(key)
+        if b3_kio_key.ok is no then
+            _b3_fail(b3_kio_key.kind, b3_kio_key.detail)
+        end
+        _b3_validate_owner(owner)
+        set b3_kio_words to _b3_bytes_to_words(b3_kio_key.bytes)
+        give back _b3_make_keyed_state(_b3_vault, "blake3_keyed", b3_kio_words, owner, B3_KEY_TTL_SECONDS)
+    end
+
+    to blake3_keyed_init_with_policy(key, owner, ttl_seconds)
+        _b3_boot_vault()
+        set b3_kip_key to _b3_validate_key_result(key)
+        if b3_kip_key.ok is no then
+            _b3_fail(b3_kip_key.kind, b3_kip_key.detail)
+        end
+        _b3_validate_owner(owner)
+        _b3_validate_ttl(ttl_seconds)
+        set b3_kip_words to _b3_bytes_to_words(b3_kip_key.bytes)
+        give back _b3_make_keyed_state(_b3_vault, "blake3_keyed", b3_kip_words, owner, ttl_seconds)
+    end
+
+    to blake3_reset(state)
+        _b3_boot_vault()
+        set b3_rs_state to _b3_state_guard(state)
+        // Preserve the exact mode (including blake3_context flags) and the
+        // opaque key handle without re-registering key material.
+        give back _b3_mint_state(_b3_vault, b3_rs_state.kind, b3_rs_state.key_token, 0, 0, [], [])
+    end
+
+    to blake3_invalidate(state)
+        // Removes the opaque key handle from the private registry, which
+        // genuinely erases key material for keyed and derive-key states. The
+        // returned marker is rejected by every hasher API. Unkeyed states
+        // hold no secret material and remain usable by design.
+        _b3_boot_vault()
+        set b3_inv_state to _b3_state_guard(state)
+        _b3_vault_remove_key(_b3_vault, b3_inv_state.key_token)
+        _b3_vault_scrub_cache(_b3_vault, b3_inv_state.key_token)
+        give back {kind: "blake3_invalidated", key_token: "", chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [], buffer: []}
+    end
+
+    to blake3_update(state, data)
+        _b3_boot_vault()
+        set b3_u_state to _b3_state_guard(state)
+        set b3_u_incoming to _b3_to_bytes(data, "data")
+        set b3_u_kind to b3_u_state.kind
+        set b3_u_key_token to b3_u_state.key_token
+        set b3_u_key to b3_u_state.key_words
+        set b3_u_flags to _b3_kind_flags(b3_u_kind)
+        set b3_u_stack to b3_u_state.cv_stack
+        set b3_u_low to b3_u_state.chunk_counter_low
+        set b3_u_high to b3_u_state.chunk_counter_high
+        set b3_u_buffer to b3_u_state.buffer
+        set b3_u_total to length(b3_u_incoming)
+        set b3_u_pos to 0
+        // Empty updates return a freshly copied and re-sealed state rather
+        // than aliasing the caller's original state record.
+        if b3_u_total is 0 then
+            give back _b3_mint_state(_b3_vault, b3_u_kind, b3_u_key_token, b3_u_low, b3_u_high, b3_u_stack, b3_u_buffer)
+        end
+        // Offset-based streaming: the incoming list is never re-sliced into a
+        // growing tail, so update is O(n) in the number of incoming bytes.
+        if length(b3_u_buffer) > 0 then
+            set b3_u_need to B3_CHUNK_LEN - length(b3_u_buffer)
+            if b3_u_total <= b3_u_need then
+                set b3_u_buffer to chain(b3_u_buffer, b3_u_incoming)
+                // The canonical seal message grows by appending incoming bytes
+                // at the tail (header, counters and stack are unchanged), so
+                // reuse the verification progress from this same call without
+                // retaining any cross-call cache.
+                give back _b3_mint_state_resume(_b3_vault, b3_u_kind, b3_u_key_token, b3_u_low, b3_u_high, b3_u_stack, b3_u_buffer, b3_u_state.seal_progress)
+            end
+            if b3_u_low >= B3_U32_MAX and b3_u_high >= B3_U32_MAX then
+                _b3_fail("counter_overflow", "chunk counter cannot advance past 2^64 - 1")
+            end
+            set b3_u_chunk_buffer to chain(b3_u_buffer, _b3_slice_bytes(b3_u_incoming, 0, b3_u_need))
+            set b3_u_pos to b3_u_need
+            set b3_u_chunk_output to _b3_chunk_output_keyed(b3_u_chunk_buffer, b3_u_low, b3_u_high, b3_u_key, b3_u_flags)
+            set b3_u_chunk_cv to _b3_output_cv(b3_u_chunk_output)
+            set b3_u_next to _b3_increment_counter(b3_u_low, b3_u_high, "counter_overflow")
+            set b3_u_stack to _b3_add_chunk_cv_keyed(b3_u_stack, b3_u_chunk_cv, b3_u_next[0], b3_u_next[1], b3_u_key, b3_u_flags)
+            set b3_u_low to b3_u_next[0]
+            set b3_u_high to b3_u_next[1]
+            set b3_u_buffer to []
+        end
+        while b3_u_total - b3_u_pos > B3_CHUNK_LEN
+            if b3_u_low >= B3_U32_MAX and b3_u_high >= B3_U32_MAX then
+                _b3_fail("counter_overflow", "chunk counter cannot advance past 2^64 - 1")
+            end
+            set b3_u_chunk_buffer to _b3_slice_bytes(b3_u_incoming, b3_u_pos, B3_CHUNK_LEN)
+            set b3_u_pos to b3_u_pos + B3_CHUNK_LEN
+            set b3_u_chunk_output to _b3_chunk_output_keyed(b3_u_chunk_buffer, b3_u_low, b3_u_high, b3_u_key, b3_u_flags)
+            set b3_u_chunk_cv to _b3_output_cv(b3_u_chunk_output)
+            set b3_u_next to _b3_increment_counter(b3_u_low, b3_u_high, "counter_overflow")
+            set b3_u_stack to _b3_add_chunk_cv_keyed(b3_u_stack, b3_u_chunk_cv, b3_u_next[0], b3_u_next[1], b3_u_key, b3_u_flags)
+            set b3_u_low to b3_u_next[0]
+            set b3_u_high to b3_u_next[1]
+        end
+        set b3_u_buffer to _b3_slice_bytes(b3_u_incoming, b3_u_pos, b3_u_total - b3_u_pos)
+        give back _b3_mint_state(_b3_vault, b3_u_kind, b3_u_key_token, b3_u_low, b3_u_high, b3_u_stack, b3_u_buffer)
+    end
+
+    to _b3_root_bytes(output, output_length, seek)
+        // Exported helper: enforce the same output/seek bounds and structural
+        // contract as the public XOF APIs so callers cannot bypass limits.
+        if not is_number(output_length) or not _b3_is_finite(output_length) or output_length is not math.floor(output_length) or output_length < 0 then
+            _b3_fail("invalid_output_length", "output length must be a non-negative finite whole number")
+        end
+        if output_length > B3_MAX_OUTPUT_BYTES then
+            _b3_fail("output_length_overflow", "output length exceeds the supported byte limit")
+        end
+        if not is_number(seek) or not _b3_is_finite(seek) or seek is not math.floor(seek) or seek < 0 then
+            _b3_fail("invalid_output_length", "output seek must be a non-negative finite whole number")
+        end
+        if seek > B3_MAX_SEEK - output_length then
+            _b3_fail("output_length_overflow", "output seek plus length exceeds the supported seek limit")
+        end
+        if not is_record(output) then
+            _b3_fail("internal_state", "_b3_root_bytes requires an output record")
+        end
+        set b3_rb_keys to keys(output)
+        if not ("input_cv" is in b3_rb_keys) or not ("block_words" is in b3_rb_keys) or not ("block_len" is in b3_rb_keys) or not ("flags" is in b3_rb_keys) then
+            _b3_fail("internal_state", "_b3_root_bytes output record is missing required fields")
+        end
+        if not is_list(output.input_cv) or length(output.input_cv) is not 8 then
+            _b3_fail("internal_state", "_b3_root_bytes input CV must contain eight words")
+        end
+        if not is_list(output.block_words) or length(output.block_words) is not 16 then
+            _b3_fail("internal_state", "_b3_root_bytes block must contain sixteen words")
+        end
+        if not _b3_is_finite(output.block_len) or output.block_len is not math.floor(output.block_len) or output.block_len < 0 or output.block_len > B3_BLOCK_LEN then
+            _b3_fail("internal_state", "_b3_root_bytes block length is out of range")
+        end
+        if not _b3_is_finite(output.flags) or output.flags is not math.floor(output.flags) or output.flags < 0 or output.flags > B3_U32_MAX then
+            _b3_fail("internal_state", "_b3_root_bytes flags are out of range")
+        end
+        set b3_rb_bytes to []
+        set b3_rb_skip to seek % B3_BLOCK_LEN
+        set b3_rb_block to math.floor(seek / B3_BLOCK_LEN)
+        set b3_rb_block_low to b3_rb_block % B3_U32_SPAN
+        set b3_rb_block_high to math.floor(b3_rb_block / B3_U32_SPAN)
+        while length(b3_rb_bytes) < output_length
+            set b3_rb_words to _b3_compress(output.input_cv, output.block_words, b3_rb_block_low, b3_rb_block_high, output.block_len, output.flags + B3_ROOT)
+            set b3_rb_index to b3_rb_skip
+            while b3_rb_index < 64 and length(b3_rb_bytes) < output_length
+                set b3_rb_word to b3_rb_words[math.floor(b3_rb_index / 4)]
+                set b3_rb_byte to b3_rb_index % 4
+                append("b3_rb_bytes", math.floor(b3_rb_word / B3_POW2[b3_rb_byte * 8]) % 256)
+                set b3_rb_index to b3_rb_index + 1
+            end
+            set b3_rb_skip to 0
+            set b3_rb_next to _b3_increment_counter(b3_rb_block_low, b3_rb_block_high, "output_counter_overflow")
+            set b3_rb_block_low to b3_rb_next[0]
+            set b3_rb_block_high to b3_rb_next[1]
+        end
+        give back b3_rb_bytes
+    end
+
+    to _b3_final_output(vault, state)
+        // Callers pass an already guard-validated internal state entry and
+        // the private vault closure; neither is forgeable from a state record.
+        set b3_fo_state to state
+        if not is_list(b3_fo_state.key_words) or length(b3_fo_state.key_words) is not 8 then
+            _b3_fail("internal_state", "guard-validated state is missing resolved key material")
+        end
+        set b3_fo_key to b3_fo_state.key_words
+        set b3_fo_flags to _b3_kind_flags(b3_fo_state.kind)
+        set b3_fo_output to _b3_chunk_output_keyed(b3_fo_state.buffer, b3_fo_state.chunk_counter_low, b3_fo_state.chunk_counter_high, b3_fo_key, b3_fo_flags)
+        set b3_fo_index to length(b3_fo_state.cv_stack) - 1
+        while b3_fo_index >= 0
+            set b3_fo_output to _b3_parent_output_keyed(b3_fo_state.cv_stack[b3_fo_index], _b3_output_cv(b3_fo_output), b3_fo_key, b3_fo_flags)
+            set b3_fo_index to b3_fo_index - 1
+        end
+        give back b3_fo_output
+    end
+
+    to _b3_output_length_error(output_length, seek)
+        if not is_number(output_length) then
+            give back _b3_err("invalid_output_length", "output length must be a number")
+        end
+        if not _b3_is_finite(output_length) then
+            give back _b3_err("invalid_output_length", "output length must be a finite number")
+        end
+        if output_length is not math.floor(output_length) then
+            give back _b3_err("invalid_output_length", "output length must be a whole number")
+        end
+        if output_length < 0 then
+            give back _b3_err("invalid_output_length", "output length must not be negative")
+        end
+        if output_length > B3_MAX_OUTPUT_BYTES then
+            give back _b3_err("output_length_overflow", "output length exceeds the supported byte limit")
+        end
+        if not is_number(seek) then
+            give back _b3_err("invalid_output_length", "output seek must be a number")
+        end
+        if not _b3_is_finite(seek) then
+            give back _b3_err("invalid_output_length", "output seek must be a finite number")
+        end
+        if seek is not math.floor(seek) or seek < 0 then
+            give back _b3_err("invalid_output_length", "output seek must be a non-negative whole number")
+        end
+        if seek > B3_MAX_SEEK - output_length then
+            give back _b3_err("output_length_overflow", "output seek plus length exceeds the supported seek limit")
+        end
+        give back _b3_ok([])
+    end
+
+    to _b3_prepare_xof(state_or_data)
+        _b3_boot_vault()
+        if is_record(state_or_data) then
+            give back _b3_state_guard(state_or_data)
+        end
+        // Reject nothing explicitly instead of silently downgrading to a
+        // fresh unkeyed state. Text and byte lists remain valid data inputs.
+        if state_or_data is nothing then
+            _b3_fail("invalid_data", "data must be text or a list of byte values; nothing is not accepted")
+        end
+        return _b3_state_guard(blake3_update(_b3_make_state(_b3_vault), state_or_data))
+    end
+
+    to _b3_prepare_xof_result(state_or_data)
+        _b3_boot_vault()
+        if is_record(state_or_data) then
+            give back _b3_state_guard_result(state_or_data)
+        end
+        set b3_pxr_bytes to _b3_to_bytes_result(state_or_data, "data")
+        if b3_pxr_bytes.ok is no then
+            give back b3_pxr_bytes
+        end
+        give back _b3_state_guard_result(blake3_update(_b3_make_state(_b3_vault), b3_pxr_bytes.bytes))
+    end
+
+    to blake3_xof_result(state_or_data, output_length, seek)
+        _b3_boot_vault()
+        set b3_xr_seek to seek
+        if seek is nothing then
+            set b3_xr_seek to 0
+        end
+        set b3_xr_checked to _b3_output_length_error(output_length, b3_xr_seek)
+        if b3_xr_checked.ok is no then
+            give back b3_xr_checked
+        end
+        set b3_xr_prepared to _b3_prepare_xof_result(state_or_data)
+        if b3_xr_prepared.ok is no then
+            give back b3_xr_prepared
+        end
+        set b3_xr_output to _b3_final_output(_b3_vault, b3_xr_prepared.bytes)
+        give back _b3_ok(_b3_root_bytes(b3_xr_output, output_length, b3_xr_seek))
+    end
+
+    to blake3_xof(state_or_data, output_length, seek)
+        _b3_boot_vault()
+        set b3_x_seek to seek
+        if seek is nothing then
+            set b3_x_seek to 0
+        end
+        set b3_x_checked to _b3_output_length_error(output_length, b3_x_seek)
+        if b3_x_checked.ok is no then
+            _b3_fail(b3_x_checked.kind, b3_x_checked.detail)
+        end
+        set b3_x_state to _b3_prepare_xof(state_or_data)
+        set b3_x_output to _b3_final_output(_b3_vault, b3_x_state)
+        give back _b3_root_bytes(b3_x_output, output_length, b3_x_seek)
+    end
+
+    to blake3_finalize(state)
+        _b3_boot_vault()
+        if not is_record(state) then
+            _b3_fail("invalid_state", "blake3_finalize requires a hasher state; use blake3_hash for one-shot data")
+        end
+        set b3_f_state to _b3_state_guard(state)
+        set b3_f_output to _b3_final_output(_b3_vault, b3_f_state)
+        give back _b3_root_bytes(b3_f_output, B3_OUT_LEN, 0)
+    end
+
+    to _b3_derive_state_policy(context_bytes, owner, ttl_seconds)
+        _b3_boot_vault()
+        set b3_dsp_ctx_state to _b3_make_unkeyed_state(_b3_vault, "blake3_context")
+        set b3_dsp_ctx_state to blake3_update(b3_dsp_ctx_state, context_bytes)
+        set b3_dsp_ctx_key to blake3_finalize(b3_dsp_ctx_state)
+        give back _b3_make_keyed_state(_b3_vault, "blake3_derive", _b3_bytes_to_words(b3_dsp_ctx_key), owner, ttl_seconds)
+    end
+
+    to blake3_derive_key_init(context)
+        set b3_dk_context to _b3_to_bytes(context, "context")
+        give back _b3_derive_state_policy(b3_dk_context, _b3_context_owner(b3_dk_context), B3_KEY_TTL_SECONDS)
+    end
+
+    to blake3_derive_key_init_owned(context, owner)
+        set b3_dko_context to _b3_to_bytes(context, "context")
+        _b3_validate_owner(owner)
+        give back _b3_derive_state_policy(b3_dko_context, owner, B3_KEY_TTL_SECONDS)
+    end
+
+    to blake3_derive_key_init_with_policy(context, owner, ttl_seconds)
+        set b3_dkp_context to _b3_to_bytes(context, "context")
+        _b3_validate_owner(owner)
+        _b3_validate_ttl(ttl_seconds)
+        give back _b3_derive_state_policy(b3_dkp_context, owner, ttl_seconds)
+    end
+
+    to blake3_hash(data)
+        _b3_boot_vault()
+        set b3_h_state to _b3_make_state(_b3_vault)
+        set b3_h_state to blake3_update(b3_h_state, data)
+        give back blake3_finalize(b3_h_state)
+    end
+
+    to blake3_digest(data)
+        give back blake3_hash(data)
+    end
+
+    to blake3_hex(data)
+        give back hex.encode(blake3_hash(data))
+    end
+
+    to blake3_xof_hex(state_or_data, output_length, seek)
+        give back hex.encode(blake3_xof(state_or_data, output_length, seek))
+    end
+
+    to _b3_oneshot_owner(label)
+        give back label + ":" + to_text(random_number()) + ":" + to_text(random_number())
+    end
+
+    to blake3_keyed_hash(key, data)
+        // Stateless one-shot keyed hash: computes directly from caller inputs
+        // and never allocates a temporary key handle in the bounded registry.
+        set b3_kh_key to _b3_validate_key_result(key)
+        if b3_kh_key.ok is no then
+            _b3_fail(b3_kh_key.kind, b3_kh_key.detail)
+        end
+        set b3_kh_data to _b3_to_bytes(data, "data")
+        set b3_kh_words to _b3_bytes_to_words(b3_kh_key.bytes)
+        give back _b3_digest_bytes(b3_kh_data, b3_kh_words, B3_KEYED_HASH)
+    end
+
+    to blake3_keyed_hex(key, data)
+        give back hex.encode(blake3_keyed_hash(key, data))
+    end
+
+    to _b3_ct_equal_digest(left, right)
+        // Branchless arithmetic comparison over all 32 digest bytes: accumulate
+        // the squared byte differences, with no secret-dependent branch or
+        // lookup inside the loop. Interpreter dispatch, GC, and allocation can
+        // still leak timing, so this is only a best-effort primitive.
+        if not is_list(left) or not is_list(right) then
+            give back no
+        end
+        if length(left) is not 32 or length(right) is not 32 then
+            give back no
+        end
+        set b3_ct_diff to 0
+        set b3_ct_i to 0
+        while b3_ct_i < 32
+            set b3_ct_delta to left[b3_ct_i] - right[b3_ct_i]
+            set b3_ct_diff to b3_ct_diff + b3_ct_delta * b3_ct_delta
+            set b3_ct_i to b3_ct_i + 1
+        end
+        give back b3_ct_diff is 0
+    end
+
+    to _b3_expected_digest_bytes(expected)
+        if is_list(expected) then
+            if length(expected) is not 32 then
+                give back nothing
+            end
+            set b3_edb_i to 0
+            while b3_edb_i < length(expected)
+                if not _b3_is_byte(expected[b3_edb_i]) then
+                    give back nothing
+                end
+                set b3_edb_i to b3_edb_i + 1
+            end
+            give back expected
+        end
+        if is_text(expected) then
+            if length(expected) is 64 then
+                try
+                    set b3_edb_decoded to hex.decode(expected)
+                    if length(b3_edb_decoded) is 32 then
+                        give back b3_edb_decoded
+                    end
+                    give back nothing
+                catch error of Runtime failure
+                    give back nothing
+                end
+            end
+        end
+        give back nothing
+    end
+
+    to blake3_keyed_verify(key, data, expected)
+        // Verification predicate with a single non-throwing failure contract:
+        // malformed tags, invalid keys, and invalid data all return no. The
+        // 32-byte comparison always touches every byte before its verdict.
+        set b3_kv_expected to _b3_expected_digest_bytes(expected)
+        if b3_kv_expected is nothing then
+            give back no
+        end
+        set b3_kv_key to _b3_validate_key_result(key)
+        if b3_kv_key.ok is no then
+            give back no
+        end
+        set b3_kv_data to _b3_to_bytes_result(data, "data")
+        if b3_kv_data.ok is no then
+            give back no
+        end
+        // Compute the keyed digest directly so verification never registers a
+        // temporary key handle and therefore cannot fail due to registry
+        // capacity or any other stateful allocation limit.
+        set b3_kv_actual to _b3_digest_bytes(b3_kv_data.bytes, _b3_bytes_to_words(b3_kv_key.bytes), B3_KEYED_HASH)
+        give back _b3_ct_equal_digest(b3_kv_actual, b3_kv_expected)
+    end
+
+    to blake3_keyed_verify_hex(key, data, expected_hex)
+        give back blake3_keyed_verify(key, data, expected_hex)
+    end
+
+    to blake3_keyed_xof(key, data, output_length)
+        // Stateless keyed XOF: validate inputs, then compute directly without
+        // registering a key handle.
+        set b3_kx_checked to _b3_output_length_error(output_length, 0)
+        if b3_kx_checked.ok is no then
+            _b3_fail(b3_kx_checked.kind, b3_kx_checked.detail)
+        end
+        set b3_kx_key to _b3_validate_key_result(key)
+        if b3_kx_key.ok is no then
+            _b3_fail(b3_kx_key.kind, b3_kx_key.detail)
+        end
+        set b3_kx_data to _b3_to_bytes(data, "data")
+        set b3_kx_words to _b3_bytes_to_words(b3_kx_key.bytes)
+        give back _b3_keyed_xof_bytes(b3_kx_words, b3_kx_data, output_length, 0)
+    end
+
+    to blake3_keyed_xof_seek(key, data, output_length, seek)
+        set b3_kxs_seek to seek
+        if seek is nothing then
+            set b3_kxs_seek to 0
+        end
+        set b3_kxs_checked to _b3_output_length_error(output_length, b3_kxs_seek)
+        if b3_kxs_checked.ok is no then
+            _b3_fail(b3_kxs_checked.kind, b3_kxs_checked.detail)
+        end
+        set b3_kxs_key to _b3_validate_key_result(key)
+        if b3_kxs_key.ok is no then
+            _b3_fail(b3_kxs_key.kind, b3_kxs_key.detail)
+        end
+        set b3_kxs_data to _b3_to_bytes(data, "data")
+        set b3_kxs_words to _b3_bytes_to_words(b3_kxs_key.bytes)
+        give back _b3_keyed_xof_bytes(b3_kxs_words, b3_kxs_data, output_length, b3_kxs_seek)
+    end
+
+    to blake3_keyed_xof_result(key, data, output_length, seek)
+        set b3_kxr_seek to seek
+        if seek is nothing then
+            set b3_kxr_seek to 0
+        end
+        set b3_kxr_checked to _b3_output_length_error(output_length, b3_kxr_seek)
+        if b3_kxr_checked.ok is no then
+            give back b3_kxr_checked
+        end
+        set b3_kxr_key to _b3_validate_key_result(key)
+        if b3_kxr_key.ok is no then
+            give back b3_kxr_key
+        end
+        set b3_kxr_data to _b3_to_bytes_result(data, "data")
+        if b3_kxr_data.ok is no then
+            give back b3_kxr_data
+        end
+        set b3_kxr_words to _b3_bytes_to_words(b3_kxr_key.bytes)
+        give back _b3_ok(_b3_keyed_xof_bytes(b3_kxr_words, b3_kxr_data.bytes, output_length, b3_kxr_seek))
+    end
+
+    to blake3_derive_key(context, material)
+        // Stateless derive_key: validate both inputs, then compute directly.
+        set b3_dk_context to _b3_to_bytes(context, "context")
+        set b3_dk_material to _b3_to_bytes(material, "material")
+        give back _b3_derive_key_bytes(b3_dk_context, b3_dk_material)
+    end
+
+    to blake3_derive_key_hex(context, material)
+        give back hex.encode(blake3_derive_key(context, material))
+    end
+
+    to blake3_derive_key_len(context, material, output_length)
+        // Stateless derive-key XOF: validate output request and inputs, then
+        // compute directly with no registry allocation.
+        set b3_dkl_checked to _b3_output_length_error(output_length, 0)
+        if b3_dkl_checked.ok is no then
+            _b3_fail(b3_dkl_checked.kind, b3_dkl_checked.detail)
+        end
+        set b3_dkl_context to _b3_to_bytes(context, "context")
+        set b3_dkl_material to _b3_to_bytes(material, "material")
+        give back _b3_derive_key_xof_bytes(b3_dkl_context, b3_dkl_material, output_length, 0)
+    end
+
+    // Internal list tables (IV, power-of-two table, message schedule,
+    // state-field and state-kind tables) are deliberately not exported. The
+    // public limits accessor returns defensive copies instead.
+    export B3_CHUNK_LEN, B3_BLOCK_LEN, B3_OUT_LEN, B3_KEY_LEN, B3_CHUNK_START, B3_CHUNK_END, B3_PARENT, B3_ROOT, B3_KEYED_HASH, B3_DERIVE_KEY_CONTEXT, B3_DERIVE_KEY_MATERIAL, B3_MAX_OUTPUT_BYTES, B3_MAX_SEEK, B3_U32_MAX, B3_U32_SPAN, B3_KEY_REGISTRY_MAX, B3_KEY_OWNER_MAX, B3_KEY_TTL_SECONDS, B3_KEY_TTL_MAX_SECONDS
+    export blake3_limits, blake3_init, blake3_keyed_init, blake3_keyed_init_owned, blake3_keyed_init_with_policy, blake3_derive_key_init, blake3_derive_key_init_owned, blake3_derive_key_init_with_policy, blake3_reset, blake3_invalidate, blake3_update, blake3_xof_result, blake3_xof, blake3_finalize, blake3_hash, blake3_digest, blake3_hex, blake3_xof_hex, blake3_keyed_hash, blake3_keyed_hex, blake3_keyed_verify, blake3_keyed_verify_hex, blake3_keyed_xof, blake3_keyed_xof_seek, blake3_keyed_xof_result, blake3_derive_key, blake3_derive_key_hex, blake3_derive_key_len
+end
