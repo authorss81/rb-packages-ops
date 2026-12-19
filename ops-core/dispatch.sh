@@ -9,7 +9,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TRACK="pkg"
-TARGET_REPO="${TARGET_REPO:-$OPS_ROOT/target-repo}"
+TARGET_REPO="${TARGET_REPO:-$OPS_ROOT/authorss81/rb-packages-ops}"
 RB_PKG_DIR="${RB_PKG_DIR:-$OPS_ROOT/rb-pkg}"
 LOG_DIR="$OPS_ROOT/logs"
 mkdir -p "$LOG_DIR" "$OPS_ROOT/phases"
@@ -606,7 +606,7 @@ file_upstream_blocker_issue() {
     local target_name="$2"
     local phase_title="$3"
     local phase_log="$4"
-    local ops_slug="${OPS_REPO_SLUG:-authorss81/ops}"
+    local ops_slug="${OPS_REPO_SLUG:-authorss81/rb-packages/ops}"
     local tag_key="${ops_slug}:${phase_id}"
     local ledger="$TARGET_REPO/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md"
 
@@ -987,7 +987,7 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL]/[MAJOR] or failed review; refusing to ship."
         local end_fp
         end_fp="$(tree_fingerprint)"
-        if [ "$review_failed" -eq 1 ] || [ "$end_fp" = "${start_fp:-}" ]; then
+        if [ "$review_failed" -eq 1 ] || [ "$end_fp" = "${start_fp:-}" ] || grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; then
             # A reviewer that failed to run (or a turn that wrote nothing) is an
             # infrastructure signal, not a defect in the target. Counting it as an
             # attempt retired whole packages after three model hiccups.
