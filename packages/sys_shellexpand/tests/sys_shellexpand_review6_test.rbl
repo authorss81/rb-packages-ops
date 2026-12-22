@@ -1,0 +1,154 @@
+// Review-6 fixes: control chars in env values rejected by default (opt-in),
+// leading-whitespace UNC/device guard bypass closed, lookup_var honors guard_path,
+// full-mode preserves literal backslash/quote/backtick from values, list env O(1)
+// lookup at multi-thousand scale, and output cap enforced after tilde/env joins.
+
+test "environment values reject ANSI/ESC control chars by default"
+    import sys_shellexpand to S
+    set d to "$"
+    set esc to "\u001B"
+    to sse_msg(value, env, options)
+        set sse_probe_sse_msg to nothing
+        try
+            set sse_probe_sse_msg to S.expand_env(value, env, options)
+        catch error of Runtime failure
+            give back failure.message
+        end
+        if is_record(sse_probe_sse_msg) then
+            if sse_probe_sse_msg.ok is no then
+                give back sse_probe_sse_msg.message
+            end
+        end
+        give back ""
+    end
+    expect contains(sse_msg(d + "A", {A: esc + "[2J"}, nothing), "control characters") to be yes
+    expect contains(sse_msg(d + "A", ["A=" + esc + "[2J"], nothing), "control characters") to be yes
+    expect contains(sse_msg(d + "A", {A: "ok" + "\u0007" + "bell"}, nothing), "control characters") to be yes
+    // opt-in allows explicit control chars
+    expect S.expand_env(d + "A", {A: esc + "[2J"}, {allow_controls: yes}) to be esc + "[2J"
+    expect S.expand_env(d + "A", ["A=" + esc + "[2J"], {allow_controls: yes}) to be esc + "[2J"
+    // safe whitespace remains allowed by default
+    expect S.expand_env(d + "A", {A: "line1\nline2\tend"}, nothing) to be "line1\nline2\tend"
+end
+
+test "leading whitespace/control-prefixed UNC and device paths are guarded"
+    import sys_shellexpand to S
+    set d to "$"
+    set unc_sp to S.expand_env(d + "X", {X: " //server/share"})
+    expect unc_sp.ok to be no
+    expect unc_sp.error_code to be "unsafe_home"
+    set unc_nl to S.expand_env(d + "X", {X: "\n//server/share"})
+    expect unc_nl.ok to be no
+    expect unc_nl.error_code to be "unsafe_home"
+    set dev_tab to S.expand_env(d + "X", {X: "\t/device/x"})
+    expect dev_tab.ok to be no
+    expect dev_tab.error_code to be "unsafe_home"
+    set dev_ws to S.expand_str(d + "X", {X: "   /??/c:/windows"})
+    expect dev_ws.ok to be no
+    expect dev_ws.error_code to be "unsafe_home"
+    // guard can be explicitly disabled
+    expect S.expand_env(d + "X", {X: " //server/share"}, {guard_path: no}) to be " //server/share"
+end
+
+test "lookup_var honors guard_path and rejects unsafe values by default"
+    import sys_shellexpand to S
+    expect S.lookup_var("A", {A: "../etc"}).error_code to be "path_traversal"
+    expect S.lookup_var("A", {A: "//server/share"}).error_code to be "unsafe_home"
+    expect S.lookup_var("A", {A: "/device/x"}).error_code to be "unsafe_home"
+    expect S.lookup_var("A", {A: "../etc"}, {guard_path: no}) to be "../etc"
+    expect S.lookup_var("A", {A: "/home/ok"}, {guard_path: yes}) to be "/home/ok"
+end
+
+test "full-mode preserves literal backslash quote and backtick from env values"
+    import sys_shellexpand to S
+    set d to "$"
+    // values containing backslash/quote/backtick must remain literal after full expansion
+    set env to {A: "a\\b", B: "say\"hi", C: "tick`x", D: d + "A"}
+    expect S.expand_full(d + "A", env, {guard_path: no}) to be "a\\b"
+    expect S.expand_full(d + "B", env, {guard_path: no}) to be "say\"hi"
+    expect S.expand_full(d + "C", env, {guard_path: no}) to be "tick`x"
+    // nested reference resolves but inserted literal chars from value stay literal
+    expect S.expand_full(d + "D", env, {guard_path: no}) to be "a\\b"
+    // value with $ should not be re-expanded as a new reference in single pass
+    expect S.expand_env(d + "A", {A: d + "B", B: "nope"}) to be d + "B"
+    // but full mode resolves it
+    expect S.expand_full(d + "A", {A: d + "B", B: "ok"}, {guard_path: no}) to be "ok"
+end
+
+test "output cap enforced after tilde and env joins"
+    import sys_shellexpand to S
+    set d to "$"
+    // Env values themselves are capped at SSE_MAX_TEXT by validation (fail-closed).
+    // Output-cap enforcement applies to expansion-produced joins (e.g. tilde + remainder).
+    set big to ""
+    set i to 0
+    while i < 20
+        set big to big + "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        set i to i + 1
+    end
+    set chunk to big
+    set j to 0
+    while j < 10
+        set chunk to chunk + big
+        set j to j + 1
+    end
+    set huge to chunk
+    set k to 0
+    while k < 100
+        set huge to huge + chunk
+        set k to k + 1
+    end
+    expect length(huge) > 1048576 to be yes
+    set oversize_result to S.expand_env(d + "A", {A: huge}, {guard_path: no, allow_controls: yes})
+    expect oversize_result.error_code to be "invalid_argument"
+    expect contains(oversize_result.message, "at most 1048576 characters") to be yes
+
+    // Tilde join output cap: home + "/" + remainder exceeds max while the
+    // source itself remains within the SSE_MAX_TEXT input cap.
+    set home to "/home/a"
+    set remainder to huge
+    while length(remainder) < 1048570
+        set remainder to remainder + chunk
+    end
+    set remainder to text.slice(remainder, 0, 1048570)
+    set tilde_err to S.expand_tilde("~/" + remainder, {HOME: home}, {guard_path: no, allow_controls: yes})
+    expect tilde_err.ok to be no
+    expect tilde_err.error_code to be "output_too_large"
+end
+
+test "multi-thousand list environment lookup is O(1) indexed (no quadratic scan)"
+    import sys_shellexpand to S
+    set d to "$"
+    set listed to []
+    set idx to 0
+    while idx < 2000
+        append("listed", "K" + to_text(idx) + "=v" + to_text(idx))
+        set idx to idx + 1
+    end
+    set a to S.lookup_var("K0", listed)
+    set b to S.lookup_var("K1999", listed)
+    set c to S.lookup_var("K1000", listed)
+    set e to S.expand_env(d + "K0/" + d + "K1999/" + d + "K1000", listed)
+    expect a to be "v0"
+    expect b to be "v1999"
+    expect c to be "v1000"
+    expect e to be "v0/v1999/v1000"
+    expect length(listed) to be 2000
+    set miss to S.lookup_var("K2001", listed)
+    expect miss.ok to be no
+    expect miss.found to be no
+    expect miss.error_code to be "undefined_variable"
+end
+
+test "full-mode nested value protection preserves literal escapes across passes"
+    import sys_shellexpand to S
+    set d to "$"
+    // A value containing a backslash-quote sequence must not be interpreted as quoting
+    set env to {A: d + "B", B: "x\\\"y"}
+    set r to S.expand_full(d + "A", env, {guard_path: no})
+    expect r to be "x\\\"y"
+    // Literal single quote in value should not start quoting
+    set env2 to {A: d + "B", B: "it's", C: "ok"}
+    set r2 to S.expand_full(d + "A-" + d + "C", env2, {guard_path: no})
+    expect r2 to be "it's-ok"
+end

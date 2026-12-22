@@ -1,0 +1,258 @@
+// Slice 12 review-hardening tests for crypto_hkdf.
+//
+// Pins the fixes for the remaining review findings: HMAC-SHA256 state
+// authentication with domain separation, fail-closed CSPRNG key material,
+// byte-list validation before host SHA-256, per-call host revalidation,
+// authentication-before-conversion ordering, and auth-tag work charging.
+
+test "slice12: state tag is a domain-separated integrity checksum over the full tuple"
+    import crypto_hkdf to H
+    to hk12_replace(values, index, value)
+        set hk12_r_out to []
+        set hk12_r_i to 0
+        while hk12_r_i < length(values)
+            if hk12_r_i is index then
+                set hk12_r_out to push(hk12_r_out, value)
+            else
+                set hk12_r_out to push(hk12_r_out, values[hk12_r_i])
+            end
+            set hk12_r_i to hk12_r_i + 1
+        end
+        give back hk12_r_out
+    end
+
+    set hk12_msg to []
+    set hk12_i to 0
+    while hk12_i < 70
+        set hk12_msg to push(hk12_msg, (hk12_i * 7 + 3) % 256)
+        set hk12_i to hk12_i + 1
+    end
+    set hk12_live to H.sha256_update(H.sha256_init(), hk12_msg)
+    expect hk12_live.work to be 1
+    expect length(hk12_live.buffer) to be 6
+    expect length(hk12_live.auth) to be 32
+
+    // The tag is an unkeyed, domain-separated SHA-256 checksum. No secret key
+    // helper is exposed (states are plain records, not capabilities), so the
+    // checksum can be independently reconstructed by any caller.
+    set hk12_mat to bytes.from_text("crypto_hkdf/state-tag/v1")
+    set hk12_mat to push(hk12_mat, 0)
+    set hk12_mat to chain(hk12_mat, H._sx_hash_bytes(hk12_live.hash))
+    set hk12_mat to chain(hk12_mat, H._sx_bytes32(length(hk12_live.buffer)))
+    set hk12_mat to chain(hk12_mat, hk12_live.buffer)
+    set hk12_mat to chain(hk12_mat, H._sx_bytes32(hk12_live.length))
+    set hk12_mat to chain(hk12_mat, H._sx_bytes32(hk12_live.work))
+    expect H._sx_state_tag_material(hk12_live.hash, hk12_live.buffer, hk12_live.length, hk12_live.work) to be hk12_mat
+    expect H._sx_local_sha256(hk12_mat) to be hk12_live.auth
+
+    // Every tuple field is covered by the checksum: changing any one field
+    // changes the tag and therefore cannot be accepted as the original state.
+    set hk12_base_tag to H._sx_state_tag(hk12_live.hash, hk12_live.buffer, hk12_live.length, hk12_live.work)
+    expect hk12_base_tag to be hk12_live.auth
+    set hk12_bad_hash to hk12_replace(hk12_live.hash, 0, (hk12_live.hash[0] + 1) % 4294967296)
+    expect H._sx_bytes_equal_ct(hk12_base_tag, H._sx_state_tag(hk12_bad_hash, hk12_live.buffer, hk12_live.length, hk12_live.work)) to be no
+    set hk12_bad_buffer to hk12_replace(hk12_live.buffer, 0, (hk12_live.buffer[0] + 1) % 256)
+    expect H._sx_bytes_equal_ct(hk12_base_tag, H._sx_state_tag(hk12_live.hash, hk12_bad_buffer, hk12_live.length, hk12_live.work)) to be no
+    expect H._sx_bytes_equal_ct(hk12_base_tag, H._sx_state_tag(hk12_live.hash, hk12_live.buffer, hk12_live.length + 1, hk12_live.work)) to be no
+    expect H._sx_bytes_equal_ct(hk12_base_tag, H._sx_state_tag(hk12_live.hash, hk12_live.buffer, hk12_live.length, hk12_live.work + 1)) to be no
+
+    // A forged work>0 state with a modified hash but a copied tag fails
+    // authentication through the public API.
+    set hk12_forged to {hash: hk12_bad_hash, buffer: hk12_live.buffer, length: hk12_live.length, work: hk12_live.work, auth: hk12_live.auth}
+    set hk12_caught to no
+    set hk12_message to ""
+    try
+        H.sha256_final(hk12_forged)
+    catch error of Runtime failure
+        set hk12_caught to yes
+        set hk12_message to failure.message
+    end
+    expect hk12_caught to be yes
+    expect contains(hk12_message, "crypto_hkdf:") to be yes
+    expect contains(hk12_message, "state hash is inconsistent with the processed byte length") to be yes
+
+    // A forged work>0 state with no tag at all is rejected by both public
+    // entry points before any untrusted input is converted or hashed.
+    set hk12_untagged to {hash: hk12_live.hash, buffer: hk12_live.buffer, length: hk12_live.length, work: hk12_live.work}
+    set hk12_calls to 0
+    while hk12_calls < 2
+        set hk12_caught to no
+        set hk12_message to ""
+        try
+            if hk12_calls is 0 then
+                H.sha256_final(hk12_untagged)
+            else
+                H.sha256_update(hk12_untagged, [256])
+            end
+        catch error of Runtime failure
+            set hk12_caught to yes
+            set hk12_message to failure.message
+        end
+        expect hk12_caught to be yes
+        expect contains(hk12_message, "crypto_hkdf:") to be yes
+        expect contains(hk12_message, "state hash is inconsistent with the processed byte length") to be yes
+        set hk12_calls to hk12_calls + 1
+    end
+end
+
+test "slice12: host SHA-256 rejects malformed byte lists before the primitive"
+    import crypto_hkdf to H
+    set hk12_bad_inputs to [
+        [256],
+        [-1],
+        [1.5],
+        ["x"],
+        [nothing],
+        [0, 256],
+        [255, 1.5]
+    ]
+    set hk12_i to 0
+    while hk12_i < length(hk12_bad_inputs)
+        set hk12_caught to no
+        set hk12_message to ""
+        try
+            H._sx_host_sha256(hk12_bad_inputs[hk12_i])
+        catch error of Runtime failure
+            set hk12_caught to yes
+            set hk12_message to failure.message
+        end
+        expect hk12_caught to be yes
+        expect contains(hk12_message, "crypto_hkdf:") to be yes
+        expect contains(hk12_message, "hash input byte at index") to be yes
+        expect contains(hk12_message, "whole number between 0 and 255") to be yes
+        set hk12_i to hk12_i + 1
+    end
+
+    // Independent vector for the valid byte boundaries.
+    expect hex.encode(H._sx_host_sha256([0, 255])) to be "06eb7d6a69ee19e5fbdf749018d3d2abfa04bcbd1365db312eb86dc7169389b8"
+
+    // Oversized lists are rejected by the validated length bound.
+    set hk12_big to [0]
+    set hk12_i to 0
+    while hk12_i < 16
+        set hk12_big to chain(hk12_big, hk12_big)
+        set hk12_i to hk12_i + 1
+    end
+    expect length(hk12_big) to be 65536
+    set hk12_caught to no
+    set hk12_message to ""
+    try
+        H._sx_host_sha256(hk12_big)
+    catch error of Runtime failure
+        set hk12_caught to yes
+        set hk12_message to failure.message
+    end
+    expect hk12_caught to be yes
+    expect contains(hk12_message, "crypto_hkdf:") to be yes
+    expect contains(hk12_message, "hash input must be at most 65527 bytes") to be yes
+end
+
+test "slice12: native primitive is cross-checked once against pinned independent digests"
+    import crypto_hkdf to H
+    set hk12_abc to "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    expect hex.encode(H._sx_host_sha256(bytes.from_text("abc"))) to be hk12_abc
+    expect hex.encode(H._sx_host_sha256(bytes.from_text("abc"))) to be hk12_abc
+
+    set hk12_probe to []
+    set hk12_i to 0
+    while hk12_i < 130
+        set hk12_probe to push(hk12_probe, hk12_i % 251)
+        set hk12_i to hk12_i + 1
+    end
+    expect hex.encode(H._sx_host_sha256(hk12_probe)) to be "8d39b60b9c767c58975b270c1d6b13c9b4507e5aee7ad496a3528e4c7f880721"
+
+    // Later public calls still work after the import-time multi-block check;
+    // there is no per-call probe hash to charge or to be shadowed.
+    expect hex.encode(H.sha256_digest("abc")) to be hk12_abc
+    expect hex.encode(H.sha256_digest("")) to be "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+end
+
+test "slice12: forged work>0 states fail before untrusted input conversion"
+    import crypto_hkdf to H
+    to hk12_double_text(piece, rounds)
+        set hk12_dt_out to piece
+        set hk12_dt_i to 0
+        while hk12_dt_i < rounds
+            set hk12_dt_out to hk12_dt_out + hk12_dt_out
+            set hk12_dt_i to hk12_dt_i + 1
+        end
+        give back hk12_dt_out
+    end
+    set hk12_h0 to H.sha256_init().hash
+    set hk12_forged to {hash: hk12_h0, buffer: [], length: 64, work: 1}
+    set hk12_huge_text to text.slice(hk12_double_text("a", 17), 0, 70000)
+    expect length(hk12_huge_text) to be 70000
+    set hk12_inputs to [
+        hk12_huge_text,
+        [256],
+        nothing
+    ]
+    set hk12_i to 0
+    while hk12_i < length(hk12_inputs)
+        set hk12_caught to no
+        set hk12_message to ""
+        try
+            H.sha256_update(hk12_forged, hk12_inputs[hk12_i])
+        catch error of Runtime failure
+            set hk12_caught to yes
+            set hk12_message to failure.message
+        end
+        expect hk12_caught to be yes
+        expect contains(hk12_message, "crypto_hkdf:") to be yes
+        // Authentication wins over input length, byte validation, and type
+        // errors, proving untrusted input is never converted first.
+        expect contains(hk12_message, "state hash is inconsistent with the processed byte length") to be yes
+        set hk12_i to hk12_i + 1
+    end
+end
+
+test "slice12: state auth-tag work is charged to the compression-block budget"
+    import crypto_hkdf to H
+    to hk12_seq(count, multiplier, offset)
+        set hk12_s_out to []
+        set hk12_s_i to 0
+        while hk12_s_i < count
+            set hk12_s_out to push(hk12_s_out, (hk12_s_i * multiplier + offset) % 256)
+            set hk12_s_i to hk12_s_i + 1
+        end
+        give back hk12_s_out
+    end
+
+    set hk12_unit to hk12_seq(64, 13, 5)
+    set hk12_big to []
+    while length(hk12_big) < 64000
+        set hk12_big to chain(hk12_big, hk12_unit)
+    end
+    expect length(hk12_big) to be 64000
+    set hk12_state to H.sha256_update(H.sha256_init(), hk12_big)
+    expect hk12_state.work to be 1000
+    expect length(hk12_state.auth) to be 32
+    expect H.sha256_final(hk12_state) to be H.sha256_digest(hk12_big)
+
+    // With tag verification (2), final padding (1), and tag generation (2)
+    // charged, 1,216 bytes (19 blocks) reaches exactly 1,024 blocks and is
+    // accepted; 1,280 bytes (20 blocks) exceeds the cap.
+    set hk12_extra_ok to hk12_seq(1216, 29, 7)
+    set hk12_ok_state to H.sha256_update(hk12_state, hk12_extra_ok)
+    expect hk12_ok_state.work to be 1019
+    expect H.sha256_final(hk12_ok_state) to be H.sha256_digest(chain(hk12_big, hk12_extra_ok))
+
+    set hk12_extra_over to hk12_seq(1280, 29, 7)
+    set hk12_caught to no
+    set hk12_message to ""
+    try
+        H.sha256_update(hk12_state, hk12_extra_over)
+    catch error of Runtime failure
+        set hk12_caught to yes
+        set hk12_message to failure.message
+    end
+    expect hk12_caught to be yes
+    expect contains(hk12_message, "crypto_hkdf:") to be yes
+    expect contains(hk12_message, "SHA-256 update exceeds the aggregate work budget") to be yes
+
+    // Empty updates still work and are charged for verification, padding, and
+    // the regenerated tag without exceeding the cap at 1,019 blocks.
+    set hk12_empty_state to H.sha256_update(hk12_ok_state, [])
+    expect hk12_empty_state.work to be 1019
+    expect H.sha256_final(hk12_empty_state) to be H.sha256_final(hk12_ok_state)
+end

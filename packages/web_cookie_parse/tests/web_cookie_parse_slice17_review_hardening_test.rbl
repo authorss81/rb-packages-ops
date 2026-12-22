@@ -1,0 +1,182 @@
+// Slice 17 review hardening tests for web_cookie_parse.
+//
+// Covers attribute-key collision preservation, plain-decimal flag parsing,
+// Partitioned=>Secure enforcement across every parse/serialize source,
+// unlabeled cookie_attributes injection rejection, unified lookup value
+// validation, Unicode line separators, deep-budget fail-closed handling, and
+// wall-clock bounded attribute indexes.
+
+test "slice17 review: colliding unknown attribute spellings keep distinct values"
+    import web_cookie_parse to W
+    set hyphen_first to W.parse_set_cookie("a=b; X-Y=1; X_Y=2")
+    expect keys(hyphen_first.attributes) to be ["x_y", "x__y"]
+    expect hyphen_first.attributes.x_y to be "1"
+    expect hyphen_first.attributes.x__y to be "2"
+    set underscore_first to W.parse_set_cookie("a=b; X_Y=1; X-Y=2")
+    expect keys(underscore_first.attributes) to be ["x_y", "x_h_y"]
+    expect underscore_first.attributes.x_y to be "1"
+    expect underscore_first.attributes.x_h_y to be "2"
+    set direct_collision to W.cookie_attributes(collections.namedtuple(["X-Y", "X_Y"], ["1", "2"]))
+    expect keys(direct_collision) to be ["x_y", "x__y"]
+    expect direct_collision.x__y to be "2"
+    // Known aliases still collapse to one canonical attribute with first-wins.
+    set aliases to W.parse_set_cookie("a=b; Max-Age=60; max_age=90; HTTP-Only=yes; httponly=no")
+    expect keys(aliases.attributes) to be ["max_age", "http_only"]
+    expect aliases.max_age to be "60"
+    expect aliases.http_only to be yes
+end
+
+test "slice17 review: numeric flag text accepts plain decimals only"
+    import web_cookie_parse to W
+    expect W.serialize_cookie("a", "b", {secure: "0x1"}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {secure: "0X0"}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {secure: "1e2"}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {secure: "inf"}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {secure: "nan"}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {secure: ".5"}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {secure: "2"}) to be "a=b; Secure"
+    expect W.serialize_cookie("a", "b", {secure: "1.5"}) to be "a=b; Secure"
+    set parsed to W.parse_set_cookie({name: "a", value: "b", secure: "0x1", http_only: "2", partitioned: "0x1"})
+    expect parsed.secure to be no
+    expect parsed.http_only to be yes
+    expect parsed.partitioned to be no
+    set flags to W.cookie_attributes([["Secure", "0x1"], ["HttpOnly", "yes"]])
+    expect flags.secure to be no
+    expect flags.http_only to be yes
+end
+
+test "slice17 review: Partitioned requires Secure on parse, attributes, and serialize"
+    import web_cookie_parse to W
+    set wire_plain to W.parse_set_cookie("a=b; Partitioned")
+    expect wire_plain.partitioned to be no
+    expect "partitioned" is in keys(wire_plain.attributes) to be no
+    set wire_secure to W.parse_set_cookie("a=b; Partitioned; Secure")
+    expect wire_secure.partitioned to be yes
+    set record_plain to W.parse_set_cookie({name: "a", value: "b", partitioned: "true"})
+    expect record_plain.partitioned to be no
+    expect "partitioned" is in keys(record_plain.attributes) to be no
+    set record_secure to W.parse_set_cookie({name: "a", value: "b", partitioned: "true", secure: yes})
+    expect record_secure.partitioned to be yes
+    set attrs_plain to W.cookie_attributes("Set-Cookie: a=b; Partitioned")
+    expect "partitioned" is in keys(attrs_plain) to be no
+    set attrs_secure to W.cookie_attributes("Set-Cookie: a=b; Partitioned; Secure")
+    expect attrs_secure.partitioned to be yes
+    set attrs_list to W.cookie_attributes([["Partitioned", 1], ["Secure", yes]])
+    expect attrs_list.partitioned to be yes
+    expect W.serialize_cookie("a", "b", {partitioned: yes}) to be "a=b; Secure; Partitioned"
+    expect W.serialize_cookie("a", "b", {partitioned: yes, secure: no}) to be "a=b; Secure; Partitioned"
+    expect W.serialize_cookie("a", "b", {attributes: [["Partitioned", 1]]}) to be "a=b; Secure; Partitioned"
+    expect W.serialize_cookie("a", "b", {attributes: {partitioned: yes}}) to be "a=b; Secure; Partitioned"
+end
+
+test "slice17 review: unlabeled cookie_attributes cannot inject cookie pairs"
+    import web_cookie_parse to W
+    set raw to W.cookie_attributes("sid=xyz; Path=/p; Secure")
+    expect length(keys(raw)) to be 0
+    set unknown_first to W.cookie_attributes("X-Custom=1; Path=/p")
+    expect length(keys(unknown_first)) to be 0
+    set domain_injection to W.cookie_attributes("Domain=evil.example; Path=/admin")
+    expect length(keys(domain_injection)) to be 0
+    set nested to W.cookie_attributes({attributes: "sid=xyz; Path=/q"})
+    expect length(keys(nested)) to be 0
+    set nested_domain to W.cookie_attributes({attributes: "Domain=evil.example; Path=/q"})
+    expect length(keys(nested_domain)) to be 0
+    // Bare flag words carry no "=" cookie pair and remain attribute-only.
+    set bare_flags to W.cookie_attributes("Secure; HttpOnly")
+    expect bare_flags.secure to be yes
+    expect bare_flags.http_only to be yes
+    // Explicitly labeled Set-Cookie and structured inputs still preserve
+    // unknown extension attributes.
+    set labeled to W.cookie_attributes("Set-Cookie: sid=xyz; Path=/p; X-Custom=1")
+    expect keys(labeled) to be ["path", "x_custom"]
+    set structured to W.cookie_attributes({path: "/p", x_custom: "1"})
+    expect keys(structured) to be ["path", "x_custom"]
+end
+
+test "slice17 review: lookup values share structured validation"
+    import web_cookie_parse to W
+    expect W.get_cookie_value({a: "x;y"}, "a") is nothing to be yes
+    expect W.get_cookie_value({a: "x,y"}, "a") is nothing to be yes
+    expect W.get_cookie_value({a: "x\"y"}, "a") is nothing to be yes
+    expect W.get_cookie_value({a: "x\\y"}, "a") is nothing to be yes
+    expect W.get_cookie_value({a: "café"}, "a") is nothing to be yes
+    expect W.get_cookie_value({a: "100%25"}, "a") to be "100%25"
+    expect W.get_cookie_value({cookies: {a: "x;y"}}, "a") is nothing to be yes
+    expect W.get_cookie_value({pairs: [["a", "x;y"], ["a", "ok"]]}, "a") to be "ok"
+    expect W.serialize_cookie("a%b", "v", {}) to be "a%25b=v"
+    set round_trip to W.parse_cookie_header(W.serialize_cookie("a%b", "v", {}))
+    expect collections.field(round_trip, "a%25b") to be "v"
+end
+
+test "slice17 review: Unicode line separators are rejected on every text path"
+    import web_cookie_parse to W
+    set line_sep to bytes.text([226, 128, 168])
+    set para_sep to bytes.text([226, 128, 169])
+    set nel to bytes.text([194, 133])
+    expect keys(W.parse_cookie_header("a=x" + line_sep + "y; b=2")) to be ["b"]
+    expect keys(W.parse_cookie_header("a=x" + para_sep + "y; b=2")) to be ["b"]
+    expect keys(W.parse_cookie_header("a=x" + nel + "y; b=2")) to be ["b"]
+    expect W.parse_set_cookie("a=x" + line_sep + "y").name to be ""
+    expect W.parse_set_cookie("a=x" + para_sep + "y").name to be ""
+    expect W.parse_set_cookie("a=x" + nel + "y").name to be ""
+    expect W.get_cookie_value({a: "x" + line_sep + "y"}, "a") is nothing to be yes
+end
+
+test "slice17 review: deep small containers drop only the invalid attribute"
+    import web_cookie_parse to W
+    set deep to ["leaf"]
+    set depth to 0
+    while depth < 10
+        set deep to [deep]
+        set depth to depth + 1
+    end
+    set parsed to W.parse_set_cookie({name: "a", value: "b", x_deep: deep})
+    expect parsed.name to be "a"
+    expect length(keys(parsed.attributes)) to be 0
+    set attrs to W.cookie_attributes({x_deep: deep, path: "/p"})
+    expect keys(attrs) to be ["path"]
+    expect attrs.path to be "/p"
+    expect W.serialize_cookie("a", "b", {attributes: {x_deep: deep}}) to be "a=b"
+end
+
+test "slice17 review: large attribute sets stay linear and bounded"
+    import web_cookie_parse to W
+    import time
+    set parts to []
+    set index to 0
+    while index < 1024
+        set parts to push(parts, "X-" + to_text(index) + "=v" + to_text(index))
+        set index to index + 1
+    end
+    set header to "a=b; " + text.join(parts, "; ")
+    set started to time.now()
+    set parsed to W.parse_set_cookie(header)
+    set finished to time.now()
+    set elapsed to (finished.seconds - started.seconds) + (finished.nanoseconds - started.nanoseconds) / 1000000000
+    expect length(keys(parsed.attributes)) to be 1024
+    expect parsed.attributes.x_1023 to be "v1023"
+    expect elapsed < 5 to be yes
+    set extras to []
+    set index to 0
+    while index < 1024
+        set extras to push(extras, ["X-" + to_text(index), "v"])
+        set index to index + 1
+    end
+    set started_serialize to time.now()
+    set serialized to W.serialize_cookie("a", "b", {attributes: extras})
+    set finished_serialize to time.now()
+    set serialize_elapsed to (finished_serialize.seconds - started_serialize.seconds) + (finished_serialize.nanoseconds - started_serialize.nanoseconds) / 1000000000
+    expect starts_with(serialized, "a=b; X-0=v") to be yes
+    expect serialize_elapsed < 5 to be yes
+    // Oversized unlabeled attribute text is rejected before splitting.
+    set piece to "x"
+    while length(piece) < 131072
+        set piece to piece + piece
+    end
+    set huge to piece + "x"
+    set started_huge to time.now()
+    expect length(keys(W.cookie_attributes(huge))) to be 0
+    set finished_huge to time.now()
+    set huge_elapsed to (finished_huge.seconds - started_huge.seconds) + (finished_huge.nanoseconds - started_huge.nanoseconds) / 1000000000
+    expect huge_elapsed < 5 to be yes
+end

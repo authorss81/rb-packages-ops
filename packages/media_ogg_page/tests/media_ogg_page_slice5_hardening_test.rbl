@@ -1,0 +1,240 @@
+// Round-5 review hardening: remove caller-controlled trust bypasses, validate
+// exported stream-check tables/state/pending, cap exported helper inputs, and
+// reconcile multi-page CRC chunks with the stream budget.
+
+test "_mop_parse_at ignores caller trust and validates bytes, tables, and size"
+    import media_ogg_page to P
+    set page to P.build_page({body: [1, 2], segments: [2], bos: yes, sequence: 0, serial: 7})
+    set parsed4 to P._mop_parse_at(page, 0, yes, nothing)
+    expect parsed4.ok to be yes
+    set parsed5 to P._mop_parse_at(page, 0, yes, nothing, yes)
+    expect parsed5.ok to be yes
+
+    set malformed_cases to [[79, 103, 103, "x"], [79, 103, 103, 300], [79, 103, 103, -1], [79, 103, 103, 1.5]]
+    for each malformed in malformed_cases
+        set caught to no
+        try
+            P._mop_parse_at(malformed, 0, no, nothing, yes)
+        catch error of Runtime
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+
+    // A forged/short table record must not reach the unchecked CRC path.
+    set forged to P._mop_crc_tables()
+    set forged.m33 to [1, 2]
+    set caught to no
+    try
+        P._mop_parse_at(page, 0, yes, forged, yes)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        P._mop_parse_at(page, 0, yes, {}, yes)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+
+    // Exported parse helper enforces the one-page byte cap even when trusted=no.
+    set oversized to []
+    set index to 0
+    while index < 65308
+        append("oversized", 0)
+        set index to index + 1
+    end
+    set caught to no
+    try
+        P._mop_parse_at(oversized, 0, no, nothing, no)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "_mop_stream_check_chunk validates tables, state, pending, and chunk bytes"
+    import media_ogg_page to P
+    set page to P.build_page({body: [1, 2], segments: [2], bos: yes, eos: yes, sequence: 0, serial: 5})
+    set rest to []
+    set index to 1
+    while index < length(page)
+        append("rest", page[index])
+        set index to index + 1
+    end
+    set tables to P._mop_crc_tables()
+    set state to {serials: [], last: collections.defaultdict(nothing)}
+
+    // Valid direct call with explicit and nothing tables still works.
+    set ok1 to P._mop_stream_check_chunk(rest, tables, state, {buf: [page[0]], need: 0})
+    expect ok1.ok to be yes
+    set ok2 to P._mop_stream_check_chunk(rest, nothing, state, [page[0]])
+    expect ok2.ok to be yes
+
+    // Forged or short tables are rejected before any CRC use.
+    set forged_short to P._mop_crc_tables()
+    set forged_short.m33 to [1, 2]
+    set forged_nibble to P._mop_crc_tables()
+    set forged_nibble.nibble to [1]
+    set bad_tables to [forged_short, forged_nibble, {}, "not a record"]
+    for each bad_table in bad_tables
+        set caught to no
+        try
+            P._mop_stream_check_chunk(rest, bad_table, state, {buf: [page[0]], need: 0})
+        catch error of Runtime
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+
+    // Malformed pending cursors fail closed instead of crashing arithmetic.
+    set bad_pending to [
+        {buf: [page[0]], need: -1},
+        {buf: [page[0]], need: 1.5},
+        {buf: [page[0]], need: "1"},
+        {buf: [page[0]], need: 65308},
+        {buf: [page[0], "x"], need: 0},
+        {buf: "not a list", need: 0},
+        {buf: [page[0]]},
+        {need: 0},
+        "not pending",
+        42
+    ]
+    for each pending in bad_pending
+        set caught to no
+        try
+            P._mop_stream_check_chunk(rest, tables, state, pending)
+        catch error of Runtime
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+
+    // Malformed state records fail closed.
+    set bad_states to [
+        nothing,
+        {},
+        {serials: [], last: {}},
+        {serials: "x", last: collections.defaultdict(nothing)},
+        {serials: [4294967296], last: collections.defaultdict(nothing)},
+        {serials: [], last: {entries: [["x", {}]], factory: nothing}}
+    ]
+    for each bad_state in bad_states
+        set caught to no
+        try
+            P._mop_stream_check_chunk(rest, tables, bad_state, {buf: [page[0]], need: 0})
+        catch error of Runtime
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+
+    // Malformed chunk bytes and invalid strict flag fail closed.
+    set caught to no
+    try
+        P._mop_stream_check_chunk([79, 103, 103, "x"], tables, state, nothing)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        P._mop_stream_check_chunk(rest, tables, state, nothing, "strict")
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+
+end
+
+test "validate_crc_chunks accepts a multi-page chunk larger than one page cap"
+    import media_ogg_page to P
+    set body to []
+    set index to 0
+    while index < 20400
+        append("body", index % 256)
+        set index to index + 1
+    end
+    set segments to []
+    set index to 0
+    while index < 80
+        append("segments", 255)
+        set index to index + 1
+    end
+    set pages to []
+    set index to 0
+    while index < 4
+        append("pages", P.build_page({body: body, segments: segments, granule_position: -1, sequence: index, serial: 99}))
+        set index to index + 1
+    end
+    set chunk to []
+    for each page in pages
+        for each byte in page
+            append("chunk", byte)
+        end
+    end
+    expect length(chunk) > 65307 to be yes
+    expect length(chunk) <= 1048576 to be yes
+    // validate_crc keeps its one-page input cap, while validate_crc_chunks
+    // accepts multi-page chunks within the stream budget.
+    expect P.validate_crc(chunk) to be no
+    expect P.validate_crc_chunks([chunk]) to be yes
+    expect P.validate_crc_chunks([chunk], yes) to be no
+    expect P.validate_crc_chunks([pages[0], chunk]) to be yes
+    expect P.validate_crc_chunks([pages[0], pages[1], pages[2], pages[3]]) to be yes
+end
+
+test "oversized inputs are rejected by every bounded exported helper"
+    import media_ogg_page to P
+    set tables to P._mop_crc_tables()
+    set oversized to []
+    set index to 0
+    while index < 65308
+        append("oversized", 0)
+        set index to index + 1
+    end
+    expect length(oversized) to be 65308
+
+    set caught to no
+    try
+        P._mop_crc_range(0, oversized, 0, 1, tables, -1, -1)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+
+    set caught to no
+    try
+        P._mop_crc_update(0, oversized, tables)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+
+    set caught to no
+    try
+        P._mop_zero_checksum(oversized)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+
+    set caught to no
+    try
+        P._mop_splice_checksum(oversized, 0)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+
+    set malformed_body to [1, "x"]
+    set caught to no
+    try
+        P._mop_derive_segments(malformed_body, yes, yes)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+end

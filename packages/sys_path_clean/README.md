@@ -1,0 +1,187 @@
+# sys_path_clean
+
+Pure Redblue lexical path normalization. `sys_path_clean` resolves `.`, `..`,
+and repeated separators without calling `stat`, reading symlinks, or touching
+the filesystem. Symlink-looking components are ordinary text and are never
+dereferenced.
+
+## API
+
+```redblue
+import sys_path_clean as P
+
+P.clean_path(path)
+P.clean_path(path, {windows: yes})
+P.clean_path_safe(path, options)
+P.clean_path_result(path, options)
+P.clean_path_within(path, root, options)
+P.within_root(path, root, options)
+P.windows_path_check(path, options)
+P.is_absolute(path, options)
+P.split_path(path, options)
+P.path_components(path, options)
+P.join_paths(parts, options)
+```
+
+### `clean_path(path, options)`
+
+Returns a lexically cleaned path. The default is POSIX with `/` separators.
+
+- `""` becomes `"."`.
+- `"."`, `"./"`, and equivalent dot-only relative forms become `"."`.
+- `".."`, `"../"`, and `"../.."` preserve their leading parent components.
+- `"..."` is an ordinary filename, not a parent component.
+- Duplicate and trailing separators collapse. `"a//b///"` becomes `"a/b"`.
+- An absolute path can never escape its root: `"/a/../.."` becomes `"/"`.
+- `"a/./b/../../c/"` becomes `"c"`.
+- No filesystem lookup is performed. `"link/../target"` becomes `"target"`
+  even when `link` would be a symlink on a real filesystem.
+
+Options:
+
+- `nothing` or `no`: POSIX mode.
+- `yes`, `"windows"`, or `"win32"`: Windows mode using both `/` and `\`.
+- `"posix"` or `"unix"`: POSIX mode.
+- `{windows: yes, separator: "/"}`: Windows parsing with `/` in the output.
+- `{separator: "\\"}`: enables Windows parsing and selects `\` output.
+- `{strict_windows: yes}`: implies Windows mode and additionally rejects
+  NTFS-hostile components with `unsafe_component`: alternate data stream
+  colons, illegal characters (`* ? < > | "` and C0 controls), trailing dots or
+  spaces, degenerate `.`/`..` components, reserved device names (including
+  `COM¹`/`LPT¹` variants, `CONIN$`, `CONOUT$`, and `CLOCK$`), and arbitrary
+  device namespace paths (`\\.\PhysicalDrive0`, `\\.\pipe\name`,
+  `\\?\GLOBALROOT\...`). Unsafe components are rejected even when a later `..`
+  would cancel them. Extended drive paths (`\\?\C:\...`) and extended UNC paths
+  (`\\?\UNC\server\share`) remain allowed.
+- `{allow_device: yes}` (or alias `allow_devices: yes`): explicitly permits
+  device namespace paths in strict Windows mode; `allow_device: no` conflicts
+  with `windows: no`.
+
+Windows mode recognizes drive-relative (`C:foo`), drive-absolute (`C:\foo`),
+rooted (`\foo`), UNC (`\\server\share`), extended-length (`\\?\C:\...`,
+`\\?\UNC\server\share\...`), and device (`\\.\...`, `\\.\UNC\...`) paths.
+Extended `UNC` detection and canonicalization are ASCII case-insensitive.
+The drive/namespace root and the first two UNC or extended-UNC root components
+are positional slots: they are preserved verbatim (including literal `..`) and
+can never be popped by later parent components. Malformed UNC roots with fewer
+than the required server and share components are rejected with `invalid_path`.
+Drive-relative paths with no remaining components normalize to their drive
+prefix (`C:` and `C:foo\..` become `C:`), matching Windows lexical cleaners.
+
+Option records reject unknown keys with `invalid_option` (for example
+`{wondows: yes}`), and contradictory aliases or values such as
+`{windows: no, win32: yes}` or `{windows: no, separator: "\\"}` are rejected
+rather than silently resolved by iteration order.
+
+### `clean_path_safe(path, options)` and `clean_path_result(path, options)`
+
+Returns a structured record instead of raising:
+
+```redblue
+{ok: yes, value: "a/b", error: nothing}
+{ok: no, value: nothing, error: {code: "clean_failed", message: "..."}}
+```
+
+`clean_path_safe` (and its alias `clean_path_result`) means **non-raising**,
+not confined or traversal-safe: `clean_path_safe("../../etc/passwd")` succeeds
+with `value: "../../etc/passwd"`. Use `clean_path_within` or `within_root` when
+lexical traversal confinement is needed.
+
+### `clean_path_within(path, root, options)` and `within_root(path, root, options)`
+
+Lexically confines a path to an absolute `root`. `clean_path_within` returns
+`{ok: yes, value: <absolute cleaned path>, error: nothing}` or an error record
+with code `invalid_root` (root is not absolute or invalid), `outside_root`
+(the cleaned path escapes the root), or the same error as `clean_path_safe`.
+`within_root` returns a yes/no boolean.
+
+This is a pure lexical check: it rejects leading relative `..` escapes and
+paths that normalize outside the root, but it does not inspect the filesystem
+and therefore cannot detect symlinks. Windows containment comparison uses
+parsed root identity checks (rooted roots cannot contain UNC, extended, drive,
+or device paths), a deterministic ASCII-only case fold (non-ASCII code points
+must match exactly), and always enforces strict Windows validation on the root
+and candidate path even when `strict_windows` is omitted.
+
+### `windows_path_check(path, options)`
+
+Explicitly validates a Windows path for NTFS-hostile components without
+changing the documented lexical behavior of default Windows mode. Returns
+`{ok: yes, value: <cleaned path>, error: nothing}` or a structured error with
+code `unsafe_component`. Invalid options or non-Windows mode return a
+structured `invalid_option` result instead of raising. Device namespace paths
+are rejected unless `allow_device: yes` is supplied.
+
+### `is_absolute(path, options)`
+
+Returns `yes` for POSIX paths beginning with `/`, and in Windows mode for
+drive-absolute, rooted, and UNC paths. Drive-relative paths such as `C:foo` are
+not absolute. Malformed roots are rejected with `invalid_path`, and
+`strict_windows: yes` enforces the same NTFS component checks as `clean_path`.
+
+### `split_path(path, options)`
+
+Returns lexical components, dropping empty components created by repeated or
+trailing separators. `.` and `..` components are preserved and the root itself
+is not included. Malformed roots are rejected with `invalid_path`, and
+`strict_windows: yes` enforces the same NTFS component checks as `clean_path`.
+Use `is_absolute` to test for a root.
+
+```redblue
+P.split_path("/a//b/./")  // ["a", "b", "."]
+P.split_path("a/b/")      // ["a", "b"]
+P.split_path("")          // []
+```
+
+### `path_components(path, options)`
+
+Returns the resolved non-root components from the same lexical cleaning used by
+`clean_path`, including `strict_windows: yes` validation. Leading relative
+parent components are retained.
+
+```redblue
+P.path_components("a/./b/../c")  // ["a", "c"]
+P.path_components("a/../../b")   // ["..", "b"]
+P.path_components("/a/../..")    // []
+```
+
+### `join_paths(parts, options)`
+
+Joins a list of text parts with the selected separator and cleans the result.
+An empty list returns `""`. Empty entries do not add separators.
+
+Unlike `os.path.join`, Node `path.join`, and Go `filepath.Join`, later absolute
+parts do **not** reset the result: all parts are concatenated with the selected
+separator and then lexically cleaned. For example `join_paths(["a", "/b"])`
+returns `"a/b"`, and `join_paths(["a", "\\b"], yes)` returns `"a\\b"`.
+
+```redblue
+P.join_paths(["a", "b"])        // "a/b"
+P.join_paths(["/a", "b"])       // "/a/b"
+P.join_paths(["a", "/b"])       // "a/b"
+P.join_paths(["a", ".."])       // "."
+P.join_paths([])                // ""
+```
+
+## Errors and limits
+
+Errors are raised through Redblue's catchable runtime path with stable
+`[code]` prefixes: `invalid_type`, `invalid_option`, `nul_byte`, `text_limit`,
+`component_limit`, `dotdot_limit`, `invalid_path`, and `unsafe_component`.
+
+- NUL bytes are rejected before any normalization.
+- Text is limited to 8,388,608 characters.
+- A path is limited to 1,000,000 components; separator counts are scanned
+  before splitting so separator floods fail without allocating huge lists.
+- Parent components are limited to 100,000 per call, excluding `..` operations
+  that are clamped at an absolute root.
+- Validation failures abort unconditionally even if a host compiles assertions
+  out; `clean_path_safe` catches all Runtime failures and maps unknown ones to
+  `clean_failed`.
+
+## Attribution
+
+Semantics are informed by POSIX.1-2017 pathname rules, Python `posixpath`
+(PSF-2.0), the Rust `path-clean` crate (MIT), Node.js `path` (MIT), and Go
+`path/filepath` (BSD-3-Clause). The implementation is original pure Redblue and
+uses no upstream source code, FFI, or external processes.

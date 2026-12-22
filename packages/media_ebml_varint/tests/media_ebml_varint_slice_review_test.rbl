@@ -1,0 +1,304 @@
+// Regression tests for the final review findings: size/length disambiguation,
+// bounded numeric text, per-scope registry eviction, fail-closed record data,
+// full-content handle binding, detach/redact, cursor decoding, numeric
+// is_unknown_size disambiguation and the documented 0x407F Element ID.
+
+test "size and length name buffer length, not VINT width"
+    import media_ebml_varint to E
+    // A record whose length equals its supplied buffer length is a length
+    // witness, not a width alias, so the width still comes from the bytes.
+    expect E.is_unknown_size({bytes: [255], length: 1}) to be yes
+    expect E.is_unknown_size({bytes: [255], size: 1}) to be yes
+    expect E.is_unknown_size({bytes: [64, 127, 255], length: 3, size: 3}) to be no
+    // An explicit width still wins and a contradictory length fails clearly.
+    set caught to no
+    set message to ""
+    try
+        E.is_unknown_size({bytes: [255], length: 2, width: 1})
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "contradicts its declared width") to be yes
+    // A length that is neither a valid width nor the buffer length names the
+    // real ambiguity instead of claiming "width must be from 1 to 8".
+    set caught to no
+    set message to ""
+    try
+        E.is_unknown_size({bytes: [255], length: 9})
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "not a VINT width") to be yes
+    expect contains(message, "declare width explicitly") to be yes
+    // The legacy 1..8 width alias still works when no buffer is supplied.
+    expect E.is_unknown_size({value: 127, length: 1}) to be yes
+    expect E.is_unknown_size({value: 127, length: 2}) to be no
+end
+
+test "numeric text is bounded before trimming"
+    import media_ebml_varint to E
+    set long_text to ""
+    set step to 0
+    while step < 200
+        set long_text to long_text + "0"
+        set step to step + 1
+    end
+    set caught to no
+    set message to ""
+    try
+        E.write_vint(long_text, 1)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "media_ebml_varint:") to be yes
+    expect contains(message, "plain decimal number") to be yes
+    // Padded but bounded numeric text still parses.
+    expect E.write_vint("  5  ", 1) to be [133]
+end
+
+test "registry eviction is per scope and cannot cross tenants"
+    import media_ebml_varint to E
+    set tenant_a to E.buffer_view([128, 129], {scope: "tenant-a"})
+    set tenant_b to E.buffer_view([191, 192], {scope: "tenant-b"})
+    set step to 0
+    while step < 70
+        set scratch to E.buffer_view([255], {scope: "tenant-a"})
+        set step to step + 1
+    end
+    // Tenant A's overflow evicted only tenant A handles.
+    expect E.read_vint(tenant_b, 0) to be 63
+    expect E.verify_view(tenant_b).ok to be yes
+    // The oldest tenant A handle is gone and fails closed without its data.
+    set caught to no
+    try
+        E.read_vint({kind: "media_ebml_varint.buffer_view", token: tenant_a.token, scope: "tenant-a", length: 2}, 0)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+    end
+    expect caught to be yes
+end
+
+test "record data must match the registered canonical binding"
+    import media_ebml_varint to E
+    set view to E.buffer_view([128, 129])
+    // Matching data still resolves.
+    expect E.read_vint_at({kind: "media_ebml_varint.buffer_view", token: view.token, length: 2, data: [128, 129]}, 0).value to be 0
+    // A one-byte mismatch fails closed instead of decoding canonical bytes.
+    set caught to no
+    set message to ""
+    try
+        E.read_vint_at({kind: "media_ebml_varint.buffer_view", token: view.token, length: 2, data: [128, 130]}, 0)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "contradicts its registered token") to be yes
+    // Contradictory aliases on one handle are rejected too.
+    set caught to no
+    try
+        E.read_vint_at({kind: "media_ebml_varint.buffer_view", token: view.token, length: 2, data: [128, 129], bytes: [128, 130]}, 0)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "aliases contradict") to be yes
+    end
+    expect caught to be yes
+end
+
+test "handles bind the full content, not sampled offsets"
+    import media_ebml_varint to E
+    set left to E.buffer_view([128, 1, 2, 3, 4, 129])
+    set right to E.buffer_view([128, 1, 2, 9, 4, 129])
+    expect left.token is not right.token to be yes
+    // Index 3 differs and is not one of the old sampled positions, so only a
+    // full-content binding catches the forgery.
+    set caught to no
+    try
+        E.read_vint_at({kind: "media_ebml_varint.buffer_view", token: left.token, length: 6, data: right.data}, 0)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "contradicts its registered token") to be yes
+    end
+    expect caught to be yes
+    expect E.verify_view(left).ok to be yes
+    expect E.verify_view(right).ok to be yes
+end
+
+test "detach and redact invalidate the previous handle"
+    import media_ebml_varint to E
+    set original to E.buffer_view([128, 129])
+    expect E.verify_view(original).ok to be yes
+    set detached to E.detach_view(original)
+    expect detached.detached to be yes
+    expect detached.token is not original.token to be yes
+    expect E.read_vint(detached, 0) to be 0
+    // The old handle is revoked even though it still carries its data field.
+    expect E.verify_view(original).ok to be no
+    set caught to no
+    set message to ""
+    try
+        E.read_vint(original, 0)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "detached") to be yes
+    // Redaction drops both bytes and the token, so decoding fails closed.
+    set redacted to E.redact_view(detached)
+    expect redacted.redacted to be yes
+    expect redacted.length to be 2
+    expect E.verify_view(detached).ok to be no
+    expect E.verify_view(redacted).ok to be no
+    set caught to no
+    try
+        E.read_vint(redacted, 0)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "redacted") to be yes
+    end
+    expect caught to be yes
+end
+
+test "cursors decode linearly and fail closed when forged"
+    import media_ebml_varint to E
+    set cursor to E.vint_cursor([128, 129, 255])
+    set first to E.cursor_next(cursor)
+    expect first.done to be no
+    expect first.record.value to be 0
+    expect first.record.next to be 1
+    set second to E.cursor_next(first.cursor)
+    expect second.record.value to be 1
+    expect second.record.next to be 2
+    set third to E.cursor_next(second.cursor)
+    expect third.record.unknown to be yes
+    expect third.record.next to be 3
+    expect third.done to be yes
+    expect third.cursor.done to be yes
+    set fourth to E.cursor_next(third.cursor)
+    expect fourth.done to be yes
+    expect fourth.cursor.done to be yes
+    expect fourth.record to be nothing
+    // Reaching the exact buffer end via an unnormalized done: no cursor also
+    // returns a normalized cursor with done: yes.
+    set end_base to E.vint_cursor([128], {scope: "cursor-end-normalize"})
+    set at_end to {
+        kind: "media_ebml_varint.buffer_view",
+        view: yes,
+        validated: yes,
+        immutable: yes,
+        cursor: yes,
+        cursor_kind: "size",
+        scope: "cursor-end-normalize",
+        session: "cursor-end-normalize",
+        length: 1,
+        size: 1,
+        offset: 1,
+        start: 1,
+        lenient: yes,
+        allow_unknown: no,
+        max_id_length: 4,
+        done: no,
+        binding: end_base.binding,
+        token: end_base.token,
+        view_token: end_base.token,
+        handle: end_base.token
+    }
+    set ended to E.cursor_next(at_end)
+    expect ended.done to be yes
+    expect ended.record to be nothing
+    expect ended.cursor.done to be yes
+    expect ended.cursor.offset to be 1
+    expect E.cursor_next(ended.cursor).cursor.done to be yes
+    expect E.release_cursor(end_base).released to be yes
+    expect length(E.read_all_vints([128, 129, 255])) to be 3
+    // Element IDs use the same cursor machinery.
+    set id_cursor to E.element_id_cursor([191, 192])
+    set id_first to E.cursor_next(id_cursor)
+    expect id_first.record.value to be 191
+    set id_second to E.cursor_next(id_first.cursor)
+    expect id_second.record.value to be 192
+    expect id_second.done to be yes
+    // A forged cursor without a live token cannot bypass validation.
+    set caught to no
+    try
+        E.cursor_next({
+            kind: "media_ebml_varint.buffer_view",
+            view: yes,
+            validated: yes,
+            immutable: yes,
+            cursor: yes,
+            cursor_kind: "size",
+            length: 2,
+            offset: 0,
+            data: [128, 129]
+        })
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+    end
+    expect caught to be yes
+end
+
+test "numeric is_unknown_size is a sentinel pattern with a reported width"
+    import media_ebml_varint to E
+    expect E.unknown_size_width(127) to be 1
+    expect E.unknown_size_width(16383) to be 2
+    expect E.unknown_size_width(126) to be nothing
+    expect E.unknown_size_width(255) to be nothing
+    expect E.unknown_size_width([255]) to be nothing
+    expect E.is_unknown_size(127) to be yes
+    expect E.is_unknown_size(127, 1) to be yes
+    expect E.is_unknown_size(127, 2) to be no
+    expect E.is_unknown_size(16383, 2) to be yes
+    // read_uint_at records are inspected through their encoded bytes, never
+    // by reinterpreting the big-endian value as a sentinel pattern.
+    expect E.is_unknown_size(E.read_uint_at([127, 255])) to be yes
+    expect E.is_unknown_size(E.read_uint_at([128])) to be no
+    expect E.is_unknown_size(E.read_uint_at([128, 129])) to be no
+end
+
+test "record metadata scope is bounded like buffer_view options"
+    import media_ebml_varint to E
+    set view to E.buffer_view([128, 129])
+    set long_scope to ""
+    set step to 0
+    while step < 257
+        set long_scope to long_scope + "s"
+        set step to step + 1
+    end
+    set caught to no
+    set message to ""
+    try
+        E.read_vint_at({kind: "media_ebml_varint.buffer_view", token: view.token, scope: long_scope, length: 2, data: [128, 129]}, 0)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "1 to 256 characters") to be yes
+end
+
+test "0x407F is the documented minimal width-2 Element ID"
+    import media_ebml_varint to E
+    expect E.read_element_id([64, 127]) to be 16511
+    set record to E.read_element_id_at([64, 127])
+    expect record.data to be 127
+    expect record.width to be 2
+    // The next smaller payload is non-minimal and is still rejected.
+    set caught to no
+    try
+        E.read_element_id([64, 126])
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "shortest valid width") to be yes
+    end
+    expect caught to be yes
+end

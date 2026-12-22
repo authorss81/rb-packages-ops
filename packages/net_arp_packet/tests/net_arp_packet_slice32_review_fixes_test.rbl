@@ -1,0 +1,394 @@
+// Slice 32 review fixes for net_arp_packet (pkg-fix-331).
+// Regression coverage for raw ARP alias resolution parity across Ethernet
+// wrappers, malformed text/encoding boundaries, numeric edge cases in byte and
+// control slots, and oversized/deep record DoS limits.
+
+test "slice32 raw ARP payload aliases resolve with EtherType gating"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set same_ip to [10, 0, 0, 2]
+    set arp_bytes to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: same_ip, target_mac: mac_t, target_ip: same_ip})
+
+    // Non-Ethernet wrappers accept every raw ARP alias family.
+    set raw_wrappers to [
+        {payload: arp_bytes},
+        {body: arp_bytes},
+        {arp: arp_bytes},
+        {arp_packet: arp_bytes},
+        {decoded_arp: arp_bytes},
+        {decoded_payload: arp_bytes},
+        {data: arp_bytes},
+        {raw: arp_bytes},
+        {wire: arp_bytes},
+        {bytes: arp_bytes},
+        {packet: arp_bytes}
+    ]
+    for each wrapper in raw_wrappers
+        expect net_arp_packet.is_gratuitous_arp(wrapper) to be yes
+        expect net_arp_packet.checksum_valid(wrapper) to be yes
+    end
+
+    // Ethernet wrappers accept raw ARP bytes through the same aliases and
+    // still frame/build cleanly when the EtherType is ARP or RARP.
+    set eth_wrappers to [
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, payload: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, body: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, arp: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, arp_packet: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, decoded_arp: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, decoded_payload: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, packet: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, protocol: 2054, payload: arp_bytes}
+    ]
+    for each wrapper in eth_wrappers
+        expect net_arp_packet.is_gratuitous_arp(wrapper) to be yes
+        set built to net_arp_packet.build_ethernet(wrapper)
+        expect length(built) to be 42
+        expect net_arp_packet.parse_ethernet(built).valid to be yes
+    end
+    // Parsed Ethernet frame metadata still validates when raw frame bytes are
+    // supplied alongside a raw ARP payload alias.
+    set framed_ref to eth_wrappers[0]
+    set framed_record to {destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, payload: arp_bytes, raw: net_arp_packet.build_ethernet(framed_ref)}
+    expect net_arp_packet.checksum_valid(framed_record) to be yes
+
+    // Mismatched, malformed, or opaque EtherTypes must not resolve raw
+    // payload/body/arp bytes as ARP.
+    set mismatched_wrappers to [
+        {ethertype: 2048, payload: arp_bytes},
+        {ethertype: 2048, body: arp_bytes},
+        {ethertype: 2048, arp: arp_bytes},
+        {ethertype: 34915, payload: arp_bytes},
+        {ethertype: 34915, body: arp_bytes},
+        {protocol: 2048, payload: arp_bytes},
+        {ethertype: "bad", body: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 2048, payload: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 2048, body: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 2048, arp: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, body: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, arp: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: "bad", payload: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 2048, data: arp_bytes}
+    ]
+    for each wrapper in mismatched_wrappers
+        expect net_arp_packet.is_gratuitous_arp(wrapper) to be no
+        expect net_arp_packet.checksum_valid(wrapper) to be no
+    end
+    // Explicit ARP alias values under mismatched Ethernet framing must also
+    // be rejected by the builder.
+    for each mismatch_alias in [
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 2048, arp: arp_bytes},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, arp: arp_bytes}
+    ]
+        set caught_mismatch_build to no
+        try
+            net_arp_packet.build_ethernet(mismatch_alias)
+        catch mismatch_build_error
+            set caught_mismatch_build to yes
+        end
+        expect caught_mismatch_build to be yes
+    end
+
+    // Conflicting raw aliases fail closed instead of picking one silently.
+    set conflicting to {payload: arp_bytes, body: [1, 2, 3]}
+    expect net_arp_packet.is_gratuitous_arp(conflicting) to be no
+    expect net_arp_packet.checksum_valid(conflicting) to be no
+end
+
+test "slice32 malformed text and encoding failures stay on controlled error paths"
+    import net_arp_packet
+    // Redblue text constructors reject WTF-8/lone-surrogate sequences before
+    // they can become text. Record that boundary explicitly, then prove the
+    // package helpers convert bad values into controlled failures.
+    set malformed_sequences to [[237, 160, 128], [237, 191, 191], [237, 160], [255, 254]]
+    for each sequence in malformed_sequences
+        set rejected to no
+        try
+            set text_value to bytes.text(sequence)
+        catch sequence_error
+            set rejected to yes
+        end
+        expect rejected to be yes
+    end
+    set surrogate_rejected to no
+    try
+        set lone_surrogate to json_parse("\"\\uD800\"")
+    catch surrogate_error
+        set surrogate_rejected to yes
+    end
+    expect surrogate_rejected to be yes
+
+    // Private conversion seams are total: try_bytes returns nothing and
+    // bytes raises only the frozen net_arp_packet diagnostic path.
+    set bad_values to [nothing, yes, no, 12, 1.5, {}, [1, 999], [1, yes]]
+    for each bad in bad_values
+        expect net_arp_packet._npa_try_bytes(bad, "probe") to be nothing
+    end
+    for each bad in bad_values
+        set caught to no
+        set message to ""
+        try
+            net_arp_packet._npa_bytes(bad, "probe")
+        catch error of Runtime
+            set caught to yes
+            set message to to_text(error.message)
+        end
+        expect caught to be yes
+        expect contains(message, "net_arp_packet:") to be yes
+    end
+
+    // Public parsers/builders reject non-text/non-byte containers without
+    // leaking a raw encoding exception.
+    set public_bad to [nothing, yes, no, 12, 1.5, {}, [1, yes], [1, 1.5], [1, 256], [-1]]
+    for each bad in public_bad
+        set parse_arp_caught to no
+        try
+            net_arp_packet.parse_arp(bad)
+        catch parse_arp_error
+            set parse_arp_caught to yes
+        end
+        expect parse_arp_caught to be yes
+
+        set parse_eth_caught to no
+        try
+            net_arp_packet.parse_ethernet(bad)
+        catch parse_eth_error
+            set parse_eth_caught to yes
+        end
+        expect parse_eth_caught to be yes
+
+        expect net_arp_packet.checksum_valid(bad) to be no
+        expect net_arp_packet.is_gratuitous_arp(bad) to be no
+    end
+
+    // Unencodable oversized text is rejected before allocation.
+    set oversized to "a"
+    set index to 0
+    while index < 17
+        set oversized to oversized + oversized
+        set index to index + 1
+    end
+    expect net_arp_packet._npa_try_bytes(oversized, "probe") is nothing to be yes
+    set oversized_caught to no
+    try
+        net_arp_packet.parse_arp(oversized)
+    catch oversized_error
+        set oversized_caught to yes
+    end
+    expect oversized_caught to be yes
+end
+
+test "slice32 numeric edge values obey whole-number byte and control contracts"
+    import net_arp_packet
+    set mac_s to [-0.0, 1.0, 2.0, 3.0, 8.0, 0.0]
+    set mac_t to [6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
+    set same_ip to [10.0, 0.0, 0.0, 2.0]
+    set whole_record to {
+        opcode: 1.0,
+        hardware_type: 1.0,
+        protocol_type: 2048.0,
+        hardware_length: 6.0,
+        protocol_length: 4.0,
+        sender_mac: mac_s,
+        sender_ip: same_ip,
+        target_mac: mac_t,
+        target_ip: same_ip,
+        pad: 60.0,
+        min_length: 60.0,
+        frame_length: 60.0
+    }
+    set built_arp to net_arp_packet.build_arp(whole_record)
+    expect length(built_arp) to be 28
+    expect built_arp[8] to be 0
+    expect built_arp[14] to be 10
+    expect net_arp_packet.checksum_valid(whole_record) to be yes
+    expect net_arp_packet.is_gratuitous_arp(whole_record) to be yes
+    set parsed_whole to net_arp_packet.parse_arp(built_arp)
+    expect net_arp_packet.build_arp(parsed_whole) to be built_arp
+
+    set whole_frame to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 2054.0,
+        payload: built_arp,
+        pad: 60.0,
+        min_length: 60.0
+    })
+    expect length(whole_frame) to be 60
+    expect net_arp_packet.parse_ethernet(whole_frame).valid to be yes
+    expect net_arp_packet.mac_to_text([-0.0, 26.0, 43.0, 60.0, 77.0, 94.0]) to be "00:1a:2b:3c:4d:5e"
+    expect net_arp_packet.ipv4_to_text([-0.0, 0.0, 0.0, 1.0]) to be "0.0.0.1"
+    expect net_arp_packet.parse_arp([-0.0, 1.0, 8.0, 0.0, 6.0, 4.0, 0.0, 1.0, 0.0, 1.0, 2.0, 3.0, 8.0, 0.0, 10.0, 0.0, 0.0, 2.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 10.0, 0.0, 0.0, 2.0]).valid to be yes
+
+    // Whole-valued boundary floats normalize; out-of-range and fractional
+    // values are rejected by every relevant public entry point.
+    set bad_record_values to [
+        {opcode: yes, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2]},
+        {opcode: no, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2]},
+        {opcode: 1.5, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2]},
+        {opcode: 65536.0, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2]},
+        {opcode: 1, hardware_length: yes, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2]},
+        {opcode: 1, hardware_length: 6.5, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2]},
+        {opcode: 1, protocol_length: no, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2]},
+        {opcode: 1, sender_mac: [0, 1, 2, 3, 4, yes], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2]},
+        {opcode: 1, sender_mac: [0, 1, 2, 3, 4, 5.5], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2]},
+        {opcode: 1, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 256.0], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2]},
+        {opcode: 1, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2], pad: 1.5},
+        {opcode: 1, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2], pad: yes, min_length: 60.5},
+        {opcode: 1, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2], pad: yes, min_length: 65536.0},
+        {opcode: 1, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2], frame_length: no}
+    ]
+    for each bad in bad_record_values
+        expect net_arp_packet.checksum_valid(bad) to be no
+        expect net_arp_packet.is_gratuitous_arp(bad) to be no
+        set caught_arp to no
+        try
+            net_arp_packet.build_arp(bad)
+        catch bad_arp_error
+            set caught_arp to yes
+        end
+        expect caught_arp to be yes
+    end
+
+    set bad_eth_records to [
+        {destination_mac: [6, 7, 8, 9, 10, 11], source_mac: [0, 1, 2, 3, 8, 0], ethertype: yes, payload: [1, 2, 3]},
+        {destination_mac: [6, 7, 8, 9, 10, 11], source_mac: [0, 1, 2, 3, 8, 0], ethertype: 2054.5, payload: [1, 2, 3]},
+        {destination_mac: [6, 7, 8, 9, 10, 11], source_mac: [0, 1, 2, 3, 8, 0], ethertype: 34915, payload: [1, 2, 3], min_length: yes},
+        {destination_mac: [6, 7, 8, 9, 10, 11], source_mac: [0, 1, 2, 3, 8, 0], ethertype: 34915, payload: [1, 2, 3], pad: yes, min_length: 60.5},
+        {destination_mac: [6, 7, 8, 9, 10, 11], source_mac: [0, 1, 2, 3, 8, 0], ethertype: 34915, payload: [1, 2, 3], padding: [1, yes]},
+        {destination_mac: [6, 7, 8, 9, 10, 11], source_mac: [0, 1, 2, 3, 8, 0], ethertype: 34915, payload: [1, 2, 3], frame_length: 20.5}
+    ]
+    for each bad in bad_eth_records
+        set caught_eth to no
+        try
+            net_arp_packet.build_ethernet(bad)
+        catch bad_eth_error
+            set caught_eth to yes
+        end
+        expect caught_eth to be yes
+    end
+
+    // Division by zero must fail at runtime instead of manufacturing
+    // non-finite values that could bypass numeric validation.
+    set candidate to nothing
+    set caught_nan to no
+    try
+        set candidate to 0.0 / 0.0
+    catch nan_error
+        set caught_nan to yes
+    end
+    expect caught_nan to be yes
+    set caught_inf to no
+    try
+        set candidate to 1.0 / 0.0
+    catch infinity_error
+        set caught_inf to yes
+    end
+    expect caught_inf to be yes
+    set caught_ninf to no
+    try
+        set candidate to (0.0 - 1.0) / 0.0
+    catch negative_infinity_error
+        set caught_ninf to yes
+    end
+    expect caught_ninf to be yes
+    expect candidate is nothing to be yes
+    expect net_arp_packet.checksum_valid([candidate]) to be no
+    expect net_arp_packet.is_gratuitous_arp({opcode: candidate, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2]}) to be no
+    set caught_build to no
+    try
+        net_arp_packet.build_arp({opcode: candidate, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 2]})
+    catch nonfinite_error
+        set caught_build to yes
+    end
+    expect caught_build to be yes
+    set caught_frame to no
+    try
+        net_arp_packet.parse_ethernet([candidate, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 8, 6])
+    catch nonfinite_frame_error
+        set caught_frame to yes
+    end
+    expect caught_frame to be yes
+end
+
+test "slice32 record field caps and deep value graphs fail closed"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set same_ip to [10, 0, 0, 2]
+    set arp_record to {opcode: 1, sender_mac: mac_s, sender_ip: same_ip, target_mac: mac_t, target_ip: same_ip}
+
+    // Field-cap boundary: 129 fields reject before value processing, and 128
+    // fields remain accepted.
+    set names128 to ["opcode", "sender_mac", "sender_ip", "target_mac", "target_ip"]
+    set values128 to [1, mac_s, same_ip, mac_t, same_ip]
+    set index to 0
+    while index < 123
+        set names128 to push(names128, "f" + to_text(index))
+        set values128 to push(values128, index)
+        set index to index + 1
+    end
+    set at_cap to collections.namedtuple(names128, values128)
+    expect length(keys(at_cap)) to be 128
+    expect net_arp_packet.is_gratuitous_arp(at_cap) to be yes
+    set over_names to push(names128, "overflow")
+    set over_values to push(values128, 128)
+    set over_cap to collections.namedtuple(over_names, over_values)
+    expect length(keys(over_cap)) to be 129
+    expect net_arp_packet._npa_capped_keys(over_cap) is nothing to be yes
+    expect net_arp_packet.checksum_valid(over_cap) to be no
+    expect net_arp_packet.is_gratuitous_arp(over_cap) to be no
+    set huge_names to []
+    set huge_values to []
+    set index to 0
+    while index < 2000
+        set huge_names to push(huge_names, "h" + to_text(index))
+        set huge_values to push(huge_values, {nested: [index]})
+        set index to index + 1
+    end
+    set huge_record to collections.namedtuple(huge_names, huge_values)
+    expect net_arp_packet._npa_capped_keys(huge_record) is nothing to be yes
+    expect net_arp_packet.checksum_valid(huge_record) to be no
+    expect net_arp_packet.is_gratuitous_arp(huge_record) to be no
+
+    // Alias unwrap depth cap: a valid short chain resolves, while nesting
+    // beyond NPA_MAX_UNWRAP_DEPTH fails closed without recursion errors.
+    set shallow to arp_record
+    set index to 0
+    while index < 3
+        set shallow to {payload: shallow}
+        set index to index + 1
+    end
+    expect net_arp_packet.is_gratuitous_arp(shallow) to be yes
+    set deep to arp_record
+    set index to 0
+    while index < 40
+        set deep to {payload: deep}
+        set index to index + 1
+    end
+    expect net_arp_packet.is_gratuitous_arp(deep) to be no
+    expect net_arp_packet.checksum_valid(deep) to be no
+
+    // Deeply nested alias comparison values hit the value depth/work budget
+    // and fail closed rather than walking unbounded graphs.
+    set deep_a to [1]
+    set deep_b to [2]
+    set index to 0
+    while index < 40
+        set deep_a to [deep_a]
+        set deep_b to [deep_b]
+        set index to index + 1
+    end
+    set conflicting_deep to {opcode: 1, sender_mac: mac_s, sender_ip: deep_a, spa: deep_b, target_mac: mac_t, target_ip: same_ip}
+    expect net_arp_packet._npa_same_value(deep_a, deep_b) to be no
+    expect net_arp_packet._npa_same_value(deep_a, deep_a) to be no
+    expect net_arp_packet.checksum_valid(conflicting_deep) to be no
+    expect net_arp_packet.is_gratuitous_arp(conflicting_deep) to be no
+
+    // Repeated identical deep values also stay bounded by the depth cap.
+    set same_deep to {opcode: 1, sender_mac: mac_s, sender_ip: deep_a, spa: deep_a, target_mac: mac_t, target_ip: same_ip}
+    expect net_arp_packet.checksum_valid(same_deep) to be no
+    expect net_arp_packet.is_gratuitous_arp(same_deep) to be no
+end

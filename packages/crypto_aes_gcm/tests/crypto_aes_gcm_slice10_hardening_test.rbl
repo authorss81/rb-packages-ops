@@ -1,0 +1,193 @@
+// Slice 10 final hardening coverage:
+// 1. Assertion-independent fail-closed primitive raises directly.
+// 2. Tracker fingerprints use keyed RFC 2104 HMAC-SHA256 with domain salts,
+//    not raw or unkeyed hashes of caller keys/nonces.
+// 3. Combined work accounting uses the supplied tag_bytes contribution and
+//    rejects malformed tag-length accounting inputs.
+// 4. Boundary metadata truthfully reports unenforced record-key limits and
+//    the new tag/fingerprint/accounting policies.
+// 5. Indexed trackers advance across a full 1024-entry lifetime with O(1)
+//    per-step chain/index updates and still reject reuse and overflow.
+
+test "slice10: fail-closed primitive raises without relying on assertions"
+    import crypto_aes_gcm to A
+    // _ag_fail asserts first and then calls _ag_abort; calling _ag_abort
+    // directly exercises the guaranteed-fatal path that remains even when a
+    // host compiles out or disables assertion checks.
+    set abort_caught to no
+    set abort_message to ""
+    try
+        A._ag_abort()
+    catch error of Runtime problem
+        set abort_caught to yes
+        set abort_message to problem.message
+    end
+    expect abort_caught to be yes
+    expect length(abort_message) > 0 to be yes
+    expect contains(abort_message, "crypto_aes_gcm:") to be yes
+    set fail_caught to no
+    set fail_message to ""
+    try
+        A._ag_fail("slice10 probe")
+    catch error of Runtime problem
+        set fail_caught to yes
+        set fail_message to problem.message
+    end
+    expect fail_caught to be yes
+    expect contains(fail_message, "crypto_aes_gcm: slice10 probe") to be yes
+end
+
+test "slice10: tracker fingerprints use keyed HMAC-SHA256 and RFC vector matches"
+    import crypto_aes_gcm to A
+    // RFC 4231 test case 1 pins the HMAC-SHA256 helper.
+    set rfc_key to []
+    set index to 0
+    while index < 20
+        set rfc_key to push(rfc_key, 11)
+        set index to index + 1
+    end
+    expect A._ag_hmac_sha256_hex(rfc_key, bytes.from_text("Hi There")) to be "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set key1 to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set key2 to hex.decode("101112131415161718191a1f1e1d1c1b")
+    set nonce to hex.decode("101112131415161718191a1b")
+    set plaintext to bytes.from_text("keyed tracker fingerprint")
+    set step1 to A.aes_gcm_tracked_encrypt(A.aes_gcm_nonce_tracker(ack), key1, nonce, plaintext, nothing)
+    set entry to step1.tracker.entries[0]
+    expect entry.fingerprinted to be yes
+    expect length(entry.key) to be 32
+    expect length(entry.nonce) to be 32
+    // These are exactly the old unkeyed SHA-256 fingerprint preimages; the
+    // persisted entry fields must not equal those offline-computable digests.
+    set old_key_preimage to "crypto_aes_gcm:tracker-key:v1:" + to_text(length(key1)) + ":" + hex.encode(key1)
+    set old_pair_preimage to "crypto_aes_gcm:tracker-pair:v1:" + to_text(length(key1)) + ":" + hex.encode(key1) + ":" + to_text(length(nonce)) + ":" + hex.encode(nonce)
+    set old_key_fp to hex.decode(hash_sha256(old_key_preimage))
+    set old_pair_fp to hex.decode(hash_sha256(old_pair_preimage))
+    expect entry.key is not old_key_fp to be yes
+    expect entry.nonce is not old_pair_fp to be yes
+    // The same key/nonce pair is deterministic across independent trackers.
+    set independent to A.aes_gcm_tracked_encrypt(A.aes_gcm_nonce_tracker(ack), key1, nonce, plaintext, nothing)
+    expect independent.tracker.entries[0].key to be entry.key
+    expect independent.tracker.entries[0].nonce to be entry.nonce
+    expect independent.tracker.digest to be step1.tracker.digest
+    // Changing only the caller key changes both keyed fingerprints for the
+    // same nonce, proving the caller key is part of the fingerprint key.
+    set other_key_step to A.aes_gcm_tracked_encrypt(A.aes_gcm_nonce_tracker(ack), key2, nonce, plaintext, nothing)
+    expect other_key_step.tracker.entries[0].key is not entry.key to be yes
+    expect other_key_step.tracker.entries[0].nonce is not entry.nonce to be yes
+end
+
+test "slice10: combined work accounting uses supplied tag_bytes for truncated tags"
+    import crypto_aes_gcm to A
+    set nonce12 to hex.decode("000000000000000000000000")
+    set nonce16 to hex.decode("00000000000000000000000000000000")
+    expect A._ag_check_combined([], [], 12, nonce12) to be yes
+    expect A._ag_check_combined([], [], 16, nonce12) to be yes
+    set data to []
+    set index to 0
+    while index < 4096
+        set data to push(data, 0)
+        set index to index + 1
+    end
+    set aad to []
+    set index to 0
+    while index < 4064
+        set aad to push(aad, 0)
+        set index to index + 1
+    end
+    // 4096 data + 4064 AAD + 32 nonce work = 8192; with a 12-byte tag the
+    // counted total is 8204 and with a 16-byte tag it is exactly 8208.
+    expect A._ag_check_combined(data, aad, 12, nonce16) to be yes
+    expect A._ag_check_combined(data, aad, 16, nonce16) to be yes
+    // One additional AAD byte pads to 4080, making the base 8208 and pushing
+    // the counted total over the cap even for the 12-byte tag path.
+    set aad_over to push(aad, 0)
+    set rejected to 0
+    try
+        A._ag_check_combined(data, aad_over, 12, nonce16)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "combined data") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    set bad_tags to [11, 17, 12.5, 16.5, -1, 0, "12", yes, no, nothing, []]
+    set index to 0
+    while index < length(bad_tags)
+        set rejected to 0
+        try
+            A._ag_check_combined([], [], bad_tags[index], nonce12)
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_aes_gcm:") to be yes
+            set rejected to rejected + 1
+        end
+        expect rejected to be 1
+        set index to index + 1
+    end
+end
+
+test "slice10: boundary metadata truthfully documents corrected policies"
+    import crypto_aes_gcm to A
+    set boundary to A.aes_gcm_security_boundary()
+    expect boundary.limits.max_record_keys to be nothing
+    expect boundary.limits.max_tracker_entry_keys to be nothing
+    expect boundary.limits.max_record_keys_enforced to be no
+    expect boundary.limits.max_tracker_entry_keys_enforced to be no
+    expect contains(boundary.limits.record_key_limit_policy, "no key-count limit") to be yes
+    expect contains(boundary.limits.record_key_limit_policy, "unlimited extra fields") to be yes
+    expect contains(boundary.limits.combined_work_accounting, "pad16(data)") to be yes
+    expect contains(boundary.limits.combined_work_accounting, "pad16(AAD)") to be yes
+    expect contains(boundary.limits.combined_work_accounting, "16-byte length block") to be yes
+    expect contains(boundary.limits.combined_work_accounting, "tag_bytes") to be yes
+    expect contains(boundary.limits.combined_work_accounting, "requested tag_length") to be yes
+    expect contains(boundary.short_tag_policy.tag_encoding_policy, "byte list") to be yes
+    expect contains(boundary.short_tag_policy.tag_encoding_policy, "text tags are refused") to be yes
+    expect contains(boundary.nonce_policy.tracker_fingerprint_scheme, "HMAC-SHA256") to be yes
+    expect contains(boundary.nonce_policy.tracker_fingerprint_scheme, "caller key") to be yes
+    expect contains(boundary.nonce_policy.tracker_fingerprint_scheme, "salts") to be yes
+    expect boundary.nonce_policy.tracker_incremental_chain_verification to be yes
+    expect contains(boundary.nonce_policy.tracker_seen_pair_index, "O(1)") to be yes
+end
+
+test "slice10: indexed tracker advances across full 1024-entry lifetime"
+    import crypto_aes_gcm to A
+    import math
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set tracker to A.aes_gcm_nonce_tracker(ack)
+    set index to 0
+    while index < 1023
+        set nonce to [math.floor(index / 256), index % 256]
+        set tracker to A._ag_tracker_register(tracker, key, nonce)
+        set index to index + 1
+    end
+    expect tracker.count to be 1023
+    expect length(tracker.entries) to be 1023
+    expect tracker.indexed to be yes
+    expect tracker.entries[1022].chain to be tracker.digest
+    // A duplicate near the full tracker is rejected through the O(1) index.
+    set rejected to 0
+    try
+        A._ag_tracker_register(tracker, key, [0, 0])
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "nonce reuse rejected") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    // One final fresh pair reaches the exact 1024-entry cap.
+    set final_nonce to [math.floor(1023 / 256), 1023 % 256]
+    set full to A._ag_tracker_register(tracker, key, final_nonce)
+    expect full.count to be 1024
+    expect length(full.entries) to be 1024
+    expect full.entries[1023].chain to be full.digest
+    set rejected to 0
+    try
+        A._ag_tracker_register(full, key, [9, 9])
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "maximum") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+end

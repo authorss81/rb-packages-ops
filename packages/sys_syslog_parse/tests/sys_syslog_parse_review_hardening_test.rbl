@@ -1,0 +1,159 @@
+// Review hardening for sys_syslog_parse.
+// Covers input_length before truncation/BOM strip, Unicode Cf/tag/variation
+// selector coverage, month-aware BSD dates, bounded byte lists and priority
+// inputs, fail-closed RFC 3164 timestamps, safe_raw_message, and adversarial
+// framing cases.
+test "review: input_length reflects original length before truncation and BOM removal"
+    import sys_syslog_parse to S
+    set bom to "﻿<34> Oct 11 22:14:15 host app: bom"
+    set bom_parsed to S.parse_syslog(bom)
+    expect bom_parsed.ok to be yes
+    expect bom_parsed.input_length to be length(bom)
+    expect bom_parsed.hostname to be "host"
+    expect bom_parsed.message to be "bom"
+    set huge to "x"
+    while length(huge) <= 1048576
+        set huge to huge + huge
+    end
+    set huge to "Bad " + huge
+    set huge_parsed to S.parse_rfc3164(huge)
+    expect huge_parsed.oversized_input to be yes
+    expect huge_parsed.input_length to be length(huge)
+    expect huge_parsed.input_length > 1048576 to be yes
+    expect huge_parsed.error is nothing to be no
+    expect huge_parsed.ok to be no
+end
+test "review: invisible Cf, tag, and variation selector characters are flagged"
+    import sys_syslog_parse to S
+    set al_mark to bytes.text([216, 156])
+    set mvs to bytes.text([225, 160, 142])
+    set tag_char to bytes.text([243, 160, 129, 129])
+    set vs15 to bytes.text([239, 184, 143])
+    set vs_supp to bytes.text([243, 160, 132, 128])
+    set samples to [al_mark, mvs, tag_char, vs15, vs_supp]
+    for each sample in samples
+        set parsed to S.parse_syslog("<34>1 2024-01-02T03:04:05Z host ap" + sample + "p 1 - - - payload")
+        expect parsed.ok to be no
+        expect parsed.error is nothing to be no
+        expect parsed.has_control to be yes
+        expect "app_name" is in parsed.control_fields to be yes
+        expect parsed.app_name to be nothing
+        expect parsed.confidence < 100 to be yes
+    end
+    set clean to S.parse_syslog("<34>1 2024-01-02T03:04:05Z host app 1 - - - payload")
+    expect clean.has_control to be no
+    expect clean.confidence to be 100
+end
+test "review: BSD timestamps validate month-aware day counts"
+    import sys_syslog_parse to S
+    set feb29 to S.parse_rfc3164("<34> Feb 29 12:00:00 host app: leap day")
+    expect feb29.ok to be yes
+    expect feb29.timestamp to be "Feb 29 12:00:00"
+    set bad_cases to ["<34> Feb 30 12:00:00 host app: bad", "<34> Feb 31 12:00:00 host app: bad", "<34> Apr 31 12:00:00 host app: bad", "<34> Jun 31 12:00:00 host app: bad", "<34> Sep 31 12:00:00 host app: bad", "<34> Nov 31 12:00:00 host app: bad"]
+    for each candidate in bad_cases
+        set parsed to S.parse_rfc3164(candidate)
+        expect parsed.ok to be no
+        expect parsed.error is nothing to be no
+        expect parsed.timestamp to be nothing
+        expect parsed.hostname to be nothing
+        expect parsed.confidence_label to be "low"
+    end
+    set apr30 to S.parse_rfc3164("<34> Apr 30 12:00:00 host app: ok")
+    expect apr30.ok to be yes
+    expect apr30.timestamp_format to be "bsd"
+    set short_feb9 to S.parse_rfc3164("<34> Feb 9 12:00:00 host app: ok")
+    expect short_feb9.ok to be yes
+end
+test "review: byte lists accept whole floats and reject malformed entries"
+    import sys_syslog_parse to S
+    set whole_float to S.parse_syslog([60, 51, 52, 62, 32, 79, 99, 116, 32, 49, 49, 32, 50, 50, 58, 49, 52, 58, 49, 53, 32, 104, 111, 115, 116, 32, 97, 112, 112, 58, 32, 104, 105.0])
+    expect whole_float.ok to be yes
+    expect whole_float.message to be "hi"
+    set bad_lists to [[60, 51, 52, 62, 1.5], [60, 51, 52, 62, 256.0], [60, 51, 52, 62, -1.0], [60, 51, 52, 62, 255, 254]]
+    for each candidate in bad_lists
+        set parsed to S.parse_syslog(candidate)
+        expect parsed.ok to be no
+        expect parsed.error is nothing to be no
+    end
+end
+test "review: parse_priority bounds input length and digit runs"
+    import sys_syslog_parse to S
+    set long_text to ""
+    set index to 0
+    while index < 80
+        set long_text to long_text + "9"
+        set index to index + 1
+    end
+    expect S.parse_priority(long_text).ok to be no
+    expect S.parse_priority(long_text).error is nothing to be no
+    expect S.parse_priority("<" + long_text + ">").ok to be no
+    expect S.parse_priority("<" + long_text + ">").error is nothing to be no
+    expect S.parse_priority("<00000034>").ok to be yes
+    expect S.parse_priority("<00000034>").priority to be 34
+    expect S.parse_priority("<000000034>").ok to be no
+end
+test "review: leap seconds and invalid seconds are validated in RFC 3339 and BSD forms"
+    import sys_syslog_parse to S
+    set leap to S.parse_rfc5424("<34>1 2024-02-29T23:59:60Z host app - - - leap")
+    expect leap.ok to be yes
+    expect leap.timestamp to be "2024-02-29T23:59:60Z"
+    set bad_sec to S.parse_rfc5424("<34>1 2024-01-02T03:04:61Z host app - - - no")
+    expect bad_sec.ok to be no
+    expect bad_sec.error is nothing to be no
+    expect bad_sec.timestamp to be "2024-01-02T03:04:61Z"
+    set bsd_leap to S.parse_rfc3164("<34> Oct 31 23:59:60 host app: ok")
+    expect bsd_leap.ok to be yes
+    set bsd_bad to S.parse_rfc3164("<34> Oct 31 23:59:61 host app: no")
+    expect bsd_bad.ok to be no
+end
+test "review: RFC 3164 fails closed on timestamp errors without field shifting"
+    import sys_syslog_parse to S
+    set bad_iso to S.parse_rfc3164("<34> 2024-13-02T03:04:05Z host app: hi")
+    expect bad_iso.ok to be no
+    expect bad_iso.error is nothing to be no
+    expect bad_iso.timestamp to be nothing
+    expect bad_iso.hostname to be nothing
+    expect bad_iso.app_name to be nothing
+    expect bad_iso.message to be nothing
+    expect bad_iso.raw_message to be "2024-13-02T03:04:05Z host app: hi"
+    set garbage to S.parse_syslog("<34> garbage Oct 11 22:14:15 host app: hi")
+    expect garbage.ok to be no
+    expect garbage.error is nothing to be no
+    expect garbage.timestamp to be nothing
+    expect garbage.hostname to be nothing
+    expect garbage.message to be nothing
+    expect garbage.raw_message is nothing to be no
+end
+test "review: trailing PRI garbage and invalid UTF-8 stay structured"
+    import sys_syslog_parse to S
+    set cases to ["<34> junk", "<34>>Oct 11 22:14:15 host app: hi", "<34>1x 2024-01-02T03:04:05Z host app - - - msg", "<34>1 - - - - -"]
+    for each candidate in cases
+        set parsed to S.parse_syslog(candidate)
+        expect parsed.ok to be no
+        expect parsed.error is nothing to be no
+        expect parsed.confidence_label to be "low"
+    end
+    set lone_bad to S.parse_syslog([255, 254])
+    expect lone_bad.ok to be no
+    expect lone_bad.error is nothing to be no
+    set prefix_bytes to [60, 51, 52, 62, 32, 79, 99, 116, 32, 49, 49, 32, 50, 50, 58, 49, 52, 58, 49, 53, 32, 104, 111, 115, 116, 32, 97, 112, 112, 58, 32, 255, 120]
+    set salvage to S.parse_syslog(prefix_bytes)
+    expect salvage.ok to be yes
+    expect salvage.message is nothing to be no
+    expect salvage.input_length to be 33
+end
+test "review: safe_raw_message escapes controls and is absent when raw_message is absent"
+    import sys_syslog_parse to S
+    set nul to bytes.text([0])
+    set parsed to S.parse_syslog("<34> Oct 11 22:14:15 host app: hel" + nul + "lo")
+    expect parsed.ok to be no
+    expect parsed.raw_message to be "app: hel" + nul + "lo"
+    expect parsed.safe_raw_message is nothing to be no
+    expect contains(parsed.safe_raw_message, "\\0") to be yes
+    expect contains(parsed.safe_raw_message, nul) to be no
+    expect "raw_message" is in parsed.control_fields to be yes
+    set rfc5424 to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - - clean")
+    expect rfc5424.raw_message to be "clean"
+    expect rfc5424.safe_raw_message to be "clean"
+    expect rfc5424.has_control to be no
+end

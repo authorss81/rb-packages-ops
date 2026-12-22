@@ -1,0 +1,10 @@
+import media_ppm_raster to M
+set canvas to M.new_buffer(1000, 1000, [1, 2, 3])
+M.fill_rect(canvas, 10, 10, 20, 20, [4, 5, 6])
+M.fill_rect(canvas, 500, 500, 20, 20, [7, 8, 9])
+M.draw_line(canvas, 0, 0, 999, 999, [10, 11, 12])
+print("r=" + to_text(M.get_pixel(canvas, 10, 11).r))
+set ppm to M.to_ppm(canvas)
+print("start=" + to_text(starts_with(ppm, "P3\n1000 1000\n255\n10 11 12 ")))
+print("end=" + to_text(ends_with(ppm, "10 11 12\n")))
+print("count=" + to_text(text.count(ppm, " ") + text.count(ppm, "\n")))

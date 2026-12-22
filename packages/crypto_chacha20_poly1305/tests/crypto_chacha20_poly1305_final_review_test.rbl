@@ -1,0 +1,213 @@
+// Final review remediation tests.
+//
+// Covers normalized-limb precision guards in multiplication/reduction,
+// checked reduction of high limbs, combined AAD+plaintext work-budget API,
+// unified error precedence across encrypt/decrypt/open, and work-budget
+// short-circuiting at the UTF-8 accounting boundary.
+
+test "limb multiplication rejects unnormalized operands and preserves exact products"
+    import crypto_chacha20_poly1305 to C
+    // Normalized 13-bit limbs below 8192 multiply to [1, 8190] because
+    // 8191 * 8191 = 8190 * 8192 + 1.
+    set product to C._cp_bn_mul([8191], [8191])
+    expect length(product) to be 30
+    expect product[0] to be 1
+    expect product[1] to be 8190
+    set index to 2
+    while index < 30
+        expect product[index] to be 0
+        set index to index + 1
+    end
+    // A limb at CP_BASE (8192) would allow products up to 2^80 and is
+    // rejected instead of silently losing integer precision.
+    set bad_operands to [8192, 1048576, 1099511627776]
+    set index to 0
+    while index < length(bad_operands)
+        set caught to no
+        try
+            C._cp_bn_mul([bad_operands[index]], [1])
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_chacha20_poly1305: invalid_input:") to be yes
+            set caught to yes
+        end
+        expect caught to be yes
+        set index to index + 1
+    end
+    set caught to no
+    try
+        C._cp_bn_mul([-1], [1])
+    catch error of Runtime problem
+        expect contains(problem.message, "invalid_input:") to be yes
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "limb reduction folds high limbs and fails closed on invariant violations"
+    import crypto_chacha20_poly1305 to C
+    // B^10 == 5 (mod p), so a single limb at index 10 reduces to 5.
+    set high10 to [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    set reduced10 to C._cp_bn_reduce_p(high10)
+    expect length(reduced10) to be 11
+    expect reduced10[0] to be 5
+    set index to 1
+    while index < 11
+        expect reduced10[index] to be 0
+        set index to index + 1
+    end
+    // B^11 == 5*B (mod p).
+    set high11 to [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    set reduced11 to C._cp_bn_reduce_p(high11)
+    expect reduced11[0] to be 0
+    expect reduced11[1] to be 5
+    // B^29 == 25 * B^9 (mod p), exercising folds from the wide top limb.
+    set high29 to []
+    set index to 0
+    while index < 30
+        if index is 29 then
+            set high29 to push(high29, 1)
+        else
+            set high29 to push(high29, 0)
+        end
+        set index to index + 1
+    end
+    set reduced29 to C._cp_bn_reduce_p(high29)
+    expect reduced29[9] to be 25
+    set index to 0
+    while index < 9
+        expect reduced29[index] to be 0
+        set index to index + 1
+    end
+    expect reduced29[10] to be 0
+end
+
+test "combined AAD and plaintext work budget is exposed and enforced"
+    import crypto_chacha20_poly1305 to C
+    expect C.chacha20_poly1305_check_aead_length(4096, 0).ok to be yes
+    expect C.chacha20_poly1305_check_aead_length(4096, 1).ok to be no
+    expect C.chacha20_poly1305_check_aead_length(4096, 1).error_code to be "work_limit"
+    expect C.chacha20_poly1305_check_aead_length(2048, 2048).ok to be yes
+    expect C.chacha20_poly1305_check_aead_length(2049, 2048).ok to be no
+    expect C.chacha20_poly1305_check_aead_length(0, 4096).ok to be yes
+    expect C.chacha20_poly1305_check_aead_length(0, 4097).error_code to be "work_limit"
+    expect C.chacha20_poly1305_check_aead_length(65537, 0).error_code to be "length_limit"
+    expect C.chacha20_poly1305_check_aead_length(-1, 0).error_code to be "length_limit"
+    expect C.chacha20_poly1305_check_aead_length(1.5, 0).error_code to be "length_limit"
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set plaintext to []
+    set index to 0
+    while index < 4096
+        set plaintext to push(plaintext, index % 256)
+        set index to index + 1
+    end
+    // Empty AAD accepts the full 4096-byte plaintext; a single AAD byte
+    // pushes the combined padded-block count over 256 and fails closed.
+    set ok_empty to C.chacha20_poly1305_encrypt_result(key, nonce, plaintext, [])
+    expect ok_empty.ok to be yes
+    set over_aad to C.chacha20_poly1305_encrypt_result(key, nonce, plaintext, [1])
+    expect over_aad.ok to be no
+    expect over_aad.error_code to be "work_limit"
+    expect over_aad.ciphertext to be []
+    expect over_aad.tag to be []
+end
+
+test "encrypt decrypt open error precedence is unified"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    // Key before nonce before primary payload framing before tag/AAD.
+    expect C.chacha20_poly1305_encrypt_result([1], "short", 5, 7).error_code to be "invalid_key"
+    expect C.chacha20_poly1305_encrypt_result(key, "short", 5, 7).error_code to be "invalid_nonce"
+    // Encrypt checks plaintext framing before AAD framing.
+    set enc_bad to C.chacha20_poly1305_encrypt_result(key, nonce, 5, 7)
+    expect enc_bad.error_code to be "invalid_data"
+    expect contains(enc_bad.error, "plaintext") to be yes
+    // Decrypt checks ciphertext framing before tag and AAD framing.
+    set dec_bad to C.chacha20_poly1305_decrypt_result(key, nonce, 5, "bad", 7)
+    expect dec_bad.error_code to be "invalid_data"
+    expect contains(dec_bad.error, "ciphertext") to be yes
+    // After framing, byte-value validation follows the same order:
+    // ciphertext before tag before AAD for decrypt.
+    set bad_tag_bytes to []
+    set index to 0
+    while index < 16
+        set bad_tag_bytes to push(bad_tag_bytes, 300)
+        set index to index + 1
+    end
+    set dec_values to C.chacha20_poly1305_decrypt_result(key, nonce, [300], bad_tag_bytes, [300])
+    expect dec_values.error_code to be "invalid_data"
+    expect contains(dec_values.error, "ciphertext") to be yes
+    // Open checks sealed framing before AAD framing and byte validation.
+    set open_bad to C.chacha20_poly1305_open_result(key, nonce, 5, 7)
+    expect open_bad.error_code to be "invalid_data"
+    expect contains(open_bad.error, "sealed data") to be yes
+    set open_values to C.chacha20_poly1305_open_result(key, nonce, [300, 0, 0], [300])
+    expect open_values.error_code to be "invalid_data"
+    expect contains(open_values.error, "sealed data") to be yes
+end
+
+test "text work budget accounting short-circuits while preserving length_limit"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    // 1024 astral code points are exactly 4096 UTF-8 bytes: accepted.
+    set half to "😀"
+    set wide to ""
+    set remaining to 1025
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set wide to wide + half
+        end
+        set half to half + half
+        set remaining to math.floor(remaining / 2)
+    end
+    set exact to text.slice(wide, 0, 1024)
+    expect length(bytes.from_text(exact)) to be 4096
+    set accepted to C.chacha20_poly1305_encrypt_result(key, nonce, exact, [])
+    expect accepted.ok to be yes
+    // 1025 astral code points = 4100 bytes: over the work budget, but the
+    // 4-byte upper bound proves the framing ceiling cannot be crossed, so
+    // accounting short-circuits to work_limit.
+    set over to C.chacha20_poly1305_encrypt_result(key, nonce, text.slice(wide, 0, 1025), [])
+    expect over.ok to be no
+    expect over.error_code to be "work_limit"
+    // Framing overflow still takes precedence over the work budget.
+    set ascii to ""
+    set chunk to "a"
+    set remaining to 65537
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set ascii to ascii + chunk
+        end
+        set chunk to chunk + chunk
+        set remaining to math.floor(remaining / 2)
+    end
+    expect length(ascii) to be 65537
+    set framing to C.chacha20_poly1305_encrypt_result(key, nonce, ascii, [])
+    expect framing.ok to be no
+    expect framing.error_code to be "length_limit"
+    // Standalone Poly1305 framing overflow at its own ceiling.
+    set poly_half to "😀"
+    set poly_wide to ""
+    set remaining to 32777
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set poly_wide to poly_wide + poly_half
+        end
+        set poly_half to poly_half + poly_half
+        set remaining to math.floor(remaining / 2)
+    end
+    expect length(bytes.from_text(poly_wide)) to be 131108
+    set poly_over to C.poly1305_mac_result(key, poly_wide)
+    expect poly_over.ok to be no
+    expect poly_over.error_code to be "length_limit"
+    set poly_framing to text.slice(poly_wide, 0, 32772)
+    expect length(bytes.from_text(poly_framing)) to be 131088
+    set poly_exact to C.poly1305_mac_result(key, poly_framing)
+    expect poly_exact.ok to be no
+    expect poly_exact.error_code to be "work_limit"
+    set poly_over_framing to text.slice(poly_wide, 0, 32773)
+    expect length(bytes.from_text(poly_over_framing)) to be 131092
+    expect C.poly1305_mac_result(key, poly_over_framing).error_code to be "length_limit"
+end

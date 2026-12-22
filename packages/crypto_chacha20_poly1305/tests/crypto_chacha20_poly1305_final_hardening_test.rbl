@@ -1,0 +1,275 @@
+// Final review hardening tests.
+//
+// Covers bounded validation of the exported limb helpers, the
+// assertion-independent abort path, the accepted-vs-framing plaintext API
+// distinction, independent maximum-work-budget Poly1305/AEAD known-answer
+// vectors, and host-invariant non-finite evaluator probes (kept separate from
+// package-boundary tests because the host rejects non-finite expressions
+// before a value can enter this package).
+
+test "exported limb helpers cap width, count, and limb magnitude"
+    import crypto_chacha20_poly1305 to C
+    // Width is capped at the fixed 30-limb reduction workspace.
+    set width_cases to [31, 64, 1000000]
+    set index to 0
+    while index < length(width_cases)
+        set caught to no
+        try
+            C._cp_bn_normalize([1], width_cases[index])
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_chacha20_poly1305: invalid_input:") to be yes
+            set caught to yes
+        end
+        expect caught to be yes
+        set index to index + 1
+    end
+    // Inputs longer than the workspace are rejected before iteration.
+    set too_many to []
+    set index to 0
+    while index < 31
+        set too_many to push(too_many, 0)
+        set index to index + 1
+    end
+    set caught to no
+    try
+        C._cp_bn_normalize(too_many, 30)
+    catch error of Runtime problem
+        expect contains(problem.message, "invalid_input:") to be yes
+        set caught to yes
+    end
+    expect caught to be yes
+    // Individual limbs must be bounded non-negative whole numbers.
+    set bad_limbs to [-1, 1.5, "1", yes, nothing, [1], 1099511627777]
+    set index to 0
+    while index < length(bad_limbs)
+        set caught to no
+        try
+            C._cp_bn_normalize([bad_limbs[index]], 1)
+        catch error of Runtime problem
+            expect contains(problem.message, "invalid_input:") to be yes
+            set caught to yes
+        end
+        expect caught to be yes
+        set index to index + 1
+    end
+    // Negative zero normalizes to zero, and the documented maximum limb is
+    // preserved exactly when the width covers its carry; too-narrow widths
+    // must fail explicitly instead of silently truncating the carry.
+    expect C._cp_bn_normalize([-0], 1) to be [0]
+    expect C._cp_bn_normalize([], 0) to be []
+    set max_limb to 1099511627776
+    // 2^40 == 2 * 8192^3, so base-8192 digits are [0, 0, 0, 2].
+    set max_normalized to C._cp_bn_normalize([max_limb], 4)
+    expect max_normalized to be [0, 0, 0, 2]
+    set narrow_widths to [1, 2, 3]
+    set index to 0
+    while index < length(narrow_widths)
+        set caught to no
+        try
+            C._cp_bn_normalize([max_limb], narrow_widths[index])
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_chacha20_poly1305: invalid_input:") to be yes
+            expect contains(problem.message, "carry") to be yes
+            set caught to yes
+        end
+        expect caught to be yes
+        set index to index + 1
+    end
+    // Carry-out cases from smaller chained limbs are also rejected.
+    set caught to no
+    try
+        C._cp_bn_normalize([8192], 1)
+    catch error of Runtime problem
+        expect contains(problem.message, "invalid_input:") to be yes
+        set caught to yes
+    end
+    expect caught to be yes
+    expect C._cp_bn_normalize([8192], 2) to be [0, 1]
+    set caught to no
+    try
+        C._cp_bn_normalize([8192, 8191], 2)
+    catch error of Runtime problem
+        expect contains(problem.message, "invalid_input:") to be yes
+        set caught to yes
+    end
+    expect caught to be yes
+    expect C._cp_bn_normalize([8192, 8191], 3) to be [0, 0, 1]
+    // low_bytes applies the same limb and list-shape validation.
+    set caught to no
+    try
+        C._cp_bn_low_bytes([-1], 1)
+    catch error of Runtime problem
+        expect contains(problem.message, "invalid_input:") to be yes
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        C._cp_bn_low_bytes([1.5], 1)
+    catch error of Runtime problem
+        expect contains(problem.message, "invalid_input:") to be yes
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        C._cp_bn_low_bytes(too_many, 1)
+    catch error of Runtime problem
+        expect contains(problem.message, "invalid_input:") to be yes
+        set caught to yes
+    end
+    expect caught to be yes
+    expect C._cp_bn_low_bytes([1, 0], 2) to be [1, 0]
+end
+
+test "assertion-independent abort path raises a catchable runtime error"
+    import crypto_chacha20_poly1305 to C
+    set caught to no
+    try
+        C._cp_abort()
+    catch error of Runtime problem
+        expect problem.message is not "" to be yes
+        set caught to yes
+    end
+    expect caught to be yes
+    // The package still functions normally after the abort path is exercised.
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set round_trip to C.chacha20_poly1305_encrypt(key, nonce, "after abort", "aad")
+    expect length(round_trip.tag) to be 16
+    expect C.chacha20_poly1305_decrypt(key, nonce, round_trip.ciphertext, round_trip.tag, "aad") to be bytes.from_text("after abort")
+end
+
+test "accepted plaintext API is distinct from the framing ceiling"
+    import crypto_chacha20_poly1305 to C
+    expect C.chacha20_poly1305_max_plaintext() to be 65536
+    expect C.chacha20_poly1305_max_accepted_plaintext() to be 4096
+    expect C.chacha20_poly1305_max_accepted_plaintext() to be C.chacha20_poly1305_max_work_bytes()
+    expect C.chacha20_poly1305_check_length(C.chacha20_poly1305_max_accepted_plaintext()).ok to be yes
+    set over to C.chacha20_poly1305_check_length(C.chacha20_poly1305_max_accepted_plaintext() + 1)
+    expect over.ok to be no
+    expect over.error_code to be "work_limit"
+    expect over.max to be 4096
+    // The framing ceiling remains queryable and still reports work_limit
+    // until it is exceeded, when it reports length_limit.
+    expect C.chacha20_poly1305_check_length(C.chacha20_poly1305_max_plaintext()).error_code to be "work_limit"
+    expect C.chacha20_poly1305_check_length(C.chacha20_poly1305_max_plaintext() + 1).error_code to be "length_limit"
+end
+
+test "maximum work-budget Poly1305 and AEAD known-answer vectors"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    // Poly1305 over exactly 4096 bytes (the per-call budget) and one byte
+    // under it. Expected tags were generated independently with the Python
+    // cryptography package.
+    set poly_message to []
+    set index to 0
+    while index < 4096
+        set poly_message to push(poly_message, index % 256)
+        set index to index + 1
+    end
+    expect length(poly_message) to be 4096
+    set poly_short to []
+    set index to 0
+    while index < 4095
+        set poly_short to push(poly_short, index % 256)
+        set index to index + 1
+    end
+    expect hex.encode(C.poly1305_mac(key, poly_message)) to be "13497a48cf6ce3aa337d30122c440f64"
+    expect hex.encode(C.poly1305_mac(key, poly_short)) to be "98cbfcca51ef652db6ffb294aec6913e"
+    expect hex.encode(C.poly1305_mac(key, [])) to be "101112131415161718191a1b1c1d1e1f"
+    // AEAD with a 4096-byte plaintext and empty AAD.
+    set aead_tag to C.chacha20_poly1305_encrypt(key, nonce, poly_message, [])
+    expect hex.encode(aead_tag.tag) to be "04d74a14d8d66e7a8fc021ce443b858b"
+    expect length(aead_tag.ciphertext) to be 4096
+    expect C.chacha20_poly1305_decrypt(key, nonce, aead_tag.ciphertext, aead_tag.tag, []) to be poly_message
+    // AEAD with a 4096-byte AAD and empty plaintext.
+    set aad_message to []
+    set index to 0
+    while index < 4096
+        set aad_message to push(aad_message, (index + 5) % 256)
+        set index to index + 1
+    end
+    set aad_only to C.chacha20_poly1305_encrypt(key, nonce, [], aad_message)
+    expect hex.encode(aad_only.tag) to be "b4ad45bc8638161b64b5ca70efffddf5"
+    expect length(aad_only.ciphertext) to be 0
+    // AEAD with the budget split exactly between AAD (2048) and plaintext
+    // (2048); one byte over on either side must fail closed.
+    set split_aad to []
+    set split_plain to []
+    set index to 0
+    while index < 2048
+        set split_aad to push(split_aad, (index + 3) % 256)
+        set split_plain to push(split_plain, (index + 7) % 256)
+        set index to index + 1
+    end
+    set split to C.chacha20_poly1305_encrypt(key, nonce, split_plain, split_aad)
+    expect hex.encode(split.tag) to be "ddf17a939470e55431fda9914520e296"
+    expect C.chacha20_poly1305_decrypt(key, nonce, split.ciphertext, split.tag, split_aad) to be split_plain
+    set over_plain_budget to C.chacha20_poly1305_encrypt_result(key, nonce, chain(split_plain, [0]), split_aad)
+    expect over_plain_budget.ok to be no
+    expect over_plain_budget.error_code to be "work_limit"
+    set over_aad_budget to C.chacha20_poly1305_encrypt_result(key, nonce, split_plain, chain(split_aad, [0]))
+    expect over_aad_budget.ok to be no
+    expect over_aad_budget.error_code to be "work_limit"
+    // One byte over the standalone Poly1305 budget is rejected before MAC work.
+    set over_poly to C.poly1305_mac_result(key, chain(poly_message, [0]))
+    expect over_poly.ok to be no
+    expect over_poly.error_code to be "work_limit"
+    expect over_poly.tag to be []
+end
+
+test "host evaluator rejects non-finite expressions before package entry (host invariant)"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    // HOST-INVARIANT COVERAGE ONLY: Redblue v0.19 rejects non-finite numeric
+    // expressions while evaluating the argument expression, before any
+    // package function is entered. These assertions prove the host cannot
+    // mint NaN/infinity values for this package; they do NOT claim to exercise
+    // the package's _cp_is_whole/_cp_is_byte non-finite branches. Package-level
+    // malformed numeric coverage lives in the review5 closure tests.
+    set rejected to 0
+    try
+        set nan_length to C.chacha20_poly1305_check_length(to_number("NaN"))
+    catch error of Runtime problem
+        expect contains(problem.message, "is not a finite number") to be yes
+        set rejected to rejected + 1
+    end
+    try
+        set inf_encrypt to C.chacha20_poly1305_encrypt_result(key, nonce, to_number("Infinity"), [])
+    catch error of Runtime problem
+        expect contains(problem.message, "is not a finite number") to be yes
+        set rejected to rejected + 1
+    end
+    try
+        set neg_inf_mac to C.poly1305_mac_result(key, to_number("-Infinity"))
+    catch error of Runtime problem
+        expect contains(problem.message, "is not a finite number") to be yes
+        set rejected to rejected + 1
+    end
+    try
+        set nan_counter to C.chacha20_block_result(key, to_number("NaN"), nonce)
+    catch error of Runtime problem
+        expect contains(problem.message, "is not a finite number") to be yes
+        set rejected to rejected + 1
+    end
+    try
+        set overflow_probe to C.chacha20_xor_result(key, 1e308 * 10.0, nonce, [1, 2, 3])
+    catch error of Runtime problem
+        expect contains(problem.message, "is not a finite number") to be yes
+        set rejected to rejected + 1
+    end
+    try
+        set nan_limb to C._cp_bn_normalize([to_number("NaN")], 1)
+    catch error of Runtime problem
+        expect contains(problem.message, "is not a finite number") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 6
+    // Normal finite calls still succeed and round-trip after the probes.
+    set normal to C.chacha20_poly1305_encrypt(key, nonce, "finite", [])
+    expect length(normal.tag) to be 16
+    expect C.chacha20_poly1305_decrypt(key, nonce, normal.ciphertext, normal.tag, []) to be bytes.from_text("finite")
+end

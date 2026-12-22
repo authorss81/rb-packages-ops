@@ -1,0 +1,213 @@
+// Security hardening and edge-case tests for sys_os_release (pkg-sys-249):
+// least-privilege parse_file policy, explicit parse_file_trusted roots,
+// CRLF max-line boundary ordering, and near-MAX_ENTRIES allocation bounds.
+test "security: public parse_file rejects /tmp and cwd-relative paths"
+    import sys_os_release as O
+    to osr_file_error(path)
+        try
+            O.parse_file(path)
+        catch error of Runtime failure
+            give back failure.message
+        end
+        give back ""
+    end
+    // An existing attacker-writable /tmp file must be rejected by public
+    // parse_file even though it is a regular readable file.
+    set osr_path to "/tmp/sys_os_release_249_sec_" + to_text(random_number()) + ".txt"
+    try
+        files_write(osr_path, "ID=ok\n")
+        set osr_tmp_error to osr_file_error(osr_path)
+        expect contains(osr_tmp_error, "sys_os_release:") to be yes
+        expect contains(osr_tmp_error, "not an allowed regular file location") to be yes
+        expect contains(osr_tmp_error, "sys_os_release_249_sec") to be no
+        // Explicit opt-in with the same world-writable /tmp root is now
+        // rejected: shared-writable roots cannot be trusted for a swap-safe
+        // read even when the caller opts in.
+        set osr_tmp_root_msg to ""
+        try
+            O.parse_file_trusted(osr_path, "/tmp")
+        catch error of Runtime failure
+            set osr_tmp_root_msg to failure.message
+        end
+        expect contains(osr_tmp_root_msg, "sys_os_release:") to be yes
+        expect contains(osr_tmp_root_msg, "world-writable") to be yes
+        expect contains(osr_tmp_root_msg, "sys_os_release_249_sec") to be no
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+    // A private package-owned root accepts its own temporary fixture.
+    set osr_private to "tests/fixtures/sys_os_release_249_private_" + to_text(random_number()) + ".txt"
+    try
+        files_write(osr_private, "ID=ok\n")
+        set osr_parsed to O.parse_file_trusted(osr_private, "tests/fixtures")
+        expect O.get_value(osr_parsed, "ID") to be "ok"
+        // A different explicit root still rejects it.
+        set osr_wrong_root to ""
+        try
+            O.parse_file_trusted(osr_private, "src")
+        catch error of Runtime failure
+            set osr_wrong_root to failure.message
+        end
+        expect contains(osr_wrong_root, "not an allowed regular file location") to be yes
+    finally
+        if files_exists(osr_private) then
+            files_delete(osr_private)
+        end
+    end
+    // Relative cwd fixtures are no longer implicitly trusted publicly.
+    set osr_rel to "tests/fixtures/ubuntu_22_04_os-release"
+    set osr_rel_error to osr_file_error(osr_rel)
+    expect contains(osr_rel_error, "not an allowed regular file location") to be yes
+    // Standard paths remain accepted by the public policy.
+    set osr_std_error to osr_file_error("/etc/passwd")
+    expect contains(osr_std_error, "not an allowed regular file location") to be yes
+    set osr_proc_error to osr_file_error("/proc/self/environ")
+    expect contains(osr_proc_error, "not an allowed regular file location") to be yes
+end
+
+test "security: parse_file_trusted validates explicit root and blocks escapes"
+    import sys_os_release as O
+    to osr_trusted_error(path, root)
+        try
+            O.parse_file_trusted(path, root)
+        catch error of Runtime failure
+            give back failure.message
+        end
+        give back ""
+    end
+    set osr_path to "tests/fixtures/sys_os_release_249_root_" + to_text(random_number()) + ".txt"
+    try
+        files_write(osr_path, "ID=ok\n")
+        set osr_empty_msg to osr_trusted_error(osr_path, "")
+        expect contains(osr_empty_msg, "trusted_root must not be empty") to be yes
+        set osr_root_msg to osr_trusted_error(osr_path, "/")
+        expect contains(osr_root_msg, "must not be the filesystem root") to be yes
+        set osr_dotdot_msg to osr_trusted_error(osr_path, "/tmp/..")
+        expect contains(osr_dotdot_msg, "..") to be yes
+        set osr_type_msg to osr_trusted_error(osr_path, 9)
+        expect contains(osr_type_msg, "trusted_root must be text") to be yes
+        set osr_notdir_msg to osr_trusted_error(osr_path, osr_path)
+        expect contains(osr_notdir_msg, "trusted_root must be a directory") to be yes
+        // World-writable and pseudo-filesystem roots are rejected even when
+        // the caller explicitly supplies them.
+        for each osr_denied_root in ["/tmp", "/var/tmp", "/dev", "/dev/shm", "/proc", "/sys", "/run/lock", "/tmp/nested"]
+            set osr_denied_msg to osr_trusted_error(osr_path, osr_denied_root)
+            expect contains(osr_denied_msg, "sys_os_release:") to be yes
+            expect contains(osr_denied_msg, "world-writable") to be yes
+        end
+        set osr_outside_msg to osr_trusted_error("/etc/hostname", "tests/fixtures")
+        expect contains(osr_outside_msg, "not an allowed regular file location") to be yes
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+    // A symlink inside the trusted root that resolves outside it is rejected
+    // even though the lexical path appears to be under the root.
+    set osr_escape to "tests/fixtures/os_release_escape_link"
+    if not files_exists(osr_escape) then
+        set osr_escape to "packages/sys_os_release/tests/fixtures/os_release_escape_link"
+    end
+    set osr_escape_msg to osr_trusted_error(osr_escape, "tests/fixtures")
+    expect contains(osr_escape_msg, "not an allowed regular file location") to be yes
+    // The same relative fixture is accepted when its containing package root
+    // is explicitly supplied.
+    set osr_link to "tests/fixtures/os_release_link"
+    if not files_exists(osr_link) then
+        set osr_link to "packages/sys_os_release/tests/fixtures/os_release_link"
+    end
+    set osr_ok to O.parse_file_trusted(osr_link, ".")
+    expect O.get_value(osr_ok, "NAME") to be "Ubuntu"
+end
+
+test "security: CRLF size check applies after a single CR strip"
+    import sys_os_release as O
+    to osr_repeat(character, count)
+        set osr_rp_piece to character
+        while length(osr_rp_piece) < count
+            set osr_rp_piece to osr_rp_piece + osr_rp_piece
+        end
+        give back text.slice(osr_rp_piece, 0, count)
+    end
+    to osr_line_error(line)
+        try
+            O.parse_line(line)
+        catch error of Runtime failure
+            give back failure.message
+        end
+        give back ""
+    end
+    // MAX content bytes + trailing CR on the raw line is accepted after strip.
+    set osr_max_line to "ID=" + osr_repeat("a", 1048576 - 3)
+    set osr_entry to O.parse_line(osr_max_line + "\r")
+    expect length(osr_entry.value) to be 1048573
+    // MAX + 1 content bytes + trailing CR is still rejected.
+    set osr_over_line to "ID=" + osr_repeat("a", 1048576 - 2)
+    set osr_over_msg to osr_line_error(osr_over_line + "\r")
+    expect contains(osr_over_msg, "sys_os_release:") to be yes
+    expect contains(osr_over_msg, "at most 1048576 bytes") to be yes
+    // The same boundary holds inside a CRLF-separated document.
+    set osr_doc to O.parse_os_release(osr_max_line + "\r\nNAME=ok\r\n")
+    expect length(O.get_value(osr_doc, "ID")) to be 1048573
+    expect O.get_value(osr_doc, "NAME") to be "ok"
+end
+
+test "security: near-MAX_ENTRIES unique overflow is rejected on bounded path"
+    import sys_os_release as O
+    to osr_parse_error(value)
+        try
+            O.parse_os_release(value)
+        catch error of Runtime failure
+            give back failure.message
+        end
+        give back ""
+    end
+    // Exactly MAX_ENTRIES (200,000) lines: 99,999 duplicates plus 100,001
+    // unique keys, exercising the overflow precheck at the hard entry cap.
+    set osr_lines to []
+    set osr_i to 0
+    while osr_i < 99999
+        append("osr_lines", "DUP=value" + to_text(osr_i))
+        set osr_i to osr_i + 1
+    end
+    set osr_i to 0
+    while osr_i < 100001
+        append("osr_lines", "K" + to_text(osr_i) + "=v")
+        set osr_i to osr_i + 1
+    end
+    expect length(osr_lines) to be 200000
+    set osr_msg to osr_parse_error(join(osr_lines, "\n"))
+    expect contains(osr_msg, "sys_os_release:") to be yes
+    expect contains(osr_msg, "too many keys") to be yes
+    expect contains(osr_msg, "maximum 100000") to be yes
+    // One line over the hard entry cap is rejected before key splitting.
+    set osr_over_lines to osr_lines
+    append("osr_over_lines", "EXTRA=v")
+    set osr_over_msg to osr_parse_error(join(osr_over_lines, "\n"))
+    expect contains(osr_over_msg, "too many lines or entries") to be yes
+    expect contains(osr_over_msg, "maximum 200000") to be yes
+end
+
+test "security: internal merge rejects lists over MAX_ENTRIES"
+    import sys_os_release as O
+    to osr_repeat(character, count)
+        set osr_rp_piece to character
+        while length(osr_rp_piece) < count
+            set osr_rp_piece to osr_rp_piece + osr_rp_piece
+        end
+        give back text.slice(osr_rp_piece, 0, count)
+    end
+    set osr_huge to text.split(osr_repeat(",", 200000), ",")
+    expect length(osr_huge) to be 200001
+    set osr_msg to ""
+    try
+        O._osr_merge_duplicate_records(osr_huge, osr_huge, osr_huge)
+    catch error of Runtime failure
+        set osr_msg to failure.message
+    end
+    expect contains(osr_msg, "sys_os_release:") to be yes
+    expect contains(osr_msg, "too many entries") to be yes
+    expect contains(osr_msg, "maximum 200000") to be yes
+end

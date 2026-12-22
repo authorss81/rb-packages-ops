@@ -1,0 +1,223 @@
+// Review slice 6 fixes:
+// 1. CSPRNG nonce seam validates weak/malformed/repeated UUID sources first
+//    and fails closed with typed errors (deterministic counters cannot pass).
+// 2. Exported measurement helpers validate caller-supplied limits/labels and
+//    reject negative work caps before comparison/conversion.
+// 3. Nonce tracker detects replay at the 1024-entry capacity boundary instead
+//    of masking nonce_reuse with tracker_limit.
+
+test "nonce generator seam rejects weak, repeated, and malformed UUID sources with typed errors"
+    import crypto_chacha20_poly1305 to C
+    set u1 to "123e4567-e89b-42d3-a456-426614174000"
+    set u2 to "223e4567-e89b-42d3-a456-426614174001"
+    set u3 to "323e4567-e89b-42d3-a456-426614174002"
+    set baseline to C._cp_nonce_from_uuids([u1, u2, u3])
+    expect baseline.ok to be yes
+    expect length(baseline.nonce) to be 12
+    expect baseline.nonce is not [] to be yes
+    expect baseline.nonce[0] >= 0 to be yes
+    expect baseline.nonce[0] <= 255 to be yes
+    // Output is the SHA-256-derived first 12 bytes of canonical lowercase hex.
+    set expected_hex to hash_sha256("123e4567e89b42d3a456426614174000223e4567e89b42d3a456426614174001323e4567e89b42d3a456426614174002")
+    expect hex.encode(baseline.nonce) to be text.slice(expected_hex, 0, 24)
+    // Uppercase representation canonicalizes to identical entropy, while a
+    // different valid sample yields a different nonce.
+    set upper to C._cp_nonce_from_uuids([lowercase("123E4567-E89B-42D3-A456-426614174000") + "", lowercase("223E4567-E89B-42D3-A456-426614174001"), lowercase("323E4567-E89B-42D3-A456-426614174002")])
+    expect upper.ok to be yes
+    expect upper.nonce to be baseline.nonce
+    set different to C._cp_nonce_from_uuids([u1, u2, "323e4567-e89b-42d3-a456-426614174003"])
+    expect different.ok to be yes
+    expect different.nonce is not baseline.nonce to be yes
+    // Weak/deterministic sources: repeated UUID (including case variants),
+    // fixed single UUID, non-v4 versions, malformed text, wrong sizes/types.
+    set bad_samples to [
+        u1,
+        [],
+        [u1],
+        [u1, u2],
+        [u1, u2, u3, u1],
+        [u1, u1, u3],
+        [u1, u2, u2],
+        [u1, uppercase(u1), u3],
+        ["123e4567-e89b-12d3-a456-426614174000", u2, u3],
+        ["123e4567-e89b-42d3-0456-426614174000", u2, u3],
+        ["123e4567-e89b-42d3-a456-42661417400g", u2, u3],
+        ["zzze4567-e89b-42d3-a456-426614174000", u2, u3],
+        ["123e4567e89b42d3a456426614174000", u2, u3],
+        ["123e4567-e89b-42d3-a456-426614174000-extra", u2, u3],
+        [5, u2, u3],
+        [nothing, u2, u3],
+        [[u1], u2, u3],
+        [u1, {uuid: u2}, u3]
+    ]
+    set index to 0
+    while index < length(bad_samples)
+        set sample to bad_samples[index]
+        set caught to no
+        try
+            set result to C._cp_nonce_from_uuids(sample)
+            expect is_record(result) to be yes
+            expect result.ok to be no
+            expect result.error_code to be "random_source_failed"
+            expect result.error is not "" to be yes
+            expect contains(keys(result), "nonce") to be no
+        catch error of Runtime problem
+            set caught to yes
+        end
+        expect caught to be no
+        set index to index + 1
+    end
+    // Live OS CSPRNG path produces distinct valid bytes across many calls.
+    set seen to []
+    set index to 0
+    while index < 16
+        set live to C.chacha20_poly1305_generate_nonce()
+        expect is_list(live) to be yes
+        expect length(live) to be 12
+        expect contains(seen, hex.encode(live)) to be no
+        set seen to push(seen, hex.encode(live))
+        set index to index + 1
+    end
+    // Unique wrappers still work after the seam rejects hostile samples.
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set unique to C.chacha20_poly1305_encrypt_unique(key, "live", [])
+    expect unique.nonce is not C.chacha20_poly1305_generate_nonce() to be yes
+end
+
+test "exported measurement helpers validate control parameters before work"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    // Malformed base parameters (label/kind/max_bytes/message) fail typed on
+    // every exported measurement/conversion entry point, never raw.
+    set bad_base to [
+        ["abc", 5, "invalid_data", 10, "too long"],
+        ["abc", [], "invalid_data", 10, "too long"],
+        ["abc", "data", 5, 10, "too long"],
+        ["abc", "data", [], 10, "too long"],
+        ["abc", "data", "", 10, "too long"],
+        ["abc", "data", "invalid_data", -1, "too long"],
+        ["abc", "data", "invalid_data", 1.5, "too long"],
+        ["abc", "data", "invalid_data", "10", "too long"],
+        ["abc", "data", "invalid_data", nothing, "too long"],
+        ["abc", "data", "invalid_data", 10, 5],
+        ["abc", "data", "invalid_data", 10, []],
+        ["abc", "data", "invalid_data", 10, nothing],
+        ["abc", "data", "invalid_data", 131089, "too long"]
+    ]
+    set index to 0
+    while index < length(bad_base)
+        set p to bad_base[index]
+        set measured to C._cp_measure_input(p[0], p[1], p[2], p[3], p[4], 4, "too much work")
+        expect is_record(measured) to be yes
+        expect measured.ok to be no
+        expect measured.error_code to be "invalid_data"
+        set converted to C._cp_convert_measured_work(p[0], p[1], p[2], p[3], p[4], 4, "too much work")
+        expect is_record(converted) to be yes
+        expect converted.ok to be no
+        expect converted.error_code to be "invalid_data"
+        set plain to C._cp_convert_measured(p[0], p[1], p[2], p[3], p[4])
+        expect is_record(plain) to be yes
+        expect plain.ok to be no
+        expect plain.error_code to be "invalid_data"
+        set index to index + 1
+    end
+    // Malformed work parameters fail typed on work-aware helpers while the
+    // non-work conversion helper remains usable with its valid base params.
+    set bad_work to [
+        [-1, "too much work"],
+        [-2, "too much work"],
+        [1.5, "too much work"],
+        ["4", "too much work"],
+        [nothing, "too much work"],
+        [131089, "too much work"],
+        [4, 5],
+        [4, []],
+        [4, nothing]
+    ]
+    set index to 0
+    while index < length(bad_work)
+        set w to bad_work[index]
+        set measured to C._cp_measure_input("abc", "data", "invalid_data", 10, "too long", w[0], w[1])
+        expect is_record(measured) to be yes
+        expect measured.ok to be no
+        expect measured.error_code to be "invalid_data"
+        set converted to C._cp_convert_measured_work("abc", "data", "invalid_data", 10, "too long", w[0], w[1])
+        expect is_record(converted) to be yes
+        expect converted.ok to be no
+        expect converted.error_code to be "invalid_data"
+        expect C._cp_convert_measured("abc", "data", "invalid_data", 10, "too long") to be [97, 98, 99]
+        set index to index + 1
+    end
+    // Negative work caps cannot disable the gate through any exported path.
+    set over_work to "abcdefghij"
+    expect C._cp_measure_input(over_work, "data", "invalid_data", 100, "too long", -1, "too much work").error_code to be "invalid_data"
+    expect C._cp_convert_measured_work(over_work, "data", "invalid_data", 100, "too long", -1, "too much work").error_code to be "invalid_data"
+    expect C._cp_convert_measured_work(over_work, "data", "invalid_data", 100, "too long", 4, "too much work").error_code to be "work_limit"
+    // Valid control parameters still work and preserve boundary semantics.
+    expect C._cp_measure_input("abc", "data", "invalid_data", 3, "too long", 3, "too much work") to be {ok: yes, bytes: 3, over_work: no, error_code: "", error: ""}
+    expect C._cp_measure_input("abcd", "data", "invalid_data", 3, "too long", 4, "too much work").error_code to be "length_limit"
+    expect C._cp_measure_input("abcd", "data", "invalid_data", 10, "too long", 3, "too much work") to be {ok: yes, bytes: 4, over_work: yes, error_code: "", error: ""}
+    expect C._cp_convert_measured_work("abc", "data", "invalid_data", 3, "too long", 3, "too much work") to be [97, 98, 99]
+    // Internal AEAD APIs still succeed with their real measurement arguments.
+    set sealed to C.chacha20_poly1305_encrypt_result(key, nonce, "ok", [])
+    expect sealed.ok to be yes
+    expect C.chacha20_poly1305_decrypt_result(key, nonce, sealed.ciphertext, sealed.tag, []).ok to be yes
+end
+
+test "nonce tracker reports nonce_reuse at the 1024-entry capacity boundary"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set entries to []
+    set index to 0
+    while index < 1024
+        set nonce to [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, math.floor(index / 256), index % 256]
+        set entry to C._cp_tracker_entry_record(key, nonce)
+        expect is_record(entry) to be yes
+        expect contains(keys(entry), "mac") to be yes
+        set entries to push(entries, entry)
+        set index to index + 1
+    end
+    set template to C.chacha20_poly1305_nonce_tracker()
+    set full_tracker to {kind: template.kind, version: template.version, entries: entries}
+    expect length(full_tracker.entries) to be 1024
+    // Replaying any existing nonce at capacity must report nonce_reuse, not
+    // tracker_limit (first entry and the last-scanned entry both covered).
+    set first_nonce to [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    set last_nonce to [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 255]
+    set replay_first to C.chacha20_poly1305_tracked_encrypt_result(full_tracker, key, first_nonce, "replay", [])
+    expect replay_first.ok to be no
+    expect replay_first.error_code to be "nonce_reuse"
+    expect replay_first.ciphertext to be []
+    expect replay_first.tracker to be []
+    set replay_last to C.chacha20_poly1305_tracked_seal_result(full_tracker, key, last_nonce, "replay", [])
+    expect replay_last.ok to be no
+    expect replay_last.error_code to be "nonce_reuse"
+    expect replay_last.sealed to be []
+    // A genuinely new nonce at capacity still fails closed with tracker_limit.
+    set fresh_nonce to [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0]
+    set at_limit to C.chacha20_poly1305_tracked_encrypt_result(full_tracker, key, fresh_nonce, "new", [])
+    expect at_limit.ok to be no
+    expect at_limit.error_code to be "tracker_limit"
+    expect at_limit.ciphertext to be []
+    // Malformed entries at capacity are still reported as invalid_tracker
+    // rather than being masked by tracker_limit.
+    set tampered_entries to []
+    set index to 0
+    while index < 1024
+        if index is 1023 then
+            set bad_entry to {key_id: entries[index].key_id, nonce: entries[index].nonce, mac: "0000000000000000000000000000000000000000000000000000000000000000"}
+            set tampered_entries to push(tampered_entries, bad_entry)
+        else
+            set tampered_entries to push(tampered_entries, entries[index])
+        end
+        set index to index + 1
+    end
+    set tampered_tracker to {kind: template.kind, version: template.version, entries: tampered_entries}
+    expect C.chacha20_poly1305_tracked_encrypt(tampered_tracker, key, fresh_nonce, "x", []).error_code to be "invalid_tracker"
+    // Fixture helper itself validates malformed key/nonce inputs.
+    expect C._cp_tracker_entry_record([1, 2], first_nonce).error_code to be "invalid_key"
+    expect C._cp_tracker_entry_record(key, [1, 2]).error_code to be "invalid_nonce"
+    expect C._cp_tracker_entry_record([300], first_nonce).error_code to be "invalid_key"
+    expect C._cp_tracker_entry_record(key, [300]).error_code to be "invalid_nonce"
+end

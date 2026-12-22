@@ -1,0 +1,172 @@
+// Slice 14 review-hardening tests for crypto_hkdf.
+//
+// Covers the remaining review findings: no publicly reachable secret-key or
+// raw-host-hash helpers, no per-call revalidation hashing in the work budget,
+// a non-shadowable native hash binding with an import-time local cross-check,
+// and exact aggregate work-budget boundaries for HKDF expansion and state
+// checksums.
+
+test "slice14: native hash binding is not shadowed by caller scope"
+    import crypto_hkdf to H
+    set hk14_abc to "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    // A caller-scope record named `hash` with a bogus sha256 member must not
+    // affect the module's runtime builtin binding.
+    set hash to {sha256: "bogus", digest: "bogus"}
+    expect hex.encode(H.sha256_digest("abc")) to be hk14_abc
+    expect hex.encode(H._sx_host_sha256(bytes.from_text("abc"))) to be hk14_abc
+    expect H.sha256_hex("") to be "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    // HKDF results are unchanged as well.
+    expect hex.encode(H.hkdf_extract("salt", "ikm")) to be "6c1a16bbfd2d010d2b2508af08a0cfb6a6f8445e71e209e4daabbe6d1bebf402"
+    set hk14_prk to []
+    set hk14_i to 0
+    while hk14_i < 32
+        set hk14_prk to push(hk14_prk, hk14_i)
+        set hk14_i to hk14_i + 1
+    end
+    expect hex.encode(H.hkdf_expand(hk14_prk, "info", 32)) to be "ae85c41cf42b06df615f9c0bbb675f0513fbf62a55da5dd2a65467d01b3c6f08"
+end
+
+test "slice14: state checksum has no secret key and is deterministic"
+    import crypto_hkdf to H
+    set hk14_block to []
+    set hk14_i to 0
+    while hk14_i < 64
+        set hk14_block to push(hk14_block, (hk14_i * 11 + 1) % 256)
+        set hk14_i to hk14_i + 1
+    end
+    set hk14_state to H.sha256_update(H.sha256_init(), hk14_block)
+    expect hk14_state.work to be 1
+    expect length(hk14_state.auth) to be 32
+
+    // The tag is exactly the unkeyed local SHA-256 of the documented material;
+    // recomputing it twice yields the same value (no hidden process secret).
+    set hk14_mat to H._sx_state_tag_material(hk14_state.hash, hk14_state.buffer, hk14_state.length, hk14_state.work)
+    set hk14_tag1 to H._sx_state_tag(hk14_state.hash, hk14_state.buffer, hk14_state.length, hk14_state.work)
+    set hk14_tag2 to H._sx_state_tag(hk14_state.hash, hk14_state.buffer, hk14_state.length, hk14_state.work)
+    expect hk14_tag1 to be hk14_tag2
+    expect hk14_tag1 to be hk14_state.auth
+    expect hk14_tag1 to be H._sx_local_sha256(hk14_mat)
+
+    // The old secret-key helper surface is gone: no module member returns the
+    // 64-byte HMAC key, and the CSPRNG key factory is no longer reachable.
+    set hk14_key_gone to no
+    try
+        H._sx_state_key_value()
+    catch error of Runtime
+        set hk14_key_gone to yes
+    end
+    expect hk14_key_gone to be yes
+    set hk14_factory_gone to no
+    try
+        H._sx_make_state_key()
+    catch error of Runtime
+        set hk14_factory_gone to yes
+    end
+    expect hk14_factory_gone to be yes
+end
+
+test "slice14: exact HKDF work-budget boundaries with no probe hashing"
+    import crypto_hkdf to H
+    set hk14_prk to []
+    set hk14_i to 0
+    while hk14_i < 32
+        set hk14_prk to push(hk14_prk, hk14_i)
+        set hk14_i to hk14_i + 1
+    end
+    // Empty-info expansion costs exactly 4 blocks per 32-byte output block:
+    // 255 blocks reach 1,020 and fit the 1,024 cap.
+    set hk14_max to H.hkdf_expand(hk14_prk, [], 8160)
+    expect length(hk14_max) to be 8160
+    expect text.slice(hex.encode(hk14_max), 0, 64) to be "9b4c8120a4823a95f47cde17a244f4507244ee6e3957d1fab9fa29b44d3829b7"
+    // One byte over the RFC 5869 output ceiling is rejected before hashing.
+    set hk14_over_caught to no
+    set hk14_message to ""
+    try
+        H.hkdf_expand(hk14_prk, [], 8161)
+    catch error of Runtime failure
+        set hk14_over_caught to yes
+        set hk14_message to failure.message
+    end
+    expect hk14_over_caught to be yes
+    expect contains(hk14_message, "crypto_hkdf:") to be yes
+    expect contains(hk14_message, "must not exceed 8160 bytes") to be yes
+
+    // A larger info value makes every counter block cost 5 blocks, so the same
+    // output length exceeds the aggregate budget and is rejected up front.
+    set hk14_info to []
+    set hk14_i to 0
+    while hk14_i < 33
+        set hk14_info to push(hk14_info, hk14_i)
+        set hk14_i to hk14_i + 1
+    end
+    set hk14_budget_caught to no
+    set hk14_message to ""
+    try
+        H.hkdf_expand(hk14_prk, hk14_info, 8160)
+    catch error of Runtime failure
+        set hk14_budget_caught to yes
+        set hk14_message to failure.message
+    end
+    expect hk14_budget_caught to be yes
+    expect contains(hk14_message, "crypto_hkdf:") to be yes
+    expect contains(hk14_message, "HKDF expand exceeds the aggregate work budget") to be yes
+
+    // The one-shot derive path charges extract (4 blocks) plus the same expand
+    // cost, reaching exactly 1,024 blocks for 8,160 bytes with empty info.
+    set hk14_derived to H.hkdf_derive("ikm", "salt", [], 8160)
+    expect length(hk14_derived) to be 8160
+    expect H.hkdf_sha256("ikm", "salt", [], 8160) to be hk14_derived
+end
+
+test "slice14: state checksum work is charged at its exact block count"
+    import crypto_hkdf to H
+    set hk14_i to 0
+    set hk14_unit to []
+    while hk14_i < 64
+        set hk14_unit to push(hk14_unit, hk14_i)
+        set hk14_i to hk14_i + 1
+    end
+    // 1,008 blocks processed leaves 16 blocks of headroom. Update reserves
+    // verification (2), padding (1), and tag generation (2): 5 blocks. A
+    // 704-byte update (11 blocks) lands on exactly 1,024; 768 bytes (12) fails.
+    set hk14_big to []
+    while length(hk14_big) < 64512
+        set hk14_big to chain(hk14_big, hk14_unit)
+    end
+    expect length(hk14_big) to be 64512
+    set hk14_state to H.sha256_update(H.sha256_init(), hk14_big)
+    expect hk14_state.work to be 1008
+
+    set hk14_ok_extra to []
+    set hk14_i to 0
+    while hk14_i < 704
+        set hk14_ok_extra to push(hk14_ok_extra, hk14_i % 256)
+        set hk14_i to hk14_i + 1
+    end
+    set hk14_ok_state to H.sha256_update(hk14_state, hk14_ok_extra)
+    expect hk14_ok_state.work to be 1019
+    expect H.sha256_final(hk14_ok_state) to be H.sha256_digest(chain(hk14_big, hk14_ok_extra))
+
+    set hk14_over_extra to []
+    set hk14_i to 0
+    while hk14_i < 768
+        set hk14_over_extra to push(hk14_over_extra, hk14_i % 256)
+        set hk14_i to hk14_i + 1
+    end
+    set hk14_caught to no
+    set hk14_message to ""
+    try
+        H.sha256_update(hk14_state, hk14_over_extra)
+    catch error of Runtime failure
+        set hk14_caught to yes
+        set hk14_message to failure.message
+    end
+    expect hk14_caught to be yes
+    expect contains(hk14_message, "crypto_hkdf:") to be yes
+    expect contains(hk14_message, "SHA-256 update exceeds the aggregate work budget") to be yes
+
+    // Final padding is charged exactly: a 1,019-work state with a 63-byte
+    // buffer needs verification (3) plus two padding blocks, hitting 1,024.
+    set hk14_ok_final to H.sha256_final(hk14_ok_state)
+    expect length(hk14_ok_final) to be 32
+end

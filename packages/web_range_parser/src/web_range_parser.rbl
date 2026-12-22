@@ -1,0 +1,1094 @@
+// web_range_parser - pure Redblue HTTP Range and If-Range parsing.
+//
+// The package implements the byte-range grammar from RFC 7233 and the
+// behaviour of the npm jshttp/range-parser package (MIT): a single range,
+// several ranges, open-ended ranges, and suffix ranges are supported. Ranges
+// are normalized, clamped to the resource length, and can be merged with
+// merge_ranges. A syntactically invalid header is reported separately from a
+// valid header whose ranges are all unsatisfiable, so callers can choose
+// between a 400-style syntax failure and the 416 metadata required by HTTP.
+//
+// This is an original pure Redblue implementation. No FFI, C shim, native
+// dependency, or external process is used.
+
+module web_range_parser
+    constant WRP_SAFE_MAX to 9007199254740991
+    constant WRP_MAX_SAFE_DIV_10 to 900719925474099
+    constant WRP_MAX_RANGES to 100
+    constant WRP_MAX_HEADER_LENGTH to 8192
+
+    to _wrp_fail(reason)
+        assert(no, "web_range_parser: " + reason)
+        give back nothing
+    end
+
+    to _wrp_is_int(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not value then
+            give back no
+        end
+        if value - value is not 0 then
+            give back no
+        end
+        if value is not math.floor(value) then
+            give back no
+        end
+        if value > WRP_SAFE_MAX or value < 0 - WRP_SAFE_MAX then
+            give back no
+        end
+        give back yes
+    end
+
+    to _wrp_resource_length(value)
+        if value is nothing then
+            give back nothing
+        end
+        if not _wrp_is_int(value) or value < 0 then
+            _wrp_fail("resource length must be a non-negative whole number in the safe integer range")
+        end
+        give back value
+    end
+
+    to _wrp_has(record, name)
+        if not is_record(record) then
+            give back no
+        end
+        if contains(keys(record), name) then
+            give back yes
+        end
+        give back no
+    end
+
+    to _wrp_field(record, names, fallback)
+        if is_record(record) then
+            for each wrp_f_name in names
+                if contains(keys(record), wrp_f_name) then
+                    give back collections.field(record, wrp_f_name)
+                end
+            end
+        end
+        give back fallback
+    end
+
+    to _wrp_uint(value)
+        if not is_text(value) then
+            give back {ok: no, overflow: no, value: nothing}
+        end
+        if length(value) is 0 then
+            give back {ok: no, overflow: no, value: nothing}
+        end
+        set wrp_u_total to 0
+        set wrp_u_index to 0
+        while wrp_u_index < length(value)
+            set wrp_u_char to text.slice(value, wrp_u_index, 1)
+            set wrp_u_digit to text.index_of("0123456789", wrp_u_char)
+            if wrp_u_digit is nothing then
+                give back {ok: no, overflow: no, value: nothing}
+            end
+            if wrp_u_total > WRP_MAX_SAFE_DIV_10 then
+                give back {ok: no, overflow: yes, value: nothing}
+            end
+            set wrp_u_total to wrp_u_total * 10 + wrp_u_digit
+            if wrp_u_total > WRP_SAFE_MAX then
+                give back {ok: no, overflow: yes, value: nothing}
+            end
+            set wrp_u_index to wrp_u_index + 1
+        end
+        give back {ok: yes, overflow: no, value: wrp_u_total}
+    end
+
+    to _wrp_has_forbidden_bytes(value, allow_tab)
+        if not is_text(value) then
+            give back yes
+        end
+        set wrp_fb_source to bytes.from_text(value)
+        set wrp_fb_index to 0
+        while wrp_fb_index < length(wrp_fb_source)
+            set wrp_fb_byte to wrp_fb_source[wrp_fb_index]
+            if wrp_fb_byte < 32 then
+                if allow_tab is no or wrp_fb_byte is not 9 then
+                    give back yes
+                end
+            end
+            if wrp_fb_byte is 127 then
+                give back yes
+            end
+            if wrp_fb_byte > 126 then
+                give back yes
+            end
+            set wrp_fb_index to wrp_fb_index + 1
+        end
+        give back no
+    end
+
+    to _wrp_range(start, last)
+        give back collections.namedtuple(["start", "end", "first", "last"], [start, last, start, last])
+    end
+
+    to _wrp_suffix_range(suffix)
+        give back collections.namedtuple(["start", "end", "first", "last", "suffix", "suffix_length"], [nothing, nothing, nothing, nothing, suffix, suffix])
+    end
+
+    to _wrp_range_start(record)
+        give back _wrp_field(record, ["start", "first"], nothing)
+    end
+
+    to _wrp_range_end(record)
+        give back _wrp_field(record, ["end", "last"], nothing)
+    end
+
+    to _wrp_range_suffix(record)
+        give back _wrp_field(record, ["suffix", "suffix_length"], nothing)
+    end
+
+    to _wrp_copy_range(record)
+        set wrp_cr_suffix to _wrp_range_suffix(record)
+        if wrp_cr_suffix is not nothing then
+            give back _wrp_suffix_range(wrp_cr_suffix)
+        end
+        give back _wrp_range(_wrp_range_start(record), _wrp_range_end(record))
+    end
+
+    to _wrp_start_key(record)
+        set wrp_sk_start to _wrp_range_start(record)
+        if wrp_sk_start is nothing then
+            give back WRP_SAFE_MAX
+        end
+        give back wrp_sk_start
+    end
+
+    to _wrp_insert_sorted(items, item)
+        set wrp_is_out to []
+        set wrp_is_done to no
+        for each wrp_is_existing in items
+            if wrp_is_done is no and _wrp_start_key(item) < _wrp_start_key(wrp_is_existing) then
+                set wrp_is_out to push(wrp_is_out, item)
+                set wrp_is_done to yes
+            end
+            set wrp_is_out to push(wrp_is_out, wrp_is_existing)
+        end
+        if wrp_is_done is no then
+            set wrp_is_out to push(wrp_is_out, item)
+        end
+        give back wrp_is_out
+    end
+
+    to _wrp_sort_ranges(items)
+        set wrp_sr_out to []
+        for each wrp_sr_item in items
+            set wrp_sr_out to _wrp_insert_sorted(wrp_sr_out, wrp_sr_item)
+        end
+        give back wrp_sr_out
+    end
+
+    to _wrp_extract_ranges(value)
+        if is_list(value) then
+            give back value
+        end
+        if is_record(value) then
+            if _wrp_has(value, "ranges") then
+                set wrp_er_ranges to collections.field(value, "ranges")
+                if not is_list(wrp_er_ranges) then
+                    _wrp_fail("ranges field must be a list")
+                end
+                give back wrp_er_ranges
+            end
+            if _wrp_has(value, "start") or _wrp_has(value, "first") or _wrp_has(value, "suffix") or _wrp_has(value, "suffix_length") then
+                give back [value]
+            end
+        end
+        _wrp_fail("expected a range list, range record, or parse result")
+        give back []
+    end
+
+    to _wrp_normalize_list(raw, total)
+        if not is_list(raw) then
+            _wrp_fail("ranges must be a list")
+        end
+        set wrp_nl_out to []
+        for each wrp_nl_range in raw
+            if not is_record(wrp_nl_range) then
+                _wrp_fail("each range must be a record")
+            end
+            set wrp_nl_suffix to _wrp_range_suffix(wrp_nl_range)
+            set wrp_nl_start to _wrp_range_start(wrp_nl_range)
+            set wrp_nl_end to _wrp_range_end(wrp_nl_range)
+            set wrp_nl_keep to yes
+            set wrp_nl_first to wrp_nl_start
+            set wrp_nl_last to wrp_nl_end
+            if wrp_nl_suffix is not nothing then
+                if not _wrp_is_int(wrp_nl_suffix) or wrp_nl_suffix < 0 then
+                    _wrp_fail("suffix length must be a non-negative whole number in the safe integer range")
+                end
+                set wrp_nl_first to nothing
+                set wrp_nl_last to nothing
+                if wrp_nl_suffix is 0 then
+                    set wrp_nl_keep to no
+                else if total is not nothing then
+                    if total is 0 then
+                        set wrp_nl_keep to no
+                    else
+                        set wrp_nl_first to total - wrp_nl_suffix
+                        if wrp_nl_first < 0 then
+                            set wrp_nl_first to 0
+                        end
+                        set wrp_nl_last to total - 1
+                    end
+                end
+            else
+                if not _wrp_is_int(wrp_nl_start) or wrp_nl_start < 0 then
+                    _wrp_fail("range start must be a non-negative whole number in the safe integer range")
+                end
+                if wrp_nl_end is not nothing then
+                    if not _wrp_is_int(wrp_nl_end) or wrp_nl_end < 0 then
+                        _wrp_fail("range end must be a non-negative whole number in the safe integer range")
+                    end
+                    if wrp_nl_end < wrp_nl_start then
+                        set wrp_nl_keep to no
+                    end
+                else if total is not nothing then
+                    set wrp_nl_last to total - 1
+                end
+                if total is not nothing then
+                    if wrp_nl_start >= total then
+                        set wrp_nl_keep to no
+                    else if wrp_nl_last is not nothing and wrp_nl_last >= total then
+                        set wrp_nl_last to total - 1
+                    end
+                end
+            end
+            if wrp_nl_keep is yes then
+                if wrp_nl_suffix is not nothing and total is nothing then
+                    set wrp_nl_out to push(wrp_nl_out, _wrp_suffix_range(wrp_nl_suffix))
+                else
+                    set wrp_nl_out to push(wrp_nl_out, _wrp_range(wrp_nl_first, wrp_nl_last))
+                end
+            end
+        end
+        give back _wrp_sort_ranges(wrp_nl_out)
+    end
+
+    to _wrp_merge_normalized(ranges)
+        set wrp_mn_out to []
+        for each wrp_mn_range in ranges
+            if length(wrp_mn_out) is 0 then
+                set wrp_mn_out to push(wrp_mn_out, _wrp_copy_range(wrp_mn_range))
+            else
+                set wrp_mn_last to wrp_mn_out[length(wrp_mn_out) - 1]
+                set wrp_mn_last_start to _wrp_range_start(wrp_mn_last)
+                set wrp_mn_last_end to _wrp_range_end(wrp_mn_last)
+                set wrp_mn_start to _wrp_range_start(wrp_mn_range)
+                set wrp_mn_end to _wrp_range_end(wrp_mn_range)
+                set wrp_mn_merge to no
+                if wrp_mn_last_start is not nothing and wrp_mn_start is not nothing then
+                    if wrp_mn_last_end is nothing then
+                        set wrp_mn_merge to yes
+                    else if wrp_mn_end is nothing then
+                        if wrp_mn_start <= wrp_mn_last_end + 1 then
+                            set wrp_mn_merge to yes
+                        end
+                    else if wrp_mn_start <= wrp_mn_last_end + 1 then
+                        set wrp_mn_merge to yes
+                    end
+                end
+                if wrp_mn_merge is yes then
+                    set wrp_mn_new_start to wrp_mn_last_start
+                    if wrp_mn_start < wrp_mn_new_start then
+                        set wrp_mn_new_start to wrp_mn_start
+                    end
+                    set wrp_mn_new_end to wrp_mn_last_end
+                    if wrp_mn_new_end is not nothing then
+                        if wrp_mn_end is nothing then
+                            set wrp_mn_new_end to nothing
+                        else if wrp_mn_end > wrp_mn_new_end then
+                            set wrp_mn_new_end to wrp_mn_end
+                        end
+                    end
+                    set wrp_mn_out to _wrp_replace_last(wrp_mn_out, _wrp_range(wrp_mn_new_start, wrp_mn_new_end))
+                else
+                    set wrp_mn_out to push(wrp_mn_out, _wrp_copy_range(wrp_mn_range))
+                end
+            end
+        end
+        give back wrp_mn_out
+    end
+
+    to _wrp_replace_last(items, value)
+        set wrp_rl_out to []
+        set wrp_rl_index to 0
+        while wrp_rl_index < length(items)
+            if wrp_rl_index is length(items) - 1 then
+                set wrp_rl_out to push(wrp_rl_out, value)
+            else
+                set wrp_rl_out to push(wrp_rl_out, items[wrp_rl_index])
+            end
+            set wrp_rl_index to wrp_rl_index + 1
+        end
+        give back wrp_rl_out
+    end
+
+    to _wrp_range_size(record)
+        set wrp_rs_start to _wrp_range_start(record)
+        set wrp_rs_end to _wrp_range_end(record)
+        if wrp_rs_start is nothing or wrp_rs_end is nothing then
+            give back nothing
+        end
+        give back wrp_rs_end - wrp_rs_start + 1
+    end
+
+    to _wrp_total_size(ranges)
+        set wrp_ts_out to nothing
+        for each wrp_ts_range in ranges
+            set wrp_ts_size to _wrp_range_size(wrp_ts_range)
+            if wrp_ts_size is not nothing then
+                if wrp_ts_out is nothing then
+                    set wrp_ts_out to wrp_ts_size
+                else
+                    if wrp_ts_out > WRP_SAFE_MAX - wrp_ts_size then
+                        give back nothing
+                    end
+                    set wrp_ts_out to wrp_ts_out + wrp_ts_size
+                end
+            end
+        end
+        give back wrp_ts_out
+    end
+
+    to _wrp_content_range_for(ranges, total)
+        if length(ranges) is not 1 or total is nothing then
+            give back nothing
+        end
+        set wrp_crf_start to _wrp_range_start(ranges[0])
+        set wrp_crf_end to _wrp_range_end(ranges[0])
+        if wrp_crf_start is nothing or wrp_crf_end is nothing then
+            give back nothing
+        end
+        give back "bytes " + to_text(wrp_crf_start) + "-" + to_text(wrp_crf_end) + "/" + to_text(total)
+    end
+
+    to _wrp_malformed(reason, total)
+        give back {
+            ok: no,
+            valid: no,
+            kind: "malformed",
+            type: "malformed",
+            malformed: yes,
+            unsatisfiable: no,
+            satisfiable: no,
+            unit: nothing,
+            ranges: [],
+            merged: [],
+            merged_ranges: [],
+            content_ranges: [],
+            resource_length: total,
+            total: total,
+            content_length: nothing,
+            range_count: 0,
+            merged_count: 0,
+            status: 400,
+            status_code: 400,
+            error: "syntax",
+            reason: reason,
+            message: "web_range_parser: " + reason,
+            content_range: nothing
+        }
+    end
+
+    to _wrp_unsatisfiable(total)
+        set wrp_un_metadata to nothing
+        if total is not nothing then
+            set wrp_un_metadata to "bytes */" + to_text(total)
+        end
+        give back {
+            ok: no,
+            valid: yes,
+            kind: "unsatisfiable",
+            type: "unsatisfiable",
+            malformed: no,
+            unsatisfiable: yes,
+            satisfiable: no,
+            unit: "bytes",
+            ranges: [],
+            merged: [],
+            merged_ranges: [],
+            content_ranges: [],
+            resource_length: total,
+            total: total,
+            content_length: 0,
+            range_count: 0,
+            merged_count: 0,
+            status: 416,
+            status_code: 416,
+            error: "unsatisfiable",
+            reason: "no byte range is satisfiable for the resource length",
+            message: "web_range_parser: no byte range is satisfiable for the resource length",
+            content_range: wrp_un_metadata
+        }
+    end
+
+    to _wrp_ranges_result(ranges, merged, total)
+        set wrp_rr_content_length to _wrp_total_size(merged)
+        set wrp_rr_content_range to _wrp_content_range_for(merged, total)
+        set wrp_rr_content_ranges to []
+        if total is not nothing then
+            for each wrp_rr_range in merged
+                set wrp_rr_start to _wrp_range_start(wrp_rr_range)
+                set wrp_rr_end to _wrp_range_end(wrp_rr_range)
+                if wrp_rr_start is not nothing and wrp_rr_end is not nothing then
+                    set wrp_rr_content_ranges to push(wrp_rr_content_ranges, "bytes " + to_text(wrp_rr_start) + "-" + to_text(wrp_rr_end) + "/" + to_text(total))
+                end
+            end
+        end
+        give back {
+            ok: yes,
+            valid: yes,
+            kind: "ranges",
+            type: "ranges",
+            malformed: no,
+            unsatisfiable: no,
+            satisfiable: yes,
+            unit: "bytes",
+            ranges: ranges,
+            merged: merged,
+            merged_ranges: merged,
+            content_ranges: wrp_rr_content_ranges,
+            resource_length: total,
+            total: total,
+            content_length: wrp_rr_content_length,
+            range_count: length(ranges),
+            merged_count: length(merged),
+            status: 206,
+            status_code: 206,
+            error: nothing,
+            reason: nothing,
+            message: nothing,
+            content_range: wrp_rr_content_range
+        }
+    end
+
+    to _wrp_parse_spec(part)
+        set wrp_ps_text to text.trim(part)
+        if length(wrp_ps_text) is 0 then
+            give back {ok: no, reason: "empty byte range"}
+        end
+        set wrp_ps_halves to split(wrp_ps_text, "-")
+        if length(wrp_ps_halves) is not 2 then
+            give back {ok: no, reason: "byte range must contain exactly one '-'"}
+        end
+        set wrp_ps_left to wrp_ps_halves[0]
+        set wrp_ps_right to wrp_ps_halves[1]
+        if length(wrp_ps_left) is 0 and length(wrp_ps_right) is 0 then
+            give back {ok: no, reason: "byte range must contain a first or last position"}
+        end
+        if length(wrp_ps_left) is 0 then
+            set wrp_ps_suffix to _wrp_uint(wrp_ps_right)
+            if wrp_ps_suffix.ok is no then
+                if wrp_ps_suffix.overflow is yes then
+                    give back {ok: no, reason: "suffix length overflows the safe integer range"}
+                end
+                give back {ok: no, reason: "suffix length must contain only decimal digits"}
+            end
+            give back {ok: yes, range: _wrp_suffix_range(wrp_ps_suffix.value)}
+        end
+        set wrp_ps_first to _wrp_uint(wrp_ps_left)
+        if wrp_ps_first.ok is no then
+            if wrp_ps_first.overflow is yes then
+                give back {ok: no, reason: "first byte position overflows the safe integer range"}
+            end
+            give back {ok: no, reason: "first byte position must contain only decimal digits"}
+        end
+        if length(wrp_ps_right) is 0 then
+            give back {ok: yes, range: _wrp_range(wrp_ps_first.value, nothing)}
+        end
+        set wrp_ps_last to _wrp_uint(wrp_ps_right)
+        if wrp_ps_last.ok is no then
+            if wrp_ps_last.overflow is yes then
+                give back {ok: no, reason: "last byte position overflows the safe integer range"}
+            end
+            give back {ok: no, reason: "last byte position must contain only decimal digits"}
+        end
+        give back {ok: yes, range: _wrp_range(wrp_ps_first.value, wrp_ps_last.value)}
+    end
+
+    to parse_range_header(value, resource_length)
+        set wrp_pr_total to _wrp_resource_length(resource_length)
+        if not is_text(value) then
+            give back _wrp_malformed("Range header must be text", wrp_pr_total)
+        end
+        if _wrp_has_forbidden_bytes(value, yes) then
+            give back _wrp_malformed("Range header contains a control, NUL, non-ASCII, or header-injection byte", wrp_pr_total)
+        end
+        set wrp_pr_trimmed to text.trim(value)
+        if length(wrp_pr_trimmed) is 0 then
+            give back _wrp_malformed("Range header must not be empty", wrp_pr_total)
+        end
+        if length(wrp_pr_trimmed) > WRP_MAX_HEADER_LENGTH then
+            give back _wrp_malformed("Range header is too long", wrp_pr_total)
+        end
+        if _wrp_has_forbidden_bytes(wrp_pr_trimmed, yes) then
+            give back _wrp_malformed("Range header contains a control, NUL, non-ASCII, or header-injection byte", wrp_pr_total)
+        end
+        set wrp_pr_equals to text.index_of(wrp_pr_trimmed, "=")
+        if wrp_pr_equals is nothing then
+            give back _wrp_malformed("Range header must contain '=' after the range unit", wrp_pr_total)
+        end
+        set wrp_pr_unit to lowercase(text.trim(text.slice(wrp_pr_trimmed, 0, wrp_pr_equals)))
+        if wrp_pr_unit is not "bytes" then
+            give back _wrp_malformed("unsupported range unit '" + wrp_pr_unit + "'; only 'bytes' is supported", wrp_pr_total)
+        end
+        set wrp_pr_spec_text to text.slice(wrp_pr_trimmed, wrp_pr_equals + 1, length(wrp_pr_trimmed) - wrp_pr_equals - 1)
+        if length(text.trim(wrp_pr_spec_text)) is 0 then
+            give back _wrp_malformed("Range header must contain at least one byte range", wrp_pr_total)
+        end
+        set wrp_pr_parts to split(wrp_pr_spec_text, ",")
+        if length(wrp_pr_parts) > WRP_MAX_RANGES then
+            give back _wrp_malformed("Range header contains too many ranges; maximum is " + to_text(WRP_MAX_RANGES), wrp_pr_total)
+        end
+        set wrp_pr_raw to []
+        set wrp_pr_index to 0
+        while wrp_pr_index < length(wrp_pr_parts)
+            set wrp_pr_spec to _wrp_parse_spec(wrp_pr_parts[wrp_pr_index])
+            if wrp_pr_spec.ok is no then
+                give back _wrp_malformed("range " + to_text(wrp_pr_index + 1) + ": " + wrp_pr_spec.reason, wrp_pr_total)
+            end
+            set wrp_pr_raw to push(wrp_pr_raw, wrp_pr_spec.range)
+            set wrp_pr_index to wrp_pr_index + 1
+        end
+        if wrp_pr_total is nothing then
+            set wrp_pr_sorted to _wrp_normalize_list(wrp_pr_raw, nothing)
+            if length(wrp_pr_sorted) is 0 then
+                give back _wrp_unsatisfiable(nothing)
+            end
+            give back _wrp_ranges_result(wrp_pr_sorted, wrp_pr_sorted, nothing)
+        end
+        set wrp_pr_normalized to _wrp_normalize_list(wrp_pr_raw, wrp_pr_total)
+        if length(wrp_pr_normalized) is 0 then
+            give back _wrp_unsatisfiable(wrp_pr_total)
+        end
+        set wrp_pr_merged to _wrp_merge_normalized(wrp_pr_normalized)
+        give back _wrp_ranges_result(wrp_pr_normalized, wrp_pr_merged, wrp_pr_total)
+    end
+
+    to parse_range_header_strict(value, resource_length)
+        set wrp_prs_result to parse_range_header(value, resource_length)
+        if wrp_prs_result.malformed is yes then
+            _wrp_fail(wrp_prs_result.reason)
+        end
+        give back wrp_prs_result
+    end
+
+    to normalize_ranges(value, resource_length)
+        set wrp_nr_total to _wrp_resource_length(resource_length)
+        set wrp_nr_raw to _wrp_extract_ranges(value)
+        give back _wrp_normalize_list(wrp_nr_raw, wrp_nr_total)
+    end
+
+    to merge_ranges(value, resource_length)
+        set wrp_mr_total to _wrp_resource_length(resource_length)
+        set wrp_mr_raw to _wrp_extract_ranges(value)
+        set wrp_mr_normalized to _wrp_normalize_list(wrp_mr_raw, wrp_mr_total)
+        give back _wrp_merge_normalized(wrp_mr_normalized)
+    end
+
+    to is_satisfiable(value, resource_length)
+        set wrp_is_total to _wrp_resource_length(resource_length)
+        if is_text(value) then
+            set wrp_is_result to parse_range_header(value, wrp_is_total)
+            give back wrp_is_result.satisfiable
+        end
+        set wrp_is_raw to _wrp_extract_ranges(value)
+        if wrp_is_total is nothing then
+            if length(wrp_is_raw) is 0 then
+                give back no
+            end
+            give back yes
+        end
+        set wrp_is_normalized to _wrp_normalize_list(wrp_is_raw, wrp_is_total)
+        if length(wrp_is_normalized) is 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _wrp_tokens(value)
+        set wrp_t_out to []
+        set wrp_t_current to ""
+        set wrp_t_index to 0
+        while wrp_t_index < length(value)
+            set wrp_t_char to text.slice(value, wrp_t_index, 1)
+            if wrp_t_char is " " or wrp_t_char is "\t" then
+                if length(wrp_t_current) > 0 then
+                    set wrp_t_out to push(wrp_t_out, wrp_t_current)
+                    set wrp_t_current to ""
+                end
+            else
+                set wrp_t_current to wrp_t_current + wrp_t_char
+            end
+            set wrp_t_index to wrp_t_index + 1
+        end
+        if length(wrp_t_current) > 0 then
+            set wrp_t_out to push(wrp_t_out, wrp_t_current)
+        end
+        give back wrp_t_out
+    end
+
+    to _wrp_is_digits(value, min_length, max_length)
+        if not is_text(value) then
+            give back no
+        end
+        if length(value) < min_length or length(value) > max_length then
+            give back no
+        end
+        set wrp_id_index to 0
+        while wrp_id_index < length(value)
+            if text.index_of("0123456789", text.slice(value, wrp_id_index, 1)) is nothing then
+                give back no
+            end
+            set wrp_id_index to wrp_id_index + 1
+        end
+        give back yes
+    end
+
+    to _wrp_strip_comma(value)
+        if not is_text(value) or length(value) is 0 then
+            give back value
+        end
+        if text.slice(value, length(value) - 1, 1) is "," then
+            give back text.slice(value, 0, length(value) - 1)
+        end
+        give back value
+    end
+
+    to _wrp_valid_weekday(value)
+        set wrp_vw_name to lowercase(_wrp_strip_comma(value))
+        if contains(["mon", "monday", "tue", "tues", "tuesday", "wed", "weds", "wednesday", "thu", "thur", "thurs", "thursday", "fri", "friday", "sat", "saturday", "sun", "sunday"], wrp_vw_name) then
+            give back yes
+        end
+        give back no
+    end
+
+    to _wrp_valid_month(value)
+        set wrp_vm_name to lowercase(value)
+        if contains(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], wrp_vm_name) then
+            give back yes
+        end
+        give back no
+    end
+
+    to _wrp_valid_time(value)
+        if not is_text(value) or length(value) is not 8 then
+            give back no
+        end
+        if text.slice(value, 2, 1) is not ":" or text.slice(value, 5, 1) is not ":" then
+            give back no
+        end
+        if not _wrp_is_digits(text.slice(value, 0, 2), 2, 2) then
+            give back no
+        end
+        if not _wrp_is_digits(text.slice(value, 3, 2), 2, 2) then
+            give back no
+        end
+        if not _wrp_is_digits(text.slice(value, 6, 2), 2, 2) then
+            give back no
+        end
+        if to_number(text.slice(value, 0, 2)) > 23 then
+            give back no
+        end
+        if to_number(text.slice(value, 3, 2)) > 59 then
+            give back no
+        end
+        if to_number(text.slice(value, 6, 2)) > 60 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _wrp_valid_http_date(value)
+        set wrp_vhd_tokens to _wrp_tokens(value)
+        if length(wrp_vhd_tokens) is 6 then
+            if not _wrp_valid_weekday(wrp_vhd_tokens[0]) then
+                give back no
+            end
+            if text.slice(wrp_vhd_tokens[0], length(wrp_vhd_tokens[0]) - 1, 1) is not "," then
+                give back no
+            end
+            if not _wrp_is_digits(wrp_vhd_tokens[1], 1, 2) then
+                give back no
+            end
+            if not _wrp_valid_month(wrp_vhd_tokens[2]) then
+                give back no
+            end
+            if not _wrp_is_digits(wrp_vhd_tokens[3], 4, 4) then
+                give back no
+            end
+            if not _wrp_valid_time(wrp_vhd_tokens[4]) then
+                give back no
+            end
+            if lowercase(wrp_vhd_tokens[5]) is not "gmt" then
+                give back no
+            end
+            give back yes
+        end
+        if length(wrp_vhd_tokens) is 4 then
+            if not _wrp_valid_weekday(wrp_vhd_tokens[0]) then
+                give back no
+            end
+            if text.slice(wrp_vhd_tokens[0], length(wrp_vhd_tokens[0]) - 1, 1) is not "," then
+                give back no
+            end
+            set wrp_vhd_date to split(wrp_vhd_tokens[1], "-")
+            if length(wrp_vhd_date) is not 3 then
+                give back no
+            end
+            if not _wrp_is_digits(wrp_vhd_date[0], 1, 2) then
+                give back no
+            end
+            if not _wrp_valid_month(wrp_vhd_date[1]) then
+                give back no
+            end
+            if not _wrp_is_digits(wrp_vhd_date[2], 2, 4) then
+                give back no
+            end
+            if not _wrp_valid_time(wrp_vhd_tokens[2]) then
+                give back no
+            end
+            if lowercase(wrp_vhd_tokens[3]) is not "gmt" then
+                give back no
+            end
+            give back yes
+        end
+        if length(wrp_vhd_tokens) is 5 then
+            if not _wrp_valid_weekday(wrp_vhd_tokens[0]) then
+                give back no
+            end
+            if text.slice(wrp_vhd_tokens[0], length(wrp_vhd_tokens[0]) - 1, 1) is "," then
+                give back no
+            end
+            if not _wrp_valid_month(wrp_vhd_tokens[1]) then
+                give back no
+            end
+            if not _wrp_is_digits(wrp_vhd_tokens[2], 1, 2) then
+                give back no
+            end
+            if not _wrp_valid_time(wrp_vhd_tokens[3]) then
+                give back no
+            end
+            if not _wrp_is_digits(wrp_vhd_tokens[4], 4, 4) then
+                give back no
+            end
+            give back yes
+        end
+        give back no
+    end
+
+    to _wrp_looks_like_date(value)
+        if not is_text(value) then
+            give back no
+        end
+        if length(value) < 10 then
+            give back no
+        end
+        if length(value) > 64 then
+            give back no
+        end
+        if text.index_of(value, ":") is nothing then
+            give back no
+        end
+        give back _wrp_valid_http_date(value)
+    end
+
+    to _wrp_month_number(value)
+        set wrp_mn_names to {jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12}
+        set wrp_mn_key to lowercase(value)
+        if wrp_mn_key is in keys(wrp_mn_names) then
+            give back collections.field(wrp_mn_names, wrp_mn_key)
+        end
+        give back nothing
+    end
+
+    to _wrp_http_date_parts(value)
+        set wrp_hdp_tokens to _wrp_tokens(value)
+        set wrp_hdp_day to nothing
+        set wrp_hdp_month to nothing
+        set wrp_hdp_year to nothing
+        set wrp_hdp_time to nothing
+        if length(wrp_hdp_tokens) is 6 then
+            set wrp_hdp_day to wrp_hdp_tokens[1]
+            set wrp_hdp_month to wrp_hdp_tokens[2]
+            set wrp_hdp_year to wrp_hdp_tokens[3]
+            set wrp_hdp_time to wrp_hdp_tokens[4]
+        else if length(wrp_hdp_tokens) is 4 then
+            set wrp_hdp_date to split(wrp_hdp_tokens[1], "-")
+            if length(wrp_hdp_date) is not 3 then
+                give back nothing
+            end
+            set wrp_hdp_day to wrp_hdp_date[0]
+            set wrp_hdp_month to wrp_hdp_date[1]
+            set wrp_hdp_year to wrp_hdp_date[2]
+            set wrp_hdp_time to wrp_hdp_tokens[2]
+        else if length(wrp_hdp_tokens) is 5 then
+            set wrp_hdp_month to wrp_hdp_tokens[1]
+            set wrp_hdp_day to wrp_hdp_tokens[2]
+            set wrp_hdp_time to wrp_hdp_tokens[3]
+            set wrp_hdp_year to wrp_hdp_tokens[4]
+        else
+            give back nothing
+        end
+        if wrp_hdp_day is nothing or wrp_hdp_month is nothing or wrp_hdp_year is nothing or wrp_hdp_time is nothing then
+            give back nothing
+        end
+        set wrp_hdp_year_number to to_number(wrp_hdp_year)
+        if length(wrp_hdp_year) is 2 then
+            if wrp_hdp_year_number >= 69 then
+                set wrp_hdp_year_number to wrp_hdp_year_number + 1900
+            else
+                set wrp_hdp_year_number to wrp_hdp_year_number + 2000
+            end
+        end
+        give back {
+            year: wrp_hdp_year_number,
+            month: _wrp_month_number(wrp_hdp_month),
+            day: to_number(wrp_hdp_day),
+            hour: to_number(text.slice(wrp_hdp_time, 0, 2)),
+            minute: to_number(text.slice(wrp_hdp_time, 3, 2)),
+            second: to_number(text.slice(wrp_hdp_time, 6, 2))
+        }
+    end
+
+    to _wrp_same_http_date(left, right)
+        if _wrp_looks_like_date(left) is no or _wrp_looks_like_date(right) is no then
+            give back no
+        end
+        set wrp_shd_left to _wrp_http_date_parts(left)
+        set wrp_shd_right to _wrp_http_date_parts(right)
+        if wrp_shd_left is nothing or wrp_shd_right is nothing then
+            give back no
+        end
+        if wrp_shd_left.year is not wrp_shd_right.year then
+            give back no
+        end
+        if wrp_shd_left.month is not wrp_shd_right.month then
+            give back no
+        end
+        if wrp_shd_left.day is not wrp_shd_right.day then
+            give back no
+        end
+        if wrp_shd_left.hour is not wrp_shd_right.hour then
+            give back no
+        end
+        if wrp_shd_left.minute is not wrp_shd_right.minute then
+            give back no
+        end
+        if wrp_shd_left.second is not wrp_shd_right.second then
+            give back no
+        end
+        give back yes
+    end
+
+    to _wrp_valid_etag_inner(value)
+        if not is_text(value) then
+            give back no
+        end
+        set wrp_vei_source to bytes.from_text(value)
+        set wrp_vei_index to 0
+        while wrp_vei_index < length(wrp_vei_source)
+            set wrp_vei_byte to wrp_vei_source[wrp_vei_index]
+            if wrp_vei_byte is not 33 then
+                if wrp_vei_byte < 35 or wrp_vei_byte > 126 then
+                    give back no
+                end
+            end
+            set wrp_vei_index to wrp_vei_index + 1
+        end
+        give back yes
+    end
+
+    to _wrp_if_range_result(kind, valid, etag, date, weak, strong, matches, reason)
+        set wrp_ifr_status to nothing
+        set wrp_ifr_use_range to nothing
+        if matches is yes then
+            set wrp_ifr_status to 206
+            set wrp_ifr_use_range to yes
+        else if matches is no then
+            set wrp_ifr_status to 200
+            set wrp_ifr_use_range to no
+        end
+        give back {
+            ok: valid,
+            valid: valid,
+            kind: kind,
+            type: kind,
+            malformed: (kind is "malformed"),
+            empty: (kind is "empty"),
+            etag: etag,
+            date: date,
+            weak: weak,
+            strong: strong,
+            matches: matches,
+            use_range: wrp_ifr_use_range,
+            should_use_range: wrp_ifr_use_range,
+            status: wrp_ifr_status,
+            status_code: wrp_ifr_status,
+            error: (kind is "malformed"),
+            reason: reason,
+            message: reason
+        }
+    end
+
+    to _wrp_matches_validator(kind, tag, date, weak, current)
+        if current is nothing then
+            give back nothing
+        end
+        if not is_text(current) then
+            give back no
+        end
+        set wrp_mv_current to text.trim(current)
+        if weak is yes then
+            give back no
+        end
+        if kind is "etag" then
+            if length(wrp_mv_current) >= 2 and text.slice(wrp_mv_current, 0, 2) is "W/" then
+                give back no
+            end
+            if wrp_mv_current is tag then
+                give back yes
+            end
+            give back no
+        end
+        if kind is "date" then
+            if wrp_mv_current is date then
+                give back yes
+            end
+            give back _wrp_same_http_date(date, wrp_mv_current)
+        end
+        give back no
+    end
+
+    to parse_if_range(value, current_validator)
+        if value is nothing then
+            give back _wrp_if_range_result("empty", no, nothing, nothing, no, no, nothing, "If-Range header is empty")
+        end
+        if not is_text(value) then
+            give back _wrp_if_range_result("malformed", no, nothing, nothing, no, no, nothing, "If-Range header must be text")
+        end
+        if _wrp_has_forbidden_bytes(value, no) then
+            give back _wrp_if_range_result("malformed", no, nothing, nothing, no, no, nothing, "If-Range header contains a control, NUL, non-ASCII, or header-injection byte")
+        end
+        set wrp_pir_text to text.trim(value)
+        if length(wrp_pir_text) is 0 then
+            give back _wrp_if_range_result("empty", no, nothing, nothing, no, no, nothing, "If-Range header is empty")
+        end
+        if length(wrp_pir_text) > 256 then
+            give back _wrp_if_range_result("malformed", no, nothing, nothing, no, no, nothing, "If-Range header is too long")
+        end
+        if _wrp_has_forbidden_bytes(wrp_pir_text, no) then
+            give back _wrp_if_range_result("malformed", no, nothing, nothing, no, no, nothing, "If-Range header contains a control, NUL, non-ASCII, or header-injection byte")
+        end
+        set wrp_pir_weak to no
+        set wrp_pir_tag_text to wrp_pir_text
+        if length(wrp_pir_tag_text) >= 2 and text.slice(wrp_pir_tag_text, 0, 2) is "W/" then
+            set wrp_pir_weak to yes
+            set wrp_pir_tag_text to text.slice(wrp_pir_tag_text, 2, length(wrp_pir_tag_text) - 2)
+        end
+        if length(wrp_pir_tag_text) >= 1 and text.slice(wrp_pir_tag_text, 0, 1) is "\"" then
+            if length(wrp_pir_tag_text) < 2 then
+                give back _wrp_if_range_result("malformed", no, nothing, nothing, wrp_pir_weak, no, nothing, "If-Range entity-tag is missing its closing quote")
+            end
+            if text.slice(wrp_pir_tag_text, length(wrp_pir_tag_text) - 1, 1) is not "\"" then
+                give back _wrp_if_range_result("malformed", no, nothing, nothing, wrp_pir_weak, no, nothing, "If-Range entity-tag is missing its closing quote")
+            end
+            set wrp_pir_inner to text.slice(wrp_pir_tag_text, 1, length(wrp_pir_tag_text) - 2)
+            if text.index_of(wrp_pir_inner, "\"") is not nothing then
+                give back _wrp_if_range_result("malformed", no, nothing, nothing, wrp_pir_weak, no, nothing, "If-Range entity-tag contains an unescaped quote")
+            end
+            if _wrp_valid_etag_inner(wrp_pir_inner) is no then
+                give back _wrp_if_range_result("malformed", no, nothing, nothing, wrp_pir_weak, no, nothing, "If-Range entity-tag contains an invalid character")
+            end
+            set wrp_pir_matches to _wrp_matches_validator("etag", wrp_pir_tag_text, nothing, wrp_pir_weak, current_validator)
+            set wrp_pir_strong to no
+            if wrp_pir_weak is no then
+                set wrp_pir_strong to yes
+            end
+            give back _wrp_if_range_result("etag", yes, wrp_pir_tag_text, nothing, wrp_pir_weak, wrp_pir_strong, wrp_pir_matches, nothing)
+        end
+        if wrp_pir_weak is yes then
+            give back _wrp_if_range_result("malformed", no, nothing, nothing, yes, no, nothing, "If-Range weak validator is missing an entity-tag")
+        end
+        if _wrp_looks_like_date(wrp_pir_text) is no then
+            give back _wrp_if_range_result("malformed", no, nothing, nothing, no, no, nothing, "If-Range validator must be a quoted entity-tag or an HTTP-date")
+        end
+        set wrp_pir_date_matches to _wrp_matches_validator("date", nothing, wrp_pir_text, no, current_validator)
+        give back _wrp_if_range_result("date", yes, nothing, wrp_pir_text, no, no, wrp_pir_date_matches, nothing)
+    end
+
+    to _wrp_format_range_text(first, last, total)
+        if not _wrp_is_int(first) or first < 0 then
+            _wrp_fail("content range start must be a non-negative whole number in the safe integer range")
+        end
+        if not _wrp_is_int(last) or last < 0 then
+            _wrp_fail("content range end must be a non-negative whole number in the safe integer range")
+        end
+        if last < first then
+            _wrp_fail("content range end must not be less than its start")
+        end
+        if total is not nothing then
+            set wrp_frt_total to _wrp_resource_length(total)
+            if last >= wrp_frt_total then
+                _wrp_fail("content range end must be less than the resource length")
+            end
+        end
+        set wrp_frt_total_text to "*"
+        if total is not nothing then
+            set wrp_frt_total_text to to_text(total)
+        end
+        give back "bytes " + to_text(first) + "-" + to_text(last) + "/" + wrp_frt_total_text
+    end
+
+    to format_content_range(first, second, third, fourth)
+        if fourth is not nothing then
+            _wrp_fail("format_content_range takes at most three arguments")
+        end
+        if is_record(first) and _wrp_has(first, "kind") then
+            set wrp_fcr_kind to collections.field(first, "kind")
+            set wrp_fcr_total to _wrp_field(first, ["resource_length", "total"], nothing)
+            if second is not nothing then
+                set wrp_fcr_total to second
+            end
+            if wrp_fcr_total is not nothing then
+                set wrp_fcr_total to _wrp_resource_length(wrp_fcr_total)
+            end
+            if wrp_fcr_kind is "unsatisfiable" then
+                if wrp_fcr_total is nothing then
+                    _wrp_fail("unsatisfiable content range needs a resource length")
+                end
+                give back "bytes */" + to_text(wrp_fcr_total)
+            end
+            if wrp_fcr_kind is not "ranges" then
+                _wrp_fail("cannot format a content range for a malformed parse result")
+            end
+            set wrp_fcr_ranges to _wrp_field(first, ["merged", "merged_ranges", "ranges"], [])
+            if length(wrp_fcr_ranges) is not 1 then
+                _wrp_fail("content range can be formatted for exactly one merged range")
+            end
+            give back _wrp_format_range_text(_wrp_range_start(wrp_fcr_ranges[0]), _wrp_range_end(wrp_fcr_ranges[0]), wrp_fcr_total)
+        end
+        if is_record(first) then
+            set wrp_fcr_start to _wrp_range_start(first)
+            set wrp_fcr_end to _wrp_range_end(first)
+            set wrp_fcr_total to second
+            if wrp_fcr_total is nothing then
+                set wrp_fcr_total to _wrp_field(first, ["resource_length", "total"], nothing)
+            end
+        else
+            set wrp_fcr_start to first
+            set wrp_fcr_end to second
+            set wrp_fcr_total to third
+        end
+        give back _wrp_format_range_text(wrp_fcr_start, wrp_fcr_end, wrp_fcr_total)
+    end
+
+    export parse_range_header, normalize_ranges, is_satisfiable, merge_ranges, parse_if_range, format_content_range
+    export parse_range_header_strict
+end

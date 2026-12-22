@@ -1,0 +1,291 @@
+// Slice-3 review hardening for media_bmp_decode: validates every present image
+// alias and rejects conflicting representations, decouples metadata parsing
+// from payload availability, validates extended DIB header fields, returns
+// defensive copies from to_rgba, and exercises O(1) validated image views.
+
+test "slice3: all image aliases are validated even after a valid first alias"
+    import media_bmp_decode to B
+    set valid to [1, 2, 3, 255]
+    set bad_images to [
+        {width: 1, height: 1, rgba: valid, pixels: "bad"},
+        {width: 1, height: 1, rgba: valid, data: "bad"},
+        {width: 1, height: 1, rgba: valid, pixels: [1, 2, 3]},
+        {width: 1, height: 1, rgba: valid, data: [1, 2, 3]},
+        {width: 1, height: 1, rgba: valid, pixels: [[1, 2, 3, 999]]},
+        {width: 1, height: 1, pixels: valid, data: [1, 2, 3, -1]},
+        {width: 1, height: 1, pixels: valid, rgba: "bad"},
+        {width: 1, height: 1, data: valid, pixels: "bad"}
+    ]
+    for each image in bad_images
+        for each mode in ["read", "rgba"]
+            set rejected to no
+            set message to ""
+            try
+                if mode is "read" then
+                    B.read_pixel(image, 0, 0)
+                else
+                    B.to_rgba(image)
+                end
+            catch error of Runtime
+                set rejected to yes
+                set message to to_text(error)
+            end
+            expect rejected to be yes
+            expect text.contains(message, "media_bmp_decode:") to be yes
+        end
+    end
+end
+
+test "slice3: conflicting valid image aliases are rejected while consistent ones decode"
+    import media_bmp_decode to B
+    set conflicts to [
+        {width: 1, height: 1, rgba: [1, 2, 3, 255], pixels: [4, 5, 6, 255]},
+        {width: 1, height: 1, rgba: [1, 2, 3, 255], data: [1, 2, 3, 0]},
+        {width: 2, height: 1, pixels: [[1, 2, 3, 4], [5, 6, 7, 8]], rgba: [1, 2, 3, 4, 5, 6, 7, 9]},
+        {width: 1, height: 1, pixels: [[1, 2, 3, 4]], data: [1, 2, 3]}
+    ]
+    for each image in conflicts
+        set rejected to no
+        set message to ""
+        try
+            B.to_rgba(image)
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect text.contains(message, "media_bmp_decode:") to be yes
+        set read_rejected to no
+        try
+            B.read_pixel(image, 0, 0)
+        catch error of Runtime
+            set read_rejected to yes
+        end
+        expect read_rejected to be yes
+    end
+    set consistent to {width: 1, height: 1, rgba: [1, 2, 3, 255], pixels: [1, 2, 3, 255], data: [1, 2, 3, 255]}
+    expect B.to_rgba(consistent) to be [1, 2, 3, 255]
+    expect B.read_pixel(consistent, 0, 0).values to be [1, 2, 3, 255]
+    set mixed_flat_nested to {width: 1, height: 1, rgba: [1, 2, 3, 255], pixels: [[1, 2, 3, 255]]}
+    expect B.to_rgba(mixed_flat_nested) to be [1, 2, 3, 255]
+    set mixed_conflict to {width: 1, height: 1, rgba: [1, 2, 3, 255], pixels: [[9, 2, 3, 255]]}
+    set rejected to no
+    try
+        B.to_rgba(mixed_conflict)
+    catch error of Runtime
+        set rejected to yes
+    end
+    expect rejected to be yes
+end
+
+test "slice3: parse_bmp_metadata accepts declared file sizes larger than the header input"
+    import media_bmp_decode to B
+    to mbd_s3_m_u16(value)
+        give back [value % 256, math.floor(value / 256) % 256]
+    end
+    to mbd_s3_m_u32(value)
+        give back [value % 256, math.floor(value / 256) % 256, math.floor(value / 65536) % 256, math.floor(value / 16777216) % 256]
+    end
+    to mbd_s3_m_header(file_size)
+        give back chain([66, 77], mbd_s3_m_u32(file_size), mbd_s3_m_u16(0), mbd_s3_m_u16(0), mbd_s3_m_u32(54), mbd_s3_m_u32(40), mbd_s3_m_u32(2), mbd_s3_m_u32(2), mbd_s3_m_u16(1), mbd_s3_m_u16(24), mbd_s3_m_u32(0), mbd_s3_m_u32(16), mbd_s3_m_u32(0), mbd_s3_m_u32(0), mbd_s3_m_u32(0), mbd_s3_m_u32(0))
+    end
+    set header_only to mbd_s3_m_header(70)
+    expect length(header_only) to be 54
+    set meta to B.parse_bmp_metadata(header_only)
+    expect meta.file_size to be 70
+    expect meta.pixel_data_size to be 16
+    expect meta.data_offset to be 54
+    for each operation in ["strict", "decode"]
+        set rejected to no
+        set message to ""
+        try
+            if operation is "strict" then
+                B.parse_bmp_header(header_only)
+            else
+                B.decode_bmp(header_only)
+            end
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect text.contains(message, "media_bmp_decode:") to be yes
+        expect text.contains(message, "exceeds available data") to be yes
+    end
+    set partial to chain(header_only, [10, 20, 30, 0])
+    expect length(partial) to be 58
+    set meta_partial to B.parse_bmp_metadata(partial)
+    expect meta_partial.file_size to be 70
+    set rejected to no
+    try
+        B.parse_bmp_header(partial)
+    catch error of Runtime
+        set rejected to yes
+    end
+    expect rejected to be yes
+end
+
+test "slice3: extended DIB headers validate masks, color space, and profile fields"
+    import media_bmp_decode to B
+    to mbd_s3_e_u16(value)
+        give back [value % 256, math.floor(value / 256) % 256]
+    end
+    to mbd_s3_e_u32(value)
+        give back [value % 256, math.floor(value / 256) % 256, math.floor(value / 65536) % 256, math.floor(value / 16777216) % 256]
+    end
+    to mbd_s3_e_patch(data, offset, values)
+        give back chain(take(data, offset), values, skip(data, offset + length(values)))
+    end
+    to mbd_s3_e_bmp(dib_size, patches)
+        set dib to chain(mbd_s3_e_u32(dib_size), mbd_s3_e_u32(1), mbd_s3_e_u32(1), mbd_s3_e_u16(1), mbd_s3_e_u16(24), mbd_s3_e_u32(0), mbd_s3_e_u32(4), mbd_s3_e_u32(0), mbd_s3_e_u32(0), mbd_s3_e_u32(0), mbd_s3_e_u32(0))
+        while length(dib) < dib_size
+            append("dib", 0)
+        end
+        for each patch in patches
+            set dib to mbd_s3_e_patch(dib, patch[0], mbd_s3_e_u32(patch[1]))
+        end
+        set file_size to 14 + dib_size + 4
+        give back chain([66, 77], mbd_s3_e_u32(file_size), mbd_s3_e_u16(0), mbd_s3_e_u16(0), mbd_s3_e_u32(14 + dib_size), dib, [10, 20, 30, 0])
+    end
+    for each dib_size in [52, 56, 108, 124]
+        set data to mbd_s3_e_bmp(dib_size, [])
+        expect B.parse_bmp_header(data).dib_header_size to be dib_size
+        expect B.decode_bmp(data).pixels to be [30, 20, 10, 255]
+    end
+    set srgb to mbd_s3_e_bmp(124, [[56, 1934772034]])
+    expect B.parse_bmp_header(srgb).dib_header_size to be 124
+    set bad_headers to [
+        mbd_s3_e_bmp(52, [[40, 255]]),
+        mbd_s3_e_bmp(52, [[44, 65280]]),
+        mbd_s3_e_bmp(56, [[48, 16711680]]),
+        mbd_s3_e_bmp(56, [[52, 4278190080]]),
+        mbd_s3_e_bmp(108, [[40, 255]]),
+        mbd_s3_e_bmp(108, [[56, 1]]),
+        mbd_s3_e_bmp(124, [[52, 4278190080]]),
+        mbd_s3_e_bmp(124, [[56, 999]]),
+        mbd_s3_e_bmp(124, [[108, 9]]),
+        mbd_s3_e_bmp(124, [[112, 1]]),
+        mbd_s3_e_bmp(124, [[116, 4]]),
+        mbd_s3_e_bmp(124, [[120, 1]])
+    ]
+    for each data in bad_headers
+        set rejected to no
+        set message to ""
+        try
+            B.parse_bmp_header(data)
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect text.contains(message, "media_bmp_decode:") to be yes
+        set decode_rejected to no
+        try
+            B.decode_bmp(data)
+        catch error of Runtime
+            set decode_rejected to yes
+        end
+        expect decode_rejected to be yes
+    end
+    set os2_extra to mbd_s3_e_bmp(64, [[40, 1]])
+    set rejected to no
+    try
+        B.parse_bmp_header(os2_extra)
+    catch error of Runtime
+        set rejected to yes
+    end
+    expect rejected to be yes
+    set os2_ok to mbd_s3_e_bmp(64, [])
+    expect B.parse_bmp_header(os2_ok).dib_header_size to be 64
+end
+
+test "slice3: to_rgba returns defensive copies independent of caller-owned lists"
+    import media_bmp_decode to B
+    set input to {width: 2, height: 1, rgba: [1, 2, 3, 255, 4, 5, 6, 255]}
+    set result to B.to_rgba(input)
+    append("result", 99)
+    expect length(result) to be 9
+    expect input.rgba to be [1, 2, 3, 255, 4, 5, 6, 255]
+    set second to B.to_rgba(input)
+    expect second to be [1, 2, 3, 255, 4, 5, 6, 255]
+    set source_alias to input.rgba
+    append("source_alias", 77)
+    expect length(input.rgba) to be 8
+    expect second to be [1, 2, 3, 255, 4, 5, 6, 255]
+    set fresh to B.to_rgba(input)
+    append("fresh", 66)
+    expect length(fresh) to be 9
+    expect length(second) to be 8
+    expect input.rgba to be [1, 2, 3, 255, 4, 5, 6, 255]
+    set nested_input to {width: 1, height: 1, pixels: [[1, 2, 3, 4]]}
+    set nested_result to B.to_rgba(nested_input)
+    append("nested_result", 55)
+    expect length(nested_result) to be 5
+    set nested_again to B.to_rgba(nested_input)
+    expect nested_again to be [1, 2, 3, 4]
+    set pixel to B.read_pixel(nested_input, 0, 0)
+    set values_alias to pixel.values
+    append("values_alias", 9)
+    expect length(values_alias) to be 5
+end
+
+test "slice3: decoded images expose an O(1) validated view for pixel access"
+    import media_bmp_decode to B
+    to mbd_s3_v_u16(value)
+        give back [value % 256, math.floor(value / 256) % 256]
+    end
+    to mbd_s3_v_u32(value)
+        give back [value % 256, math.floor(value / 256) % 256, math.floor(value / 65536) % 256, math.floor(value / 16777216) % 256]
+    end
+    set header to chain([66, 77], mbd_s3_v_u32(62), mbd_s3_v_u16(0), mbd_s3_v_u16(0), mbd_s3_v_u32(54), mbd_s3_v_u32(40), mbd_s3_v_u32(2), mbd_s3_v_u32(1), mbd_s3_v_u16(1), mbd_s3_v_u16(24), mbd_s3_v_u32(0), mbd_s3_v_u32(8), mbd_s3_v_u32(0), mbd_s3_v_u32(0), mbd_s3_v_u32(0), mbd_s3_v_u32(0))
+    set data to chain(header, [1, 2, 3, 4, 5, 6, 0, 0])
+    set image to B.decode_bmp(data)
+    expect B.read_pixel(image, 0, 0).values to be [3, 2, 1, 255]
+    expect B.read_pixel(image, 1, 0).values to be [6, 5, 4, 255]
+    expect B.read_pixel(image.view, 1, 0).values to be [6, 5, 4, 255]
+    set rejected to no
+    try
+        B.read_pixel(image, 2, 0)
+    catch error of Runtime
+        set rejected to yes
+    end
+    expect rejected to be yes
+    set bad_views to [
+        {kind: "flat", width: 1, height: 1, data: [1, 2, 3]},
+        {kind: "flat", width: 1, height: 1, data: "bad"},
+        {kind: "nested", width: 1, height: 1, data: [[1, 2, 3]], pixel_kind: "bogus", pixel_channels: 3},
+        {kind: "nested", width: 1, height: 1, data: [[1, 2, 3]], pixel_kind: "list", pixel_channels: 5},
+        {kind: "weird", width: 1, height: 1, data: [1, 2, 3, 4]},
+        {kind: "flat", width: 0, height: 1, data: []}
+    ]
+    for each view in bad_views
+        set view_rejected to no
+        try
+            B.read_pixel(view, 0, 0)
+        catch error of Runtime
+            set view_rejected to yes
+        end
+        expect view_rejected to be yes
+    end
+    set nested_view to {kind: "nested", width: 1, height: 1, data: [[7, 8, 9, 10]], pixel_kind: "list", pixel_channels: 4}
+    expect B.read_pixel(nested_view, 0, 0).values to be [7, 8, 9, 10]
+    expect B.to_rgba(nested_view) to be [7, 8, 9, 10]
+end
+
+test "slice3: is_bmp_signature rejects oversized BM-prefixed text and non-BM multibyte text"
+    import media_bmp_decode to B
+    to mbd_s3_sig_repeat(character, count)
+        set piece to character
+        while length(piece) < count
+            set piece to piece + piece
+        end
+        give back text.slice(piece, 0, count)
+    end
+    set bm_over to "BM" + mbd_s3_sig_repeat("a", 4194304)
+    expect length(bm_over) to be 4194306
+    expect B.is_bmp_signature(bm_over) to be no
+    set bm_multibyte_over to "BM" + mbd_s3_sig_repeat("日", 1398102)
+    expect B.is_bmp_signature(bm_multibyte_over) to be no
+    expect B.is_bmp_signature("BM") to be yes
+    expect B.is_bmp_signature(mbd_s3_sig_repeat("日", 2000000)) to be no
+end
