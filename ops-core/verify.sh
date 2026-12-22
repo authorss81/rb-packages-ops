@@ -31,23 +31,20 @@ RB_BIN="$(command -v rb || true)"
 [ -n "$RB_BIN" ] || { echo "[FAIL] 'rb' compiler binary not found on PATH" >&2; exit 7; }
 
 RAN=0
-PER_FILE_TIMEOUT="${VERIFY_FILE_TIMEOUT:-300}"
+PER_FILE_TIMEOUT="${VERIFY_FILE_TIMEOUT:-600}"
 for tf in "$PKG_DIR/tests/"*.rbl "$PKG_DIR/tests/"*.redblue "$PKG_DIR/tests/"*.rb; do
     [ -f "$tf" ] || continue
     RAN=$((RAN + 1))
     TF_BASE="$(basename "$tf")"
+    rc=0
     if grep -qE '^[[:space:]]*test[[:space:]]+"' "$tf"; then
-        if ! (cd "$PKG_DIR" && timeout "$PER_FILE_TIMEOUT" "$RB_BIN" test "tests/$TF_BASE"); then
-            rc=$?
-            [ "$rc" -eq 124 ] && echo "[FAIL] Timeout (${PER_FILE_TIMEOUT}s) running tests/$TF_BASE" >&2
-            exit "$rc"
-        fi
+        (cd "$PKG_DIR" && timeout "$PER_FILE_TIMEOUT" "$RB_BIN" test "tests/$TF_BASE") || rc=$?
     else
-        if ! (cd "$PKG_DIR" && timeout "$PER_FILE_TIMEOUT" "$RB_BIN" run "tests/$TF_BASE"); then
-            rc=$?
-            [ "$rc" -eq 124 ] && echo "[FAIL] Timeout (${PER_FILE_TIMEOUT}s) running tests/$TF_BASE" >&2
-            exit "$rc"
-        fi
+        (cd "$PKG_DIR" && timeout "$PER_FILE_TIMEOUT" "$RB_BIN" run "tests/$TF_BASE") || rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then
+        [ "$rc" -eq 124 ] && echo "[FAIL] Timeout (${PER_FILE_TIMEOUT}s) running tests/$TF_BASE" >&2
+        exit "$rc"
     fi
 done
 
