@@ -1,0 +1,361 @@
+// web_httparse - round 2 review regressions: explicit character vs byte
+// offsets, strict framing on committed partial headers, message-mode partial
+// consumed boundaries, stateful streaming budgets, parsed-header alias
+// isolation, and deterministic empty obs-fold unfolding.
+
+test "non-ASCII text offsets are character based with explicit byte offsets"
+    import web_httparse to H
+    set source to "GET /caf\u00E9 HTTP/1.1\r\n"
+    set req to H.parse_request_line(source, {permissive: yes})
+    expect req.status to be "complete"
+    expect req.target_span.stop to be 9
+    expect req.consumed to be 20
+    expect req.target_byte_span.stop to be 10
+    expect req.consumed_bytes to be 21
+    expect text.slice(source, req.target_span.start, req.target_span.stop - req.target_span.start) to be "/caf\u00E9"
+    expect text.slice(source, req.consumed, length(source) - req.consumed) to be ""
+    set raw_line to H.parse_request_line([71, 69, 84, 32, 47, 255, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10], {permissive: yes})
+    expect raw_line.status to be "complete"
+    expect raw_line.target_span.start to be 4
+    expect raw_line.target_span.stop to be 6
+    expect raw_line.consumed to be 17
+    expect raw_line.target_byte_span.stop to be 6
+    expect raw_line.consumed_bytes to be 17
+
+    set status_source to "HTTP/1.1 200 caf\u00E9\r\n"
+    set status_line to H.parse_status_line(status_source)
+    expect status_line.status to be "complete"
+    expect status_line.reason_span.start to be 13
+    expect status_line.reason_span.stop to be 17
+    expect status_line.consumed to be 19
+    expect status_line.reason_byte_span.stop to be 18
+    expect status_line.consumed_bytes to be 20
+    expect text.slice(status_source, status_line.reason_span.start, status_line.reason_span.stop - status_line.reason_span.start) to be "caf\u00E9"
+
+    set block to "X: caf\u00E9\r\nHost: x\r\n\r\n"
+    set parsed to H.parse_headers(block)
+    expect parsed.status to be "complete"
+    expect parsed.headers[0].name_span.start to be 0
+    expect parsed.headers[0].name_span.stop to be 1
+    expect parsed.headers[0].value_start to be 3
+    expect parsed.headers[0].value_end to be 7
+    expect parsed.headers[0].value_byte_start to be 3
+    expect parsed.headers[0].value_byte_end to be 8
+    expect parsed.headers[0].name_byte_span.stop to be 1
+    expect parsed.headers[0].value_byte_span.stop to be 8
+    expect parsed.headers[0].value_segments[0].stop to be 7
+    expect parsed.headers[0].value_byte_segments[0].stop to be 8
+    expect parsed.headers[1].name_start to be 9
+    expect parsed.headers[1].name_byte_start to be 10
+    expect text.slice(block, parsed.headers[1].name_start, parsed.headers[1].name_end - parsed.headers[1].name_start) to be "Host"
+    expect parsed.consumed to be length(block)
+    expect parsed.consumed_bytes to be length(bytes.from_text(block))
+
+    set bad to H.parse_headers("X: caf\u00E9\r\nBad Header: y\r\n\r\n")
+    expect bad.status to be "error"
+    expect bad.error_code to be "invalid_header_name"
+    expect bad.error.position to be 12
+    expect bad.error.position_bytes to be 13
+    expect bad.position to be 12
+    expect bad.position_bytes to be 13
+    expect bad.consumed to be 9
+    expect bad.consumed_bytes to be 10
+
+    set partial to H.parse_headers("X: caf\u00E9\r\nHost: x\r\nNext: y\r\n")
+    expect partial.status to be "partial"
+    expect partial.consumed to be 18
+    expect partial.consumed_bytes to be 19
+    expect partial.count to be 2
+    expect partial.headers[0].name to be "X"
+    expect partial.headers[1].name to be "Host"
+    set tail to text.slice("X: caf\u00E9\r\nHost: x\r\nNext: y\r\n", partial.consumed, 9)
+    expect tail to be "Next: y\r\n"
+    set resumed to H.parse_headers(tail + "Z: q\r\n\r\n")
+    expect resumed.status to be "complete"
+    expect resumed.headers[0].name to be "Next"
+    expect resumed.headers[1].name to be "Z"
+
+    set offset_block to "X: caf\u00E9\r\nHost: x\r\n\r\n"
+    set offset_res to H.parse_headers(offset_block, {offset: 9})
+    expect offset_res.status to be "complete"
+    expect offset_res.count to be 1
+    expect offset_res.headers[0].name to be "Host"
+    expect offset_res.consumed to be length(offset_block)
+    set offset_bytes_res to H.parse_headers(offset_block, {offset_bytes: 10})
+    expect offset_bytes_res.status to be "complete"
+    expect offset_bytes_res.headers[0].name to be "Host"
+    expect H.parse_headers(offset_block, {offset: 999}).error_code to be "invalid_offset"
+end
+
+test "strict framing rejects conflicting committed partial headers"
+    import web_httparse to H
+    set conflict to "Content-Length: 5\r\nTransfer-Encoding: chunked\r\nX: y\r\n"
+    set res to H.parse_headers(conflict, {reject_smuggling: yes})
+    expect res.status to be "error"
+    expect res.error_code to be "transfer_encoding_and_content_length"
+    expect res.count to be 2
+    expect res.consumed to be length(conflict) - length("X: y\r\n")
+    expect H.parse_headers(conflict).error_code to be "transfer_encoding_and_content_length"
+    set relaxed to H.parse_headers(conflict, {reject_smuggling: no})
+    expect relaxed.status to be "partial"
+    expect relaxed.count to be 2
+    expect relaxed.error to be nothing
+    set only_cl to H.parse_headers("Content-Length: 5\r\nX: y\r\n", {reject_smuggling: yes})
+    expect only_cl.status to be "partial"
+    expect only_cl.count to be 1
+    expect only_cl.headers[0].name to be "Content-Length"
+    set pending_conflict to H.parse_headers("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", {reject_smuggling: yes})
+    expect pending_conflict.status to be "partial"
+    expect pending_conflict.count to be 1
+    set error_partial to H.parse_headers("Content-Length: 5\r\nTransfer-Encoding: chunked\r\nBad Header: x\r\n\r\n", {reject_smuggling: yes})
+    expect error_partial.status to be "error"
+end
+
+test "message-mode partial consumed resumes at committed header boundaries"
+    import web_httparse to H
+    set source to "GET / HTTP/1.1\r\nHost: x\r\nX: y\r\n"
+    set partial to H.parse_headers(source, {skip_start_line: yes})
+    expect partial.status to be "partial"
+    expect partial.count to be 1
+    expect partial.headers[0].name to be "Host"
+    expect partial.consumed to be 25
+    set tail to text.slice(source, partial.consumed, length(source) - partial.consumed)
+    expect tail to be "X: y\r\n"
+    set resumed to H.parse_headers(tail + "\r\n")
+    expect resumed.status to be "complete"
+    expect resumed.headers[0].name to be "X"
+    set empty_commit to H.parse_message_headers("GET / HTTP/1.1\r\nHost: x\r\n")
+    expect empty_commit.status to be "partial"
+    expect empty_commit.count to be 0
+    expect empty_commit.consumed to be 0
+    set status_partial to H.parse_message_headers("HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n")
+    expect status_partial.status to be "partial"
+    expect status_partial.count to be 1
+    expect status_partial.consumed to be length("HTTP/1.1 200 OK\r\nA: 1\r\n")
+    set status_tail to text.slice("HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n", status_partial.consumed, 6)
+    expect status_tail to be "B: 2\r\n"
+    expect H.parse_headers(status_tail + "\r\n").headers[0].name to be "B"
+end
+
+test "stateful streaming budgets carry across incremental calls"
+    import web_httparse to H
+    set r1 to H.parse_headers("H0: v\r\n\r\n", {limit: 3})
+    expect r1.status to be "complete"
+    expect r1.count to be 1
+    expect r1.headers_seen to be 1
+    expect r1.budget.headers_seen to be 1
+    expect r1.budget.lines_seen to be 2
+    expect r1.budget.continuations_seen to be 0
+    set r2 to H.parse_headers("H1: v\r\n\r\n", {limit: 3, state: r1.budget})
+    expect r2.status to be "complete"
+    expect r2.count to be 1
+    expect r2.headers_seen to be 2
+    expect r2.budget.headers_seen to be 2
+    expect r2.budget.lines_seen to be 4
+    expect r2.budget.continuations_seen to be 0
+    set r3 to H.parse_headers("H2: v\r\n\r\n", {limit: 3, state: r2.budget})
+    expect r3.status to be "complete"
+    expect r3.headers_seen to be 3
+    expect r3.budget.headers_seen to be 3
+    expect r3.budget.lines_seen to be 6
+    set r4 to H.parse_headers("H3: v\r\n\r\n", {limit: 3, state: r3.budget})
+    expect r4.status to be "error"
+    expect r4.error_code to be "too_many_headers"
+    expect r4.headers_seen to be 3
+    expect r4.budget.headers_seen to be 3
+    expect r4.budget.lines_seen to be 7
+
+    set f1 to H.parse_headers("X: a\r\n b\r\n\r\n", {allow_obs_fold: yes})
+    expect f1.status to be "complete"
+    expect f1.headers_seen to be 1
+    expect f1.continuations_seen to be 1
+    expect f1.budget.headers_seen to be 1
+    expect f1.budget.continuations_seen to be 1
+    expect f1.budget.lines_seen to be 3
+    set f2 to H.parse_headers("Y: c\r\n\r\n", {allow_obs_fold: yes, state: f1.budget})
+    expect f2.status to be "complete"
+    expect f2.headers_seen to be 2
+    expect f2.budget.headers_seen to be 2
+    expect f2.budget.continuations_seen to be 1
+    expect f2.budget.lines_seen to be 5
+
+    set cstate to nothing
+    set cbuf to ""
+    set saw_cont_cap to no
+    set hi to 0
+    while hi < 8 and saw_cont_cap is no
+        set cbuf to cbuf + "X" + to_text(hi) + ": a\r\n"
+        set ci to 0
+        while ci < 700
+            set cbuf to cbuf + " b\r\n"
+            set ci to ci + 1
+        end
+        set cbuf to cbuf + "Y" + to_text(hi) + ": c\r\n"
+        set copts to {allow_obs_fold: yes}
+        if cstate is not nothing then
+            set copts to {allow_obs_fold: yes, state: cstate}
+        end
+        set cres to H.parse_headers(cbuf, copts)
+        if cres.status is "error" then
+            expect cres.error_code to be "too_many_continuations"
+            expect cres.continuations_seen > 4096 to be yes
+            set saw_cont_cap to yes
+        else
+            set cstate to cres.budget
+            set crem to length(cbuf) - cres.consumed
+            set cbuf to text.slice(cbuf, cres.consumed, crem)
+        end
+        set hi to hi + 1
+    end
+    expect saw_cont_cap to be yes
+
+    set lstate to {headers_seen: 0, continuations_seen: 0, lines_seen: 69630}
+    set lbuf to ""
+    set saw_line_cap to no
+    set li to 0
+    while li < 6 and saw_line_cap is no
+        set lbuf to lbuf + "L" + to_text(li) + ": v\r\n"
+        set lres to H.parse_headers(lbuf, {state: lstate})
+        if lres.status is "error" then
+            expect lres.error_code to be "too_many_header_lines"
+            set saw_line_cap to yes
+        else
+            set lstate to lres.budget
+            set lrem to length(lbuf) - lres.consumed
+            set lbuf to text.slice(lbuf, lres.consumed, lrem)
+        end
+        set li to li + 1
+    end
+    expect saw_line_cap to be yes
+
+    expect H.parse_headers("A: 1\r\n\r\n", {state: {headers_seen: -1}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("A: 1\r\n\r\n", {state: {headers_seen: "bad"}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("A: 1\r\n\r\n", {state: "bad"}).error_code to be "invalid_budget_state"
+    set direct_state to {headers_seen: 2, continuations_seen: 0, lines_seen: 2}
+    expect H.parse_headers("A: 1\r\n\r\n", {state: direct_state, limit: 2}).error_code to be "too_many_headers"
+    expect H.parse_headers("A: 1\r\n\r\n", {state: {headers_seen: 65537}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("A: 1\r\n\r\n", {state: {continuations_seen: 4097}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("A: 1\r\n\r\n", {state: {lines_seen: 69634}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("A: 1\r\n\r\n", {state: {headers_seen: 9007199254740991}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("A: 1\r\n\r\n", {state: {continuations_seen: 9007199254740991}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("A: 1\r\n\r\n", {state: {lines_seen: 9007199254740991}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("A: 1\r\n\r\n", {state: {output_bytes: 9007199254740991}}).error_code to be "invalid_budget_state"
+end
+
+test "line length limit boundary is exact and deterministic while unterminated"
+    import web_httparse to H
+    set pad to "a"
+    set rounds to 0
+    while rounds < 17
+        set pad to pad + pad
+        set rounds to rounds + 1
+    end
+    set max_len to 65536
+    set req_prefix to "GET /"
+    set req_suffix to " HTTP/1.1"
+    set req_exact to req_prefix + text.slice(pad, 0, max_len - length(req_prefix) - length(req_suffix)) + req_suffix
+    expect length(req_exact) to be max_len
+    set req_at_max to H.parse_request_line(req_exact)
+    expect req_at_max.status to be "partial"
+    set req_over to req_prefix + text.slice(pad, 0, max_len + 1 - length(req_prefix) - length(req_suffix)) + req_suffix
+    expect length(req_over) to be max_len + 1
+    expect H.parse_request_line(req_over).error_code to be "line_too_large"
+    expect H.parse_request_line(req_over + "\r\n").error_code to be "line_too_large"
+
+    set sta_prefix to "HTTP/1.1 200 "
+    set sta_exact to sta_prefix + text.slice(pad, 0, max_len - length(sta_prefix))
+    expect length(sta_exact) to be max_len
+    expect H.parse_status_line(sta_exact).status to be "partial"
+    set sta_over to sta_prefix + text.slice(pad, 0, max_len + 1 - length(sta_prefix))
+    expect length(sta_over) to be max_len + 1
+    expect H.parse_status_line(sta_over).error_code to be "line_too_large"
+    expect H.parse_status_line(sta_over + "\r\n").error_code to be "line_too_large"
+
+    set hdr_prefix to "X: "
+    set hdr_exact to hdr_prefix + text.slice(pad, 0, max_len - length(hdr_prefix))
+    expect length(hdr_exact) to be max_len
+    set hdr_at_max to H.parse_headers(hdr_exact)
+    expect hdr_at_max.status to be "partial"
+    set hdr_over to hdr_prefix + text.slice(pad, 0, max_len + 1 - length(hdr_prefix))
+    expect length(hdr_over) to be max_len + 1
+    expect H.parse_headers(hdr_over).error_code to be "line_too_large"
+    expect H.parse_headers(hdr_over + "\r\n\r\n").error_code to be "line_too_large"
+end
+
+test "parsed header aliases are independent mutable copies"
+    import web_httparse to H
+    set parsed to H.parse_headers("X-Test: value\r\n\r\n")
+    set h to parsed.headers[0]
+    expect h.name_bytes to be [88, 45, 84, 101, 115, 116]
+    expect h.raw_name to be [88, 45, 84, 101, 115, 116]
+    expect h.raw_name_bytes to be [88, 45, 84, 101, 115, 116]
+    expect h.value_bytes to be [118, 97, 108, 117, 101]
+    expect h.raw_value to be [118, 97, 108, 117, 101]
+    expect h.raw_value_bytes to be [118, 97, 108, 117, 101]
+    set nb to h.name_bytes
+    set rn to h.raw_name
+    set rnb to h.raw_name_bytes
+    set vb to h.value_bytes
+    set rv to h.raw_value
+    set rvb to h.raw_value_bytes
+    append("nb", 1)
+    append("rn", 2)
+    append("rnb", 3)
+    append("vb", 4)
+    append("rv", 5)
+    append("rvb", 6)
+    expect h.name_bytes to be [88, 45, 84, 101, 115, 116]
+    expect h.raw_name to be [88, 45, 84, 101, 115, 116]
+    expect h.raw_name_bytes to be [88, 45, 84, 101, 115, 116]
+    expect h.value_bytes to be [118, 97, 108, 117, 101]
+    expect h.raw_value to be [118, 97, 108, 117, 101]
+    expect h.raw_value_bytes to be [118, 97, 108, 117, 101]
+    expect h.name to be "X-Test"
+    expect h.value to be "value"
+    expect h.value_utf8_valid to be yes
+    expect h.raw_value_utf8_valid to be yes
+    expect H.content_length(parsed).present to be no
+    expect H.content_length(parsed).value to be nothing
+    set found to H.find_header(parsed.headers, "x-test")
+    set found_vb to found.value_bytes
+    append("found_vb", 9)
+    expect found.value_bytes to be [118, 97, 108, 117, 101]
+    expect found.raw_value to be [118, 97, 108, 117, 101]
+    expect found.raw_value_bytes to be [118, 97, 108, 117, 101]
+    expect H.find_header(parsed.headers, "x-test").value to be "value"
+    set invalid to H.parse_headers([88, 58, 32, 255, 13, 10, 13, 10])
+    set invalid_vb to invalid.headers[0].value_bytes
+    set invalid_rv to invalid.headers[0].raw_value
+    append("invalid_vb", 7)
+    append("invalid_rv", 8)
+    expect invalid.headers[0].value_bytes to be [255]
+    expect invalid.headers[0].raw_value to be [255]
+    expect invalid.headers[0].raw_value_bytes to be [255]
+    expect invalid.headers[0].value_utf8_valid to be no
+end
+
+test "empty obs-fold continuations preserve deterministic fold spacing"
+    import web_httparse to H
+    set middle_empty to H.parse_headers("X: a\r\n \r\n b\r\n\r\n", {allow_obs_fold: yes})
+    expect middle_empty.status to be "complete"
+    expect middle_empty.headers[0].value to be "a  b"
+    expect middle_empty.headers[0].value_bytes to be [97, 32, 32, 98]
+    expect middle_empty.headers[0].continuation_count to be 2
+    expect middle_empty.headers[0].folded to be yes
+    expect length(middle_empty.headers[0].value_segments) to be 3
+    set tab_empty to H.parse_headers("X: a\r\n\t\r\n\t\r\n b\r\n\r\n", {allow_obs_fold: yes})
+    expect tab_empty.headers[0].value to be "a   b"
+    expect tab_empty.headers[0].continuation_count to be 3
+    expect tab_empty.headers[0].value_bytes to be [97, 32, 32, 32, 98]
+    set trailing_empty to H.parse_headers("X: a\r\n \r\n \r\n\r\n", {allow_obs_fold: yes})
+    expect trailing_empty.headers[0].value to be "a"
+    expect trailing_empty.headers[0].continuation_count to be 2
+    set leading_empty to H.parse_headers("X:\r\n \r\n b\r\n\r\n", {allow_obs_fold: yes})
+    expect leading_empty.headers[0].value to be "b"
+    expect leading_empty.headers[0].continuation_count to be 2
+    set raw_empty to H.parse_headers([88, 58, 32, 97, 13, 10, 32, 13, 10, 32, 98, 13, 10, 13, 10], {allow_obs_fold: yes})
+    expect raw_empty.headers[0].value to be "a  b"
+    expect raw_empty.headers[0].value_bytes to be [97, 32, 32, 98]
+    expect H.parse_headers("X: a\r\n \r\n b\r\n\r\n").error_code to be "obs_fold_rejected"
+    expect H.parse_headers("X: a\r\n \r\n b\r\n\r\n", {strict: yes, allow_obs_fold: yes}).error_code to be "obs_fold_rejected"
+end

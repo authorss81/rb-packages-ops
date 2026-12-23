@@ -1,0 +1,202 @@
+// Slice 51 review fixes for net_arp_packet (pkg-fix-331).
+// Covers fail-closed auto classification of structurally invalid byte lists
+// and bounded record key text admission/lookup/comparison budgets.
+
+test "slice51 auto classification fails closed on non-byte byte lists"
+    import net_arp_packet
+    // Valid EtherType 0x0800 at 12..13, then a non-numeric byte at 14 that
+    // previously reached unchecked floor/division in the IPv4 plausibility
+    // check.
+    set bad_ipv4 to [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 8, 0, "x", 0, 0, 20, 0, 0]
+    expect net_arp_packet.checksum_valid(bad_ipv4) to be no
+    expect net_arp_packet.is_gratuitous_arp(bad_ipv4) to be no
+    expect net_arp_packet._npa_bytes_to_arp(bad_ipv4) is nothing to be yes
+    set caught_eth to no
+    try
+        net_arp_packet.parse_ethernet(bad_ipv4)
+    catch parse_eth_error
+        set caught_eth to yes
+    end
+    expect caught_eth to be yes
+    set caught to no
+    try
+        net_arp_packet.parse_arp(bad_ipv4)
+    catch parse_error
+        set caught to yes
+    end
+    expect caught to be yes
+    set classif to net_arp_packet._npa_auto_interpretation(bad_ipv4)
+    expect classif.kind to be "invalid"
+
+    // Non-byte / out-of-range values at the IPv6 header length fields.
+    set bad_v6 to [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 134, 221, 96, 0, 0, 0, "n", 1]
+    set index to 0
+    while index < 30
+        set bad_v6 to push(bad_v6, 0)
+        set index to index + 1
+    end
+    expect net_arp_packet.checksum_valid(bad_v6) to be no
+    expect net_arp_packet._npa_bytes_to_arp(bad_v6) is nothing to be yes
+    expect net_arp_packet._npa_auto_interpretation(bad_v6).kind to be "invalid"
+
+    // Non-byte ARP payload header widths also fail closed without aborting.
+    set bad_arp to [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 8, 6, 0, 1, "x", 4, 0, 1]
+    set index to 0
+    while index < 10
+        set bad_arp to push(bad_arp, 0)
+        set index to index + 1
+    end
+    expect net_arp_packet.checksum_valid(bad_arp) to be no
+    expect net_arp_packet._npa_bytes_to_arp(bad_arp) is nothing to be yes
+    expect net_arp_packet._npa_auto_interpretation(bad_arp).kind to be "invalid"
+
+    // Short structurally invalid lists fail closed too.
+    expect net_arp_packet._npa_auto_interpretation([0, 1, "x", 4, 6, 4, 0, 1]).kind to be "invalid"
+    expect net_arp_packet._npa_auto_interpretation([0, 1, 2, yes]).kind to be "invalid"
+
+    // Valid byte frames still classify normally.
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set ip_s to [10, 0, 0, 1]
+    set ip_t to [10, 0, 0, 2]
+    set arp to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t})
+    set frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, payload: arp})
+    expect net_arp_packet._npa_auto_interpretation(frame).kind to be "ethernet"
+    expect net_arp_packet.checksum_valid(frame) to be yes
+end
+
+test "slice51 oversized record keys are rejected at every record entry point"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set ip_s to [10, 0, 0, 1]
+    set ip_t to [10, 0, 0, 2]
+    set arp to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t})
+
+    // Build a multi-kilobyte key without quadratic concatenation.
+    set huge_key to ""
+    set remaining to 4096
+    set piece to "k"
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set huge_key to huge_key + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    expect length(huge_key) to be 4096
+
+    set huge_key_record to {opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t, raw: arp}
+    set names to keys(huge_key_record)
+    set values to values(huge_key_record)
+    set names to push(names, huge_key)
+    set values to push(values, 1)
+    set aliased to collections.namedtuple(names, values)
+
+    // Reject at admission: no keys()/values() comparison or field scan over
+    // the huge key text occurs on the validation path.
+    expect net_arp_packet._npa_capped_keys(aliased) is nothing to be yes
+    expect net_arp_packet._npa_record_within_cap(aliased) to be no
+    expect net_arp_packet.checksum_valid(aliased) to be no
+    expect net_arp_packet.is_gratuitous_arp(aliased) to be no
+    set caught_build_arp to no
+    try
+        net_arp_packet.build_arp(aliased)
+    catch build_arp_error
+        set caught_build_arp to yes
+    end
+    expect caught_build_arp to be yes
+    set caught_build_eth to no
+    try
+        net_arp_packet.build_ethernet(aliased)
+    catch build_eth_error
+        set caught_build_eth to yes
+    end
+    expect caught_build_eth to be yes
+
+    // Nested huge-key records are rejected when used as payloads too.
+    set wrapped to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, payload: arp})
+    set frame to {
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 2054,
+        payload: aliased,
+        raw: wrapped
+    }
+    expect net_arp_packet.checksum_valid(frame) to be no
+
+    // A record whose many keys collectively exceed the aggregate key-byte
+    // budget is also rejected even though every key is short and count < 128.
+    set many_names to ["opcode", "sender_mac", "sender_ip", "target_mac", "target_ip"]
+    set many_values to [1, mac_s, ip_s, mac_t, ip_t]
+    set chunk to "x"
+    while length(chunk) < 100
+        set chunk to chunk + "x"
+    end
+    set index to 0
+    while index < 123
+        set many_names to push(many_names, "k" + to_text(index) + "_" + chunk)
+        set many_values to push(many_values, index)
+        set index to index + 1
+    end
+    set aggregate_over to collections.namedtuple(many_names, many_values)
+    expect length(keys(aggregate_over)) to be 128
+    expect net_arp_packet.checksum_valid(aggregate_over) to be no
+    expect net_arp_packet._npa_capped_keys(aggregate_over) is nothing to be yes
+end
+
+test "slice51 forged caches with oversized names fail closed"
+    import net_arp_packet
+    set record to {alpha: 1, beta: 2}
+    set huge_name to ""
+    set remaining to 500
+    set piece to "n"
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set huge_name to huge_name + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    set forged to {names: ["alpha", huge_name], values: [1, 2], admitted: yes}
+    expect net_arp_packet._npa_field_c(record, forged, "alpha", "fallback") to be "fallback"
+    expect net_arp_packet._npa_has_field_c(record, forged, "alpha") to be no
+    // Same for a raw bare-list cache.
+    expect net_arp_packet._npa_field_c(record, ["alpha", huge_name], "alpha", "fallback") to be "fallback"
+end
+
+test "slice51 record comparison charges key text bytes"
+    import net_arp_packet
+    // Equal records with near-maximum admitted key text still compare under
+    // the work budget; the charge is exercised by constructing a record whose
+    // admitted key bytes approach the budget through many repeated compares.
+    set key to ""
+    while length(key) < 128
+        set key to key + "z"
+    end
+    set left_names to []
+    set left_values to []
+    set right_names to []
+    set right_values to []
+    set index to 0
+    while index < 60
+        set name to to_text(index) + key
+        set name to text.slice(name, 0, 128)
+        set left_names to push(left_names, name)
+        set left_values to push(left_values, index)
+        set right_names to push(right_names, name)
+        set right_values to push(right_values, index)
+        set index to index + 1
+    end
+    set left to collections.namedtuple(left_names, left_values)
+    set right to collections.namedtuple(right_names, right_values)
+    expect net_arp_packet._npa_same_value(left, right) to be yes
+    // One differing value fails equality.
+    set bad_values to chain([999], skip(values(right), 1))
+    set bad_right to collections.namedtuple(right_names, bad_values)
+    expect net_arp_packet._npa_same_value(left, bad_right) to be no
+end

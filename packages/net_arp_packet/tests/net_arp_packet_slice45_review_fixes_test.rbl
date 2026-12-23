@@ -1,0 +1,304 @@
+// Slice 45 review fixes for net_arp_packet (pkg-fix-331).
+// Covers forged/stale record cache key alignment, the shared work-budget
+// exact boundary, unified auto-mode framing parity for dual interpretations
+// and non-classic bare ARP, and astral text seam/cap regressions.
+
+test "slice45 forged record caches fail lockstep verification"
+    import net_arp_packet
+    set record to {alpha: 1, beta: 2, gamma: 3}
+    set aligned to net_arp_packet._npa_capped_keys(record)
+    expect is_record(aligned) to be yes
+    expect net_arp_packet._npa_field_c(record, aligned, "alpha", nothing) to be 1
+    expect net_arp_packet._npa_field_c(record, aligned, "beta", nothing) to be 2
+    expect net_arp_packet._npa_field_c(record, aligned, "gamma", nothing) to be 3
+
+    // A forged cache whose names are reordered relative to keys(record) must
+    // never expose a misaligned value.
+    set swapped to {names: ["beta", "alpha", "gamma"], values: [1, 2, 3]}
+    expect net_arp_packet._npa_field_c(record, swapped, "alpha", "fallback") to be "fallback"
+    expect net_arp_packet._npa_field_c(record, swapped, "beta", "fallback") to be "fallback"
+    expect net_arp_packet._npa_field_c(record, swapped, "gamma", "fallback") to be "fallback"
+
+    // Wrong key count, missing keys, and over-cap caches fail closed too.
+    set short_names to {names: ["alpha", "beta"], values: [1, 2]}
+    expect net_arp_packet._npa_field_c(record, short_names, "alpha", "fallback") to be "fallback"
+    set extra_names to {names: ["alpha", "beta", "gamma", "delta"], values: [1, 2, 3, 4]}
+    expect net_arp_packet._npa_field_c(record, extra_names, "alpha", "fallback") to be "fallback"
+    set mismatched to {names: ["alpha", "delta", "gamma"], values: [1, 2, 3]}
+    expect net_arp_packet._npa_field_c(record, mismatched, "alpha", "fallback") to be "fallback"
+
+    // A fully aligned record-shaped cache still works.
+    set good to {names: ["alpha", "beta", "gamma"], values: [1, 2, 3]}
+    expect net_arp_packet._npa_field_c(record, good, "gamma", nothing) to be 3
+
+    // Admission views from namedtuple records stay aligned at the field cap.
+    set names to []
+    set values to []
+    set index to 0
+    while index < 128
+        set names to push(names, "f" + to_text(index))
+        set values to push(values, index)
+        set index to index + 1
+    end
+    set at_cap to collections.namedtuple(names, values)
+    set view to net_arp_packet._npa_capped_keys(at_cap)
+    expect is_record(view) to be yes
+    expect net_arp_packet._npa_field_c(at_cap, view, "f0", nothing) to be 0
+    expect net_arp_packet._npa_field_c(at_cap, view, "f127", nothing) to be 127
+end
+
+test "slice45 large aliased record stays within the shared work budget"
+    import net_arp_packet
+    // A 128-field record repeated across many aliases must not be rejected
+    // as a work-budget error; the record comparison cost is quadratic but
+    // bounded and the shared budget covers these comparisons.
+    set names to []
+    set values to []
+    set index to 0
+    while index < 128
+        set names to push(names, "f" + to_text(index))
+        set values to push(values, index)
+        set index to index + 1
+    end
+    set inner to collections.namedtuple(names, values)
+    set outer to {a: inner, b: inner, c: inner, d: inner, e: inner, f: inner}
+    set outer_cache to net_arp_packet._npa_capped_keys(outer)
+    expect is_record(outer_cache) to be yes
+    set aliases to ["a", "b", "c", "d", "e", "f"]
+    set resolved to net_arp_packet._npa_field_any_c(outer, outer_cache, aliases, nothing)
+    expect resolved is inner to be yes
+
+    // Conflicting large aliased values still fail closed.
+    set other_values to []
+    set index to 0
+    while index < 128
+        if index is 127 then
+            set other_values to push(other_values, 999999)
+        else
+            set other_values to push(other_values, index)
+        end
+        set index to index + 1
+    end
+    set other_inner to collections.namedtuple(names, other_values)
+    set conflict to {a: inner, b: other_inner}
+    set conflict_cache to net_arp_packet._npa_capped_keys(conflict)
+    set caught_conflict to no
+    try
+        net_arp_packet._npa_field_any_c(conflict, conflict_cache, ["a", "b"], nothing)
+    catch conflict_error
+        set caught_conflict to yes
+    end
+    expect caught_conflict to be yes
+
+    // Deep nested alias values still exhaust the budget and fail closed.
+    set deep_a to [1]
+    set deep_b to [2]
+    set index to 0
+    while index < 40
+        set deep_a to [deep_a]
+        set deep_b to [deep_b]
+        set index to index + 1
+    end
+    expect net_arp_packet._npa_same_value(deep_a, deep_b) to be no
+    expect net_arp_packet._npa_same_value(deep_a, deep_a) to be no
+end
+
+test "slice45 dual interpretation fails closed across auto entry points"
+    import net_arp_packet
+    // 34-byte classic bare ARP padded with zeros, with sender MAC tail
+    // 08:00 (IPv4 EtherType) and bytes 14-33 forming a structurally plausible
+    // but checksum-invalid IPv4 header. Both interpretations are structurally
+    // possible, so auto mode must fail closed instead of falling back to bare
+    // ARP after the Ethernet payload checksum fails.
+    set dual to [
+        0, 1, 8, 0, 6, 4, 0, 1,
+        0, 1, 2, 3, 8, 0,
+        69, 0, 0, 20,
+        0, 0, 0, 0, 64, 6,
+        0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0
+    ]
+    expect length(dual) to be 34
+    expect dual[12] * 256 + dual[13] to be 2048
+    expect dual[14] to be 69
+    set caught_parse to no
+    try
+        net_arp_packet.parse_arp(dual)
+    catch dual_parse_error
+        set caught_parse to yes
+    end
+    expect caught_parse to be yes
+    expect net_arp_packet.checksum_valid(dual) to be no
+    expect net_arp_packet.checksum_valid(dual, 0) to be no
+    expect net_arp_packet.is_gratuitous_arp(dual) to be no
+    expect net_arp_packet._npa_bytes_to_arp(dual) is nothing to be yes
+    set frame to net_arp_packet.parse_ethernet(dual)
+    expect frame.ethertype to be 2048
+    expect frame.arp is nothing to be yes
+    // Explicit bare framing still parses and validates the ARP view.
+    expect net_arp_packet.parse_arp(dual, "bare").valid to be yes
+    expect net_arp_packet.checksum_valid(dual, nothing, "bare") to be yes
+    expect net_arp_packet.checksum_valid(dual, nothing, "arp") to be yes
+    expect net_arp_packet.checksum_valid(dual, nothing, "raw") to be yes
+end
+
+test "slice45 non-classic bare ARP auto mode is conservative everywhere"
+    import net_arp_packet
+    // Short non-classic bare ARP (hlen 5, plen 3) whose sender MAC tail is
+    // 08:06 (ARP EtherType) and whose length is below the Ethernet+ARP frame
+    // minimum. Auto mode must agree across every entry point while explicit
+    // bare formats keep parsing it.
+    set nc_arp_tail to [0, 2, 18, 52, 5, 3, 0, 1, 0, 1, 2, 3, 8, 6, 10, 0, 6, 7, 8, 9, 10, 0, 0, 2]
+    expect length(nc_arp_tail) to be 24
+    expect nc_arp_tail[12] * 256 + nc_arp_tail[13] to be 2054
+    set caught_arp_tail to no
+    try
+        net_arp_packet.parse_arp(nc_arp_tail)
+    catch nonclassic_arp_error
+        set caught_arp_tail to yes
+    end
+    expect caught_arp_tail to be yes
+    expect net_arp_packet.checksum_valid(nc_arp_tail) to be no
+    expect net_arp_packet.checksum_valid(nc_arp_tail, 0) to be no
+    expect net_arp_packet.is_gratuitous_arp(nc_arp_tail) to be no
+    expect net_arp_packet._npa_bytes_to_arp(nc_arp_tail) is nothing to be yes
+    expect net_arp_packet.parse_ethernet(nc_arp_tail).valid to be no
+    expect net_arp_packet.parse_arp(nc_arp_tail, "bare").hardware_length to be 5
+    expect net_arp_packet.parse_arp(nc_arp_tail, "bare").protocol_length to be 3
+    expect net_arp_packet.checksum_valid(nc_arp_tail, nothing, "bare") to be yes
+
+    // Same non-classic width with sender MAC tail 08:00 (IPv4 EtherType).
+    set nc_ip_tail to [0, 2, 18, 52, 5, 3, 0, 1, 0, 1, 2, 3, 8, 0, 0, 1, 6, 7, 8, 9, 10, 0, 0, 2]
+    expect length(nc_ip_tail) to be 24
+    expect nc_ip_tail[12] * 256 + nc_ip_tail[13] to be 2048
+    set caught_ip_tail to no
+    try
+        net_arp_packet.parse_arp(nc_ip_tail)
+    catch nonclassic_ip_error
+        set caught_ip_tail to yes
+    end
+    expect caught_ip_tail to be yes
+    expect net_arp_packet.checksum_valid(nc_ip_tail) to be no
+    expect net_arp_packet.is_gratuitous_arp(nc_ip_tail) to be no
+    expect net_arp_packet._npa_bytes_to_arp(nc_ip_tail) is nothing to be yes
+    expect net_arp_packet.parse_arp(nc_ip_tail, "bare").hardware_length to be 5
+    expect net_arp_packet.checksum_valid(nc_ip_tail, nothing, "bare") to be yes
+end
+
+test "slice45 astral text seams and caps reject safely"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set emoji to "😀"
+
+    // Astral characters in MAC/IPv4 text at leading, trailing, and interior
+    // seams are rejected without being sliced into surrogate fragments.
+    set bad_macs to [
+        emoji + "00:01:02:03:08:00",
+        "00:01:02:03:08:00" + emoji,
+        "00:01:02:03:08:" + emoji,
+        "00:01:02:03:08:0" + emoji,
+        emoji
+    ]
+    for each bad in bad_macs
+        set caught_mac to no
+        try
+            net_arp_packet.mac_to_text(bad)
+        catch bad_mac_error
+            set caught_mac to yes
+        end
+        expect caught_mac to be yes
+        set caught_build to no
+        try
+            net_arp_packet.build_arp({opcode: 1, sender_mac: bad, sender_ip: [10, 0, 0, 2], target_mac: mac_t, target_ip: [10, 0, 0, 1]})
+        catch bad_mac_build_error
+            set caught_build to yes
+        end
+        expect caught_build to be yes
+    end
+    set bad_ips to [
+        emoji + "10.0.0.2",
+        "10.0.0.2" + emoji,
+        "10.0.0." + emoji,
+        "10.0." + emoji + ".2"
+    ]
+    for each bad in bad_ips
+        set caught_ip to no
+        try
+            net_arp_packet.ipv4_to_text(bad)
+        catch bad_ip_error
+            set caught_ip to yes
+        end
+        expect caught_ip to be yes
+    end
+
+    // Astral text at the 4096-code-point chunk seam and near the frame cap
+    // encodes and round-trips exactly; one astral character over the cap fails.
+    set a4095 to ""
+    set piece to "a"
+    set remaining to 4095
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set a4095 to a4095 + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    expect length(a4095) to be 4095
+    set seam_frame to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 34915,
+        payload: a4095 + emoji
+    })
+    set seam_parsed to net_arp_packet.parse_ethernet(seam_frame)
+    expect seam_parsed.valid to be yes
+    expect seam_parsed.payload_length to be 4099
+    expect seam_parsed.payload[4095] to be 240
+    expect seam_parsed.payload[4098] to be 128
+
+    // Largest astral-led payload fitting the 65535-byte frame cap:
+    // 16380 astral characters (65520 bytes) + 1 ASCII byte = 65521 bytes.
+    set astral_max to ""
+    set chunk to emoji
+    set count to 16380
+    while count > 0
+        if count % 2 is 1 then
+            set astral_max to astral_max + chunk
+        end
+        set count to math.floor(count / 2)
+        if count > 0 then
+            set chunk to chunk + chunk
+        end
+    end
+    set max_text to astral_max + "a"
+    expect length(max_text) to be 16381
+    set max_frame to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 34915,
+        payload: max_text
+    })
+    expect length(max_frame) to be 65535
+    set max_parsed to net_arp_packet.parse_ethernet(max_frame)
+    expect max_parsed.valid to be yes
+    expect max_parsed.payload_length to be 65521
+    expect max_parsed.payload[0] to be 240
+    expect max_parsed.payload[65519] to be 128
+    expect max_parsed.payload[65520] to be 97
+
+    set caught_over to no
+    try
+        net_arp_packet.build_ethernet({
+            destination_mac: mac_t,
+            source_mac: mac_s,
+            ethertype: 34915,
+            payload: astral_max + emoji
+        })
+    catch astral_over_error
+        set caught_over to yes
+    end
+    expect caught_over to be yes
+end

@@ -1,0 +1,276 @@
+// Clock-boundary and host-boundary hardening coverage for crypto_blake3:
+// injectable clock seam, malformed/throwing clock samples, non-decreasing
+// monotonic floor, TTL expiry without sleeps, UUID/seal boundary validation.
+
+test "clock seam: malformed, throwing, backward, and forward samples stay monotonic"
+    import crypto_blake3 to B
+    B._b3_set_clock_source(nothing)
+    expect B._b3_now_seconds() > 0 to be yes
+    B._b3_reset_clock_monotonic(0)
+    B._b3_set_clock_source(to ()
+        give back {seconds: 1000, nanoseconds: 250000000}
+    end)
+    expect B._b3_now_seconds() to be 1000.25
+    // Backward host clock adjustment never moves the monotonic floor.
+    B._b3_set_clock_source(to ()
+        give back {seconds: 900, nanoseconds: 0}
+    end)
+    expect B._b3_now_seconds() to be 1000.25
+    // Forward host clock jump advances the floor.
+    B._b3_set_clock_source(to ()
+        give back {seconds: 1000, nanoseconds: 500000000}
+    end)
+    expect B._b3_now_seconds() to be 1000.5
+    // Non-finite fields fail closed and retain the last monotonic value.
+    B._b3_set_clock_source(to ()
+        give back {seconds: 1.0 / 0.0, nanoseconds: 0}
+    end)
+    expect B._b3_now_seconds() to be 1000.5
+    B._b3_set_clock_source(to ()
+        give back {seconds: 0.0 / 0.0, nanoseconds: 0}
+    end)
+    expect B._b3_now_seconds() to be 1000.5
+    B._b3_set_clock_source(to ()
+        give back {seconds: 2000, nanoseconds: 0.0 / 0.0}
+    end)
+    expect B._b3_now_seconds() to be 1000.5
+    B._b3_set_clock_source(to ()
+        give back {seconds: 2000, nanoseconds: 1.0 / 0.0}
+    end)
+    expect B._b3_now_seconds() to be 1000.5
+    // Out-of-range or non-integral nanoseconds and malformed shapes also fail
+    // closed instead of throwing or moving the clock.
+    B._b3_set_clock_source(to ()
+        give back {seconds: 2000, nanoseconds: -1}
+    end)
+    expect B._b3_now_seconds() to be 1000.5
+    B._b3_set_clock_source(to ()
+        give back {seconds: 2000, nanoseconds: 1000000000}
+    end)
+    expect B._b3_now_seconds() to be 1000.5
+    B._b3_set_clock_source(to ()
+        give back {seconds: 2000, nanoseconds: 0.5}
+    end)
+    expect B._b3_now_seconds() to be 1000.5
+    B._b3_set_clock_source(to ()
+        give back "not-a-clock-sample"
+    end)
+    expect B._b3_now_seconds() to be 1000.5
+    B._b3_set_clock_source(to ()
+        give back {seconds: 2000}
+    end)
+    expect B._b3_now_seconds() to be 1000.5
+    B._b3_set_clock_source(to ()
+        give back {seconds: "2000", nanoseconds: 0}
+    end)
+    expect B._b3_now_seconds() to be 1000.5
+    // A host clock source that throws must be treated as a malformed reading.
+    B._b3_set_clock_source(to ()
+        assert(no, "host clock failure")
+        give back nothing
+    end)
+    expect B._b3_now_seconds() to be 1000.5
+    // Invalid seam values are rejected without corrupting the monotonic floor.
+    set caught_source to no
+    try
+        B._b3_set_clock_source(42)
+    catch error of Runtime failure
+        set caught_source to yes
+    end
+    expect caught_source to be yes
+    expect B._b3_now_seconds() to be 1000.5
+    set caught_reset to no
+    try
+        B._b3_reset_clock_monotonic(-1)
+    catch error of Runtime failure
+        set caught_reset to yes
+    end
+    expect caught_reset to be yes
+    set caught_reset_nan to no
+    try
+        B._b3_reset_clock_monotonic(0.0 / 0.0)
+    catch error of Runtime failure
+        set caught_reset_nan to yes
+    end
+    expect caught_reset_nan to be yes
+    B._b3_set_clock_source(nothing)
+end
+
+test "clock seam: TTL expiry boundaries are deterministic and backward-safe"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set base to B.blake3_registry_stats()
+    B._b3_reset_clock_monotonic(0)
+    B._b3_set_clock_source(to ()
+        give back {seconds: 2000, nanoseconds: 0}
+    end)
+    set state to B.blake3_update(B.blake3_keyed_init_with_policy(key, "clock-boundary", 10), "abc")
+    expect B.blake3_xof_result(state, 1).ok to be yes
+    // Backward clock reading at 1500 cannot extend or revive the handle.
+    B._b3_set_clock_source(to ()
+        give back {seconds: 1500, nanoseconds: 0}
+    end)
+    expect B._b3_now_seconds() to be 2000
+    expect B.blake3_xof_result(state, 1).ok to be yes
+    // Just before expiry remains live.
+    B._b3_set_clock_source(to ()
+        give back {seconds: 2009, nanoseconds: 999999999}
+    end)
+    expect B.blake3_xof_result(state, 1).ok to be yes
+    // At the exact expiry boundary, verification sweeps and rejects.
+    B._b3_set_clock_source(to ()
+        give back {seconds: 2010, nanoseconds: 0}
+    end)
+    set expired to B.blake3_xof_result(state, 1)
+    expect expired.ok to be no
+    expect expired.kind to be "invalid_state"
+    expect expired.detail to be "state key handle is unknown, expired, or bound to a different mode"
+    set after_expiry to B.blake3_registry_stats()
+    expect after_expiry.handles - base.handles to be 0
+    // A forward jump expires a fresh handle early but never saturates or
+    // resurrects old records.
+    set fresh to B.blake3_update(B.blake3_keyed_init_with_policy(key, "clock-forward", 10), "xyz")
+    expect B.blake3_xof_result(fresh, 1).ok to be yes
+    B._b3_set_clock_source(to ()
+        give back {seconds: 5000, nanoseconds: 0}
+    end)
+    expect B.blake3_xof_result(fresh, 1).kind to be "invalid_state"
+    // Throwing clock retains the monotonic floor and leaves a newly minted
+    // handle valid until the retained floor passes its expiry.
+    B._b3_set_clock_source(to ()
+        give back {seconds: 5000, nanoseconds: 0}
+    end)
+    set held to B.blake3_keyed_init_with_policy(key, "clock-throw", 10)
+    B._b3_set_clock_source(to ()
+        assert(no, "clock read failed")
+        give back nothing
+    end)
+    expect B._b3_now_seconds() to be 5000
+    expect B.blake3_xof_result(held, 1).ok to be yes
+    B.blake3_invalidate(held)
+    B._b3_set_clock_source(nothing)
+    B._b3_reset_clock_monotonic(0)
+end
+
+test "clock seam: sub-resolution TTL is rejected against deterministic epoch clock"
+    import crypto_blake3 to B
+    B._b3_reset_clock_monotonic(0)
+    B._b3_set_clock_source(to ()
+        give back {seconds: 1000000000000000, nanoseconds: 0}
+    end)
+    set caught to no
+    try
+        B.blake3_keyed_init_with_policy("whats the Elvish word for friend", "clock-subres", 1e-9)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set context to "BLAKE3 2019-12-27 16:29:52 test vectors context"
+    set caught_derive to no
+    try
+        B.blake3_derive_key_init_with_policy(context, "clock-subres-derive", 1e-9)
+    catch error of Runtime failure
+        set caught_derive to yes
+    end
+    expect caught_derive to be yes
+    B._b3_set_clock_source(nothing)
+    B._b3_reset_clock_monotonic(0)
+end
+
+test "host boundary: UUID seam validation is total and fails closed"
+    import crypto_blake3 to B
+    set valid_uuid to "550e8400-e29b-41d4-a716-446655440000"
+    set valid_uuid_b to "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+    set valid_uuid_c to "6ba7b811-9dad-41d1-80b4-00c04fd430c8"
+    expect B._b3_is_uuid_v4_text(valid_uuid) to be yes
+    expect B._b3_is_uuid_v4_text("550E8400-E29B-41D4-A716-446655440000") to be yes
+    expect B._b3_secure_random_check([valid_uuid, valid_uuid_b, valid_uuid_c]).ok to be 1
+    expect B._b3_secure_random_check([valid_uuid, valid_uuid_b, valid_uuid_c]).bytes to be B._b3_secure_random_from([valid_uuid, valid_uuid_b, valid_uuid_c])
+    set bad_uuids to [
+        42,
+        nothing,
+        yes,
+        "",
+        "550e8400-e29b-41d4-a716-44665544000",
+        "550e8400-e29b-41d4-a716-4466554400000",
+        "550e8400-e29b-51d4-a716-446655440000",
+        "550e8400-e29b-41d4-0716-446655440000",
+        "550e8400-e29b-41d4-c716-446655440000",
+        "550e8400-e29b-41d4-a716-44665544000g",
+        "550e8400_e29b-41d4-a716-446655440000",
+        "550e8400-e29b-41d4-a716-44665544000\u00e9",
+        "550e8400-e29b-41d4-a716-44665544000\u0660",
+        [valid_uuid]
+    ]
+    set index to 0
+    while index < length(bad_uuids)
+        expect B._b3_is_uuid_v4_text(bad_uuids[index]) to be no
+        set result to B._b3_secure_random_check([bad_uuids[index], valid_uuid_b, valid_uuid_c])
+        expect result.ok to be 0
+        expect result.bytes to be []
+        set index to index + 1
+    end
+    // Repeated UUIDs, including case variants, are rejected as malformed
+    // entropy rather than silently producing a key.
+    set duplicate_cases to [
+        [valid_uuid, valid_uuid, valid_uuid_b],
+        [valid_uuid, "550E8400-E29B-41D4-A716-446655440000", valid_uuid_b],
+        [valid_uuid, valid_uuid_b]
+    ]
+    set index to 0
+    while index < length(duplicate_cases)
+        set result to B._b3_secure_random_check(duplicate_cases[index])
+        expect result.ok to be 0
+        expect result.bytes to be []
+        set index to index + 1
+    end
+    expect B._b3_secure_random_check(nothing).ok to be 0
+    expect B._b3_secure_random_check([]).ok to be 0
+    expect B._b3_secure_random_check("not-a-list").ok to be 0
+    // If this host can construct a lone-surrogate text at the boundary, the
+    // UUID predicate and seam must reject it without throwing.
+    set surrogate_uuid to might fail bytes.text([237, 160, 128])
+    if surrogate_uuid is not nothing then
+        expect B._b3_is_uuid_v4_text(surrogate_uuid) to be no
+        set result to B._b3_secure_random_check([surrogate_uuid, valid_uuid_b, valid_uuid_c])
+        expect result.ok to be 0
+        expect result.bytes to be []
+    else
+        expect surrogate_uuid is nothing to be yes
+    end
+    set caught to no
+    try
+        B._b3_secure_random_from([valid_uuid, valid_uuid, valid_uuid_b])
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "host boundary: malformed seal words are rejected before verification work"
+    import crypto_blake3 to B
+    set state to B.blake3_update(B.blake3_init(), "abc")
+    set bad_seals to [
+        [],
+        [1, 2, 3, 4, 5, 6, 7],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9],
+        [1, 2, 3, 4, 5, 6, 7, "8"],
+        [1, 2, 3, 4, 5, 6, 7, nothing],
+        [1, 2, 3, 4, 5, 6, 7, -1],
+        [1, 2, 3, 4, 5, 6, 7, 1.5],
+        [1, 2, 3, 4, 5, 6, 7, 4294967296],
+        42,
+        nothing
+    ]
+    set index to 0
+    while index < length(bad_seals)
+        set forged to {kind: state.kind, key_token: state.key_token, chunk_counter_low: state.chunk_counter_low, chunk_counter_high: state.chunk_counter_high, cv_stack: state.cv_stack, buffer: state.buffer, seal: bad_seals[index]}
+        set before to B._b3_verify_work_stats()
+        set result to B.blake3_xof_result(forged, 1)
+        expect result.ok to be no
+        expect result.kind to be "invalid_state"
+        set after to B._b3_verify_work_stats()
+        expect after.mac_calls - before.mac_calls to be 0
+        set index to index + 1
+    end
+end

@@ -1,0 +1,109 @@
+// Adversarial hardening coverage for the latest review findings: owner-label
+// spoofing cannot quota-squat or evict another key, same-key buckets stay
+// scoped across owner labels, saturated registries fail closed instead of
+// evicting live handles, and the MAC seal cache fast path cannot authenticate
+// a tampered state.
+
+test "adversarial: owner-label spoof cannot quota-squat or evict another key"
+    import crypto_blake3 to B
+    set victim_key to "abcdefghijklmnopqrstuvwxyz012345"
+    set attacker_key to "whats the Elvish word for friend"
+    set victim to B.blake3_update(B.blake3_keyed_init_owned(victim_key, "target-owner"), "victim-data")
+    set victim_seal to victim.seal
+    set max_owner to B.blake3_limits().key_owner_max
+    set attacker_handles to []
+    set index to 0
+    while index < max_owner
+        set attacker_handles to push(attacker_handles, B.blake3_keyed_init_owned(attacker_key, "target-owner"))
+        set index to index + 1
+    end
+    // Quota buckets bind key material rather than caller-supplied labels, so
+    // the attacker cannot consume the victim's allowance while sharing a label.
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    expect victim.seal to be victim_seal
+    expect hex.encode(B.blake3_finalize(victim)) to be B.blake3_keyed_hex(victim_key, "victim-data")
+    expect B.blake3_xof_result(attacker_handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(attacker_handles[max_owner - 1], 1).ok to be yes
+    // The attacker's own bucket is full: fail closed, never evict live handles.
+    set caught_overflow to no
+    try
+        B.blake3_keyed_init_owned(attacker_key, "target-owner")
+    catch error of Runtime failure
+        set caught_overflow to yes
+    end
+    expect caught_overflow to be yes
+    expect B.blake3_xof_result(attacker_handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(attacker_handles[1], 1).ok to be yes
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    // Explicit invalidation frees capacity; nothing is silently recycled.
+    B.blake3_invalidate(attacker_handles[0])
+    set replacement to B.blake3_keyed_init_owned(attacker_key, "target-owner")
+    expect B.blake3_xof_result(attacker_handles[0], 1).ok to be no
+    expect B.blake3_xof_result(attacker_handles[1], 1).ok to be yes
+    expect B.blake3_xof_result(replacement, 1).ok to be yes
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    B.blake3_invalidate(victim)
+    B.blake3_invalidate(replacement)
+end
+
+test "adversarial: shared key across owner labels shares one principal quota"
+    import crypto_blake3 to B
+    set shared_key to "whats the Elvish word for friend"
+    set victim to B.blake3_update(B.blake3_keyed_init_owned(shared_key, "victim-label"), "abc")
+    set max_owner to B.blake3_limits().key_owner_max
+    set attacker_handles to []
+    set index to 0
+    // Span multiple labels to show owner labels cannot multiply the same key's
+    // allowance beyond key_owner_max.
+    while index < max_owner - 1
+        set label to "attacker-label-" + to_text(index % 4)
+        set attacker_handles to push(attacker_handles, B.blake3_keyed_init_owned(shared_key, label))
+        set index to index + 1
+    end
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    expect hex.encode(B.blake3_finalize(victim)) to be B.blake3_keyed_hex(shared_key, "abc")
+    expect B.blake3_xof_result(attacker_handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(attacker_handles[max_owner - 2], 1).ok to be yes
+    // The shared-key principal is at capacity regardless of the new label.
+    set caught_other_label to no
+    try
+        B.blake3_keyed_init_owned(shared_key, "fresh-attacker-label")
+    catch error of Runtime failure
+        set caught_other_label to yes
+    end
+    expect caught_other_label to be yes
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    expect B.blake3_xof_result(attacker_handles[0], 1).ok to be yes
+    B.blake3_invalidate(attacker_handles[0])
+    // Freed capacity is reusable under any label for the same principal while
+    // previously live handles are untouched.
+    set same_principal_new to B.blake3_keyed_init_owned(shared_key, "another-label")
+    expect B.blake3_xof_result(attacker_handles[0], 1).ok to be no
+    expect B.blake3_xof_result(attacker_handles[1], 1).ok to be yes
+    expect B.blake3_xof_result(same_principal_new, 1).ok to be yes
+    B.blake3_invalidate(victim)
+    B.blake3_invalidate(same_principal_new)
+end
+
+test "adversarial: forged state never reuses a cached seal for a different canonical state"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set state to B.blake3_update(B.blake3_keyed_init(key), "abc")
+    // Warm any internal verification path with repeated valid checks.
+    set round to 0
+    while round < 8
+        expect B.blake3_xof_result(state, 1).ok to be yes
+        expect hex.encode(B.blake3_finalize(state)) to be B.blake3_keyed_hex(key, "abc")
+        set round to round + 1
+    end
+    // Same token, kinds, counters, and seal; different canonical buffer bytes.
+    set forged_same_shape to {kind: state.kind, key_token: state.key_token, chunk_counter_low: state.chunk_counter_low, chunk_counter_high: state.chunk_counter_high, cv_stack: state.cv_stack, buffer: [97, 98, 100], seal: state.seal}
+    expect B.blake3_xof_result(forged_same_shape, 1).ok to be no
+    expect B.blake3_xof_result(forged_same_shape, 1).kind to be "invalid_state"
+    // Same token and buffer, different length counter.
+    set forged_counter to {kind: state.kind, key_token: state.key_token, chunk_counter_low: 1, chunk_counter_high: 0, cv_stack: state.cv_stack, buffer: state.buffer, seal: state.seal}
+    expect B.blake3_xof_result(forged_counter, 1).ok to be no
+    // The genuine state remains accepted after the rejected probes.
+    expect B.blake3_xof_result(state, 1).ok to be yes
+    B.blake3_invalidate(state)
+end

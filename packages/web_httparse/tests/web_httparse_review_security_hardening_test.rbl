@@ -1,0 +1,181 @@
+// web_httparse - security review regressions: fail-closed cap metadata,
+// normalized framing schemas, partial/error rejection, aggregate resource
+// budgets, strict-default grammar differentials, and copy isolation.
+
+test "framing metadata stays fail-closed on cap errors and schema is normalized"
+    import web_httparse to H
+    set headers to [{name: "X-Filler", value: "v"}]
+    while length(headers) < 65536
+        set headers to chain(headers, headers)
+    end
+    set oversized_no_te to push(headers, {name: "Host", value: "x"})
+    set cl_cap to H.content_length(oversized_no_te)
+    expect cl_cap.ok to be no
+    expect cl_cap.error_code to be "too_many_headers"
+    expect "conflicts" is in keys(cl_cap) to be yes
+    expect cl_cap.conflicts to be []
+    expect cl_cap.count to be 65537
+    expect cl_cap.value_count to be 0
+    set no_te to H.validate_framing_headers(oversized_no_te)
+    expect no_te.ok to be no
+    expect no_te.error_code to be "too_many_headers"
+    expect no_te.has_transfer_encoding to be no
+    set oversized_te to push(headers, {name: "Transfer-Encoding", value: "chunked"})
+    set te_cap to H.validate_framing_headers(oversized_te)
+    expect te_cap.ok to be no
+    expect te_cap.error_code to be "too_many_headers"
+    expect te_cap.has_transfer_encoding to be yes
+    expect te_cap.chunked to be yes
+    expect H.smuggling_conflicts(oversized_te).ok to be no
+    for each bad in [
+        H.content_length({headers: "bad"}),
+        H.content_length([{name: "Content-Length", value: "5, 6"}]),
+        H.content_length([{name: "Content-Length", value: "nope"}]),
+        H.content_length([{name: "Content-Length", value: 42}]),
+        H.parse_content_length("nope"),
+        H.parse_content_length("9007199254740992")
+    ]
+        expect bad.ok to be no
+        expect "conflicts" is in keys(bad) to be yes
+        expect bad.conflicts to be []
+        expect "count" is in keys(bad) to be yes
+        expect "value_count" is in keys(bad) to be yes
+        expect bad.count >= 0 to be yes
+        expect bad.value_count >= 0 to be yes
+    end
+end
+
+test "framing helpers reject partial and error parse results fail-closed"
+    import web_httparse to H
+    set partial to H.parse_headers("Content-Length: 1")
+    expect partial.status to be "partial"
+    set cl_partial to H.content_length(partial)
+    expect cl_partial.ok to be no
+    expect cl_partial.present to be no
+    expect cl_partial.error_code to be "malformed_headers"
+    set vf_partial to H.validate_framing_headers(partial)
+    expect vf_partial.ok to be no
+    expect vf_partial.error_code to be "malformed_headers"
+    expect H.has_transfer_encoding(partial) to be yes
+    expect H.find_header(partial, "content-length") to be nothing
+    expect H.lookup_header(partial, "content-length").error_code to be "malformed_headers"
+    expect H.header_values(partial, "content-length") to be []
+    set failed to H.parse_headers("Bad Header: x\r\n\r\n")
+    expect failed.status to be "error"
+    expect H.content_length(failed).error_code to be "malformed_headers"
+    expect H.validate_framing_headers(failed).ok to be no
+    expect H.smuggling_conflicts(failed).error_code to be "malformed_headers"
+end
+
+test "aggregate value and name byte budgets bound direct-record processing"
+    import web_httparse to H
+    set filler to "a"
+    while length(filler) < 1024
+        set filler to filler + filler
+    end
+    set filler to text.slice(filler, 0, 1024)
+    set value_list to [{name: "X", value: filler}]
+    set vi to 0
+    while vi < 12
+        set value_list to chain(value_list, value_list)
+        set vi to vi + 1
+    end
+    expect length(value_list) to be 4096
+    set cl_budget to H.content_length(value_list)
+    expect cl_budget.ok to be no
+    expect cl_budget.error_code to be "header_budget_exceeded"
+    expect cl_budget.conflicts to be []
+    set vf_budget to H.validate_framing_headers(value_list)
+    expect vf_budget.ok to be no
+    expect vf_budget.error_code to be "header_budget_exceeded"
+    expect vf_budget.has_transfer_encoding to be yes
+    expect H.find_header(value_list, "x") to be nothing
+    expect H.header_values(value_list, "x") to be []
+    expect H.header_values_detailed(value_list, "x").error_code to be "header_budget_exceeded"
+    expect H.lookup_header(value_list, "x").error_code to be "header_budget_exceeded"
+    expect H.has_transfer_encoding(value_list) to be yes
+    set long_name to "x"
+    while length(long_name) < 16384
+        set long_name to long_name + long_name
+    end
+    set long_name to text.slice(long_name, 0, 16384)
+    expect H.find_header([{name: long_name, value: "v"}], "x") to be nothing
+    set name_list to [{name: long_name, value: "v"}]
+    set ni to 0
+    while ni < 9
+        set name_list to chain(name_list, name_list)
+        set ni to ni + 1
+    end
+    expect length(name_list) to be 512
+    expect H.find_header(name_list, "x") to be nothing
+    expect H.lookup_header(name_list, "x").error_code to be "header_budget_exceeded"
+    expect H.header_values(name_list, "x") to be []
+end
+
+test "direct-record text values are bounded without materializing oversized output"
+    import web_httparse to H
+    set big to "v"
+    while length(big) <= 262144
+        set big to big + big
+    end
+    set big to text.slice(big, 0, 262145)
+    set headers to [{name: "X", value: big}]
+    expect H.header_values(headers, "x") to be []
+    set detailed to H.header_values_detailed(headers, "x")
+    expect detailed.ok to be no
+    expect detailed.present to be yes
+    expect detailed.invalid_count to be 1
+    expect H.lookup_header(headers, "x").error_code to be "invalid_header_value"
+end
+
+test "strict grammar defaults reject differential start and status forms"
+    import web_httparse to H
+    expect H.parse_status_line("HTTP/1.1 200 OK\r\n").status to be "complete"
+    expect H.parse_status_line("HTTP/1.1 200 \r\n").status to be "complete"
+    expect H.parse_status_line("HTTP/1.1 200\t\r\n").error_code to be "invalid_status_code"
+    expect H.parse_status_line("HTTP/1.1 600 OK\r\n").error_code to be "invalid_status_code"
+    expect H.parse_status_line("HTTP/1.1 999 OK\r\n", {strict: yes, permissive: yes}).error_code to be "invalid_status_code"
+    expect H.parse_request_line("GET / HTTP/1.9\r\n", {strict: yes, permissive: yes}).error_code to be "invalid_version"
+    expect H.parse_message_headers("GET / HTTP/1.9\r\nHost: x\r\n\r\n").error_code to be "missing_colon"
+    expect H.parse_message_headers("GET / HTTP/1.9\r\nHost: x\r\n\r\n", {permissive: yes}).status to be "complete"
+    expect H.parse_headers("HTTP/1.1 200\r\nHost: x\r\n\r\n", {skip_start_line: yes, permissive: yes}).error_code to be "missing_colon"
+    expect H.parse_headers("HTTP/1.1 999 OK\r\nHost: x\r\n\r\n", {skip_start_line: yes}).error_code to be "missing_colon"
+end
+
+test "header lookup results are independent copies of caller records"
+    import web_httparse to H
+    set source to [{name: "X-Tag", value: "first", extra: 7, tags: ["a"], value_bytes: [102, 105, 114, 115, 116]}]
+    set found to H.find_header(source, "x-tag")
+    expect found.value to be "first"
+    expect found.extra to be 7
+    expect found.tags to be ["a"]
+    set found.value to "mutated"
+    set found.extra to 99
+    set found_tags to found.tags
+    append("found_tags", "b")
+    set found_bytes to found.value_bytes
+    append("found_bytes", 33)
+    expect found.value to be "mutated"
+    expect found.extra to be 99
+    expect source[0].value to be "first"
+    expect source[0].extra to be 7
+    expect source[0].tags to be ["a"]
+    expect source[0].value_bytes to be [102, 105, 114, 115, 116]
+    set detailed to H.header_values_detailed(source, "x-tag")
+    expect detailed.entries[0].header.extra to be 7
+    set entry_header to detailed.entries[0].header
+    set entry_header.value to "changed-entry"
+    expect detailed.entries[0].header.value to be "first"
+    expect source[0].value to be "first"
+    set looked_up to H.lookup_header(source, "x-tag")
+    expect looked_up.ok to be yes
+    expect looked_up.header.extra to be 7
+    set lookup_header_copy to looked_up.header
+    set lookup_header_copy.extra to 123
+    expect looked_up.header.extra to be 7
+    expect source[0].extra to be 7
+    set parsed to H.parse_headers("X-Tag: one\r\n\r\n")
+    set parsed_found to H.find_header(parsed, "x-tag")
+    set parsed_found.value to "tampered"
+    expect H.find_header(parsed, "x-tag").value to be "one"
+end

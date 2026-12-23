@@ -1,0 +1,206 @@
+// web_httparse - round-3 review hardening regressions: graph budget
+// pre-reservation for wide/fanout DAGs, alias-copy isolation and memory,
+// strict-over-permissive LF precedence, hostile record keys, summed alias
+// budgets, and headers_only precedence in message mode.
+
+test "wide fanout nested DAG fails closed without expanded task explosion"
+    import web_httparse to H
+    set prev to [{leaf: 1}]
+    set li to 0
+    while li < 10
+        set level to []
+        set wi to 0
+        while wi < 1000
+            set level to push(level, {next: prev})
+            set wi to wi + 1
+        end
+        set prev to level
+        set li to li + 1
+    end
+    set source to [{name: "X-Fanout", value: "ok", extra: prev}]
+    expect H.find_header(source, "x-fanout") to be nothing
+    expect H.header_values(source, "x-fanout") to be []
+    expect H.header_values_detailed(source, "x-fanout").error_code to be "header_budget_exceeded"
+    expect H.lookup_header(source, "x-fanout").error_code to be "header_budget_exceeded"
+end
+
+test "wide nested copy budget rejects before copying"
+    import web_httparse to H
+    set inner to []
+    set ii to 0
+    while ii < 3000
+        set inner to push(inner, {leaf: ii})
+        set ii to ii + 1
+    end
+    set outer to []
+    set oi to 0
+    while oi < 3000
+        set outer to push(outer, {inner: inner})
+        set oi to oi + 1
+    end
+    set source to [{name: "X-Wide", value: outer}]
+    expect H.find_header(source, "x-wide") to be nothing
+    expect H.lookup_header(source, "x-wide").error_code to be "header_budget_exceeded"
+    expect H.header_values_detailed(source, "x-wide").error_code to be "header_budget_exceeded"
+end
+
+test "parsed header aliases remain independent while internal copies are shared"
+    import web_httparse to H
+    set chunk to "abcdefgh"
+    set ci to 0
+    while length(chunk) < 60000
+        set chunk to chunk + chunk
+        set ci to ci + 1
+    end
+    set chunk to text.slice(chunk, 0, 60000)
+    expect length(chunk) to be 60000
+    set block to ""
+    set hi to 0
+    while hi < 4
+        set block to block + "X-" + to_text(hi) + ": " + chunk + "\r\n"
+        set hi to hi + 1
+    end
+    set block to block + "\r\n"
+    set parsed to H.parse_headers(block)
+    expect parsed.status to be "complete"
+    expect parsed.count to be 4
+    set h0 to parsed.headers[0]
+    expect length(h0.value_bytes) to be 60000
+    expect length(h0.raw_value) to be 60000
+    expect length(h0.raw_value_bytes) to be 60000
+    expect length(h0.name_bytes) to be 3
+    expect length(h0.raw_name) to be 3
+    expect length(h0.raw_name_bytes) to be 3
+    set fb to h0.value_bytes
+    set rv to h0.raw_value
+    set rvb to h0.raw_value_bytes
+    set nb to h0.name_bytes
+    set rn to h0.raw_name
+    set rnb to h0.raw_name_bytes
+    append("fb", 1)
+    append("rv", 2)
+    append("rvb", 3)
+    append("nb", 4)
+    append("rn", 5)
+    append("rnb", 6)
+    expect length(fb) to be 60001
+    expect length(rv) to be 60001
+    expect length(rvb) to be 60001
+    expect length(nb) to be 4
+    expect length(rn) to be 4
+    expect length(rnb) to be 4
+    expect length(parsed.headers[0].value_bytes) to be 60000
+    expect length(parsed.headers[0].raw_value) to be 60000
+    expect length(parsed.headers[0].raw_value_bytes) to be 60000
+    expect length(parsed.headers[0].name_bytes) to be 3
+    expect length(parsed.headers[0].raw_name) to be 3
+    expect length(parsed.headers[0].raw_name_bytes) to be 3
+    expect length(parsed.headers[1].value_bytes) to be 60000
+    expect length(parsed.headers[1].raw_value) to be 60000
+end
+
+test "strict flags override every permissive LF alias"
+    import web_httparse to H
+    expect H.parse_request_line("GET / HTTP/1.1\n", {allow_lf: yes, strict: yes}).error_code to be "bare_lf"
+    expect H.parse_request_line("GET / HTTP/1.1\n", {allow_lf: yes, strict_crlf: yes}).error_code to be "bare_lf"
+    expect H.parse_request_line("GET / HTTP/1.1\n", {accept_lf: yes, strict_rfc: yes}).error_code to be "bare_lf"
+    expect H.parse_request_line("GET / HTTP/1.1\n", {allow_bare_lf: yes, strict_lines: yes}).error_code to be "bare_lf"
+    expect H.parse_request_line("GET / HTTP/1.1\n", {line_endings: "any", strict_crlf: yes}).error_code to be "bare_lf"
+    expect H.parse_request_line("GET / HTTP/1.1\n", {allow_lf: yes, strict_crlf: yes, line_endings: "lf"}).error_code to be "bare_lf"
+    expect H.parse_status_line("HTTP/1.1 204 No Content\n", {allow_lf: yes, strict: yes}).error_code to be "bare_lf"
+    expect H.parse_headers("X: y\n\n", {allow_lf: yes, strict: yes}).error_code to be "bare_lf"
+    expect H.parse_headers("X: y\n\n", {line_endings: "any", strict_crlf: yes}).error_code to be "bare_lf"
+    expect H.parse_message_headers("GET / HTTP/1.1\nHost: x\n\n", {allow_lf: yes, strict_crlf: yes}).error_code to be "bare_lf"
+    // Permissive options still work when no strict flag is present.
+    expect H.parse_request_line("GET / HTTP/1.1\n", {allow_lf: yes}).status to be "complete"
+    expect H.parse_request_line("GET / HTTP/1.1\n", {strict_crlf: no}).status to be "complete"
+    expect H.parse_headers("X: y\n\n", {line_endings: "any"}).status to be "complete"
+end
+
+test "arbitrary caller record keys are preserved while control keys fail closed"
+    import web_httparse to H
+    set arbitrary to collections.namedtuple(["name", "value", "x-tag", "content-type"], ["X", "ok", "tag", "text/plain"])
+    set source to [arbitrary]
+    expect collections.field(H.find_header(source, "x"), "x-tag") to be "tag"
+    expect collections.field(H.find_header(source, "x"), "content-type") to be "text/plain"
+    expect H.header_values(source, "x") to be ["ok"]
+    set looked to H.lookup_header(source, "x")
+    expect looked.ok to be yes
+    expect collections.field(looked.header, "x-tag") to be "tag"
+    set detailed to H.header_values_detailed(source, "x")
+    expect detailed.ok to be yes
+    expect collections.field(detailed.entries[0].header, "x-tag") to be "tag"
+    set bad_control to collections.namedtuple(["name", "value", "bad\u0001key"], ["X", "ok", "bad"])
+    set bad_empty to collections.namedtuple(["name", "value", ""], ["X", "ok", "bad"])
+    for each hostile in [bad_control, bad_empty]
+        set hostile_source to [hostile]
+        expect H.find_header(hostile_source, "x") to be nothing
+        expect H.header_values(hostile_source, "x") to be []
+        set hostile_looked to H.lookup_header(hostile_source, "x")
+        expect hostile_looked.ok to be no
+        expect hostile_looked.error_code to be "malformed_headers"
+        set hostile_detailed to H.header_values_detailed(hostile_source, "x")
+        expect hostile_detailed.ok to be no
+        expect hostile_detailed.error_code to be "malformed_headers"
+    end
+end
+
+test "aggregate value and name budgets sum all aliases including raw fields"
+    import web_httparse to H
+    set big to "v"
+    while length(big) < 750000
+        set big to big + big
+    end
+    set big to text.slice(big, 0, 750000)
+    set ones to [0]
+    while length(ones) < 400000
+        set ones to chain(ones, ones)
+    end
+    set ones to take(ones, 400000)
+    expect length(ones) to be 400000
+    set value_alias_record to {
+        name: "X",
+        value: big,
+        value_bytes: ones,
+        raw_value: ones,
+        raw_value_bytes: ones
+    }
+    expect H.lookup_header([value_alias_record], "x").error_code to be "header_budget_exceeded"
+    expect H.header_values_detailed([value_alias_record], "x").error_code to be "header_budget_exceeded"
+    expect H.find_header([value_alias_record], "x") to be nothing
+    expect H.has_transfer_encoding([value_alias_record]) to be yes
+    set name_big to "n"
+    while length(name_big) < 1800000
+        set name_big to name_big + name_big
+    end
+    set name_big to text.slice(name_big, 0, 1800000)
+    set name_alias_record to {
+        name: name_big,
+        value: "v",
+        name_bytes: ones,
+        raw_name: ones,
+        raw_name_bytes: ones
+    }
+    expect H.lookup_header([name_alias_record], "x").error_code to be "header_budget_exceeded"
+    expect H.header_values_detailed([name_alias_record], "x").error_code to be "header_budget_exceeded"
+end
+
+test "headers_only forces headers-only mode in parse_message_headers"
+    import web_httparse to H
+    set bare_headers to "Host: x\r\nX: y\r\n\r\n"
+    set headers_mode to H.parse_message_headers(bare_headers, {headers_only: yes})
+    expect headers_mode.status to be "complete"
+    expect headers_mode.ok to be yes
+    expect headers_mode.count to be 2
+    expect headers_mode.headers[0].name to be "Host"
+    expect H.parse_message_headers(bare_headers).error_code to be "missing_colon"
+    set message to "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+    set forced to H.parse_message_headers(message, {headers_only: yes})
+    expect forced.status to be "error"
+    expect forced.error_code to be "missing_colon"
+    expect H.parse_message_headers(message, {headers_only: no}).status to be "complete"
+    set normal to H.parse_message_headers(message)
+    expect normal.status to be "complete"
+    expect normal.count to be 1
+    expect normal.headers[0].name to be "Host"
+end

@@ -1,0 +1,224 @@
+// Review resource-control hardening: fail-closed key registry saturation
+// without silent live-handle eviction, reset descendant survival/revocation,
+// owner-label anti-squatting, bounded unkeyed revocation that cannot fail open,
+// stats sweeping expired handles, and strict word-type validation in
+// _b3_root_bytes.
+
+test "review hardening: live keyed state and reset descendant survive owner saturation"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set max_owner to B.blake3_limits().key_owner_max
+    set parent to B.blake3_update(B.blake3_keyed_init_with_policy(key, "live-owner-cap", 300), "parent")
+    set descendant to B.blake3_reset(parent)
+    set parent_seal to parent.seal
+    expect parent.key_token to be descendant.key_token
+    // Fill the remaining bucket capacity with live handles.
+    set siblings to []
+    set index to 0
+    while index < max_owner - 1
+        set siblings to push(siblings, B.blake3_keyed_init_with_policy(key, "live-owner-cap", 300))
+        set index to index + 1
+    end
+    expect B.blake3_xof_result(parent, 1).ok to be yes
+    expect B.blake3_xof_result(descendant, 1).ok to be yes
+    expect hex.encode(B.blake3_finalize(parent)) to be B.blake3_keyed_hex(key, "parent")
+    expect hex.encode(B.blake3_finalize(descendant)) to be B.blake3_keyed_hex(key, "")
+    // A burst at the cap fails closed and evicts nothing, especially not the
+    // shared parent/reset lineage.
+    set caught to no
+    try
+        B.blake3_keyed_init_with_policy(key, "live-owner-cap", 300)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    expect parent.seal to be parent_seal
+    expect B.blake3_xof_result(parent, 1).ok to be yes
+    expect B.blake3_xof_result(descendant, 1).ok to be yes
+    expect B.blake3_xof_result(siblings[0], 1).ok to be yes
+    expect B.blake3_xof_result(siblings[max_owner - 2], 1).ok to be yes
+    // Explicit invalidation of a reset descendant revokes exactly its shared
+    // parent lineage; unrelated handles in the bucket remain live.
+    B.blake3_invalidate(descendant)
+    expect B.blake3_xof_result(parent, 1).kind to be "invalid_state"
+    expect B.blake3_xof_result(descendant, 1).kind to be "invalid_state"
+    expect B.blake3_xof_result(siblings[0], 1).ok to be yes
+    expect B.blake3_xof_result(siblings[max_owner - 2], 1).ok to be yes
+    // Capacity freed by the lineage invalidation becomes available explicitly.
+    set replacement to B.blake3_keyed_init_with_policy(key, "live-owner-cap", 300)
+    expect B.blake3_xof_result(replacement, 1).ok to be yes
+end
+
+test "review hardening: owner-label quota squatting is isolated by key material"
+    import crypto_blake3 to B
+    set attacker_key to "whats the Elvish word for friend"
+    set victim_key to "abcdefghijklmnopqrstuvwxyz012345"
+    set third_key to "0123456789abcdefghijklmnopqrstuv"
+    set max_owner to B.blake3_limits().key_owner_max
+    set attacker_handles to []
+    set index to 0
+    while index < max_owner
+        set attacker_handles to push(attacker_handles, B.blake3_keyed_init_with_policy(attacker_key, "squat-label", 300))
+        set index to index + 1
+    end
+    // The victim's key shares the label but not the quota bucket.
+    set victim to B.blake3_update(B.blake3_keyed_init_with_policy(victim_key, "squat-label", 300), "victim")
+    set victim_child to B.blake3_reset(victim)
+    expect hex.encode(B.blake3_finalize(victim)) to be B.blake3_keyed_hex(victim_key, "victim")
+    expect B.blake3_xof_result(victim_child, 1).ok to be yes
+    expect B.blake3_xof_result(attacker_handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(attacker_handles[max_owner - 1], 1).ok to be yes
+    // Attacker remains capped; victim is not impacted by attacker burst.
+    set caught_attacker to no
+    try
+        B.blake3_keyed_init_with_policy(attacker_key, "squat-label", 300)
+    catch error of Runtime failure
+        set caught_attacker to yes
+    end
+    expect caught_attacker to be yes
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    // A third key under a fresh label can use the remaining global capacity.
+    set third to B.blake3_keyed_init_with_policy(third_key, "third-label", 300)
+    expect B.blake3_xof_result(third, 1).ok to be yes
+    // Fill the victim bucket too; global capacity is now exhausted and a
+    // fourth fresh bucket fails closed without evicting any tenant.
+    set index to 1
+    while index < max_owner - 1
+        B.blake3_keyed_init_with_policy(victim_key, "squat-label", 300)
+        set index to index + 1
+    end
+    set fourth_caught to no
+    try
+        B.blake3_keyed_init_with_policy("another-key-0123456789abcdefghij", "fourth-label", 300)
+    catch error of Runtime failure
+        set fourth_caught to yes
+    end
+    expect fourth_caught to be yes
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    expect B.blake3_xof_result(attacker_handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(third, 1).ok to be yes
+    B.blake3_invalidate(victim_child)
+    expect B.blake3_xof_result(victim, 1).kind to be "invalid_state"
+    B.blake3_invalidate(third)
+end
+
+test "review hardening: unkeyed revocation saturation fails closed via epoch advance"
+    import crypto_blake3 to B
+    set target to B.blake3_update(B.blake3_init(), [116, 111, 112, 45, 115, 101, 99, 114, 101, 116])
+    set old_unrelated to B.blake3_update(B.blake3_init(), "old-unrelated-plaintext")
+    expect B.blake3_xof_result(target, 1).ok to be yes
+    expect B.blake3_xof_result(old_unrelated, 1).ok to be yes
+    // Fill the bounded revocation window for the current unkeyed epoch.
+    expect B._b3_seed_unkeyed_revoked_for_test(4096) to be 4096
+    // The target is still live just before its own invalidation request.
+    expect B.blake3_xof_result(target, 1).ok to be yes
+    // At window saturation, invalidation advances the unkeyed epoch instead of
+    // rejecting the request, so plaintext state cannot remain usable.
+    set marker to B.blake3_invalidate(target)
+    expect marker.kind to be "blake3_invalidated"
+    expect marker.buffer to be []
+    expect B.blake3_xof_result(target, 1).ok to be no
+    expect B.blake3_xof_result(target, 1).kind to be "invalid_state"
+    expect B.blake3_update_result(target, "x").ok to be no
+    set caught_finalize to no
+    try
+        B.blake3_finalize(target)
+    catch error of Runtime failure
+        set caught_finalize to yes
+    end
+    expect caught_finalize to be yes
+    // Epoch advance fails closed for all older unkeyed lineages, not just the
+    // target, and does not leave stale plaintext accessible.
+    expect B.blake3_xof_result(old_unrelated, 1).ok to be no
+    expect B.blake3_xof_result(old_unrelated, 1).kind to be "invalid_state"
+    // New epochs mint fresh handles that work and can be revoked normally.
+    set fresh to B.blake3_update(B.blake3_init(), "fresh-epoch")
+    set survivor to B.blake3_update(B.blake3_init(), "fresh-survivor")
+    expect B.blake3_xof_result(fresh, 1).ok to be yes
+    expect hex.encode(B.blake3_finalize(fresh)) to be B.blake3_hex("fresh-epoch")
+    B.blake3_invalidate(fresh)
+    expect B.blake3_xof_result(fresh, 1).kind to be "invalid_state"
+    expect B.blake3_xof_result(survivor, 1).ok to be yes
+    expect hex.encode(B.blake3_finalize(survivor)) to be B.blake3_hex("fresh-survivor")
+end
+
+test "review hardening: registry stats sweeps expired handles before reporting"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    B._b3_reset_clock_monotonic(0)
+    B._b3_set_clock_source(to ()
+        give back {seconds: 3000, nanoseconds: 0}
+    end)
+    set before to B.blake3_registry_stats()
+    set state to B.blake3_update(B.blake3_keyed_init_with_policy(key, "stats-owner", 10), "abc")
+    expect B.blake3_registry_stats().handles - before.handles to be 1
+    expect B.blake3_registry_stats("stats-owner").handles to be 1
+    // Advance past TTL without probing the state.
+    B._b3_set_clock_source(to ()
+        give back {seconds: 3011, nanoseconds: 0}
+    end)
+    set after to B.blake3_registry_stats()
+    expect after.handles - before.handles to be 0
+    expect B.blake3_registry_stats("stats-owner").handles to be 0
+    expect B.blake3_registry_stats("stats-owner").owners to be 0
+    // The expired state is still rejected on every state entry point.
+    set result to B.blake3_xof_result(state, 1)
+    expect result.ok to be no
+    expect result.kind to be "invalid_state"
+    B._b3_set_clock_source(nothing)
+    B._b3_reset_clock_monotonic(0)
+end
+
+test "review hardening: root_bytes rejects non-u32 input CV and block words"
+    import crypto_blake3 to B
+    to local_zero_words(count)
+        set words to []
+        set i to 0
+        while i < count
+            set words to push(words, 0)
+            set i to i + 1
+        end
+        give back words
+    end
+    to local_with_bad_word(count, position, bad)
+        set words to []
+        set i to 0
+        while i < count
+            if i is position then
+                set words to push(words, bad)
+            else
+                set words to push(words, 0)
+            end
+            set i to i + 1
+        end
+        give back words
+    end
+    set good to {input_cv: local_zero_words(8), block_words: local_zero_words(16), block_len: 0, flags: 0}
+    expect length(B._b3_root_bytes(good, 1, 0)) to be 1
+    expect B._b3_root_bytes(good, 0, 0) to be []
+    set bad_values to [-1, 1.5, 4294967296, "1", nothing, yes, no, [1], {}]
+    set index to 0
+    while index < length(bad_values)
+        set bad to bad_values[index]
+        set bad_cv_record to {input_cv: local_with_bad_word(8, 3, bad), block_words: local_zero_words(16), block_len: 0, flags: 0}
+        set caught_cv to no
+        try
+            B._b3_root_bytes(bad_cv_record, 1, 0)
+        catch error of Runtime failure
+            set caught_cv to yes
+        end
+        expect caught_cv to be yes
+        set bad_block_record to {input_cv: local_zero_words(8), block_words: local_with_bad_word(16, 7, bad), block_len: 0, flags: 0}
+        set caught_block to no
+        try
+            B._b3_root_bytes(bad_block_record, 1, 0)
+        catch error of Runtime failure
+            set caught_block to yes
+        end
+        expect caught_block to be yes
+        set index to index + 1
+    end
+    // Valid 32-bit boundary words remain accepted.
+    set max_word_record to {input_cv: local_with_bad_word(8, 0, 4294967295), block_words: local_with_bad_word(16, 15, 4294967295), block_len: 0, flags: 0}
+    expect length(B._b3_root_bytes(max_word_record, 1, 0)) to be 1
+end
