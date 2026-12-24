@@ -1,0 +1,261 @@
+// Slice 6 review fixes for sys_syslog_parse.
+// Covers duplicate RFC 5424 SD names, byte-accurate multibyte bounds,
+// bounded sanitizer allocation, inferred-tag bracket hardening, no-delimiter
+// message shape, and deduplicated control-field reporting.
+test "slice6: RFC 5424 rejects duplicate SD-IDs and duplicate PARAM-NAMEs"
+    import sys_syslog_parse to S
+    set bad_sd to [
+        "[a][a]",
+        "[a x=\"1\"][a x=\"2\"]",
+        "[a x=\"1\" x=\"2\"]",
+        "[a x=\"1\" x=\"1\" y=\"2\"]"
+    ]
+    for each sd in bad_sd
+        set parsed to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - " + sd + " tail")
+        expect parsed.ok to be no
+        expect parsed.error is nothing to be no
+        expect parsed.confidence_label to be "low"
+    end
+    set good_sd to "[a x=\"1\"][b x=\"2\"]"
+    set good to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - " + good_sd + " tail")
+    expect good.ok to be yes
+    expect good.structured_data to be good_sd
+    expect good.message to be "tail"
+    set case_sensitive to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - [a][A] tail")
+    expect case_sensitive.ok to be yes
+    expect case_sensitive.structured_data to be "[a][A]"
+end
+test "slice6: structured-data byte cap is enforced across multibyte boundaries"
+    import sys_syslog_parse to S
+    set e_acute to bytes.text([195, 169])
+    set blob to e_acute
+    while length(blob) < 32765
+        set blob to blob + blob
+    end
+    set blob to text.slice(blob, 0, 32765)
+    expect length(bytes.from_text(blob)) to be 65530
+    set under to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - [a k=\"" + text.slice(blob, 0, 32764) + "\"] tail")
+    expect under.ok to be yes
+    expect under.message to be "tail"
+    expect length(bytes.from_text(under.structured_data)) <= 65536 to be yes
+    set over to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - [a k=\"" + blob + "\"] tail")
+    expect over.ok to be no
+    expect over.error is nothing to be no
+    expect over.oversized_structured_data to be yes
+    expect over.sd_truncated to be yes
+    expect over.structured_data to be nothing
+    expect over.structured_data_raw is nothing to be no
+    expect length(bytes.from_text(over.structured_data_raw)) <= 65536 to be yes
+    expect over.message to be nothing
+    expect over.raw_message to be nothing
+    expect over.safe_message to be nothing
+    set big to e_acute
+    while length(big) < 40000
+        set big to big + big
+    end
+    set big to text.slice(big, 0, 40000)
+    set parsed_big to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - [a k=\"" + big + "\"] tail")
+    expect parsed_big.ok to be no
+    expect parsed_big.oversized_structured_data to be yes
+    expect parsed_big.sd_truncated to be yes
+    expect parsed_big.structured_data to be nothing
+    expect parsed_big.structured_data_raw is nothing to be no
+    expect length(bytes.from_text(parsed_big.structured_data_raw)) <= 65536 to be yes
+    expect parsed_big.message to be nothing
+    expect parsed_big.raw_message to be nothing
+    expect parsed_big.safe_message to be nothing
+end
+test "slice6: SSP_MAX_INPUT is enforced by UTF-8 byte length for text"
+    import sys_syslog_parse to S
+    set emoji to bytes.text([240, 159, 152, 128])
+    set blob to emoji
+    while length(blob) < 65536
+        set blob to blob + blob
+    end
+    set blob to text.slice(blob, 0, 65536)
+    expect length(bytes.from_text(blob)) to be 262144
+    set over_cap to S.parse_syslog(blob + emoji)
+    expect over_cap.ok to be no
+    expect over_cap.error is nothing to be no
+    expect over_cap.oversized_input to be yes
+    expect over_cap.input_length to be 65537
+    set prefix to "<34> Oct 11 22:14:15 host app: "
+    set truncated to S.parse_syslog(prefix + blob)
+    expect truncated.ok to be no
+    expect truncated.error is nothing to be no
+    expect truncated.oversized_input to be yes
+    expect truncated.message to be nothing
+    expect truncated.raw_message to be nothing
+    expect truncated.safe_message to be nothing
+    expect truncated.safe_raw_message to be nothing
+end
+test "slice6: invalid-byte-list expansion is capped after decoding"
+    import sys_syslog_parse to S
+    set unit to "255,"
+    set target to 262144 * length(unit) - 1
+    set payload to unit
+    while length(payload) < target
+        set payload to payload + payload
+    end
+    set payload to text.slice(payload, 0, target)
+    set invalid_bytes to json.parse("[" + payload + "]")
+    expect length(invalid_bytes) to be 262144
+    set parsed to S.parse_syslog(invalid_bytes)
+    expect parsed.ok to be no
+    expect parsed.error is nothing to be no
+    expect parsed.oversized_input to be no
+    expect parsed.invalid_utf8 to be yes
+    expect parsed.input_length to be 262144
+    expect "input exceeds the maximum supported length" is in parsed.errors to be no
+    set routed to S.parse_rfc5424(invalid_bytes)
+    expect routed.oversized_input to be no
+    expect routed.invalid_utf8 to be yes
+    expect routed.input_length to be 262144
+end
+test "slice6: adversarial control and backslash sanitizers stay bounded"
+    import sys_syslog_parse to S
+    set slash to "\\"
+    set slashes to slash
+    while length(slashes) < 100000
+        set slashes to slashes + slashes
+    end
+    set slashes to text.slice(slashes, 0, 100000)
+    set parsed_slashes to S.parse_syslog("<34> Oct 11 22:14:15 host app: " + slashes)
+    expect parsed_slashes.ok to be yes
+    expect parsed_slashes.safe_message is nothing to be no
+    expect length(parsed_slashes.safe_message) to be 200000
+    set nul to bytes.text([0])
+    set nuls to nul
+    while length(nuls) < 50000
+        set nuls to nuls + nuls
+    end
+    set nuls to text.slice(nuls, 0, 50000)
+    set parsed_nuls to S.parse_syslog("<34> Oct 11 22:14:15 host app: " + nuls)
+    expect parsed_nuls.ok to be no
+    expect parsed_nuls.has_control to be yes
+    expect parsed_nuls.safe_message is nothing to be no
+    expect length(parsed_nuls.safe_message) to be 100000
+    expect contains(parsed_nuls.safe_message, nul) to be no
+end
+test "slice6: inferred legacy tags run the same PID-bracket validation"
+    import sys_syslog_parse to S
+    set bad_cases to [
+        "<34> Oct 11 22:14:15 host app[1]2 text: value",
+        "<34> Oct 11 22:14:15 host app[1 text: value",
+        "<34> Oct 11 22:14:15 host app]foo text: value",
+        "<34> Oct 11 22:14:15 host [x] text: value",
+        "<34> Oct 11 22:14:15 host [x text: value",
+        "<34> Oct 11 22:14:15 host app[1][2] text: value"
+    ]
+    for each candidate in bad_cases
+        set parsed to S.parse_rfc3164(candidate)
+        expect parsed.ok to be no
+        expect parsed.error is nothing to be no
+        expect parsed.tag to be nothing
+        expect parsed.app_name to be nothing
+        expect parsed.procid to be nothing
+        expect parsed.confidence_label to be "low"
+    end
+    set good to S.parse_rfc3164("<34> Oct 11 22:14:15 host sshd[42] text: value")
+    expect good.ok to be yes
+    expect good.tag to be "sshd"
+    expect good.app_name to be "sshd"
+    expect good.procid to be "42"
+    expect good.message to be "text: value"
+end
+test "slice6: inferred tag without a delimiter keeps message fields non-nothing"
+    import sys_syslog_parse to S
+    set parsed to S.parse_rfc3164("<34> Oct 11 22:14:15 host app")
+    expect parsed.ok to be yes
+    expect parsed.tag to be "app"
+    expect parsed.raw_message to be "app"
+    expect parsed.message to be ""
+    expect parsed.safe_message to be ""
+    expect length(parsed.warnings) to be 1
+end
+test "slice6: control_fields never contain duplicate field names"
+    import sys_syslog_parse to S
+    set nul to bytes.text([0])
+    set parsed to S.parse_syslog("<34> Oct 11 22:14:15 host app" + nul + "x: hi")
+    expect parsed.ok to be no
+    expect parsed.has_control to be yes
+    expect "tag" is in parsed.control_fields to be yes
+    expect "app_name" is in parsed.control_fields to be yes
+    set app_count to 0
+    set tag_count to 0
+    for each field in parsed.control_fields
+        if field is "app_name" then
+            set app_count to app_count + 1
+        end
+        if field is "tag" then
+            set tag_count to tag_count + 1
+        end
+    end
+    expect app_count to be 1
+    expect tag_count to be 1
+    set header to S.parse_syslog("<34> Oct 11 22:14:15 ho" + nul + "st ap" + nul + "p: hi")
+    set host_count to 0
+    set header_app_count to 0
+    for each field in header.control_fields
+        if field is "hostname" then
+            set host_count to host_count + 1
+        end
+        if field is "app_name" then
+            set header_app_count to header_app_count + 1
+        end
+    end
+    expect host_count to be 1
+    expect header_app_count to be 0
+    expect "app_name" is in header.control_fields to be no
+    expect header.app_name to be nothing
+    expect header.message to be nothing
+end
+test "slice6: large unique SD-ID and parameter lists validate in bounded time"
+    import sys_syslog_parse to S
+    set ids to ""
+    set i to 0
+    while i < 2000
+        set ids to ids + "[id" + to_text(i) + "]"
+        set i to i + 1
+    end
+    expect length(bytes.from_text(ids)) <= 65536 to be yes
+    set parsed_ids to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - " + ids + " tail")
+    expect parsed_ids.ok to be yes
+    expect parsed_ids.message to be "tail"
+    expect parsed_ids.structured_data to be ids
+    set dup_ids to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - " + ids + "[id0] tail")
+    expect dup_ids.ok to be no
+    expect dup_ids.error is nothing to be no
+    set params to "[a"
+    set j to 0
+    while j < 2000
+        set params to params + " p" + to_text(j) + "=\"v\""
+        set j to j + 1
+    end
+    set params to params + "]"
+    expect length(bytes.from_text(params)) <= 65536 to be yes
+    set parsed_params to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - " + params + " tail")
+    expect parsed_params.ok to be yes
+    expect parsed_params.message to be "tail"
+    expect parsed_params.structured_data to be params
+    set dup_params to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - [a p0=\"1\" p0=\"2\"] tail")
+    expect dup_params.ok to be no
+    expect dup_params.error is nothing to be no
+end
+test "slice6: RFC3339 timestamps require T/t separator consistent with tokenization"
+    import sys_syslog_parse to S
+    set bad_5424 to S.parse_rfc5424("<34>1 2024-01-02 03:04:05Z host app - - - msg")
+    expect bad_5424.ok to be no
+    expect bad_5424.error is nothing to be no
+    expect bad_5424.timestamp_format to be nothing
+    set bad_3164 to S.parse_rfc3164("<34> 2024-01-02 03:04:05Z host app: msg")
+    expect bad_3164.ok to be no
+    expect bad_3164.error is nothing to be no
+    expect bad_3164.timestamp to be nothing
+    set good_upper to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - - msg")
+    expect good_upper.ok to be yes
+    expect good_upper.timestamp_format to be "rfc3339"
+    set good_lower to S.parse_rfc5424("<34>1 2024-01-02t03:04:05Z host app - - - msg")
+    expect good_lower.ok to be yes
+    expect good_lower.timestamp_format to be "rfc3339"
+end

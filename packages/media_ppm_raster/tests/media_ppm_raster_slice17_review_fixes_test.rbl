@@ -1,0 +1,365 @@
+// Slice 17 review remediation: exact bounded paged revocation bitmaps that
+// never over-revoke unrevoked gaps, fail closed at exact capacity, and
+// per-owner buffer lists so clear/revoke touch only that owner's buffers.
+
+test "slice17: sequential revocation beyond the old global cap never blocks future revocations"
+    import media_ppm_raster to M
+    M.clear_buffers()
+    set survivor to M.new_owner()
+    set survivor_canvas to M.new_buffer(1, 1, [1, 2, 3], survivor)
+    set first_revoked to ""
+    set last_revoked to ""
+    set index to 0
+    while index < 17000
+        set token to M.new_owner()
+        if index is 0 then
+            set first_revoked to token
+        end
+        if index is 16999 then
+            set last_revoked to token
+        end
+        M.revoke_owner(token)
+        set index to index + 1
+    end
+    expect M.get_pixel(survivor_canvas, 0, 0, survivor).b to be 3
+    for each revoked_token in [first_revoked, last_revoked]
+        set rejected to no
+        set message to ""
+        try
+            M.new_buffer(1, 1, [4, 5, 6], revoked_token)
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect text.contains(message, "owner capability is revoked") to be yes
+    end
+    // A fresh legitimate revocation still succeeds after the attack.
+    set fresh to M.new_owner()
+    set fresh_canvas to M.new_buffer(1, 1, [7, 8, 9], fresh)
+    M.revoke_owner(fresh)
+    set rejected to no
+    set message to ""
+    try
+        M.get_pixel(fresh_canvas, 0, 0, fresh)
+    catch error of Runtime
+        set rejected to yes
+        set message to to_text(error)
+    end
+    expect rejected to be yes
+    expect text.contains(message, "owner capability is revoked") to be yes
+    // Idempotent revocation remains a no-op and never exhausts anything.
+    M.revoke_owner(fresh)
+    M.clear_buffers(survivor)
+    M.clear_buffers()
+end
+
+test "slice17: revocation intervals stay exact over unrevoked gaps and ordering"
+    import media_ppm_raster to M
+    M.clear_buffers()
+    set older to M.new_owner()
+    set newer to M.new_owner()
+    set middle to M.new_owner()
+    // Revoking a newer token must never revoke an older surviving token.
+    M.revoke_owner(newer)
+    set older_canvas to M.new_buffer(1, 1, [10, 20, 30], older)
+    expect M.get_pixel(older_canvas, 0, 0, older).g to be 20
+    M.clear_buffers(older)
+    M.revoke_owner(middle)
+    // Alternating revoked/unrevoked token sequences leave every gap usable.
+    set live_tokens to []
+    set revoked_tokens to []
+    set index to 0
+    while index < 64
+        set a to M.new_owner()
+        set b to M.new_owner()
+        append("live_tokens", a)
+        append("revoked_tokens", b)
+        M.revoke_owner(b)
+        set index to index + 1
+    end
+    set index to 0
+    while index < 64
+        set live_owner to live_tokens[index]
+        set canvas to M.new_buffer(1, 1, [index % 256, 1, 2], live_owner)
+        expect M.get_pixel(canvas, 0, 0, live_owner).r to be index % 256
+        set rejected to no
+        try
+            M.new_buffer(1, 1, [1, 1, 1], revoked_tokens[index])
+        catch error of Runtime
+            set rejected to yes
+        end
+        expect rejected to be yes
+        M.clear_buffers(live_owner)
+        set index to index + 1
+    end
+    M.clear_buffers()
+end
+
+test "slice17: multi-buffer owner clear and selective delete release only owner-local state"
+    import media_ppm_raster to M
+    M.clear_buffers()
+    set owner_a to M.new_owner()
+    set owner_b to M.new_owner()
+    set handles_a to []
+    set index to 0
+    while index < 12
+        set canvas to M.new_buffer(1, 1, [index, index + 1, index + 2], owner_a)
+        append("handles_a", canvas.handle)
+        set index to index + 1
+    end
+    set keep_b to M.new_buffer(2, 1, [40, 50, 60], owner_b)
+    // Delete one middle buffer, then clear the rest of owner A.
+    M.delete_buffer({handle: handles_a[5]}, owner_a)
+    expect M._mpr_handle_is_retired(handles_a[5]) to be yes
+    M.clear_buffers(owner_a)
+    expect M._mpr_owner_index_of(owner_a) to be 0 - 1
+    set index to 0
+    while index < 12
+        expect M._mpr_handle_is_retired(handles_a[index]) to be yes
+        set index to index + 1
+    end
+    expect M.get_pixel(keep_b, 1, 0, owner_b).b to be 60
+    // Cleared (not revoked) capability can create fresh state.
+    set reopened to M.new_buffer(1, 1, [9, 8, 7], owner_a)
+    expect M.get_pixel(reopened, 0, 0, owner_a).r to be 9
+    M.clear_buffers(owner_a)
+    M.clear_buffers(owner_b)
+    M.clear_buffers()
+end
+
+test "slice17: revoking a multi-buffer owner preserves unrelated owners and releases quotas"
+    import media_ppm_raster to M
+    M.clear_buffers()
+    set owners to []
+    set index to 0
+    while index < 96
+        set owner to M.new_owner()
+        append("owners", owner)
+        set a to M.new_buffer(1, 1, [index % 256, 0, 0], owner)
+        set b to M.new_buffer(1, 1, [0, index % 256, 0], owner)
+        expect M.get_pixel(b, 0, 0, owner).g to be index % 256
+        set index to index + 1
+    end
+    // Revoke each owner one-by-one; remaining owners stay fully readable.
+    set index to 0
+    while index < 96
+        set owner to owners[index]
+        M.revoke_owner(owner)
+        set rejected to no
+        try
+            M.new_buffer(1, 1, [1, 2, 3], owner)
+        catch error of Runtime
+            set rejected to yes
+        end
+        expect rejected to be yes
+        if index + 1 < 96 then
+            set survivor to owners[index + 1]
+            set probe to M.new_buffer(1, 1, [3, 4, 5], survivor)
+            expect M.get_pixel(probe, 0, 0, survivor).b to be 5
+            M.delete_buffer(probe, survivor)
+        end
+        set index to index + 1
+    end
+    // Legacy label scopes remain rejected, and fresh authenticated
+    // capabilities still obtain independent scopes after all prior
+    // revocations released their buffers.
+    set legacy_rejected to no
+    set legacy_message to ""
+    try
+        M.new_buffer(1, 1, [1, 2, 3], "slice17-label-0")
+    catch error of Runtime
+        set legacy_rejected to yes
+        set legacy_message to to_text(error)
+    end
+    expect legacy_rejected to be yes
+    expect text.contains(legacy_message, "owner capability is invalid") to be yes
+    set fresh_owners to []
+    set label_index to 0
+    while label_index < 16
+        set label_owner to M.new_owner()
+        append("fresh_owners", label_owner)
+        set label_canvas to M.new_buffer(1, 1, [label_index, 0, 0], label_owner)
+        expect M.buffer_width(label_canvas, label_owner) to be 1
+        M.clear_buffers(label_owner)
+        set label_index to label_index + 1
+    end
+    M.clear_buffers()
+end
+
+test "slice17: sparse revocation overflow stays exact and never swallows live gaps"
+    import media_ppm_raster to M
+    M.clear_buffers()
+    set revoked_samples to []
+    set gap_owners to []
+    set index to 0
+    // Every revoked token is separated by an unrevoked token. This exceeds
+    // the old range cap many times over; exact representation must keep every
+    // interleaved live gap token usable and releasable.
+    while index < 600
+        set gap_owner to M.new_owner()
+        set revoked_owner to M.new_owner()
+        append("gap_owners", gap_owner)
+        if index is 0 or index is 299 or index is 599 then
+            append("revoked_samples", revoked_owner)
+        end
+        M.revoke_owner(revoked_owner)
+        set index to index + 1
+    end
+    for each revoked_owner in revoked_samples
+        set rejected to no
+        set message to ""
+        try
+            M.new_buffer(1, 1, [1, 2, 3], revoked_owner)
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect text.contains(message, "owner capability is revoked") to be yes
+    end
+    set index to 0
+    while index < length(gap_owners)
+        set gap_owner to gap_owners[index]
+        set gap_canvas to M.new_buffer(1, 1, [index % 256, 7, 9], gap_owner)
+        expect M.get_pixel(gap_canvas, 0, 0, gap_owner).g to be 7
+        M.delete_buffer(gap_canvas, gap_owner)
+        set reopened to M.new_buffer(1, 1, [1, 2, 3], gap_owner)
+        M.clear_buffers(gap_owner)
+        set index to index + 1
+    end
+    // Interleaved live owners can still be explicitly revoked after overflow.
+    set revoke_live to gap_owners[0]
+    set live_canvas to M.new_buffer(1, 1, [10, 11, 12], revoke_live)
+    M.revoke_owner(revoke_live)
+    set rejected to no
+    set message to ""
+    try
+        M.get_pixel(live_canvas, 0, 0, revoke_live)
+    catch error of Runtime
+        set rejected to yes
+        set message to to_text(error)
+    end
+    expect rejected to be yes
+    expect text.contains(message, "owner capability is revoked") to be yes
+    M.revoke_owner(revoke_live)
+    // Fresh issuance after overflow still works and can still be revoked.
+    set fresh to M.new_owner()
+    set canvas to M.new_buffer(1, 1, [4, 5, 6], fresh)
+    expect M.get_pixel(canvas, 0, 0, fresh).b to be 6
+    M.revoke_owner(fresh)
+    set rejected to no
+    set message to ""
+    try
+        M.get_pixel(canvas, 0, 0, fresh)
+    catch error of Runtime
+        set rejected to yes
+        set message to to_text(error)
+    end
+    expect rejected to be yes
+    expect text.contains(message, "owner capability is revoked") to be yes
+    M.clear_buffers()
+end
+
+test "slice17: overflow revocation never strands unrelated live buffers or quota"
+    import media_ppm_raster to M
+    M.clear_buffers()
+    set live_owners to []
+    set live_handles to []
+    set revoked_samples to []
+    set index to 0
+    while index < 600
+        set gap_owner to M.new_owner()
+        set revoked_owner to M.new_owner()
+        set gap_buffer to M.new_buffer(1, 1, [index % 256, 3, 5], gap_owner)
+        append("live_owners", gap_owner)
+        append("live_handles", gap_buffer.handle)
+        if index is 0 or index is 299 or index is 599 then
+            append("revoked_samples", revoked_owner)
+        end
+        M.revoke_owner(revoked_owner)
+        set index to index + 1
+    end
+    for each revoked_owner in revoked_samples
+        set rejected to no
+        set message to ""
+        try
+            M.new_buffer(1, 1, [1, 2, 3], revoked_owner)
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect text.contains(message, "owner capability is revoked") to be yes
+    end
+    set index to 0
+    while index < length(live_owners)
+        set live_owner to live_owners[index]
+        set live_handle to live_handles[index]
+        set live_canvas to {handle: live_handle}
+        expect M.get_pixel(live_canvas, 0, 0, live_owner).b to be 5
+        if index % 3 is 0 then
+            M.delete_buffer(live_canvas, live_owner)
+            set released to no
+            try
+                M.get_pixel(live_canvas, 0, 0, live_owner)
+            catch error of Runtime
+                set released to yes
+            end
+            expect released to be yes
+        else if index % 3 is 1 then
+            M.clear_buffers(live_owner)
+            set released to no
+            try
+                M.get_pixel(live_canvas, 0, 0, live_owner)
+            catch error of Runtime
+                set released to yes
+            end
+            expect released to be yes
+        else
+            M.clear_buffers(live_owner)
+            set reopened to M.new_buffer(1, 1, [8, 9, 10], live_owner)
+            expect M.get_pixel(reopened, 0, 0, live_owner).b to be 10
+            M.clear_buffers(live_owner)
+        end
+        set index to index + 1
+    end
+    // Explicit revocation of a live interleaved owner still succeeds and
+    // releases its already-live buffer even after the sparse overflow.
+    set revoke_live to live_owners[0]
+    set revoke_canvas to M.new_buffer(2, 1, [20, 21, 22], revoke_live)
+    M.revoke_owner(revoke_live)
+    set rejected to no
+    set message to ""
+    try
+        M.get_pixel(revoke_canvas, 1, 0, revoke_live)
+    catch error of Runtime
+        set rejected to yes
+        set message to to_text(error)
+    end
+    expect rejected to be yes
+    expect text.contains(message, "owner capability is revoked") to be yes
+    M.revoke_owner(revoke_live)
+    // Quota still works: fill a fresh owner with multiple buffers then clear.
+    set quota_owner to M.new_owner()
+    set quota_handles to []
+    set index to 0
+    while index < 32
+        set qbuf to M.new_buffer(1, 1, [index, 0, 0], quota_owner)
+        append("quota_handles", qbuf.handle)
+        set index to index + 1
+    end
+    M.clear_buffers(quota_owner)
+    set index to 0
+    while index < 32
+        set released to no
+        try
+            M.get_pixel({handle: quota_handles[index]}, 0, 0, quota_owner)
+        catch error of Runtime
+            set released to yes
+        end
+        expect released to be yes
+        set index to index + 1
+    end
+    M.clear_buffers()
+end

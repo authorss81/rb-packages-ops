@@ -1,0 +1,417 @@
+// Round-14 review hardening: the stream-state integrity tag is a process-local
+// keyed HMAC-SHA256, and the public stream_state_* API exercises the formerly
+// private state machine. Re-sealing a forged state with a public rolling-hash
+// formula, tampering sealed entries, or tampering pending body cursors must
+// still be rejected; UTF-8 byte caps above 4096 use bounded scalar preflight
+// and reject oversized multi-byte/grapheme inputs; and malformed elements in
+// over-cardinality chunk lists follow the documented O(1) length-cap contract.
+
+test "public stream_state API validates incrementally and enforces completion"
+    import media_ogg_page to P
+    set state to P.stream_state_init()
+    expect state.serials to be []
+    set page1 to P.build_page({body: [1, 2, 3], segments: [3], bos: yes, sequence: 0, serial: 7})
+    set page2 to P.build_page({body: [4, 5, 6], segments: [3], eos: yes, sequence: 1, serial: 7})
+    set split to P.parse_page_header(page1).header_size + 1
+    set part1 to []
+    set index to 0
+    while index < split
+        append("part1", page1[index])
+        set index to index + 1
+    end
+    set part2 to []
+    while index < length(page1)
+        append("part2", page1[index])
+        set index to index + 1
+    end
+    set stepped1 to P.stream_state_step(state, part1, nothing)
+    expect stepped1.ok to be yes
+    set state to stepped1.state
+    set stepped to P.stream_state_step(state, part2, stepped1.pending)
+    expect stepped.ok to be yes
+    expect length(stepped.state.seal) to be 64
+    set state to stepped.state
+    expect stepped.pending.buf to be []
+    expect state.serials to be [7]
+    expect P.stream_state_finish(state, nothing) to be no
+    expect P.stream_state_finish(state, nothing, {require_eos: no}) to be yes
+
+    set stepped2 to P.stream_state_step(state, page2, nothing)
+    expect stepped2.ok to be yes
+    expect P.stream_state_finish(stepped2.state, stepped2.pending) to be yes
+end
+
+test "forged, tampered, and rolling-hash re-sealed stream states raise"
+    import media_ogg_page to P
+    set page1 to P.build_page({body: [1, 2, 3], segments: [3], bos: yes, sequence: 0, serial: 7})
+    set page2 to P.build_page({body: [4, 5], segments: [2], eos: yes, sequence: 1, serial: 7})
+    set r1 to P.stream_state_step(P.stream_state_init(), page1, nothing)
+    expect r1.ok to be yes
+    expect length(r1.state.seal) to be 64
+
+    // A caller-fabricated non-empty state without a seal is rejected.
+    set fake_last to collections.defaultdict(nothing)
+    set fake_last to collections.put(fake_last, 7, {next_seq: 1, open_packet: no, ended: no, last_granule: 0})
+    set unsealed to {serials: [7], last: fake_last}
+    set caught_unsealed to no
+    try
+        set ignored to P.stream_state_step(unsealed, page2, nothing)
+    catch error of Runtime
+        set caught_unsealed to yes
+        expect text.contains(to_text(error), "provenance seal") to be yes
+    end
+    expect caught_unsealed to be yes
+
+    // A tampered entry invalidates the original seal.
+    set tampered_last to collections.defaultdict(nothing)
+    set tampered_last to collections.put(tampered_last, 7, {next_seq: 2, open_packet: no, ended: no, last_granule: 0})
+    set tampered to {serials: [7], last: tampered_last, seal: r1.state.seal}
+    set caught_tampered to no
+    try
+        set ignored to P.stream_state_step(tampered, page2, nothing)
+    catch error of Runtime
+        set caught_tampered to yes
+        expect text.contains(to_text(error), "provenance seal") to be yes
+    end
+    expect caught_tampered to be yes
+
+    // Re-sealing the exact canonical contents with a public unkeyed
+    // rolling-hash formula over the real v3 material is still rejected.
+    set material to "ogg-stream-state-v3|1|s:7:n:1:o0:e0:gx:0000000000000000"
+    set rolling_seal to hash_sha256(material)
+    expect length(rolling_seal) to be 64
+    set resealed to {serials: r1.state.serials, last: r1.state.last, seal: rolling_seal}
+    set caught_resealed to no
+    try
+        set ignored to P.stream_state_step(resealed, page2, nothing)
+    catch error of Runtime
+        set caught_resealed to yes
+        expect text.contains(to_text(error), "provenance seal") to be yes
+    end
+    expect caught_resealed to be yes
+
+    // The live state still completes normally after rejected forgeries.
+    set r2 to P.stream_state_step(r1.state, page2, nothing)
+    expect r2.ok to be yes
+    expect P.stream_state_finish(r2.state, r2.pending) to be yes
+end
+
+test "pending body cursors are authenticated and coarse after 512 bytes"
+    import media_ogg_page to P
+    set body to []
+    set index to 0
+    while index < 600
+        append("body", index % 251)
+        set index to index + 1
+    end
+    set page to P.build_page({body: body, bos: yes, eos: yes, sequence: 0, serial: 11})
+    set header_size to P.parse_page_header(page).header_size
+    set first_chunk to []
+    set index to 0
+    while index < header_size + 512
+        append("first_chunk", page[index])
+        set index to index + 1
+    end
+    set rest to []
+    while index < length(page)
+        append("rest", page[index])
+        set index to index + 1
+    end
+    set r1 to P.stream_state_step(P.stream_state_init(), first_chunk, nothing)
+    expect r1.ok to be yes
+    expect r1.pending.mode to be "body"
+    expect length(r1.pending.body_prefix) to be 512
+    expect r1.pending.remaining to be 88
+
+    // Tampering with the authenticated cursor header CRC is rejected.
+    set bad_pending to {
+        buf: [],
+        need: r1.pending.need,
+        owned: yes,
+        mode: "body",
+        header: r1.pending.header,
+        header_crc: r1.pending.header_crc + 1,
+        crc: r1.pending.crc,
+        stored: r1.pending.stored,
+        remaining: r1.pending.remaining,
+        total: r1.pending.total,
+        serial: r1.pending.serial,
+        sequence: r1.pending.sequence,
+        granule: r1.pending.granule,
+        bos: r1.pending.bos,
+        eos: r1.pending.eos,
+        continued: r1.pending.continued,
+        packet_count: r1.pending.packet_count,
+        last_segment: r1.pending.last_segment,
+        has_segments: r1.pending.has_segments,
+        body_prefix: r1.pending.body_prefix
+    }
+    set caught_cursor to no
+    try
+        set ignored to P.stream_state_step(r1.state, rest, bad_pending)
+    catch error of Runtime
+        set caught_cursor to yes
+        expect text.contains(to_text(error), "media_ogg_page") to be yes
+    end
+    expect caught_cursor to be yes
+
+    // A fully self-consistent forged body cursor (another valid header and
+    // prefix whose stored CRC matches its own body) is rejected because its
+    // seal is still bound to the original cursor bytes/state.
+    set forged_body to []
+    set index to 0
+    while index < 600
+        append("forged_body", (index * 7) % 251)
+        set index to index + 1
+    end
+    set forged_page to P.build_page({body: forged_body, bos: yes, eos: yes, sequence: 0, serial: 11})
+    expect length(forged_page) to be length(page)
+    set forged_prefix to []
+    set index to 0
+    while index < 512
+        append("forged_prefix", forged_page[header_size + index])
+        set index to index + 1
+    end
+    set forged_header to []
+    set index to 0
+    while index < header_size
+        append("forged_header", forged_page[index])
+        set index to index + 1
+    end
+    set forged_parsed to P.parse_page_header(forged_page)
+    expect forged_parsed.ok to be yes
+    set forged_pending to {
+        buf: [],
+        need: r1.pending.need,
+        owned: yes,
+        mode: "body",
+        header: forged_header,
+        header_crc: r1.pending.header_crc,
+        crc: r1.pending.header_crc,
+        stored: forged_parsed.stored_crc,
+        remaining: r1.pending.remaining,
+        total: r1.pending.total,
+        serial: r1.pending.serial,
+        sequence: r1.pending.sequence,
+        granule: r1.pending.granule,
+        bos: r1.pending.bos,
+        eos: r1.pending.eos,
+        continued: r1.pending.continued,
+        packet_count: r1.pending.packet_count,
+        last_segment: r1.pending.last_segment,
+        has_segments: r1.pending.has_segments,
+        body_prefix: forged_prefix,
+        seal: r1.pending.seal
+    }
+    set forged_rest to []
+    set index to 512
+    while index < length(forged_body)
+        append("forged_rest", forged_body[index])
+        set index to index + 1
+    end
+    set caught_forged to no
+    try
+        set ignored to P.stream_state_step(r1.state, forged_rest, forged_pending)
+    catch error of Runtime
+        set caught_forged to yes
+        expect text.contains(to_text(error), "provenance seal") to be yes
+    end
+    expect caught_forged to be yes
+
+    // Legacy unsealed pending records and bare lists are rejected outright.
+    set unsealed_record to {
+        buf: [],
+        need: r1.pending.need,
+        owned: yes,
+        mode: "body",
+        header: r1.pending.header,
+        header_crc: r1.pending.header_crc,
+        crc: r1.pending.crc,
+        stored: r1.pending.stored,
+        remaining: r1.pending.remaining,
+        total: r1.pending.total,
+        serial: r1.pending.serial,
+        sequence: r1.pending.sequence,
+        granule: r1.pending.granule,
+        bos: r1.pending.bos,
+        eos: r1.pending.eos,
+        continued: r1.pending.continued,
+        packet_count: r1.pending.packet_count,
+        last_segment: r1.pending.last_segment,
+        has_segments: r1.pending.has_segments,
+        body_prefix: r1.pending.body_prefix
+    }
+    set caught_unsealed_cursor to no
+    try
+        set ignored to P.stream_state_step(r1.state, rest, unsealed_record)
+    catch error of Runtime
+        set caught_unsealed_cursor to yes
+        expect text.contains(to_text(error), "provenance seal") to be yes
+    end
+    expect caught_unsealed_cursor to be yes
+    set caught_legacy_list to no
+    try
+        set ignored to P.stream_state_step(r1.state, rest, r1.pending.body_prefix)
+    catch error of Runtime
+        set caught_legacy_list to yes
+        expect text.contains(to_text(error), "legacy pending") to be yes
+    end
+    expect caught_legacy_list to be yes
+
+    // Tiny continuation chunks after the 512-byte prefix are rejected so a
+    // maximum page cannot be driven quadratically by one-byte continuations.
+    set tiny to [page[header_size + 512]]
+    set caught_tiny to no
+    try
+        set ignored to P.stream_state_step(r1.state, tiny, r1.pending)
+    catch error of Runtime
+        set caught_tiny to yes
+        expect text.contains(to_text(error), "at least 512 body bytes") to be yes
+    end
+    expect caught_tiny to be yes
+
+    // A coarse final continuation completes the cursor and sealed state.
+    set r2 to P.stream_state_step(r1.state, rest, r1.pending)
+    expect r2.ok to be yes
+    expect r2.pending.buf to be []
+    expect length(r2.state.seal) to be 64
+    expect P.stream_state_finish(r2.state, r2.pending) to be yes
+end
+
+test "UTF-8 byte caps above 4096 reject multi-byte and grapheme-cluster text"
+    import media_ogg_page to P
+    set accent to bytes.text([195, 169])
+    set wide_text to accent
+    set index to 0
+    while index < 15
+        set wide_text to wide_text + wide_text
+        set index to index + 1
+    end
+    // 32,768 two-byte scalars: character count is under the 65,307 CRC cap
+    // while encoded UTF-8 bytes are 65,536 and must be rejected.
+    expect length(wide_text) <= 65307 to be yes
+    expect P.validate_crc(wide_text) to be no
+    set caught_crc to no
+    try
+        set ignored to P.compute_crc32(wide_text, no)
+    catch error of Runtime
+        set caught_crc to yes
+        expect text.contains(to_text(error), "media_ogg_page") to be yes
+    end
+    expect caught_crc to be yes
+
+    // Multi-codepoint combining/grapheme cluster text is measured by encoded
+    // bytes, not by host character/cluster count.
+    set cluster to "e" + bytes.text([204, 129])
+    set cluster_text to cluster
+    set index to 0
+    while index < 14
+        set cluster_text to cluster_text + cluster_text
+        set index to index + 1
+    end
+    expect length(cluster_text) <= 65307 to be yes
+    expect P.validate_crc(cluster_text) to be no
+
+    // A non-ASCII input within the >4096 cap still takes the bounded scalar
+    // accounting path and succeeds.
+    set small_text to accent
+    set index to 0
+    while index < 11
+        set small_text to small_text + small_text
+        set index to index + 1
+    end
+    // 2,048 two-byte scalars = 4,096 bytes, at the accepted side of the cap.
+    set crc to P.compute_crc32(small_text, no)
+    expect is_number(crc) to be yes
+end
+
+test "over-cardinality malformed chunk lists return no by length rule"
+    import media_ogg_page to P
+    set malformed_chunk to [999]
+    set over_count to []
+    set index to 0
+    while index < 65536
+        append("over_count", malformed_chunk)
+        set index to index + 1
+    end
+    append("over_count", [123])
+    expect length(over_count) to be 65537
+    expect P.validate_crc_chunks(over_count) to be no
+    expect P.validate_stream_chunks(over_count) to be no
+    expect P.validate_crc_chunks(over_count, yes) to be no
+    expect P.validate_stream_chunks(over_count, {require_eos: no}) to be no
+end
+
+test "public page API remains available after internal helper privatization"
+    import media_ogg_page to P
+    set page to P.build_page({body: [1, 2, 3], segments: [3], bos: yes, eos: yes, sequence: 0, serial: 7})
+    set header to P.parse_page_header(page)
+    expect header.ok to be yes
+    expect header.body to be [1, 2, 3]
+    expect P.compute_crc32("123456789", no) to be 2309065087
+end
+
+test "failed stream_state_step chunks preserve original state and pending"
+    import media_ogg_page to P
+    set page1 to P.build_page({body: [1, 2, 3, 4], bos: yes, sequence: 0, serial: 21})
+    set page2 to P.build_page({body: [5, 6], eos: yes, sequence: 1, serial: 21})
+    set valid to P.stream_state_step(P.stream_state_init(), page1, nothing)
+    expect valid.ok to be yes
+    expect length(valid.state.seal) to be 64
+    set before_state to valid.state
+    set before_pending to valid.pending
+
+    // One valid page followed by a corrupt page: the valid prefix must not
+    // leak into the returned state, and the pending cursor must be preserved.
+    set corrupt to []
+    set index to 0
+    while index < length(page2)
+        if index is length(page2) - 1 then
+            append("corrupt", (page2[index] + 1) % 256)
+        else
+            append("corrupt", page2[index])
+        end
+        set index to index + 1
+    end
+    set mixed to []
+    set index to 0
+    while index < length(page2)
+        append("mixed", page2[index])
+        set index to index + 1
+    end
+    set index to 0
+    while index < length(corrupt)
+        append("mixed", corrupt[index])
+        set index to index + 1
+    end
+    set failed to P.stream_state_step(before_state, mixed, before_pending)
+    expect failed.ok to be no
+    expect failed.state.seal to be before_state.seal
+    expect failed.state.serials to be before_state.serials
+    expect failed.pending.seal to be before_pending.seal
+    expect failed.pending.need to be before_pending.need
+    expect failed.pending.buf to be before_pending.buf
+
+    // A bad chunk with a partial pending header cursor preserves that cursor.
+    set partial_chunk to []
+    set index to 0
+    while index < 5
+        append("partial_chunk", page2[index])
+        set index to index + 1
+    end
+    set partial to P.stream_state_step(before_state, partial_chunk, before_pending)
+    expect partial.ok to be yes
+    expect partial.pending.need to be 27
+    set bad_bytes to [8]
+    set index to 1
+    while index < 22
+        append("bad_bytes", 0)
+        set index to index + 1
+    end
+    set failed_partial to P.stream_state_step(partial.state, bad_bytes, partial.pending)
+    expect failed_partial.ok to be no
+    expect failed_partial.state.seal to be partial.state.seal
+    expect failed_partial.pending.seal to be partial.pending.seal
+    expect failed_partial.pending.need to be partial.pending.need
+    expect failed_partial.pending.buf to be partial.pending.buf
+end

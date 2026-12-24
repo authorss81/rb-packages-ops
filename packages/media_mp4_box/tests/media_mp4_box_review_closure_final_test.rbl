@@ -1,0 +1,205 @@
+// Final review-closure tests for media_mp4_box.
+//
+// Covers per-principal owner-capability quotas, safe eviction, explicit
+// revocation, global capability-table flood recovery, default-owner
+// normalization, O(1) size rejection before source hashing, and context
+// source-handle ownership propagation.
+
+test "review-final: same-label capabilities remain independent and revocable"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set first to M.create_owner_capability("cap-tenant")
+    set newest to first
+    set index to 0
+    while index < 40
+        set newest to M.create_owner_capability("cap-tenant")
+        set index to index + 1
+    end
+    // Minting same-label capabilities must not silently evict earlier tokens.
+    set first_box to M.parse_box_header(data, nothing, nothing, first)
+    expect M.payload_slice(first_box, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(first_box.source_handle, first) to be yes
+    set other to M.create_owner_capability("cap-other")
+    set box to M.parse_box_header(data, nothing, nothing, newest)
+    set other_box to M.parse_box_header(data, nothing, nothing, other)
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    expect M.payload_slice(other_box, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(box.source_handle, newest) to be yes
+    expect M.release_source_handle(other_box.source_handle, other) to be yes
+end
+
+test "review-final: owner capabilities can be explicitly revoked"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set cap to M.create_owner_capability("revoke-tenant")
+    set box to M.parse_box_header(data, nothing, nothing, cap)
+    expect M.revoke_owner_capability(cap) to be yes
+    expect M.revoke_owner_capability(cap) to be no
+    expect M.release_owner_capability(cap) to be no
+    set caught to no
+    set message to ""
+    try
+        M.parse_box_header(data, nothing, nothing, cap)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect text.index_of(message, "unknown or stale owner capability") is not nothing to be yes
+    expect M.release_source_handle(box.source_handle, cap) to be no
+    set fresh to M.create_owner_capability("revoke-tenant")
+    set fresh_box to M.parse_box_header(data, nothing, nothing, fresh)
+    expect M.release_source_handle(fresh_box.source_handle, fresh) to be yes
+    expect M.release_owner_capability(fresh) to be yes
+    expect M.revoke_capability(fresh) to be no
+    expect M.revoke_owner_capability(nothing) to be no
+    expect M.revoke_owner_capability(42) to be no
+    expect M.revoke_owner_capability({kind: "owner_capability", token: "moc-forged"}) to be no
+end
+
+test "review-final: capability flooding cannot exhaust issuance or evict live tokens"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    // A legitimate tenant mints its capability before the flood.
+    set legit to M.create_owner_capability("legit-tenant")
+    set first_flood to nothing
+    set successes to 0
+    set index to 0
+    while index < 300
+        set created to M.create_owner_capability("flood-" + to_text(index))
+        set successes to successes + 1
+        if first_flood is nothing then
+            set first_flood to created
+        end
+        set index to index + 1
+    end
+    // Self-authenticating tokens do not occupy a bounded global issue table.
+    expect successes to be 300
+    set box to M.parse_box_header(data, nothing, nothing, legit)
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(box.source_handle, legit) to be yes
+    expect M.parse_box_header(data, nothing, nothing, first_flood).type to be "free"
+    // A new tenant can always mint, even after the sustained flood.
+    set late to M.create_owner_capability("late-tenant")
+    set late_box to M.parse_box_header(data, nothing, nothing, late)
+    expect M.release_source_handle(late_box.source_handle, late) to be yes
+    expect M.revoke_owner_capability(first_flood) to be yes
+    expect M.revoke_owner_capability(first_flood) to be no
+    expect M.revoke_owner_capability(legit) to be yes
+end
+
+test "review-final: explicit default text is isolated from the implicit default owner"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set implicit to M.parse_box_header(data)
+    set explicit to M.parse_box_header(data, nothing, nothing, "default")
+    expect implicit.source_owner is "default" to be yes
+    expect explicit.source_owner is "default" to be yes
+    set full to M.read_full_box(data)
+    expect full.source_owner is "default" to be yes
+    // The implicit default is a module-private principal; the shared literal
+    // "default" label cannot release or evict its handles.
+    expect M.release_source_handle(implicit.source_handle, "default") to be no
+    expect M.release_source_handle(explicit.source_handle) to be no
+    expect M.release_source_handle(explicit.source_handle, "default") to be yes
+    expect M.release_source_handle(implicit.source_handle, nothing) to be yes
+    set again to M.parse_box_header(data, nothing, nothing, "default")
+    expect M.release_source_handle(again.source_handle, "default") to be yes
+    set context_none to M.create_iter_context(data, 0, 12)
+    set context_explicit to M.create_iter_context(data, 0, 12, "default")
+    expect context_none.context_owner is "default" to be yes
+    expect context_explicit.context_owner is "default" to be yes
+    expect M.iter_boxes_page(context_none, nothing, nothing, nothing, 10).count to be 1
+    expect M.iter_boxes_page(context_explicit, nothing, nothing, nothing, 10).count to be 1
+    expect M.release_iter_context(context_none) to be yes
+    expect M.release_iter_context(context_explicit) to be yes
+end
+
+test "review-final: oversized source mismatches are rejected before hashing"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set box to M.parse_box_header(data)
+    set huge_list to []
+    set index to 0
+    while index < 4096
+        append("huge_list", 0)
+        set index to index + 1
+    end
+    set forged_list to box
+    set forged_list.source_data to huge_list
+    set caught to no
+    set message to ""
+    try
+        M.payload_slice(forged_list, 0, 4)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect text.index_of(message, "source handle does not match its source buffer") is not nothing to be yes
+    set huge_text to ""
+    set index to 0
+    while index < 4096
+        set huge_text to huge_text + "x"
+        set index to index + 1
+    end
+    set forged_text to box
+    set forged_text.source_data to huge_text
+    set text_caught to no
+    set text_message to ""
+    try
+        M.payload_slice(forged_text, 0, 4)
+    catch error of Runtime failure
+        set text_caught to yes
+        set text_message to failure.message
+    end
+    expect text_caught to be yes
+    expect text.index_of(text_message, "source handle does not match its source buffer") is not nothing to be yes
+    set equal_sized to box
+    set equal_sized.source_data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 5]
+    set hash_caught to no
+    try
+        M.payload_slice(equal_sized, 0, 4)
+    catch error of Runtime failure
+        set hash_caught to yes
+    end
+    expect hash_caught to be yes
+    set container_data to [0, 0, 0, 16, 109, 111, 111, 118, 0, 0, 0, 8, 102, 114, 101, 101]
+    set parent to M.parse_box_header(container_data)
+    set parent_list_caught to no
+    set parent_message to ""
+    try
+        M.create_iter_context(huge_list, parent)
+    catch error of Runtime failure
+        set parent_list_caught to yes
+        set parent_message to failure.message
+    end
+    expect parent_list_caught to be yes
+    expect text.index_of(parent_message, "iteration parent is stale: buffer does not match parent record source") is not nothing to be yes
+    set parent_text_caught to no
+    try
+        M.create_iter_context(huge_text, parent)
+    catch error of Runtime failure
+        set parent_text_caught to yes
+    end
+    expect parent_text_caught to be yes
+end
+
+test "review-final: context creation charges temporary handles to the context owner"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set default_anchor to M.parse_box_header(data)
+    set anchor_handle to default_anchor.source_handle
+    set index to 0
+    while index < 31
+        set filler to M.parse_box_header(data)
+        set index to index + 1
+    end
+    set tenant_cap to M.create_owner_capability("context-tenant")
+    set context to M.create_iter_context(data, 0, 12, tenant_cap)
+    expect M.iter_boxes_page(context, nothing, nothing, nothing, 10).count to be 1
+    expect M.payload_slice(default_anchor, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(anchor_handle, nothing) to be yes
+    expect M.release_iter_context(context) to be yes
+    expect M.release_owner_capability(tenant_cap) to be yes
+end

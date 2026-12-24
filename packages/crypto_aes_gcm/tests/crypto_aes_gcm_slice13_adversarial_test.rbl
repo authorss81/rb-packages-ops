@@ -1,0 +1,618 @@
+// Slice 13 adversarial hardening coverage (black-box documented exports only):
+// 1. Indexed tracker state checksums reject altered historical entries
+//    (including on the >64-entry fast path), truncated but internally
+//    recomputed states, missing/stale checksums, and forged/removed seen
+//    index entries. Malformed/edited state fails closed before reuse or
+//    crypto work.
+// 2. Truncated-tag combined work accounting keeps the fixed 16-byte GHASH
+//    length block for caller tag_length 12..16; metadata documents that
+//    tag_bytes is validated separately and never substituted for the block.
+// 3. Quarantine metadata truthfully records that the acknowledgment marker is
+//    forgeable, not a capability, and cannot block deliberate callers.
+// 4. Extra/nested tracker fields are never serialized; oversized or malformed
+//    fixed fields and seen-index containers fail closed in bounded work.
+// 5. Internal tracker minting/checksum/HMAC helpers are unreachable from the
+//    import namespace, so callers cannot invoke them to mint forged state.
+
+test "slice13: indexed tracker state checksum rejects edited, truncated, recomputed, and seen-removed state"
+    import crypto_aes_gcm to A
+    import math
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set nonce to hex.decode("101112131415161718191a1b")
+    set nonce2 to hex.decode("101112131415161718191a1c")
+    set plaintext to bytes.from_text("slice13 tracker forged")
+    set fresh_nonce to [9, 9]
+
+    // Build a 66-entry indexed tracker through the documented tracked_encrypt
+    // export to cross the >64-entry fast path.
+    set big to A.aes_gcm_nonce_tracker(ack)
+    set index to 0
+    while index < 66
+        set big_nonce to [math.floor(index / 256), index % 256]
+        set big_step to A.aes_gcm_tracked_encrypt(big, key, big_nonce, [], nothing)
+        set big to big_step.tracker
+        set index to index + 1
+    end
+    expect big.count to be 66
+    expect length(big.entries) to be 66
+    expect big.indexed to be yes
+    expect is_text(big.state_mac) to be yes
+    expect length(big.state_mac) to be 64
+    // The indexed fast path still advances and rejects reuse normally.
+    set big_next_step to A.aes_gcm_tracked_encrypt(big, key, [7, 7], [], nothing)
+    set big_next to big_next_step.tracker
+    expect big_next.count to be 67
+    expect big_next.entries[65].chain to be big.digest
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(big, key, [0, 0], [], nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "nonce reuse rejected") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+
+    // Edit an early historical entry while leaving count, digest, last chain
+    // head, seen index, and state_mac untouched. The old fast path trusted all
+    // of those fields and accepted; the full-state checksum must reject.
+    set first_entry to big.entries[0]
+    set edited_key to []
+    set key_index to 0
+    while key_index < length(first_entry.key)
+        if key_index is 0 then
+            set edited_key to push(edited_key, (first_entry.key[0] + 1) % 256)
+        else
+            set edited_key to push(edited_key, first_entry.key[key_index])
+        end
+        set key_index to key_index + 1
+    end
+    set edited_entry to {
+        key: edited_key,
+        nonce: first_entry.nonce,
+        fingerprinted: yes,
+        chain: first_entry.chain
+    }
+    set edited_entries to []
+    set entry_index to 0
+    while entry_index < length(big.entries)
+        if entry_index is 0 then
+            set edited_entries to push(edited_entries, edited_entry)
+        else
+            set edited_entries to push(edited_entries, big.entries[entry_index])
+        end
+        set entry_index to entry_index + 1
+    end
+    set edited_candidate to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: edited_entries,
+        digest: big.digest,
+        count: big.count,
+        indexed: yes,
+        seen: big.seen,
+        state_mac: big.state_mac
+    }
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(edited_candidate, key, fresh_nonce, [], nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "authentication failed") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+
+    // Truncate an internally consistent two-entry history back to its first
+    // entry (recomputed count, digest, chain, and seen index), but omit the
+    // state checksum or replay the longer state's checksum. Both must fail.
+    set step1 to A.aes_gcm_tracked_encrypt(A.aes_gcm_nonce_tracker(ack), key, nonce, plaintext, nothing)
+    set step2 to A.aes_gcm_tracked_encrypt(step1.tracker, key, nonce2, plaintext, nothing)
+    expect step2.tracker.count to be 2
+    set truncated_base to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: step1.tracker.entries,
+        digest: step1.tracker.digest,
+        count: 1,
+        indexed: yes,
+        seen: step1.tracker.seen
+    }
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(truncated_base, key, fresh_nonce, [], nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "state authentication tag") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    set truncated_stale_mac to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: step1.tracker.entries,
+        digest: step1.tracker.digest,
+        count: 1,
+        indexed: yes,
+        seen: step1.tracker.seen,
+        state_mac: step2.tracker.state_mac
+    }
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(truncated_stale_mac, key, fresh_nonce, [], nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "authentication failed") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+
+    // Recompute the rolling digest over an edited entry and keep the old state
+    // checksum; this would pass the old count/last-chain/seen fast-path checks.
+    set step1_entry to step1.tracker.entries[0]
+    set recomputed_key to []
+    set key_index to 0
+    while key_index < length(step1_entry.key)
+        if key_index is 0 then
+            set recomputed_key to push(recomputed_key, (step1_entry.key[0] + 2) % 256)
+        else
+            set recomputed_key to push(recomputed_key, step1_entry.key[key_index])
+        end
+        set key_index to key_index + 1
+    end
+    set recomputed_entry to {
+        key: recomputed_key,
+        nonce: step1_entry.nonce,
+        fingerprinted: yes,
+        chain: step1_entry.chain
+    }
+    // Compute the rolling digest with the exact canonical step formula used by
+    // the implementation: SHA-256(previous_digest || "|" || hex(key) || "|" ||
+    // hex(nonce)). The length-prefixed full state MAC is computed separately
+    // below from the canonical fixed-field encoding.
+    set recomputed_digest to lowercase(hash_sha256("0000000000000000000000000000000000000000000000000000000000000000|" + hex.encode(recomputed_entry.key) + "|" + hex.encode(recomputed_entry.nonce)))
+    set recomputed_entry_final to {
+        key: recomputed_entry.key,
+        nonce: recomputed_entry.nonce,
+        fingerprinted: yes,
+        chain: recomputed_digest
+    }
+    set recomputed_pair_hex to hex.encode(recomputed_entry_final.nonce)
+    set recomputed_state_text to "crypto_aes_gcm:tracker-state:hmac_sha256:v7:count=1:seen=1:digest=" + recomputed_digest + "|entry:32:" + hex.encode(recomputed_entry_final.key) + ":32:" + recomputed_pair_hex + ":64:" + recomputed_digest + "|seen:32:" + recomputed_pair_hex
+    // A faithful attacker without the caller key can recompute the canonical
+    // state text and unkeyed digest, but cannot produce the derived-subkey
+    // HMAC state_mac; using the stale tag (or unkeyed hash) must fail closed.
+    set recomputed_unkeyed_mac to lowercase(hash_sha256(recomputed_state_text))
+    set recomputed_candidate to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: [recomputed_entry_final],
+        digest: recomputed_digest,
+        count: 1,
+        indexed: yes,
+        seen: step1.tracker.seen,
+        state_mac: recomputed_unkeyed_mac
+    }
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(recomputed_candidate, key, fresh_nonce, [], nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "authentication failed") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+
+    // Replace the seen index entry while keeping entries/digest/count/checksum;
+    // lookup would no longer find the used pair, so the checksum must reject
+    // before any reuse decision.
+    set forged_seen_entry to "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    set forged_seen_candidate to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: step1.tracker.entries,
+        digest: step1.tracker.digest,
+        count: 1,
+        indexed: yes,
+        seen: {factory: no, entries: [[forged_seen_entry, yes]]},
+        state_mac: step1.tracker.state_mac
+    }
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(forged_seen_candidate, key, nonce, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "authentication failed") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    // An indexed seen index missing an entry present in entries has a shape
+    // mismatch and fails closed with the specific seen-index error.
+    set missing_seen_candidate to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: step1.tracker.entries,
+        digest: step1.tracker.digest,
+        count: 1,
+        indexed: yes,
+        seen: {factory: no, entries: []},
+        state_mac: step1.tracker.state_mac
+    }
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(missing_seen_candidate, key, nonce2, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "seen index") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+
+    // Original valid tracker snapshots were never mutated and remain usable.
+    expect step1.tracker.count to be 1
+    expect step2.tracker.count to be 2
+    set step3 to A.aes_gcm_tracked_encrypt(step2.tracker, key, fresh_nonce, plaintext, nothing)
+    expect step3.tracker.count to be 3
+    expect step3.tracker.indexed to be yes
+end
+
+test "slice13: truncated-tag combined accounting keeps the fixed 16-byte length block"
+    import crypto_aes_gcm to A
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set nonce16 to hex.decode("00000000000000000000000000000000")
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set data to []
+    set index to 0
+    while index < 4096
+        set data to push(data, (index * 17 + 3) % 256)
+        set index to index + 1
+    end
+    set aad to []
+    set index to 0
+    while index < 4064
+        set aad to push(aad, 0)
+        set index to index + 1
+    end
+    // pad16(data)=4096, pad16(AAD)=4064, nonce16 J0 work=32,
+    // fixed length block=16 => exactly 8208 for every allowed tag_length 12..16.
+    set checked_tags to [12, 13, 14, 15, 16]
+    set tag_index to 0
+    while tag_index < length(checked_tags)
+        set tag_length to checked_tags[tag_index]
+        set exact to A.aes_gcm_educational_seal(key, nonce16, data, aad, tag_length, ack)
+        expect length(exact) to be 4096 + tag_length
+        expect A.aes_gcm_educational_open(key, nonce16, exact, aad, tag_length, ack) to be data
+        set tampered to []
+        set tamper_i to 0
+        while tamper_i < length(exact)
+            if tamper_i is length(exact) - 1 then
+                set tampered to push(tampered, (exact[tamper_i] + 1) % 256)
+            else
+                set tampered to push(tampered, exact[tamper_i])
+            end
+            set tamper_i to tamper_i + 1
+        end
+        set rejected to 0
+        try
+            A.aes_gcm_educational_open(key, nonce16, tampered, aad, tag_length, ack)
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_aes_gcm:") to be yes
+            expect contains(problem.message, "authentication failed") to be yes
+            set rejected to rejected + 1
+        end
+        expect rejected to be 1
+        set aad_over to push(aad, 0)
+        set rejected to 0
+        try
+            A.aes_gcm_educational_seal(key, nonce16, data, aad_over, tag_length, ack)
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_aes_gcm:") to be yes
+            expect contains(problem.message, "combined data") to be yes
+            set rejected to rejected + 1
+        end
+        expect rejected to be 1
+        set rejected to 0
+        try
+            A.aes_gcm_educational_open(key, nonce16, exact, aad_over, tag_length, ack)
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_aes_gcm:") to be yes
+            expect contains(problem.message, "combined data") to be yes
+            set rejected to rejected + 1
+        end
+        expect rejected to be 1
+        set tag_index to tag_index + 1
+    end
+    set boundary to A.aes_gcm_security_boundary()
+    expect contains(boundary.limits.combined_work_accounting, "fixed 16-byte length block") to be yes
+    expect contains(boundary.limits.combined_work_accounting, "always 16 bytes even when verifying truncated tags") to be yes
+    expect contains(boundary.limits.combined_work_accounting, "tag_bytes") to be yes
+    expect contains(boundary.limits.combined_work_accounting, "requested tag_length") to be yes
+    expect contains(boundary.limits.combined_work_accounting, "never substituted for the length block") to be yes
+end
+
+test "slice13: quarantine reports forgeable acknowledgment and cannot block deliberate callers"
+    import crypto_aes_gcm to A
+    set boundary to A.aes_gcm_security_boundary()
+    expect boundary.side_channel_policy.quarantine_enforcement_model is not nothing to be yes
+    expect boundary.side_channel_policy.quarantine_blocks_deliberate_caller to be no
+    expect boundary.side_channel_policy.quarantine_requires_external_deployment_policy to be yes
+    expect boundary.side_channel_policy.operational_backend_executable_after_forged_ack to be yes
+    expect boundary.side_channel_policy.acknowledgment_is_capability to be no
+    expect boundary.side_channel_policy.acknowledgment_forgeable to be yes
+    expect boundary.side_channel_policy.acknowledgment_security_boundary to be no
+    expect boundary.side_channel_policy.deliberate_misuse_prevented to be no
+    expect boundary.side_channel_policy.integration_misuse_prevented to be no
+    expect boundary.production_ready to be no
+    expect boundary.constant_time to be no
+    // A caller-constructed marker record is accepted by the educational API,
+    // demonstrating that the marker is not a capability boundary.
+    set forged_ack to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no
+    }
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set nonce to hex.decode("101112131415161718191a1b")
+    set plaintext to bytes.from_text("deliberate caller")
+    set result to A.aes_gcm_educational_encrypt(key, nonce, plaintext, nothing, forged_ack)
+    expect A.aes_gcm_educational_decrypt(key, nonce, result.ciphertext, result.tag, nothing, nothing, forged_ack) to be plaintext
+    // The production gate still fails closed for hosts that call it.
+    set rejected to 0
+    try
+        A.aes_gcm_require_production_safe()
+    catch error of Runtime problem
+        expect contains(problem.message, "quarantined as educational/non-production") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+end
+
+test "slice13: tracker serialization ignores extra fields and rejects oversized or nested records"
+    import crypto_aes_gcm to A
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set nonce to hex.decode("101112131415161718191a1b")
+    set nonce2 to hex.decode("101112131415161718191a1c")
+    set nonce3 to hex.decode("101112131415161718191a1d")
+    set plaintext to bytes.from_text("slice13 serialization probe")
+    set step to A.aes_gcm_tracked_encrypt(A.aes_gcm_nonce_tracker(ack), key, nonce, plaintext, nothing)
+
+    // Build a large nested extra value. Extra fields must be ignored by direct
+    // fixed-field access and never serialized by the state checksum.
+    set nested_extra to []
+    set index to 0
+    while index < 512
+        set nested_extra to push(nested_extra, {nested: [index, {inner: [index + 1, index + 2]}], label: "extra"})
+        set index to index + 1
+    end
+    set extra_tracker to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: step.tracker.entries,
+        digest: step.tracker.digest,
+        count: step.tracker.count,
+        indexed: yes,
+        seen: step.tracker.seen,
+        state_mac: step.tracker.state_mac,
+        key_macs: step.tracker.key_macs,
+        extra_nested: nested_extra
+    }
+    set next_step to A.aes_gcm_tracked_encrypt(extra_tracker, key, nonce2, plaintext, nothing)
+    expect next_step.tracker.count to be 2
+    expect length(next_step.tracker.entries) to be 2
+
+    // Extra nested fields on a fingerprinted entry are likewise ignored and
+    // the fixed key/nonce/chain checksum still validates.
+    set base_entry to step.tracker.entries[0]
+    set wide_entry to {
+        key: base_entry.key,
+        nonce: base_entry.nonce,
+        fingerprinted: yes,
+        chain: base_entry.chain,
+        extra_nested: nested_extra
+    }
+    set entry_extra_candidate to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: [wide_entry],
+        digest: step.tracker.digest,
+        count: 1,
+        indexed: yes,
+        seen: step.tracker.seen,
+        state_mac: step.tracker.state_mac,
+        key_macs: step.tracker.key_macs
+    }
+    set entry_extra_step to A.aes_gcm_tracked_encrypt(entry_extra_candidate, key, nonce3, plaintext, nothing)
+    expect entry_extra_step.tracker.count to be 2
+
+    // Malformed fixed fields (oversized nested key/nonce, huge nested seen
+    // item) must fail closed in bounded work without to_text serialization.
+    set malformed_entry to {
+        key: nested_extra,
+        nonce: base_entry.nonce,
+        fingerprinted: yes,
+        chain: base_entry.chain,
+        extra_nested: nested_extra
+    }
+    set malformed_entry_candidate to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: [malformed_entry],
+        digest: step.tracker.digest,
+        count: 1,
+        indexed: yes,
+        seen: step.tracker.seen,
+        state_mac: step.tracker.state_mac,
+        extra_nested: nested_extra
+    }
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(malformed_entry_candidate, key, nonce2, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "malformed entry") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+
+    set nested_seen_candidate to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: step.tracker.entries,
+        digest: step.tracker.digest,
+        count: 1,
+        indexed: yes,
+        seen: {factory: no, entries: [[nested_extra, yes]]},
+        state_mac: step.tracker.state_mac,
+        extra_nested: nested_extra
+    }
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(nested_seen_candidate, key, nonce2, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "seen index") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+
+    // Oversized seen-container and entries-container records fail closed by
+    // the explicit 1024-entry cap before any serialization/hash work.
+    set oversized_seen_items to []
+    set index to 0
+    while index < 1025
+        set oversized_seen_items to push(oversized_seen_items, ["0000000000000000000000000000000000000000000000000000000000000000", yes])
+        set index to index + 1
+    end
+    set oversized_seen_candidate to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: step.tracker.entries,
+        digest: step.tracker.digest,
+        count: 1,
+        indexed: yes,
+        seen: {factory: no, entries: oversized_seen_items},
+        state_mac: step.tracker.state_mac
+    }
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(oversized_seen_candidate, key, nonce2, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "seen index") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+
+    set oversized_entries to []
+    set index to 0
+    while index < 1025
+        set oversized_entries to push(oversized_entries, base_entry)
+        set index to index + 1
+    end
+    set oversized_entries_candidate to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: oversized_entries,
+        digest: step.tracker.digest,
+        count: 1,
+        indexed: yes,
+        seen: step.tracker.seen,
+        state_mac: step.tracker.state_mac,
+        extra_nested: nested_extra
+    }
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(oversized_entries_candidate, key, nonce2, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "maximum") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+
+    // Original valid tracker remains unchanged and usable after all failures.
+    expect step.tracker.count to be 1
+    set after to A.aes_gcm_tracked_encrypt(step.tracker, key, nonce2, plaintext, nothing)
+    expect after.tracker.count to be 2
+end
+
+test "slice13: internal tracker minting and checksum helpers are unreachable"
+    import crypto_aes_gcm to A
+    set unreachable to 0
+    try
+        set leaked to A._ag_tracker_register
+        set unreachable to unreachable - 1
+    catch error of Runtime problem
+        set unreachable to unreachable + 1
+    end
+    try
+        set leaked to A._ag_tracker_state_checksum
+        set unreachable to unreachable - 1
+    catch error of Runtime problem
+        set unreachable to unreachable + 1
+    end
+    try
+        set leaked to A._ag_tracker_state_mac
+        set unreachable to unreachable - 1
+    catch error of Runtime problem
+        set unreachable to unreachable + 1
+    end
+    try
+        set leaked to A._ag_tracker_header_state
+        set unreachable to unreachable - 1
+    catch error of Runtime problem
+        set unreachable to unreachable + 1
+    end
+    try
+        set leaked to A._ag_hmac_sha256_hex
+        set unreachable to unreachable - 1
+    catch error of Runtime problem
+        set unreachable to unreachable + 1
+    end
+    try
+        set leaked to A._ag_tracker_digest_over
+        set unreachable to unreachable - 1
+    catch error of Runtime problem
+        set unreachable to unreachable + 1
+    end
+    try
+        set leaked to A.ag_runtime
+        set unreachable to unreachable - 1
+    catch error of Runtime problem
+        set unreachable to unreachable + 1
+    end
+    try
+        set leaked to A._ag_runtime_secret_hex
+        set unreachable to unreachable - 1
+    catch error of Runtime problem
+        set unreachable to unreachable + 1
+    end
+    expect unreachable to be 8
+end
