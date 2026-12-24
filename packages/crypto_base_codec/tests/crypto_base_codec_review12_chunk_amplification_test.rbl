@@ -1,0 +1,142 @@
+// Review 12 hardening: caller-supplied micro chunk sizes must not turn
+// bounded-memory codecs into per-character/native-call amplification or
+// materialize log2(n) full merge layers at max caps. Visible policy values are
+// preserved while internal work granularity and merge memory stay bounded.
+
+test "review12: effective chunk sizes are clamped while visible policy is preserved"
+    import crypto_base_codec to C
+    C.reset_limits()
+    set defaults to C.get_limits()
+    set tiny to C.set_limits({chunk_size: 1, preflight_chunk_size: 1})
+    expect tiny.chunk_size to be 1
+    expect tiny.preflight_chunk_size to be 1
+    expect C.get_limits().chunk_size to be 1
+    expect C.get_limits().preflight_chunk_size to be 1
+    set effective_chunk to C._cbc_effective_chunk_size(tiny)
+    set effective_preflight to C._cbc_effective_preflight_chunk_size(tiny)
+    expect effective_chunk >= 4096 to be yes
+    expect effective_preflight >= 1024 to be yes
+    // Max-cap hex input (2,000,000 chars) is split into < 500 pieces and
+    // max-cap preflight scans into < 2,000 bounded slices.
+    set chunk_parts to math.floor((2000000 + effective_chunk - 1) / effective_chunk)
+    set preflight_parts to math.floor((2000000 + effective_preflight - 1) / effective_preflight)
+    expect chunk_parts <= 500 to be yes
+    expect preflight_parts <= 2000 to be yes
+    // Explicit contexts are clamped internally too without altering fields.
+    set ctx to C.limit_context({chunk_size: 1, preflight_chunk_size: 1, max_encoded_hex: 2000000, max_encoded: 2000000, max_decoded: 1000000})
+    expect ctx.chunk_size to be 1
+    expect C._cbc_effective_chunk_size(ctx) to be effective_chunk
+    expect C._cbc_effective_preflight_chunk_size(ctx) to be effective_preflight
+    expect C.reset_limits() to be defaults
+end
+
+test "review12: max-cap max-size inputs with chunk_size 1 and preflight_chunk_size 1 stay bounded"
+    import crypto_base_codec to C
+    to cbc_r12_fill(piece, chars)
+        set acc to piece
+        while length(acc) < chars
+            set acc to acc + acc
+        end
+        give back text.slice(acc, 0, chars)
+    end
+    to cbc_r12_elapsed(started)
+        set finished to time.now()
+        give back (finished.seconds - started.seconds) + (finished.nanoseconds - started.nanoseconds) / 1000000000
+    end
+    to cbc_r12_caught(action, fragment)
+        try
+            action()
+        catch error of Runtime failure
+            if contains(failure.message, "crypto_base_codec:") and contains(failure.message, fragment) then
+                give back yes
+            end
+            give back no
+        end
+        give back no
+    end
+    C.reset_limits()
+    set defaults to C.get_limits()
+    set tiny to C.set_limits({chunk_size: 1, preflight_chunk_size: 1})
+    expect tiny.chunk_size to be 1
+    expect tiny.preflight_chunk_size to be 1
+    // Max-cap valid hex decode.
+    set hex_text to cbc_r12_fill("0", 2000000)
+    expect length(hex_text) to be 2000000
+    set started to time.now()
+    set hex_bytes to C.decode_hex(hex_text, "bytes")
+    set elapsed_hex to cbc_r12_elapsed(started)
+    expect length(hex_bytes) to be 1000000
+    expect hex_bytes[0] to be 0
+    expect hex_bytes[999999] to be 0
+    expect elapsed_hex < 10 to be yes
+    // Max-cap multibyte preflight scans reject at the first symbol without
+    // per-character slicing.
+    set bad_hex to cbc_r12_fill("é", 2000000)
+    set started to time.now()
+    expect cbc_r12_caught(to
+        C.decode_hex(bad_hex, "bytes")
+    end, "invalid digit at position 0") to be yes
+    expect cbc_r12_elapsed(started) < 10 to be yes
+    set bad_b64 to cbc_r12_fill("é", 1333336)
+    set started to time.now()
+    expect cbc_r12_caught(to
+        C.decode_b64(bad_b64, "bytes")
+    end, "invalid character at position 0") to be yes
+    expect cbc_r12_elapsed(started) < 10 to be yes
+    set started to time.now()
+    expect cbc_r12_caught(to
+        C.decode_b64url(bad_b64, "bytes")
+    end, "invalid character at position 0") to be yes
+    expect cbc_r12_elapsed(started) < 10 to be yes
+    set bad_b32 to cbc_r12_fill("é", 1600000)
+    set started to time.now()
+    expect cbc_r12_caught(to
+        C.decode_b32(bad_b32, "bytes")
+    end, "invalid character at position 0") to be yes
+    expect cbc_r12_elapsed(started) < 10 to be yes
+    set started to time.now()
+    expect cbc_r12_caught(to
+        C.decode_b32hex(bad_b32, "bytes")
+    end, "invalid character at position 0") to be yes
+    expect cbc_r12_elapsed(started) < 10 to be yes
+    // Max-cap validators and max-size encoders also use bounded preflight
+    // slices despite preflight_chunk_size 1.
+    set zero_hex to cbc_r12_fill("0", 2000000)
+    set started to time.now()
+    expect C.is_valid_hex(zero_hex) to be yes
+    expect cbc_r12_elapsed(started) < 10 to be yes
+    set started to time.now()
+    expect C.best_effort_is_valid_hex(zero_hex) to be yes
+    expect cbc_r12_elapsed(started) < 10 to be yes
+    set max_text to cbc_r12_fill("é", 500000)
+    expect length(bytes.from_text(max_text)) to be 1000000
+    set started to time.now()
+    set encoded to C.encode_hex(max_text)
+    expect length(encoded) to be 2000000
+    expect cbc_r12_elapsed(started) < 10 to be yes
+    expect C.reset_limits() to be defaults
+end
+
+test "review12: streaming chunk merge preserves order and handles edge shapes"
+    import crypto_base_codec to C
+    expect C._cbc_merge_chunks([]) to be []
+    expect C._cbc_merge_chunks([[]]) to be []
+    expect C._cbc_merge_chunks([[1, 2, 3]]) to be [1, 2, 3]
+    expect C._cbc_merge_chunks([[1, 2], [3], [4, 5, 6]]) to be [1, 2, 3, 4, 5, 6]
+    expect C._cbc_merge_chunks([[], [1], [], [2, 3], []]) to be [1, 2, 3]
+    // Many equal-sized pieces exercise the streaming carry stack without
+    // pairwise all-layer materialization and preserve original order.
+    set chunks to []
+    set index to 0
+    while index < 2048
+        append("chunks", [index % 256])
+        set index to index + 1
+    end
+    set merged to C._cbc_merge_chunks(chunks)
+    expect length(merged) to be 2048
+    expect merged[0] to be 0
+    expect merged[1] to be 1
+    expect merged[255] to be 255
+    expect merged[256] to be 0
+    expect merged[2047] to be 255
+end
