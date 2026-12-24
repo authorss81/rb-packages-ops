@@ -495,6 +495,8 @@ resume_wip_checkpoint() {
         scoped_dir="packages/$target_name"
     elif [ "$TRACK" = "app" ] && [ -n "$target_name" ]; then
         scoped_dir="apps/$target_name"
+    elif [ "$TRACK" = "gui" ] && [ -n "$target_name" ]; then
+        scoped_dir="components/$target_name"
     fi
     if [ -n "$scoped_dir" ] && git -C "$TARGET_REPO" cat-file -e "FETCH_HEAD:$scoped_dir" >/dev/null 2>&1; then
         if git -C "$TARGET_REPO" checkout FETCH_HEAD -- "$scoped_dir" >/dev/null 2>&1; then
@@ -777,6 +779,21 @@ Rules:
 2. If apps/{target}/src/ already exists, READ its existing implementation first, preserve all working features/tests (never delete), and add the new production-hardening features + edge-case tests. Assume the architecture and implementation have flaws: actively hunt for architectural loopholes and known historical pitfalls/CVEs from other languages (C, Rust, Python, JS, Go, Ruby) that could similarly affect .rbl (integer/float overflow & precision, UTF-8 vs byte indexing, module/builtin shadowing, path traversal, ReDoS/unbounded loops, NaN/Inf/nil/empty inputs, aliasing/mutation, off-by-one), write failing tests exposing them, and fix both code and tests.
 3. Verify all tests pass using `rb test`.
 4. If blocked by missing core language/stdlib functionality, record `[BLOCKED_BY_CORE]` in docs/ledger/{target}.md (do not edit shared OUT_OF_SCOPE_FINDINGS_LEDGER.md).''')
+elif track == "gui":
+    print(f'''Build or harden pure-Redblue GUI component '{target}' ({pid}): {title}.
+Goal: {goal}
+Deliverables inside target-repo:
+- components/{target}/rb.toml (name, version, description, license = "MIT", targets = ["tui", "rbos-fb", "wasm"])
+- components/{target}/README.md
+- components/{target}/src/{target}.rbl (plus helper modules)
+- components/{target}/tests/{target}_test.rbl (thorough unit, layout/state edge-case, and integration assertions)
+Acceptance criteria:
+{accept}
+Rules:
+1. Write clean, idiomatic pure Redblue (.rbl) code without stubs or placeholders; support headless/TUI, rbos framebuffer, or WASM command-stream targets cleanly.
+2. If components/{target}/src/ already exists, READ its existing implementation first, preserve all working features/tests, and add hardening + edge-case tests (overflow, NaN/Inf/nil/empty inputs, UTF-8 vs byte indexing, zero-size/negative rects, unbounded loops, aliasing/mutation).
+3. Verify all tests pass using `rb test`.
+4. If genuinely blocked by a missing native windowing/GPU/runtime primitive in Redblue, record `[BLOCKED_BY_CORE]` in docs/ledger/{target}.md (do not edit shared OUT_OF_SCOPE_FINDINGS_LEDGER.md).''')
 elif track == "rbos":
     tier = phase.get("tier", 1)
     layer = phase.get("layer", 1)
@@ -914,6 +931,7 @@ PY
         local base removed=0 f
         case "$TRACK" in
             pkg) base="$TARGET_REPO/packages/$target_name" ;;
+            gui) base="$TARGET_REPO/components/$target_name" ;;
             *)   base="$TARGET_REPO/apps/$target_name" ;;
         esac
         [ -d "$base" ] || return 0
