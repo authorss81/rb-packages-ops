@@ -1,0 +1,206 @@
+// Review resource-control hardening: fail-closed key registry saturation
+// without silent live-handle eviction, reset descendant survival/revocation,
+// owner-label anti-squatting, bounded unkeyed revocation that cannot fail open,
+// stats sweeping expired handles, and strict word-type validation in
+// _b3_root_bytes.
+
+test "review hardening: live keyed state and reset descendant survive owner saturation"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set max_owner to B.blake3_limits().key_principal_quota
+    set parent to B.blake3_update(B.blake3_keyed_init_with_policy(key, "live-owner-cap", 300), "parent")
+    set descendant to B.blake3_reset(parent)
+    set parent_seal to parent.seal
+    expect parent.key_token to be descendant.key_token
+    // Fill the remaining bucket capacity with live handles.
+    set siblings to []
+    set index to 0
+    while index < max_owner - 1
+        set siblings to push(siblings, B.blake3_keyed_init_with_policy(key, "live-owner-cap", 300))
+        set index to index + 1
+    end
+    expect B.blake3_xof_result(parent, 1).ok to be yes
+    expect B.blake3_xof_result(descendant, 1).ok to be yes
+    expect hex.encode(B.blake3_finalize(parent)) to be B.blake3_keyed_hex(key, "parent")
+    expect hex.encode(B.blake3_finalize(descendant)) to be B.blake3_keyed_hex(key, "")
+    // A burst at the cap fails closed and evicts nothing, especially not the
+    // shared parent/reset lineage.
+    set caught to no
+    try
+        B.blake3_keyed_init_with_policy(key, "live-owner-cap", 300)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    expect parent.seal to be parent_seal
+    expect B.blake3_xof_result(parent, 1).ok to be yes
+    expect B.blake3_xof_result(descendant, 1).ok to be yes
+    expect B.blake3_xof_result(siblings[0], 1).ok to be yes
+    expect B.blake3_xof_result(siblings[max_owner - 2], 1).ok to be yes
+    // Explicit invalidation of a reset descendant revokes exactly its shared
+    // parent lineage; unrelated handles in the bucket remain live.
+    B.blake3_invalidate(descendant)
+    expect B.blake3_xof_result(parent, 1).kind to be "invalid_state"
+    expect B.blake3_xof_result(descendant, 1).kind to be "invalid_state"
+    expect B.blake3_xof_result(siblings[0], 1).ok to be yes
+    expect B.blake3_xof_result(siblings[max_owner - 2], 1).ok to be yes
+    // Capacity freed by the lineage invalidation becomes available explicitly.
+    set replacement to B.blake3_keyed_init_with_policy(key, "live-owner-cap", 300)
+    expect B.blake3_xof_result(replacement, 1).ok to be yes
+end
+
+test "review hardening: owner-label quota squatting is isolated by key material"
+    import crypto_blake3 to B
+    set attacker_key to "whats the Elvish word for friend"
+    set victim_key to "abcdefghijklmnopqrstuvwxyz012345"
+    set third_key to "0123456789abcdefghijklmnopqrstuv"
+    set max_owner to B.blake3_limits().key_principal_quota
+    set attacker_handles to []
+    set index to 0
+    while index < max_owner
+        set attacker_handles to push(attacker_handles, B.blake3_keyed_init_with_policy(attacker_key, "squat-label", 300))
+        set index to index + 1
+    end
+    // The victim's key shares the label but not the quota bucket.
+    set victim to B.blake3_update(B.blake3_keyed_init_with_policy(victim_key, "squat-label", 300), "victim")
+    set victim_child to B.blake3_reset(victim)
+    expect hex.encode(B.blake3_finalize(victim)) to be B.blake3_keyed_hex(victim_key, "victim")
+    expect B.blake3_xof_result(victim_child, 1).ok to be yes
+    expect B.blake3_xof_result(attacker_handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(attacker_handles[max_owner - 1], 1).ok to be yes
+    // Attacker remains capped; victim is not impacted by attacker burst.
+    set caught_attacker to no
+    try
+        B.blake3_keyed_init_with_policy(attacker_key, "squat-label", 300)
+    catch error of Runtime failure
+        set caught_attacker to yes
+    end
+    expect caught_attacker to be yes
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    // A third key under a fresh label can use the remaining global capacity.
+    set third to B.blake3_keyed_init_with_policy(third_key, "third-label", 300)
+    expect B.blake3_xof_result(third, 1).ok to be yes
+    // Fill the victim bucket too, then fill the remaining global capacity
+    // across fresh principals; global capacity is now exhausted and a fresh
+    // bucket fails closed without evicting any tenant.
+    set index to 1
+    while index < max_owner - 1
+        B.blake3_keyed_init_with_policy(victim_key, "squat-label", 300)
+        set index to index + 1
+    end
+    set live_total to B.blake3_registry_stats().handles
+    set target_total to B.blake3_limits().key_registry_max
+    set fill_index to 0
+    while live_total < target_total
+        B.blake3_keyed_init_with_policy(B.blake3_hash("resource-fill-" + to_text(fill_index)), "resource-fill", 300)
+        set live_total to live_total + 1
+        set fill_index to fill_index + 1
+    end
+    expect B.blake3_registry_stats().handles to be target_total
+    set fourth_caught to no
+    try
+        B.blake3_keyed_init_with_policy("another-key-0123456789abcdefghij", "fourth-label", 300)
+    catch error of Runtime failure
+        set fourth_caught to yes
+    end
+    expect fourth_caught to be yes
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    expect B.blake3_xof_result(attacker_handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(third, 1).ok to be yes
+    B.blake3_invalidate(victim_child)
+    expect B.blake3_xof_result(victim, 1).kind to be "invalid_state"
+    B.blake3_invalidate(third)
+end
+
+test "review hardening: unkeyed revocation saturation stays bounded and isolated"
+    import crypto_blake3 to B
+    set target to B.blake3_update(B.blake3_init(), [116, 111, 112, 45, 115, 101, 99, 114, 101, 116])
+    set old_unrelated to B.blake3_update(B.blake3_init(), "old-unrelated-plaintext")
+    expect B.blake3_xof_result(target, 1).ok to be yes
+    expect B.blake3_xof_result(old_unrelated, 1).ok to be yes
+    // Fill the bounded revocation window for the current unkeyed epoch via
+    // the public API only: no synthetic test seeding hook exists.
+    set index to 0
+    while index < 512
+        set filler to B.blake3_init()
+        B.blake3_invalidate(filler)
+        set index to index + 1
+    end
+    // The target is still live just before its own invalidation request.
+    expect B.blake3_xof_result(target, 1).ok to be yes
+    // Beyond the old bounded-list size, invalidation still revokes the exact
+    // target lineage through the bounded filter instead of failing open.
+    set marker to B.blake3_invalidate(target)
+    expect marker.kind to be "blake3_invalidated"
+    expect marker.buffer to be []
+    expect B.blake3_xof_result(target, 1).ok to be no
+    expect B.blake3_xof_result(target, 1).kind to be "invalid_state"
+    expect B.blake3_update_result(target, "x").ok to be no
+    set caught_finalize to no
+    try
+        B.blake3_finalize(target)
+    catch error of Runtime failure
+        set caught_finalize to yes
+    end
+    expect caught_finalize to be yes
+    // Revocation is scoped to the target lineage: unrelated live plaintext
+    // state survives any number of other callers' invalidations.
+    expect B.blake3_xof_result(old_unrelated, 1).ok to be yes
+    expect hex.encode(B.blake3_finalize(old_unrelated)) to be B.blake3_hex("old-unrelated-plaintext")
+    // Fresh handles minted afterwards work and can be revoked normally.
+    set fresh to B.blake3_update(B.blake3_init(), "fresh-epoch")
+    set survivor to B.blake3_update(B.blake3_init(), "fresh-survivor")
+    expect B.blake3_xof_result(fresh, 1).ok to be yes
+    expect hex.encode(B.blake3_finalize(fresh)) to be B.blake3_hex("fresh-epoch")
+    B.blake3_invalidate(fresh)
+    expect B.blake3_xof_result(fresh, 1).kind to be "invalid_state"
+    expect B.blake3_xof_result(survivor, 1).ok to be yes
+    expect hex.encode(B.blake3_finalize(survivor)) to be B.blake3_hex("fresh-survivor")
+end
+
+test "review hardening: registry stats sweeps expired handles before reporting"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set before to B.blake3_registry_stats()
+    set state to B.blake3_update(B.blake3_keyed_init_with_policy(key, "stats-owner", 0.12), "abc")
+    expect B.blake3_registry_stats().handles - before.handles to be 1
+    expect B.blake3_registry_stats("stats-owner").handles to be 1
+    // Advance past TTL without probing the state first.
+    time.sleep(0.22)
+    set after to B.blake3_registry_stats()
+    expect after.handles - before.handles to be 0
+    expect B.blake3_registry_stats("stats-owner").handles to be 0
+    expect B.blake3_registry_stats("stats-owner").owners to be 0
+    // The expired state is still rejected on every state entry point.
+    set result to B.blake3_xof_result(state, 1)
+    expect result.ok to be no
+    expect result.kind to be "invalid_state"
+end
+
+test "review hardening: malformed structural state fields fail closed"
+    import crypto_blake3 to B
+    set good to B.blake3_update(B.blake3_init(), "ok")
+    set bad_states to [
+        {kind: good.kind, key_token: good.key_token, chunk_counter_low: -1, chunk_counter_high: 0, cv_stack: [], buffer: [], seal: good.seal},
+        {kind: good.kind, key_token: good.key_token, chunk_counter_low: 4294967296, chunk_counter_high: 0, cv_stack: [], buffer: [], seal: good.seal},
+        {kind: good.kind, key_token: good.key_token, chunk_counter_low: 1.5, chunk_counter_high: 0, cv_stack: [], buffer: [], seal: good.seal},
+        {kind: good.kind, key_token: good.key_token, chunk_counter_low: 0, chunk_counter_high: -1, cv_stack: [], buffer: [], seal: good.seal},
+        {kind: good.kind, key_token: good.key_token, chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [[1, 2, 3, 4, 5, 6, 7, 8]], buffer: [], seal: good.seal},
+        {kind: good.kind, key_token: good.key_token, chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [[1, 2, 3, 4, 5, 6, 7, "8"]], buffer: [], seal: good.seal},
+        {kind: good.kind, key_token: good.key_token, chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [], buffer: [256], seal: good.seal},
+        {kind: good.kind, key_token: good.key_token, chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [], buffer: [1.5], seal: good.seal},
+        {kind: good.kind, key_token: good.key_token, chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [], buffer: [nothing], seal: good.seal},
+        {kind: good.kind, key_token: good.key_token, chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [], buffer: [], seal: []},
+        {kind: good.kind, key_token: good.key_token, chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [], buffer: [], seal: good.seal, key: [1, 2, 3]}
+    ]
+    set index to 0
+    while index < length(bad_states)
+        set result to B.blake3_xof_result(bad_states[index], 1)
+        expect result.ok to be no
+        expect result.kind to be "invalid_state"
+        expect result.bytes to be []
+        set index to index + 1
+    end
+    expect B.blake3_xof_result(good, 1).ok to be yes
+    B.blake3_invalidate(good)
+end

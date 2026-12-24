@@ -1,0 +1,186 @@
+// web_httparse - round-6 review fixes: budget-before-validation ordering, wide
+// record key caps, wide-record copy dedup, skip_start_line partial resume
+// state, and strict absolute-form authority grammar.
+
+test "skip_start_line partial results resume at committed boundaries"
+    import web_httparse to H
+    set source to "GET / HTTP/1.1\r\nHost: x\r\nX: y\r\n"
+    set partial_res to H.parse_headers(source, {skip_start_line: yes})
+    expect partial_res.status to be "partial"
+    expect partial_res.count to be 1
+    expect partial_res.consumed to be length("GET / HTTP/1.1\r\nHost: x\r\n")
+    expect partial_res.budget.start_line_skipped to be yes
+    set tail to text.slice(source, partial_res.consumed, length(source) - partial_res.consumed)
+    expect tail to be "X: y\r\n"
+    set resumed to H.parse_headers(tail + "\r\n", {skip_start_line: yes, state: partial_res.budget})
+    expect resumed.status to be "complete"
+    expect resumed.count to be 1
+    expect resumed.headers[0].name to be "X"
+    expect resumed.headers[0].value to be "y"
+    set resumed_self to H.parse_headers(tail + "\r\n", {state: partial_res})
+    expect resumed_self.status to be "complete"
+    expect resumed_self.headers[0].name to be "X"
+
+    set msg to "HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n"
+    set msg_partial to H.parse_message_headers(msg)
+    expect msg_partial.status to be "partial"
+    expect msg_partial.count to be 1
+    expect msg_partial.consumed to be length("HTTP/1.1 200 OK\r\nA: 1\r\n")
+    set msg_tail to text.slice(msg, msg_partial.consumed, length(msg) - msg_partial.consumed)
+    expect msg_tail to be "B: 2\r\n"
+    set msg_resumed to H.parse_message_headers(msg_tail + "\r\n", {state: msg_partial})
+    expect msg_resumed.status to be "complete"
+    expect msg_resumed.count to be 1
+    expect msg_resumed.headers[0].name to be "B"
+
+    // No committed headers still retries the full buffer including the start line.
+    set empty_commit to H.parse_headers("GET / HTTP/1.1\r\nHost: x\r\n", {skip_start_line: yes})
+    expect empty_commit.status to be "partial"
+    expect empty_commit.count to be 0
+    expect empty_commit.consumed to be 0
+    expect empty_commit.budget.start_line_skipped to be no
+    set full_retry to H.parse_headers("GET / HTTP/1.1\r\nHost: x\r\n\r\n", {skip_start_line: yes, state: empty_commit.budget})
+    expect full_retry.status to be "complete"
+    expect full_retry.headers[0].name to be "Host"
+
+    // Budget/state fields are present even on option and decode errors.
+    set bad_limit to H.parse_headers("Host: x\r\n\r\n", {max_headers: "bad"})
+    expect bad_limit.error_code to be "invalid_max_headers"
+    expect bad_limit.headers_seen to be 0
+    expect bad_limit.continuations_seen to be 0
+    expect bad_limit.lines_seen to be 0
+    expect bad_limit.budget.headers_seen to be 0
+    expect bad_limit.budget.continuations_seen to be 0
+    expect bad_limit.budget.lines_seen to be 0
+    expect bad_limit.budget.start_line_skipped to be no
+    set bad_decode to H.parse_headers([300])
+    expect bad_decode.error_code to be "invalid_byte"
+    expect bad_decode.budget.headers_seen to be 0
+    expect bad_decode.budget.continuations_seen to be 0
+    expect bad_decode.budget.lines_seen to be 0
+    expect bad_decode.budget.start_line_skipped to be no
+    set bad_input to H.parse_headers(42)
+    expect bad_input.error_code to be "invalid_input"
+    expect bad_input.budget.headers_seen to be 0
+    expect bad_input.budget.continuations_seen to be 0
+    expect bad_input.budget.lines_seen to be 0
+    expect bad_input.budget.start_line_skipped to be no
+end
+
+test "offset plus skip_start_line preserves partial resume boundaries"
+    import web_httparse to H
+    set prefix to "JUNK\r\n"
+    set offset to length(prefix)
+    set part_line to H.parse_headers(prefix + "GET / HTTP/1.1", {offset: offset, skip_start_line: yes})
+    expect part_line.status to be "partial"
+    expect part_line.consumed to be offset
+    set partial_msg to prefix + "GET / HTTP/1.1\r\nHost: x\r\n"
+    set partial_hdr to H.parse_headers(partial_msg, {offset: offset, skip_start_line: yes})
+    expect partial_hdr.status to be "partial"
+    expect partial_hdr.count to be 0
+    expect partial_hdr.consumed to be offset + length("GET / HTTP/1.1\r\n")
+    expect partial_hdr.budget.start_line_skipped to be yes
+    set tail to text.slice(partial_msg, partial_hdr.consumed, length(partial_msg) - partial_hdr.consumed)
+    expect tail to be "Host: x\r\n"
+    set resumed to H.parse_headers(tail + "\r\n", {skip_start_line: yes, state: partial_hdr.budget})
+    expect resumed.status to be "complete"
+    expect resumed.count to be 1
+    expect resumed.headers[0].name to be "Host"
+    expect resumed.headers[0].value to be "x"
+
+    // A skipped start line carried in state keeps the pending-header boundary.
+    set tailed to H.parse_headers("A: 1\r\nB: 2\r\nC: partial", {skip_start_line: yes, state: partial_hdr.budget})
+    expect tailed.status to be "partial"
+    expect tailed.count to be 1
+    expect tailed.headers[0].name to be "A"
+    expect tailed.consumed to be length("A: 1\r\n")
+    expect tailed.budget.start_line_skipped to be yes
+end
+
+test "absolute-form authority grammar rejects malformed hosts and ports"
+    import web_httparse to H
+    expect H.parse_request_line("GET http://example.test:65535/a HTTP/1.1\r\n").status to be "complete"
+    expect H.parse_request_line("GET http://[::1]:443/a HTTP/1.1\r\n").status to be "complete"
+    expect H.parse_request_line("GET http://user:pass@example.test:80/a HTTP/1.1\r\n").status to be "complete"
+    set bad_targets to [
+        "http://[::1/path",
+        "http://[::1]x/path",
+        "http://[abc]/path",
+        "http://::1/path",
+        "http://x:99999/path",
+        "http://x:65536/path",
+        "http://x:/path",
+        "http://x:abc/path",
+        "http://:80/path",
+        "http://@/path",
+        "http://a@b@example.test/path"
+    ]
+    for each target in bad_targets
+        set line to H.parse_request_line("GET " + target + " HTTP/1.1\r\n")
+        expect line.status to be "error"
+        expect line.error_code to be "invalid_target"
+    end
+    set skipped_bad to H.parse_headers("GET http://x:99999/path HTTP/1.1\r\nHost: x\r\n\r\n", {skip_start_line: yes})
+    expect skipped_bad.error_code to be "missing_colon"
+end
+
+test "framing budget runs before entry validation and rejects wide records fast"
+    import web_httparse to H
+    set name to "a"
+    while length(name) < 16384
+        set name to name + name
+    end
+    set name to text.slice(name, 0, 16384)
+    set headers to []
+    set hi to 0
+    while hi < 200
+        set headers to push(headers, {name: name, value: "v"})
+        set hi to hi + 1
+    end
+    set headers to push(headers, {value: "malformed"})
+    set cl to H.content_length(headers)
+    expect cl.error_code to be "header_budget_exceeded"
+
+    set wide_keys to ["name", "value"]
+    while length(wide_keys) < 8193
+        set wide_keys to push(wide_keys, "k" + to_text(length(wide_keys)))
+    end
+    set wide_vals to []
+    set vi to 0
+    while vi < length(wide_keys)
+        if vi is 0 then
+            set wide_vals to push(wide_vals, "X")
+        else if vi is 1 then
+            set wide_vals to push(wide_vals, "v")
+        else
+            set wide_vals to push(wide_vals, "z")
+        end
+        set vi to vi + 1
+    end
+    set wide_record to collections.namedtuple(wide_keys, wide_vals)
+    set wide_headers to [wide_record]
+    expect H.find_header(wide_headers, "x") to be nothing
+    expect H.header_values_detailed(wide_headers, "x").error_code to be "header_budget_exceeded"
+end
+
+test "wide metadata records copy with duplicate-key deduplication intact"
+    import web_httparse to H
+    set keys to ["name", "value"]
+    while length(keys) < 4098
+        set keys to push(keys, "k" + to_text(length(keys)))
+    end
+    set vals to ["X-Wide", "ok"]
+    while length(vals) < length(keys)
+        set vals to push(vals, "v" + to_text(length(vals)))
+    end
+    set record to collections.namedtuple(keys, vals)
+    set source to [record]
+    set found to H.find_header(source, "x-wide")
+    expect found.name to be "X-Wide"
+    expect found.value to be "ok"
+    expect collections.field(found, "k4097") to be "v4097"
+    set detailed to H.header_values_detailed(source, "x-wide")
+    expect detailed.ok to be yes
+    expect detailed.entries[0].value to be "ok"
+    expect collections.field(detailed.entries[0].header, "k4095") to be "v4095"
+end

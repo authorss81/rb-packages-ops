@@ -1,0 +1,420 @@
+// Additional pkg-130 edge/failure coverage for every exported crypto_blake3
+// function. These cases focus on byte-vs-scalar UTF-8 boundaries, typed-result
+// ordering, list aliasing, registry statistics scoping, and share/reset edges
+// that are complementary to the canonical and hardening suites.
+
+test "pkg130: limits, stats, and initializer edge contracts"
+    import crypto_blake3 to B
+    set limits to B.blake3_limits()
+    expect limits.max_output_bytes is math.floor(limits.max_output_bytes) to be yes
+    expect limits.max_input_bytes is math.floor(limits.max_input_bytes) to be yes
+    expect limits.max_seek is math.floor(limits.max_seek) to be yes
+    expect limits.key_length to be 32
+    expect limits.key_principal_quota * limits.key_min_principals <= limits.key_registry_max to be yes
+    // Mutating a returned nested table must never leak into the next call.
+    set fields to limits.state_fields
+    append("fields", "extra")
+    expect "extra" is in B.blake3_limits().state_fields to be no
+    set kinds to limits.state_kinds
+    append("kinds", "extra")
+    expect "extra" is in B.blake3_limits().state_kinds to be no
+
+    // Scoped registry stats count two distinct key principals using one label.
+    set owner_label to "pkg130-scoped-owner"
+    set before to B.blake3_registry_stats(owner_label)
+    expect before.handles to be 0
+    expect before.owners to be 0
+    set key_state to B.blake3_keyed_init_owned("whats the Elvish word for friend", owner_label)
+    set derive_state to B.blake3_derive_key_init_owned("pkg130-context", owner_label)
+    set during to B.blake3_registry_stats(owner_label)
+    expect during.handles to be 2
+    expect during.owners to be 2
+    B.blake3_invalidate(key_state)
+    B.blake3_invalidate(derive_state)
+    set after to B.blake3_registry_stats(owner_label)
+    expect after.handles to be 0
+    expect after.owners to be 0
+
+    // Invalid owner shapes fail closed on stats and never match a live bucket.
+    set bad_owners to ["", "key:", "key:pkg130", "ctx:", "ctx:pkg130", 0, 1.5, yes, no, [], {}, nothing]
+    set index to 0
+    while index < length(bad_owners)
+        if bad_owners[index] is not nothing then
+            set caught to no
+            try
+                B.blake3_registry_stats(bad_owners[index])
+            catch error of Runtime failure
+                set caught to yes
+            end
+            expect caught to be yes
+        end
+        set index to index + 1
+    end
+end
+
+test "pkg130: init, update, finalize, reset, invalidate lineage edges"
+    import crypto_blake3 to B
+    set first to B.blake3_init()
+    set second to B.blake3_init()
+    expect first.key_token is not second.key_token to be yes
+    expect hex.encode(B.blake3_finalize(first)) to be "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    expect hex.encode(B.blake3_finalize(second)) to be "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    B.blake3_invalidate(first)
+    expect B.blake3_update_result(first, "").kind to be "invalid_state"
+    expect hex.encode(B.blake3_finalize(second)) to be B.blake3_hex("")
+
+    // update_result failure kinds and original-state survival.
+    expect B.blake3_update_result(nothing, "x").kind to be "invalid_state"
+    expect B.blake3_update_result({kind: "blake3_state"}, "x").kind to be "invalid_state"
+    expect B.blake3_update_result(second, nothing).kind to be "invalid_data"
+    expect B.blake3_update_result(second, [65, 256]).kind to be "invalid_byte"
+    expect B.blake3_update_result(second, [65, [66]]).kind to be "invalid_byte"
+    expect B.blake3_update_result(second, [65, yes]).kind to be "invalid_byte"
+    expect B.blake3_update_result(second, {byte: 65}).kind to be "invalid_data"
+    set bad_update to B.blake3_update_result(second, [65, 256])
+    expect bad_update.ok to be no
+    expect bad_update.bytes to be []
+    expect hex.encode(B.blake3_finalize(second)) to be B.blake3_hex("")
+
+    // Empty update is accepted and preserves both state meaning and uniqueness.
+    set empty_update to B.blake3_update_result(second, [])
+    expect empty_update.ok to be yes
+    expect empty_update.bytes.seal to be second.seal
+    expect B.blake3_finalize(empty_update.bytes) to be B.blake3_finalize(second)
+
+    // update/finalize failure paths (throwing API) and alias safety.
+    set caught to no
+    try
+        B.blake3_update(second, nothing)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        B.blake3_finalize([97, 98, 99])
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+
+    // reset shares the lineage/handle, so invalidating reset revokes the root.
+    set root to B.blake3_update(B.blake3_init(), "abc")
+    set reset_state to B.blake3_reset(root)
+    expect hex.encode(B.blake3_finalize(root)) to be B.blake3_hex("abc")
+    expect hex.encode(B.blake3_finalize(reset_state)) to be B.blake3_hex("")
+    B.blake3_invalidate(reset_state)
+    expect B.blake3_xof_result(root, 1).kind to be "invalid_state"
+    expect B.blake3_xof_result(reset_state, 1).kind to be "invalid_state"
+    set marker to B.blake3_invalidate(B.blake3_init())
+    expect "seal" is in keys(marker) to be no
+    expect B.blake3_update_result(marker, "").kind to be "invalid_state"
+    set caught to no
+    try
+        B.blake3_invalidate(marker)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "pkg130: keyed and derive initializer UTF-8 byte boundaries"
+    import crypto_blake3 to B
+    set unicode_key to ""
+    set index to 0
+    while index < 16
+        set unicode_key to unicode_key + "é"
+        set index to index + 1
+    end
+    set unicode_key_bytes to bytes.from_text(unicode_key)
+    expect length(unicode_key_bytes) to be 32
+    set keyed_text_state to B.blake3_keyed_init(unicode_key)
+    set keyed_byte_state to B.blake3_keyed_init(unicode_key_bytes)
+    expect hex.encode(B.blake3_finalize(B.blake3_update(keyed_text_state, "abc"))) to be B.blake3_keyed_hex(unicode_key_bytes, "abc")
+    expect B.blake3_finalize(keyed_text_state) to be B.blake3_finalize(keyed_byte_state)
+    B.blake3_invalidate(keyed_text_state)
+    B.blake3_invalidate(keyed_byte_state)
+
+    // 17 two-byte scalars = 34 bytes: scalar count is not the key contract.
+    set overlong_key to unicode_key + "é"
+    set caught to no
+    try
+        B.blake3_keyed_init(overlong_key)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set bad_key_lists to [[], [0], [0, 0, 0], [256], [0, 1, 2, 3]]
+    set index to 0
+    while index < length(bad_key_lists)
+        set caught to no
+        try
+            B.blake3_keyed_init(bad_key_lists[index])
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+        set index to index + 1
+    end
+
+    // keyed_init_owned validates owner text independently of key bytes.
+    set owned to B.blake3_keyed_init_owned(unicode_key, "pkg130-owned")
+    expect hex.encode(B.blake3_finalize(owned)) to be B.blake3_keyed_hex(unicode_key_bytes, "")
+    B.blake3_invalidate(owned)
+    set bad_owners to ["", "key:pkg130", "ctx:pkg130", 7, yes, no, [], {}, nothing]
+    set index to 0
+    while index < length(bad_owners)
+        set caught to no
+        try
+            B.blake3_keyed_init_owned(unicode_key, bad_owners[index])
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+        set index to index + 1
+    end
+
+    // keyed_init_with_policy accepts the documented exact TTL maximum and
+    // rejects out-of-range/non-numeric TTLs without registering handles.
+    set stats_before to B.blake3_registry_stats()
+    set at_max_policy to B.blake3_keyed_init_with_policy(unicode_key, "pkg130-max", 3600)
+    expect B.blake3_xof_result(at_max_policy, 1).ok to be yes
+    B.blake3_invalidate(at_max_policy)
+    set bad_ttls to [0, -1, 3601, 3600.25, 1e308, "300", yes, no, [], {}, nothing]
+    set index to 0
+    while index < length(bad_ttls)
+        set caught to no
+        try
+            B.blake3_keyed_init_with_policy(unicode_key, "pkg130-bad-ttl", bad_ttls[index])
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+        set index to index + 1
+    end
+    expect B.blake3_registry_stats().handles to be stats_before.handles
+
+    // derive-key initializers validate UTF-8 context and TTL/owner policies.
+    set dstate to B.blake3_derive_key_init("clé-😀")
+    expect B.blake3_finalize(dstate) to be B.blake3_derive_key("clé-😀", "")
+    B.blake3_invalidate(dstate)
+    set caught to no
+    try
+        B.blake3_derive_key_init([256])
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set downed to B.blake3_derive_key_init_owned("pkg130-context", "pkg130-derive-owner")
+    expect B.blake3_finalize(downed) to be B.blake3_derive_key("pkg130-context", "")
+    B.blake3_invalidate(downed)
+    set dpolicy to B.blake3_derive_key_init_with_policy("pkg130-context", "pkg130-derive-policy", 3600)
+    expect B.blake3_xof_result(dpolicy, 1).ok to be yes
+    B.blake3_invalidate(dpolicy)
+    set bad_ttls2 to [0, 3601, "300", nothing]
+    set index to 0
+    while index < length(bad_ttls2)
+        set caught to no
+        try
+            B.blake3_derive_key_init_with_policy("pkg130-context", "pkg130-derive-policy", bad_ttls2[index])
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+        set index to index + 1
+    end
+end
+
+test "pkg130: one-shot hash/digest/hex and XOF edge failures"
+    import crypto_blake3 to B
+    set bad_data to [[yes], [no], [nothing], [[97]], {byte: 97}, 65, yes]
+    set index to 0
+    while index < length(bad_data)
+        set caught to no
+        try
+            B.blake3_hash(bad_data[index])
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+        set caught to no
+        try
+            B.blake3_digest(bad_data[index])
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+        set caught to no
+        try
+            B.blake3_hex(bad_data[index])
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+        set index to index + 1
+    end
+    set unicode_data to "é-😀"
+    expect B.blake3_digest(unicode_data) to be B.blake3_hash(bytes.from_text(unicode_data))
+    expect B.blake3_hex("abc") to be hex.encode(B.blake3_hash("abc"))
+    expect length(B.blake3_hash("abc")) to be 32
+
+    set state to B.blake3_update(B.blake3_init(), "abc")
+    expect B.blake3_xof(state, 0) to be []
+    expect B.blake3_xof_hex(state, 0) to be ""
+    expect B.blake3_xof(state, 0, B.blake3_limits().max_seek) to be []
+    set caught to no
+    try
+        B.blake3_xof(state, 1, B.blake3_limits().max_seek)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        B.blake3_xof([256], 1)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+
+    // Typed XOF result ordering and error kinds.
+    expect B.blake3_xof_result(nothing, -1).kind to be "invalid_output_length"
+    expect B.blake3_xof_result(nothing, 1).kind to be "invalid_data"
+    expect B.blake3_xof_result([256], 1).kind to be "invalid_byte"
+    expect B.blake3_xof_result({kind: "blake3_state"}, 1).kind to be "invalid_state"
+    expect B.blake3_xof_result(state, 0, B.blake3_limits().max_seek).ok to be yes
+    expect B.blake3_xof_result(state, 0, B.blake3_limits().max_seek).bytes to be []
+    expect B.blake3_xof_result(state, 1, B.blake3_limits().max_seek).kind to be "unsupported_range"
+    expect B.blake3_xof_result(state, 0, B.blake3_limits().max_seek + 1).kind to be "unsupported_range"
+    // Results are fresh byte lists: mutating a returned result never changes
+    // a later XOF call.
+    set xof_result to B.blake3_xof_result(state, 4)
+    expect xof_result.ok to be yes
+    expect xof_result.kind to be "ok"
+    set xbytes to xof_result.bytes
+    append("xbytes", 0)
+    expect length(xbytes) to be 5
+    expect length(B.blake3_xof_result(state, 4).bytes) to be 4
+end
+
+test "pkg130: keyed hash, verify, and XOF edge contracts"
+    import crypto_blake3 to B
+    set unicode_key to ""
+    set index to 0
+    while index < 16
+        set unicode_key to unicode_key + "é"
+        set index to index + 1
+    end
+    set key_bytes to bytes.from_text(unicode_key)
+    expect length(key_bytes) to be 32
+    expect B.blake3_keyed_hex(unicode_key, "abc") to be hex.encode(B.blake3_keyed_hash(key_bytes, "abc"))
+    expect length(B.blake3_keyed_hash(unicode_key, "abc")) to be 32
+    set input to [97, 98, 99]
+    set tag to B.blake3_keyed_hash(unicode_key, input)
+    expect input to be [97, 98, 99]
+    expect B.blake3_keyed_verify(unicode_key, input, tag) to be yes
+    expect B.blake3_keyed_verify_hex(unicode_key, input, hex.encode(tag)) to be yes
+    expect length(tag) to be 32
+    // Non-throwing verification contract for malformed keys/data/tags.
+    expect B.blake3_keyed_verify("short", "abc", tag) to be no
+    expect B.blake3_keyed_verify(unicode_key, [256], tag) to be no
+    expect B.blake3_keyed_verify(unicode_key, nothing, tag) to be no
+    expect B.blake3_keyed_verify(unicode_key, "abc", [1, 2, 3]) to be no
+    expect B.blake3_keyed_verify_hex(unicode_key, "abc", "zz") to be no
+    expect B.blake3_keyed_verify_hex(unicode_key, "abc", 42) to be no
+
+    // Keyed XOF prefix matches the 32-byte keyed digest and seek prefixes.
+    set stream0 to B.blake3_keyed_xof(unicode_key, "abc", 64)
+    expect length(stream0) to be 64
+    set first32 to B.blake3_keyed_xof(unicode_key, "abc", 32)
+    set index to 0
+    while index < 32
+        expect first32[index] to be stream0[index]
+        set index to index + 1
+    end
+    expect hex.encode(first32) to be B.blake3_keyed_hex(unicode_key, "abc")
+    set seeked to B.blake3_keyed_xof_seek(key_bytes, "abc", 12, 17)
+    set index to 0
+    while index < 12
+        expect seeked[index] to be stream0[17 + index]
+        set index to index + 1
+    end
+    expect B.blake3_keyed_xof(unicode_key, "abc", 0) to be []
+    expect B.blake3_keyed_xof_seek(unicode_key, "abc", 0, 64) to be []
+    set caught to no
+    try
+        B.blake3_keyed_xof(unicode_key, "abc", -1)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        B.blake3_keyed_xof_seek(unicode_key, "abc", 1, B.blake3_limits().max_seek)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+
+    // Typed keyed XOF result ordering and failure kinds.
+    set max_seek to B.blake3_limits().max_seek
+    expect B.blake3_keyed_xof_result("bad", nothing, -1, 0).kind to be "invalid_output_length"
+    expect B.blake3_keyed_xof_result("bad", nothing, 1, max_seek).kind to be "unsupported_range"
+    expect B.blake3_keyed_xof_result("bad", nothing, 1, 0).kind to be "invalid_key"
+    expect B.blake3_keyed_xof_result(unicode_key, nothing, 1, 0).kind to be "invalid_data"
+    expect B.blake3_keyed_xof_result(unicode_key, [256], 1, 0).kind to be "invalid_byte"
+    set zero_keyed to B.blake3_keyed_xof_result(unicode_key, "abc", 0, 0)
+    expect zero_keyed.ok to be yes
+    expect zero_keyed.bytes to be []
+end
+
+test "pkg130: derive_key, derive_key_hex, and derive_key_len edges"
+    import crypto_blake3 to B
+    set context to "clé-😀"
+    set material to [0, 255, 128]
+    set key_bytes to B.blake3_derive_key(context, material)
+    expect length(key_bytes) to be 32
+    expect B.blake3_derive_key_hex(context, material) to be hex.encode(key_bytes)
+    expect B.blake3_derive_key(bytes.from_text(context), material) to be key_bytes
+    expect B.blake3_derive_key(context, bytes.from_text("é-😀")) to be B.blake3_derive_key(context, "é-😀")
+    set caught to no
+    try
+        B.blake3_derive_key(nothing, "material")
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        B.blake3_derive_key_hex("ctx", [256])
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+
+    set len32 to B.blake3_derive_key_len(context, material, 32)
+    expect len32 to be key_bytes
+    set len64 to B.blake3_derive_key_len(context, material, 64)
+    expect length(len64) to be 64
+    set index to 0
+    while index < 32
+        expect len64[index] to be key_bytes[index]
+        set index to index + 1
+    end
+    expect B.blake3_derive_key_len(context, material, 0) to be []
+    set limits to B.blake3_limits()
+    set caught to no
+    try
+        B.blake3_derive_key_len(context, material, -1)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        B.blake3_derive_key_len(context, material, limits.max_output_bytes + 1)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+end

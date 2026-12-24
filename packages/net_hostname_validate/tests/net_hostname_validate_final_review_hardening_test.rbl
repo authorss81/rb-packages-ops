@@ -1,0 +1,248 @@
+// Final review hardening: module table encapsulation/immutability, independent
+// malformed UTF-8 byte-seam fuzzing (including the actual nhv_char_code /
+// nhv_codepoints seam), and differential SSRF/URL-parser host-category edges.
+//
+// Malformed UTF-8 limitation: Redblue's bytes_text refuses invalid UTF-8, so
+// malformed byte sequences cannot exist as Text values in public APIs. Public
+// entry points reject byte-list payloads at their is_text type guard; the
+// underlying UTF-8 decoder and nhv_char_code/nhv_codepoints seam are fuzzed
+// directly through bounded internal test seams.
+
+test "final review Unicode tables are encapsulated and caller mutations do not leak"
+    import net_hostname_validate to H
+    // Module constants are not exposed as importer properties.
+    set constant_blocked to no
+    try
+        set leaked to H.NHV_LOWER_RANGES
+    catch constant_error
+        set constant_blocked to yes
+    end
+    expect constant_blocked to be yes
+    set constant_blocked_bidi to no
+    try
+        set leaked_bidi to H.NHV_BIDI_CLASS_RANGES
+    catch constant_error_bidi
+        set constant_blocked_bidi to yes
+    end
+    expect constant_blocked_bidi to be yes
+    // Internal table-row helpers (removed from the export list) return
+    // independent copies, so mutating a result cannot corrupt live tables.
+    set row_a to H.nhv_uts46_multi_row(168)
+    expect row_a to be [168, 32, 776]
+    append("row_a", 999)
+    expect row_a to be [168, 32, 776, 999]
+    expect H.nhv_uts46_multi_row(168) to be [168, 32, 776]
+    set nfd_a to H.nhv_nfd_row(233)
+    expect nfd_a to be [233, 101, 769, -1, -1]
+    append("nfd_a", 42)
+    expect H.nhv_nfd_row(233) to be [233, 101, 769, -1, -1]
+    expect H.nhv_uts46_multi_row(nothing) to be nothing
+    expect H.nhv_uts46_multi_row("bad") to be nothing
+    expect H.nhv_nfd_row(nothing) to be nothing
+    expect H.nhv_nfd_row(1114112) to be nothing
+    expect H.hostname_test_unicode_table_checksums().nhv_uts46_multi is 51514244 to be yes
+    expect H.hostname_test_unicode_table_checksums().nhv_nfd is 751024481 to be yes
+    // Caller-owned lists cannot alter any table or later lookup result.
+    set caller_list to [65, 66]
+    append("caller_list", 67)
+    expect H.hostname_to_ascii("ABC") to be "abc"
+    expect H.hostname_is_valid("a\u200cb") to be no
+    expect H.hostname_to_ascii("क्‍ष") to be "xn--11b2ezcw70k"
+    expect H.hostname_is_valid("aא") to be no
+    expect H.hostname_test_unicode_table_checksums().nhv_lower to be 438774078
+    expect H.hostname_test_unicode_table_checksums().nhv_bidi_class to be 317707994
+end
+
+test "final review canonical ordering is stable through the public NFC pipeline"
+    import net_hostname_validate to H
+    // Stable ordering by combining class is observable through public IDNA.
+    expect H.hostname_to_ascii("a\u0301\u0323.example") to be H.hostname_to_ascii("a\u0323\u0301.example")
+    expect H.hostname_to_ascii("e\u0301.example") to be H.hostname_to_ascii("\u00E9.example")
+    // Over-long mark-heavy labels still fail closed through the public API.
+    set heavy to "a"
+    set idx to 0
+    while idx < 300
+        set heavy to heavy + "\u0301"
+        set idx to idx + 1
+    end
+    expect H.hostname_to_ascii(heavy) to be nothing
+    expect H.hostname_is_valid(heavy) to be no
+end
+
+test "final review malformed UTF-8 seams reject all invalid scalar boundaries"
+    import net_hostname_validate
+    // All one-byte sequences: ASCII valid, continuation/lead bytes invalid.
+    set byte_value to 0
+    while byte_value < 256
+        if byte_value < 128 then
+            expect net_hostname_validate.hostname_test_utf8_bytes_valid([byte_value]) to be yes
+            expect net_hostname_validate.hostname_test_char_code_from_bytes([byte_value]) to be byte_value
+        else
+            expect net_hostname_validate.hostname_test_utf8_bytes_valid([byte_value]) to be no
+            expect net_hostname_validate.hostname_test_char_code_from_bytes([byte_value]) to be -1
+        end
+        set byte_value to byte_value + 1
+    end
+    // Every 2-byte lead/length boundary, both minimum and maximum valid and
+    // one-below/one-above invalid continuations.
+    set two_cases to [
+        [[194, 128], 128], [[223, 191], 2047],
+        [[194, 127], -1], [[194, 192], -1], [[193, 191], -1],
+        [[224, 160, 128], 2048], [[237, 159, 191], 55295],
+        [[239, 191, 191], 65535], [[238, 128, 128], 57344],
+        [[224, 159, 191], -1], [[237, 160, 128], -1],
+        [[239, 192, 128], -1], [[240, 144, 128, 128], 65536],
+        [[244, 143, 191, 191], 1114111],
+        [[240, 143, 191, 191], -1], [[244, 144, 128, 128], -1],
+        [[240, 144, 128], -1], [[240, 144, 128, 128, 128], -1],
+        [[245, 128, 128, 128], -1], [[248, 136, 128, 128, 128], -1],
+        [[0], 0], [[65, 128], -1], [[128], -1], [[192, 128], -1],
+        [[224, 128, 175], -1], [[240, 128, 128, 128], -1],
+        [[255, 255, 255, 255], -1], [[65.5], -1], [[[65]], -1], [[-1], -1]
+    ]
+    for each pair in two_cases
+        set seq to pair[0]
+        set want to pair[1]
+        if want >= 0 then
+            expect net_hostname_validate.hostname_test_utf8_bytes_valid(seq) to be yes
+            expect net_hostname_validate.hostname_test_char_code_from_bytes(seq) to be want
+        else
+            expect net_hostname_validate.hostname_test_utf8_bytes_valid(seq) to be no
+            expect net_hostname_validate.hostname_test_char_code_from_bytes(seq) to be -1
+        end
+    end
+    // NUL is valid UTF-8 but a two-byte sequence is not a single character.
+    expect net_hostname_validate.hostname_test_utf8_bytes_valid([0, 65]) to be yes
+    expect net_hostname_validate.hostname_test_char_code_from_bytes([0, 65]) to be -1
+    // Public byte-list paths remain fail-closed on malformed sequences.
+    set malformed to [[128], [194], [224, 128, 175], [237, 160, 128], [240, 143, 191, 191], [244, 144, 128, 128], [65, 255]]
+    for each seq in malformed
+        expect net_hostname_validate.hostname_to_ascii(seq) to be nothing
+        expect net_hostname_validate.hostname_is_valid(seq) to be no
+        expect net_hostname_validate.hostname_split_labels(seq) to be nothing
+        expect net_hostname_validate.hostname_normalize(seq) to be nothing
+        expect net_hostname_validate.hostname_is_ip_literal(seq) to be yes
+        expect net_hostname_validate.hostname_is_numeric_host(seq) to be yes
+        expect net_hostname_validate.hostname_is_single_label(seq) to be yes
+        expect net_hostname_validate.hostname_is_fqdn(seq) to be no
+    end
+end
+
+test "final review nhv_char_code and nhv_codepoints seams decode valid UTF-8 independently"
+    import net_hostname_validate
+    expect net_hostname_validate.hostname_test_char_code("") to be -1
+    expect net_hostname_validate.hostname_test_char_code("A") to be 65
+    expect net_hostname_validate.hostname_test_char_code("é") to be 233
+    expect net_hostname_validate.hostname_test_char_code("例") to be 20363
+    expect net_hostname_validate.hostname_test_char_code("😀") to be 128512
+    expect net_hostname_validate.hostname_test_char_code(65) to be -1
+    expect net_hostname_validate.hostname_test_char_code([65]) to be -1
+    expect net_hostname_validate.hostname_test_codepoints("") to be []
+    expect net_hostname_validate.hostname_test_codepoints("Aé例😀") to be [65, 233, 20363, 128512]
+    expect net_hostname_validate.hostname_test_codepoints([65]) to be nothing
+    expect net_hostname_validate.hostname_test_codepoints(nothing) to be nothing
+    // Deterministic valid-UTF-8 sweep: encode scalars independently in the
+    // test, decode through the module seam, and check round-trip values.
+    set scalars to [0, 1, 127, 128, 233, 2047, 2048, 55295, 57344, 65535, 65536, 128512, 1114111]
+    set encoded_bytes to []
+    set expected_codepoints to []
+    for each scalar in scalars
+        if scalar < 128 then
+            set encoded_bytes to push(encoded_bytes, [scalar])
+        else
+            if scalar < 2048 then
+                set encoded_bytes to push(encoded_bytes, [192 + math.floor(scalar / 64), 128 + scalar % 64])
+            else
+                if scalar < 65536 then
+                    set encoded_bytes to push(encoded_bytes, [224 + math.floor(scalar / 4096), 128 + math.floor(scalar / 64) % 64, 128 + scalar % 64])
+                else
+                    set encoded_bytes to push(encoded_bytes, [240 + math.floor(scalar / 262144), 128 + math.floor(scalar / 4096) % 64, 128 + math.floor(scalar / 64) % 64, 128 + scalar % 64])
+                end
+            end
+        end
+        set expected_codepoints to push(expected_codepoints, scalar)
+    end
+    set combined_bytes to []
+    for each enc in encoded_bytes
+        for each b in enc
+            set combined_bytes to push(combined_bytes, b)
+        end
+    end
+    set combined_text to bytes_text(combined_bytes)
+    expect net_hostname_validate.hostname_test_codepoints(combined_text) to be expected_codepoints
+    // 1024/1025-octet bound fail-closed for both new seams.
+    set ascii_1024 to ""
+    set idx to 0
+    while idx < 1024
+        set ascii_1024 to ascii_1024 + "a"
+        set idx to idx + 1
+    end
+    expect length(net_hostname_validate.hostname_test_codepoints(ascii_1024)) to be 1024
+    expect net_hostname_validate.hostname_test_codepoints(ascii_1024 + "a") to be nothing
+    expect net_hostname_validate.hostname_test_char_code(ascii_1024) to be -1
+    expect net_hostname_validate.hostname_test_char_code(ascii_1024 + "a") to be -1
+end
+
+test "final review host-category predicates resist differential SSRF edge forms"
+    import net_hostname_validate to H
+    // IPv6 compression weight and bracket edge forms.
+    set ipv6_yes to ["::", "::1", "1::", "[::]", "[::1]", "[::1].", "::1:2:3:4:5:6:7", "1:2:3:4:5:6::8", "1:2:3:4:5::1.2.3.4", "::ffff:0:192.168.0.1", "::ffff:192.168.1.1", "1:2:3:4:5:6:7:8", "0001::1", "［::1］", "［：：１］", "::ffff:192.168.001.1"]
+    for each case in ipv6_yes
+        expect H.hostname_is_ip_literal(case) to be yes
+        expect H.hostname_is_fqdn(case) to be no
+        expect H.hostname_is_numeric_host(case) to be no
+        expect H.hostname_is_single_label(case) to be yes
+    end
+    set ipv6_no to [":::", "::::", "1:::2", "::1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::8", "1:2:3:4:5:6:7:8::", "::1.2.3.4:5", "1.2.3.4::", "::ffff:256.0.0.1", "1:2:3:4:5:6:7:1.2.3.4", "[::1", "::1]", "[::1]x", "[::1]..", "fe80::1%eth0", "[fe80::1%25eth0]", "[127.0.0.1]", "[]"]
+    for each case in ipv6_no
+        expect H.hostname_is_ip_literal(case) to be no
+        expect H.hostname_is_fqdn(case) to be no
+    end
+    // IPv4 dec-octet, legacy leading-zero/octal, mapped-separator and trailing-dot edges.
+    set ipv4_yes to ["0.0.0.0", "255.255.255.255", "127.0.0.1", "127.0.0.1.", "127。0。0。1", "１２７．０．０．１", "1\u00ad.2.3.4", "01.2.3.4", "001.2.3.4", "1.2.3.04", "0177.0.0.1", "1.2.3", "1.2.3.4.5", "1.2.3.", "256.0.0.1", "1.2.3.256"]
+    for each case in ipv4_yes
+        expect H.hostname_is_ip_literal(case) to be yes
+        expect H.hostname_is_numeric_host(case) to be yes
+        expect H.hostname_is_fqdn(case) to be no
+        expect H.hostname_is_single_label(case) to be yes
+    end
+    set ipv4_no to ["1.2.3.4..", "1.2.3.4:80", ".1.2.3.4", "example.123", "example.0x7f"]
+    for each case in ipv4_no
+        expect H.hostname_is_ip_literal(case) to be no
+        expect H.hostname_is_fqdn(case) to be no
+        expect H.hostname_is_single_label(case) to be no
+    end
+    // Numeric-host parser differentials: hex/octal/short forms and Unicode
+    // compatibility folding, including ignored soft hyphens.
+    set numeric_yes to ["0x7f.1", "0X7F.00", "127.1", "2130706433", "017700000001", "1.2.3.0x7f", "0x7f.1.", "０ｘ７ｆ。０。０。１", "0x7\u00adf.1", "0x7f.0x00"]
+    for each case in numeric_yes
+        expect H.hostname_is_numeric_host(case) to be yes
+        expect H.hostname_is_fqdn(case) to be no
+        expect H.hostname_is_single_label(case) to be yes
+    end
+    set numeric_no to ["0x", "0X", "0x.", "0x.1", "1.2.3.0x", "127.0.0.0x", "0xzz", "0x\u00ad", "1..2", ".1", "1.2.3.-4", "example.com", "example.123"]
+    for each case in numeric_no
+        expect H.hostname_is_numeric_host(case) to be no
+    end
+    // FQDN classification must not let mapped-dot, bracketed, or numeric TLD
+    // forms slip through as ordinary DNS names.
+    set fqdn_yes to ["example.com", "example.com.", "example。com", "1e100.net", "123.example", "example.0x", "example。0x", "a.0.b", "xn--mnchen-3ya.de"]
+    for each case in fqdn_yes
+        expect H.hostname_is_fqdn(case) to be yes
+        expect H.hostname_is_single_label(case) to be no
+    end
+    set fqdn_no to ["example", "localhost", "example.123", "example。123", "example.0x7f", "example.0177", "example.com:80", "example.com/path", "example.com ", " example.com", "example..com", "127.0.0.1", "[::1]", "0x7f.1", "2130706433"]
+    for each case in fqdn_no
+        expect H.hostname_is_fqdn(case) to be no
+    end
+    // Single-label classification is fail-closed for malformed inputs and
+    // exact for mapped trailing dots on ordinary names.
+    expect H.hostname_is_single_label("localhost") to be yes
+    expect H.hostname_is_single_label("LOCALHOST.") to be yes
+    expect H.hostname_is_single_label("münchen。") to be yes
+    expect H.hostname_is_single_label("a。b") to be no
+    expect H.hostname_is_single_label("\u00ad.") to be no
+    expect H.hostname_is_single_label("[::1]") to be yes
+    expect H.hostname_is_single_label(" example.com") to be yes
+    expect H.hostname_is_single_label("example.com\u0000") to be yes
+end

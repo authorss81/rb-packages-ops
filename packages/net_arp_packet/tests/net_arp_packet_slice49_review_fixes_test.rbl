@@ -1,0 +1,175 @@
+// Slice 49 review fixes for net_arp_packet (pkg-fix-331).
+// Regression coverage for auto-mode framing parity (no bare-IPv4 fallback),
+// explicit-format-only parse_arp auto mode, atomically key/value-bound record
+// admission, and shared-budget accounting on full-list alias scans.
+
+test "slice49 auto checksum framing matches parse_ethernet for over-length 802.3"
+    import net_arp_packet
+    // Valid IHL=6 bare IPv4 header whose bytes 12-13 (0x0028 = 40) collide
+    // with an over-length IEEE 802.3 declaration.
+    set overlong to [70, 0, 0, 42, 0, 1, 0, 0, 64, 6, 99, 63, 0, 40, 10, 99, 10, 0, 0, 2, 1, 1, 1, 1]
+    set index to 0
+    while index < 18
+        set overlong to push(overlong, 0)
+        set index to index + 1
+    end
+    expect length(overlong) to be 42
+    expect overlong[12] * 256 + overlong[13] to be 40
+    set parsed to net_arp_packet.parse_ethernet(overlong)
+    expect parsed.valid to be no
+    expect parsed.truncated to be yes
+    // Every auto entry point must agree with parse_ethernet: no bare-IPv4
+    // fallback is reachable from auto framing.
+    expect net_arp_packet.checksum_valid(overlong) to be no
+    expect net_arp_packet.checksum_valid(overlong, nothing) to be no
+    expect net_arp_packet.checksum_valid(overlong, 25407) to be no
+    expect net_arp_packet.checksum_valid(overlong, nothing, "auto") to be no
+    expect net_arp_packet.is_gratuitous_arp(overlong) to be no
+    set caught_parse to no
+    try
+        net_arp_packet.parse_arp(overlong)
+    catch parse_error
+        set caught_parse to yes
+    end
+    expect caught_parse to be yes
+    // Explicit bare-IPv4 formats retain the documented options contract.
+    expect net_arp_packet.checksum_valid(overlong, nothing, "bare_ipv4") to be yes
+    expect net_arp_packet.checksum_valid(overlong, 25407, "bare_ipv4") to be yes
+    expect net_arp_packet.checksum_valid(overlong, 25407, "ipv4") to be yes
+end
+
+test "slice49 parse_arp auto mode requires an explicit format"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set same_ip to [10, 0, 0, 2]
+    set bare to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: same_ip, target_mac: mac_t, target_ip: same_ip})
+
+    // The default call is no longer an unconditional dead path that rejects
+    // every input: it fails with an explicit diagnostic naming the formats.
+    set message to ""
+    set caught_default to no
+    try
+        net_arp_packet.parse_arp(bare)
+    catch error of Runtime
+        set caught_default to yes
+        set message to to_text(error.message)
+    end
+    expect caught_default to be yes
+    expect contains(message, "explicit") to be yes
+    expect contains(message, "bare/arp/raw") to be yes
+    expect contains(message, "parse_ethernet") to be yes
+
+    set caught_explicit_auto to no
+    try
+        net_arp_packet.parse_arp(bare, "auto")
+    catch auto_error
+        set caught_explicit_auto to yes
+    end
+    expect caught_explicit_auto to be yes
+
+    // Explicit bare formats remain fully functional for the same bytes.
+    expect net_arp_packet.parse_arp(bare, "bare").valid to be yes
+    expect net_arp_packet.parse_arp(bare, "arp").valid to be yes
+    expect net_arp_packet.parse_arp(bare, "raw").valid to be yes
+    expect net_arp_packet.checksum_valid(bare, nothing, "bare") to be yes
+
+    // Ethernet framing stays routed through parse_ethernet only.
+    set frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, payload: bare})
+    set caught_frame to no
+    try
+        net_arp_packet.parse_arp(frame)
+    catch frame_error
+        set caught_frame to yes
+    end
+    expect caught_frame to be yes
+    expect net_arp_packet.parse_ethernet(frame).valid to be yes
+end
+
+test "slice49 forged record cache values fail closed on every lookup"
+    import net_arp_packet
+    set record to {alpha: 1, beta: 2, gamma: 3}
+
+    // Names match the live key order but values are reordered: cached values
+    // are never trusted or returned, so field reads resolve the live bound
+    // values rather than the forged values belonging to other keys.
+    set swapped to {names: ["alpha", "beta", "gamma"], values: [3, 2, 1], admitted: yes}
+    expect net_arp_packet._npa_field_c(record, swapped, "alpha", "fallback") to be 1
+    expect net_arp_packet._npa_field_c(record, swapped, "beta", "fallback") to be 2
+    expect net_arp_packet._npa_field_c(record, swapped, "gamma", "fallback") to be 3
+
+    // A cache whose values belong to a different record also cannot leak its
+    // cached values into field reads.
+    set foreign to {names: ["alpha", "beta", "gamma"], values: [7, 8, 9], admitted: yes}
+    expect net_arp_packet._npa_field_c(record, foreign, "alpha", "fallback") to be 1
+
+    // A genuinely admitted view and a correctly bound forged cache resolve.
+    set admitted to net_arp_packet._npa_capped_keys(record)
+    expect is_record(admitted) to be yes
+    expect net_arp_packet._npa_field_c(record, admitted, "alpha", nothing) to be 1
+    expect net_arp_packet._npa_field_c(record, admitted, "gamma", nothing) to be 3
+    set bound to {names: ["alpha", "beta", "gamma"], values: [1, 2, 3], admitted: yes}
+    expect net_arp_packet._npa_field_c(record, bound, "beta", nothing) to be 2
+
+    // Legacy bare-list caches still verify key order and return live values.
+    expect net_arp_packet._npa_field_c(record, ["alpha", "beta", "gamma"], "beta", nothing) to be 2
+    expect net_arp_packet._npa_field_c(record, ["beta", "alpha", "gamma"], "alpha", "fallback") to be "fallback"
+end
+
+test "slice49 full-list alias scans consume the shared work budget"
+    import net_arp_packet
+    set zero_text to ""
+    set remaining to 65535
+    set piece to "\u0000"
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set zero_text to zero_text + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    set big to bytes.from_text(zero_text)
+    expect length(big) to be 65535
+
+    // Repeated aliases of one 65535-byte list can no longer scan the full list
+    // for free per alias: after the first two comparisons the shared budget
+    // rejects the next full-list scan instead of executing a scan per alias
+    // (128 aliases would otherwise perform ~16M+ list iterations).
+    set names to []
+    set values to []
+    set index to 0
+    while index < 4
+        set names to push(names, "a" + to_text(index))
+        set values to push(values, big)
+        set index to index + 1
+    end
+    set wide to collections.namedtuple(names, values)
+    set wide_cache to net_arp_packet._npa_capped_keys(wide)
+    expect is_record(wide_cache) to be yes
+    set caught_budget to no
+    try
+        net_arp_packet._npa_field_any_c(wide, wide_cache, names, nothing)
+    catch budget_error
+        set caught_budget to yes
+    end
+    expect caught_budget to be yes
+end
+
+test "slice49 admission re-reads keys so values stay bound to names"
+    import net_arp_packet
+    set record to {alpha: 1, beta: 2, gamma: 3}
+    set admitted to net_arp_packet._npa_capped_keys(record)
+    expect is_record(admitted) to be yes
+    expect admitted.admitted to be yes
+    expect admitted.names to be ["alpha", "beta", "gamma"]
+    expect admitted.values to be [1, 2, 3]
+    expect length(admitted.names) is length(admitted.values) to be yes
+
+    // The live record can still be read through the admitted names.
+    expect net_arp_packet._npa_field_c(record, admitted, "alpha", nothing) to be 1
+    expect net_arp_packet._npa_field_c(record, admitted, "beta", nothing) to be 2
+    expect net_arp_packet._npa_field_c(record, admitted, "gamma", nothing) to be 3
+    expect net_arp_packet._npa_field_c(record, admitted, "delta", "fallback") to be "fallback"
+end

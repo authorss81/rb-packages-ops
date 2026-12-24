@@ -1,0 +1,213 @@
+// Review round-15 hardening regressions:
+// - blanket global clear_registry cannot be authorized by caller assertions
+// - registry revocation reports actual removal and lifecycle paths assert it
+// - alias_guard fast path validates and canonicalizes aliases before hashing
+// - decimal inputs are bounded before comparison/modulo
+// - caller secrets must be long, diverse, non-periodic capability material
+
+test "global clear_registry rejects every self-asserted authorization"
+    import media_ebml_varint to E
+    set scope to "r15-global-clear"
+    set view to E.buffer_view([128, 129], {scope: scope})
+    set cursor to E.vint_cursor([128, 129], {scope: "r15-global-cursor"})
+    set attempts to [
+        {all: yes},
+        {all: yes, authorize: yes},
+        {all: yes, authorize: no},
+        {all: yes, confirm: yes},
+        {all: yes, authorization: "admin"},
+        {all: yes, identity: "root"},
+        {all: yes, secret: "caller-secret-for-deterministic-host-01"},
+        {all: yes, authorize: yes, confirm: yes, identity: "root", secret: "caller-secret-for-deterministic-host-01"},
+        {all: no},
+        {authorize: yes}
+    ]
+    for each attempt in attempts
+        set caught to no
+        try
+            set ignored to E.clear_registry(attempt)
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+        end
+        expect caught to be yes
+    end
+    expect E.verify_view(view).ok to be yes
+    expect E.cursor_next(cursor).record.value to be 0
+    expect E.clear_registry({scope: scope, token: view.token}).count to be 1
+    expect E.verify_view(view).ok to be no
+    expect E.clear_registry({scope: "r15-global-cursor", token: cursor.token}).count to be 1
+    expect E.release_cursor(cursor).released to be no
+end
+
+test "revocation paths stay atomic and report real removals"
+    import media_ebml_varint to E
+    set scope to "r15-revoke"
+    set view to E.buffer_view([128, 129], {scope: scope})
+    // Redaction revokes exactly the live plain view and drops its bytes.
+    set redacted to E.redact_view(view)
+    expect redacted.redacted to be yes
+    expect E.verify_view(view).ok to be no
+    expect E.verify_view(redacted).ok to be no
+    // A forged handle naming another scope cannot revoke the live handle.
+    set live to E.buffer_view([128, 129], {scope: scope})
+    set wrong_scope to {
+        kind: "media_ebml_varint.buffer_view",
+        token: live.token,
+        scope: "r15-other-scope",
+        length: 2,
+        data: [128, 129]
+    }
+    set caught to no
+    try
+        set ignored to E.redact_view(wrong_scope)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    expect E.verify_view(live).ok to be yes
+    // Replacement registration atomically consumes the old plain-view token.
+    set detached to E.detach_view(live)
+    expect detached.detached to be yes
+    expect detached.token is not live.token to be yes
+    expect E.verify_view(live).ok to be no
+    expect E.verify_view(detached).ok to be yes
+    // Cursor tokens are never consumed by plain-view lifecycle APIs.
+    set cursor to E.vint_cursor([128, 129], {scope: scope})
+    set caught_cursor to no
+    try
+        set ignored to E.redact_view(cursor)
+    catch error of Runtime failure
+        set caught_cursor to yes
+    end
+    expect caught_cursor to be yes
+    expect E.cursor_next(cursor).record.value to be 0
+    expect E.release_view(detached).released to be yes
+    expect E.release_cursor(cursor).released to be yes
+end
+
+test "alias_guard fast path rejects malformed aliases and accepts canonical equivalents"
+    import media_ebml_varint to E
+    set scope to "r15-alias-guard"
+    set view to E.buffer_view([128, 129], {scope: scope})
+    // Canonical number list with a valid guard decodes and verifies.
+    expect E.read_vint_at(view, 0).value to be 0
+    expect E.verify_view(view).ok to be yes
+    // Malformed representations carrying the genuine guard must not bypass
+    // strict byte validation through host list hash coercion.
+    set malformed_aliases to [
+        [128, yes],
+        [128, no],
+        [128, "129"],
+        [128, 1.5],
+        [128, -1],
+        [128, 256],
+        [128, decimal.from_text("129.5")]
+    ]
+    for each broken in malformed_aliases
+        set forged to {
+            kind: "media_ebml_varint.buffer_view",
+            token: view.token,
+            view_token: view.token,
+            handle: view.token,
+            scope: scope,
+            session: scope,
+            length: 2,
+            size: 2,
+            data: broken,
+            bytes: broken,
+            buffer: broken,
+            alias_guard: view.alias_guard
+        }
+        // Decode and deep alias validation both reject every malformed
+        // representation carrying the genuine guard.
+        set caught_read to no
+        try
+            set ignored to E.read_vint_at(forged, 0)
+        catch error of Runtime failure
+            set caught_read to yes
+        end
+        expect caught_read to be yes
+        expect E.verify_view(forged).ok to be no
+    end
+    // Equivalent decimal byte representations are canonicalized and accepted.
+    set decimal_alias to {
+        kind: "media_ebml_varint.buffer_view",
+        token: view.token,
+        scope: scope,
+        length: 2,
+        data: [decimal.from_text("128"), decimal.from_text("129")],
+        alias_guard: view.alias_guard
+    }
+    expect E.read_vint_at(decimal_alias, 0).value to be 0
+    expect E.verify_view(decimal_alias).ok to be yes
+    expect E.release_view(view).released to be yes
+end
+
+test "decimal inputs with bounded scale and oversized coefficients fail closed"
+    import media_ebml_varint to E
+    set fractional to decimal.from_text("0." + "123456789012345678")
+    set caught_fractional to no
+    try
+        set ignored to E.write_vint(fractional)
+    catch error of Runtime failure
+        set caught_fractional to yes
+        expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+    end
+    expect caught_fractional to be yes
+    set oversized to decimal.from_text("18446744073709551617")
+    set caught_oversized to no
+    try
+        set ignored to E.write_vint(oversized)
+    catch error of Runtime failure
+        set caught_oversized to yes
+        expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+    end
+    expect caught_oversized to be yes
+    set integral_zero_scale to decimal.from_text("1.000000000000000000")
+    expect E.write_vint(integral_zero_scale) to be [129]
+    set malformed_byte to decimal.from_text("128.5")
+    set caught_byte to no
+    try
+        set ignored to E.buffer_view([malformed_byte])
+    catch error of Runtime failure
+        set caught_byte to yes
+        expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+    end
+    expect caught_byte to be yes
+end
+
+test "caller secrets reject low-diversity and periodic patterns"
+    import media_ebml_varint to E
+    set scope to "r15-secret-entropy"
+    set weak_secrets to [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "abababababababababababababababab",
+        "abcdefghabcdefghabcdefghabcdefgh",
+        "12345678901234567890123456789012",
+        "short-secret",
+        "01234567890123456789012345678901",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
+    ]
+    for each weak in weak_secrets
+        set caught_view to no
+        try
+            set ignored to E.buffer_view([128], {scope: scope, secret: weak})
+        catch error of Runtime failure
+            set caught_view to yes
+            expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+        end
+        expect caught_view to be yes
+        set caught_cursor to no
+        try
+            set ignored to E.vint_cursor([128], {scope: scope, secret: weak})
+        catch error of Runtime failure
+            set caught_cursor to yes
+        end
+        expect caught_cursor to be yes
+    end
+    set strong to "caller-secret-for-deterministic-host-01"
+    set view to E.buffer_view([128], {scope: scope, secret: strong})
+    expect E.verify_view(view).verified to be yes
+    expect E.release_view(view).released to be yes
+end

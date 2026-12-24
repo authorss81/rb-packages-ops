@@ -1,0 +1,370 @@
+// Slice 8 review hardening: explicit policy isolation from mutable module
+// state, incomplete policy diagnostics through every entry point, reentrant
+// callback restoration, fixed-length byte-only constant-time comparison, and
+// malformed multibyte input classification under tight decoded limits.
+
+test "review8: explicit limit contexts are isolated from mutable module state"
+    import crypto_base_codec to C
+    to cbc_r8_raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            if contains(failure.message, "crypto_base_codec:") then
+                give back yes
+            end
+            give back no
+        end
+        give back no
+    end
+    C.reset_limits()
+    set defaults to C.get_limits()
+    set tightened to C.set_limits({max_encode_bytes: 2, max_encoded_b64: 4, max_encoded_b32: 4, max_encoded_hex: 2, max_encoded: 2, max_decoded: 1, chunk_size: 1, preflight_chunk_size: 1, max_option_length: 2, max_option_depth: 1})
+    expect tightened.max_encoded_hex to be 2
+    // limit_context starts from defaults, not the module-wide policy.
+    set ctx to C.limit_context({max_encoded_hex: 8})
+    expect ctx.max_encoded_hex to be 8
+    expect ctx.max_encode_bytes to be defaults.max_encode_bytes
+    expect ctx.max_encoded_b64 to be defaults.max_encoded_b64
+    expect ctx.max_encoded_b32 to be defaults.max_encoded_b32
+    expect ctx.max_encoded to be defaults.max_encoded
+    expect ctx.max_decoded to be defaults.max_decoded
+    expect ctx.chunk_size to be defaults.chunk_size
+    expect ctx.preflight_chunk_size to be defaults.preflight_chunk_size
+    expect ctx.max_option_length to be defaults.max_option_length
+    expect ctx.max_option_depth to be defaults.max_option_depth
+    expect C.limit_context(nothing) to be defaults
+    // Explicit context works despite a much tighter global policy.
+    expect C.encode_hex("abcd", nothing, ctx) to be "61626364"
+    expect C.decode_b64("Zm9v", "text", nothing, C.limit_context({max_encoded_b64: 8})) to be "foo"
+    // with_limit_context also passes a defaults-based isolated context.
+    set seen to nothing
+    set inside to C.with_limit_context({max_encoded_hex: 8}, to (local)
+        set seen to local
+        give back C.encode_hex("abcd", nothing, local)
+    end)
+    expect inside to be "61626364"
+    expect seen.max_encoded_b64 to be defaults.max_encoded_b64
+    expect seen.max_encode_bytes to be defaults.max_encode_bytes
+    // Explicit policy API never inherits module policy through nil.
+    expect cbc_r8_raises(to
+        C.with_limit_policy(nothing, to (local)
+            give back C.encode_hex("abcdefgh", nothing, local)
+        end)
+    end) to be yes
+    // Explicit contexts can still be used explicitly and do not mutate globals.
+    set explicit to C.limit_context({max_encoded_hex: 4})
+    expect C.with_limit_policy(explicit, to (local)
+        give back C.encode_hex("ab", nothing, local)
+    end) to be "6162"
+    expect C.get_limits() to be tightened
+    expect C.reset_limits() to be defaults
+end
+
+test "review8: reentrant callbacks keep explicit and scoped limits isolated"
+    import crypto_base_codec to C
+    to cbc_r8_raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            if contains(failure.message, "crypto_base_codec:") then
+                give back yes
+            end
+            give back no
+        end
+        give back no
+    end
+    C.reset_limits()
+    set defaults to C.get_limits()
+    // Inside a legacy scoped callback, limit_context still builds from
+    // defaults, but using a wider explicit context cannot escape the scope.
+    set explicit_during_scope to C.with_limits({max_encoded_hex: 2}, to
+        set explicit to C.limit_context({max_encoded_b64: 8})
+        expect explicit.max_encoded_hex to be defaults.max_encoded_hex
+        expect explicit.max_encode_bytes to be defaults.max_encode_bytes
+        expect cbc_r8_raises(to
+            C.encode_hex("abcdefgh", nothing, explicit)
+        end) to be yes
+        set narrow to C.limit_context({max_encoded_hex: 2})
+        give back C.encode_hex("a", nothing, narrow)
+    end)
+    expect explicit_during_scope to be "61"
+    expect C.get_limits() to be defaults
+    // Callback mutating global limits and raising still restores the outer
+    // scope, and explicit contexts inside must fit within the active ceiling.
+    set reentrant_message to ""
+    try
+        C.with_limits({max_encoded_hex: 4}, to
+            set inner_ctx to C.with_limit_context({max_encoded_b64: 4, max_encoded_hex: 4}, to (local)
+                set ignored to C.set_limits({max_decoded: 1})
+                expect local.max_decoded to be defaults.max_decoded
+                give back C.encode_b64("foo", yes, local)
+            end)
+            expect inner_ctx to be "Zm9v"
+            // Explicit callback scopes isolate global mutations and restore
+            // the outer callback snapshot on exit.
+            expect C.get_limits().max_decoded to be defaults.max_decoded
+            C.with_limits({max_encoded_b32: 4}, to
+                give back C.set_limits({max_encode_bytes: 1})
+            end)
+            // Nested scope restores the outer callback's snapshot, discarding
+            // the inner reentrant set_limits mutation.
+            expect C.get_limits().max_encode_bytes to be defaults.max_encode_bytes
+            expect C.get_limits().max_decoded to be defaults.max_decoded
+            C.decode_hex("000102")
+        end)
+    catch error of Runtime failure
+        set reentrant_message to failure.message
+    end
+    expect contains(reentrant_message, "must be at most") to be yes
+    // Outer with_limits finally restored the pre-callback defaults.
+    expect C.get_limits() to be defaults
+    // Explicit with_limit_context callback raising leaves module state alone
+    // when it does not mutate global limits itself.
+    expect cbc_r8_raises(to
+        C.with_limit_context({max_encoded_hex: 2}, to (local)
+            C.encode_hex("abc", nothing, local)
+        end)
+    end) to be yes
+    expect C.get_limits() to be defaults
+    // A callback may tighten global limits while running, but the mutation
+    // is isolated to the callback and an explicit local context is still
+    // isolated from it.
+    set isolated_after_mutation to C.with_limit_context({max_encoded_b64: 8}, to (local)
+        set ignored to C.set_limits({max_decoded: 1})
+        expect local.max_decoded to be defaults.max_decoded
+        expect C.get_limits().max_decoded to be 1
+        give back C.encode_b64("foo", yes, local)
+    end)
+    expect isolated_after_mutation to be "Zm9v"
+    expect C.get_limits().max_decoded to be defaults.max_decoded
+    expect C.reset_limits() to be defaults
+end
+
+test "review8: incomplete policies fail with package diagnostics across entry points"
+    import crypto_base_codec to C
+    to cbc_r8_error(action)
+        try
+            action()
+        catch error of Runtime failure
+            give back failure.message
+        end
+        give back ""
+    end
+    C.reset_limits()
+    set names to ["max_encode_bytes", "max_encoded_b64", "max_encoded_b32", "max_encoded_hex", "max_encoded", "max_decoded", "chunk_size", "preflight_chunk_size", "max_option_length", "max_option_depth"]
+    set values to [100, 100, 100, 100, 100, 100, 16, 16, 16, 4]
+    to cbc_r8_missing(skip_index)
+        set kept_names to []
+        set kept_values to []
+        set index to 0
+        while index < length(names)
+            if index is not skip_index then
+                append("kept_names", names[index])
+                append("kept_values", values[index])
+            end
+            set index to index + 1
+        end
+        give back collections.namedtuple(kept_names, kept_values)
+    end
+    set incomplete_cases to [{}]
+    set index to 0
+    while index < length(names)
+        append("incomplete_cases", cbc_r8_missing(index))
+        set index to index + 1
+    end
+    for each incomplete in incomplete_cases
+        // Direct codec entry point.
+        set codec_error to cbc_r8_error(to
+            C.encode_hex("ab", nothing, incomplete)
+        end)
+        expect contains(codec_error, "crypto_base_codec:") to be yes
+        expect contains(codec_error, "limit context is incomplete") to be yes
+        // Validator entry point.
+        set validator_error to cbc_r8_error(to
+            C.is_valid_b64("Zm9v", no, incomplete)
+        end)
+        expect contains(validator_error, "crypto_base_codec:") to be yes
+        expect contains(validator_error, "limit context is incomplete") to be yes
+        // Generic decoder entry point.
+        set generic_error to cbc_r8_error(to
+            C.decode_b64_generic("Zm9v", "bytes", nothing, incomplete)
+        end)
+        expect contains(generic_error, "crypto_base_codec:") to be yes
+        expect contains(generic_error, "limit context is incomplete") to be yes
+        expect contains(generic_error, "invalid encoded input") to be no
+        // Explicit policy callback entry point.
+        set policy_error to cbc_r8_error(to
+            C.with_limit_policy(incomplete, to (local)
+                give back C.encode_hex("ab", nothing, local)
+            end)
+        end)
+        expect contains(policy_error, "crypto_base_codec:") to be yes
+        expect contains(policy_error, "limit context is incomplete") to be yes
+    end
+    expect C.reset_limits() to be C.get_limits()
+end
+
+test "review8: fixed-length byte-only constant-time API has strict contract"
+    import crypto_base_codec to C
+    to cbc_r8_raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            if contains(failure.message, "crypto_base_codec:") then
+                give back yes
+            end
+            give back no
+        end
+        give back no
+    end
+    expect C.constant_time_bytes_eq([], []) to be yes
+    expect C.constant_time_bytes_eq([0, 1, 255], [0, 1, 255]) to be yes
+    expect C.constant_time_bytes_eq([0, 1, 255], [0, 1, 254]) to be no
+    expect C.constant_time_bytes_eq([1, 2, 3], [1, 2, 4]) to be no
+    expect C.constant_time_eq_bytes([65, 66, 67], [65, 66, 67]) to be yes
+    expect C.constant_time_eq_bytes([65, 66, 67], [65, 66, 68]) to be no
+    // Byte-only: text, mismatched lengths, and non-byte elements fail closed.
+    expect cbc_r8_raises(to
+        C.constant_time_bytes_eq("abc", "abc")
+    end) to be yes
+    expect cbc_r8_raises(to
+        C.constant_time_bytes_eq([1, 2], [1, 2, 3])
+    end) to be yes
+    expect cbc_r8_raises(to
+        C.constant_time_bytes_eq([0, 256], [0, 256])
+    end) to be yes
+    expect cbc_r8_raises(to
+        C.constant_time_bytes_eq([0, -1], [0, -1])
+    end) to be yes
+    expect cbc_r8_raises(to
+        C.constant_time_bytes_eq([0, 1.5], [0, 1.5])
+    end) to be yes
+    // Legacy best-effort helper remains available under an explicit name.
+    expect C.best_effort_eq("abc", "abc") to be yes
+    expect C.best_effort_eq("abc", [97, 98, 99]) to be yes
+    expect C.best_effort_eq("abc", "abd") to be no
+    expect C.best_effort_is_valid_hex("00ff") to be yes
+    expect C.best_effort_is_valid_b64("Zm9v") to be yes
+    expect C.best_effort_is_valid_base32("MY======") to be yes
+    expect C.best_effort_is_valid_hex("zz") to be no
+end
+
+test "review8: malformed multibyte input stays malformed under tight max_decoded"
+    import crypto_base_codec to C
+    to cbc_r8_error(action)
+        try
+            action()
+        catch error of Runtime failure
+            give back failure.message
+        end
+        give back ""
+    end
+    C.reset_limits()
+    set defaults to C.get_limits()
+    // Each malformed multibyte input has 2 characters, so character-based
+    // preflight passes max_decoded=1, while its 4 UTF-8 bytes would look like
+    // a 2-3 byte decoded overflow if counted before symbol validation.
+    set limited to C.limit_context({max_decoded: 1})
+    set generic_messages to []
+    append("generic_messages", cbc_r8_error(to give back C.decode_hex_generic("éé", "bytes", nothing, limited) end))
+    append("generic_messages", cbc_r8_error(to give back C.decode_b64_generic("éé", "bytes", nothing, limited) end))
+    append("generic_messages", cbc_r8_error(to give back C.decode_b64url_generic("éé", "bytes", nothing, limited) end))
+    append("generic_messages", cbc_r8_error(to give back C.decode_b32_generic("éé", "bytes", nothing, limited) end))
+    append("generic_messages", cbc_r8_error(to give back C.decode_b32hex_generic("éé", "bytes", nothing, limited) end))
+    for each message in generic_messages
+        expect contains(message, "invalid encoded input") to be yes
+        expect contains(message, "decodes to more than") to be no
+        expect contains(message, "must be at most") to be no
+    end
+    // Same classification for direct decoders (position diagnostics, not
+    // resource-limit diagnostics).
+    set direct_hex to cbc_r8_error(to
+        C.decode_hex("éé", "bytes", nothing, limited)
+    end)
+    expect contains(direct_hex, "invalid digit") to be yes
+    expect contains(direct_hex, "decodes to more than") to be no
+    set direct_b64 to cbc_r8_error(to
+        C.decode_b64("éé", "bytes", nothing, limited)
+    end)
+    expect contains(direct_b64, "invalid character") to be yes
+    expect contains(direct_b64, "decodes to more than") to be no
+    set direct_b32 to cbc_r8_error(to
+        C.decode_b32("éé", "bytes", nothing, limited)
+    end)
+    expect contains(direct_b32, "invalid character") to be yes
+    expect contains(direct_b32, "decodes to more than") to be no
+    // Genuine decoded-limit overflow on valid input still reports the
+    // resource-limit diagnostic through the generic wrapper.
+    set genuine_b64 to cbc_r8_error(to
+        C.decode_b64_generic("Zm9v", "bytes", nothing, limited)
+    end)
+    expect contains(genuine_b64, "decodes to more than 1 bytes") to be yes
+    expect contains(genuine_b64, "invalid encoded input") to be no
+    // Malformed Unicode after padding or with odd character length remains a
+    // malformed-input classification, never a decoded-size error.
+    set padded_b64 to cbc_r8_error(to
+        C.decode_b64_generic("Zg==é", "bytes", nothing, limited)
+    end)
+    expect contains(padded_b64, "invalid encoded input") to be yes
+    expect contains(padded_b64, "decodes to more than") to be no
+    expect C.get_limits() to be defaults
+    expect C.reset_limits() to be defaults
+end
+
+test "review8: tight max_encoded_* multibyte input is malformed, not overflow"
+    import crypto_base_codec to C
+    to cbc_r8e_error(action)
+        try
+            action()
+        catch error of Runtime failure
+            give back failure.message
+        end
+        give back ""
+    end
+    C.reset_limits()
+    set defaults to C.get_limits()
+    // "éé" is 2 characters (within the character cap) but 4 UTF-8 bytes
+    // (above a tight encoded byte budget). It must be classified as malformed
+    // encoded input for every codec, both directly and via generic wrappers.
+    set limited to C.limit_context({max_encoded_b64: 2, max_encoded_b32: 2, max_encoded_hex: 2})
+    set generic_actions to [
+        to give back C.decode_hex_generic("éé", "bytes", nothing, limited) end,
+        to give back C.decode_b64_generic("éé", "bytes", nothing, limited) end,
+        to give back C.decode_b64url_generic("éé", "bytes", nothing, limited) end,
+        to give back C.decode_b32_generic("éé", "bytes", nothing, limited) end,
+        to give back C.decode_b32hex_generic("éé", "bytes", nothing, limited) end
+    ]
+    for each action in generic_actions
+        set message to cbc_r8e_error(action)
+        expect contains(message, "invalid encoded input") to be yes
+        expect contains(message, "must be at most") to be no
+        expect contains(message, "decodes to more than") to be no
+    end
+    set direct_cases to [
+        {action: to give back C.decode_hex("éé", "bytes", nothing, limited) end, expected: "invalid digit"},
+        {action: to give back C.decode_b64("éé", "bytes", nothing, limited) end, expected: "invalid character"},
+        {action: to give back C.decode_b64url("éé", "bytes", nothing, limited) end, expected: "invalid character"},
+        {action: to give back C.decode_b32("éé", "bytes", nothing, limited) end, expected: "invalid character"},
+        {action: to give back C.decode_b32hex("éé", "bytes", nothing, limited) end, expected: "invalid character"}
+    ]
+    for each item in direct_cases
+        set message to cbc_r8e_error(item.action)
+        expect contains(message, item.expected) to be yes
+        expect contains(message, "must be at most") to be no
+        expect contains(message, "decodes to more than") to be no
+    end
+    // Sanitized wrappers must still preserve genuine character-cap overflow
+    // diagnostics for ASCII input that exceeds max_encoded_*.
+    set char_overflow to cbc_r8e_error(to
+        C.decode_b64_generic("Zm9v", "bytes", nothing, limited)
+    end)
+    expect contains(char_overflow, "must be at most 2 characters") to be yes
+    expect contains(char_overflow, "invalid encoded input") to be no
+    // Direct decoders also retain the character-cap diagnostic for ASCII.
+    set direct_char_overflow to cbc_r8e_error(to
+        C.decode_hex("Zm9v", "bytes", nothing, limited)
+    end)
+    expect contains(direct_char_overflow, "must be at most 2 characters") to be yes
+    expect C.get_limits() to be defaults
+    expect C.reset_limits() to be defaults
+end
