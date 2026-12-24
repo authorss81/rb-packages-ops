@@ -1,0 +1,199 @@
+// Review round-19 hardening regressions:
+// - plain-view per-scope eviction and replacement stay inside the requesting
+//   secret partition
+// - alias_guard is validated on decode and verify paths (forged, stale, or
+//   non-text guards fail closed)
+// - same-length mutated list and nested-view aliases fail closed on decode
+// - read_all_vints rejects non-record/non-nothing options and contradictory
+//   trust-partition options
+
+test "per-scope eviction preserves other secret partitions"
+    import media_ebml_varint to E
+    set SECRET_A to "caller-secret-for-deterministic-host-01"
+    set SECRET_B to "caller-secret-for-deterministic-host-02"
+    set scope to "r19-mixed-evict"
+    set victim_a to E.buffer_view([128, 129], {scope: scope, secret: SECRET_A})
+    // Fill the scope's 64-entry plain-view quota with SECRET_B views; the
+    // 65th registration must reclaim only SECRET_B entries, never victim_a.
+    set index to 0
+    while index < 64
+        set ignored_b to E.buffer_view([191], {scope: scope, secret: SECRET_B})
+        set index to index + 1
+    end
+    expect E.verify_view(victim_a).ok to be yes
+    expect E.read_vint_at(victim_a, 0).value to be 0
+    // Scope cleanup with SECRET_A still clears the preserved view.
+    expect E.clear_registry({scope: scope, secret: SECRET_A}).count to be 1
+    expect E.verify_view(victim_a).ok to be no
+end
+
+test "cross-partition replacement fails closed without disturbing the target"
+    import media_ebml_varint to E
+    set SECRET_A to "caller-secret-for-deterministic-host-01"
+    set SECRET_B to "caller-secret-for-deterministic-host-02"
+    set scope to "r19-replace"
+    set view_a to E.buffer_view([128, 129], {scope: scope, secret: SECRET_A})
+    for each bad_options in [{secret: SECRET_B}, nothing, "not-an-option-record"]
+        set caught to no
+        set message to ""
+        try
+            set ignored to E.detach_view(view_a, bad_options)
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "media_ebml_varint:") to be yes
+    end
+    expect E.verify_view(view_a).ok to be yes
+    // Same-partition replacement still succeeds and revokes the old token.
+    set detached to E.detach_view(view_a, {secret: SECRET_A})
+    expect detached.detached to be yes
+    expect E.verify_view(view_a).ok to be no
+    expect E.verify_view(detached).ok to be yes
+    expect E.release_view(detached).released to be yes
+end
+
+test "forged, stale, and non-text alias guards fail closed on read and verify"
+    import media_ebml_varint to E
+    set scope to "r19-guard"
+    set view to E.buffer_view([128, 129], {scope: scope})
+    set other to E.buffer_view([191], {scope: scope})
+    expect E.read_vint_at(view, 0).value to be 0
+    expect E.verify_view(view).ok to be yes
+    set bad_guards to [
+        7,
+        yes,
+        nothing,
+        "forged-guard",
+        view.alias_guard + "-stale",
+        other.alias_guard
+    ]
+    for each bad_guard in bad_guards
+        set candidate to {
+            kind: "media_ebml_varint.buffer_view",
+            token: view.token,
+            scope: scope,
+            length: view.length,
+            data: view.data,
+            bytes: view.data,
+            buffer: view.data,
+            alias_guard: bad_guard
+        }
+        set caught to no
+        set message to ""
+        try
+            set ignored to E.read_vint_at(candidate, 0)
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "media_ebml_varint:") to be yes
+        expect E.verify_view(candidate).ok to be no
+    end
+    // Tokenless records must not carry an alias guard at all.
+    set tokenless_guard to {
+        kind: "media_ebml_varint.buffer_view",
+        length: 2,
+        data: [128, 129],
+        alias_guard: view.alias_guard
+    }
+    set caught_tokenless to no
+    try
+        set ignored to E.read_vint_at(tokenless_guard, 0)
+    catch error of Runtime failure
+        set caught_tokenless to yes
+    end
+    expect caught_tokenless to be yes
+    expect E.verify_view(tokenless_guard).ok to be no
+    expect E.release_view(view).released to be yes
+    expect E.release_view(other).released to be yes
+end
+
+test "same-length mutated list and nested-view aliases fail closed on decode"
+    import media_ebml_varint to E
+    set scope to "r19-alias"
+    set view to E.buffer_view([128, 129], {scope: scope})
+    set other to E.buffer_view([128, 130], {scope: scope})
+    set bad_list to {
+        kind: "media_ebml_varint.buffer_view",
+        token: view.token,
+        scope: scope,
+        length: 2,
+        data: [128, 130]
+    }
+    set bad_nested to {
+        kind: "media_ebml_varint.buffer_view",
+        token: view.token,
+        scope: scope,
+        length: 2,
+        data: other
+    }
+    set equivalent_nested to {
+        kind: "media_ebml_varint.buffer_view",
+        token: view.token,
+        scope: scope,
+        length: 2,
+        data: E.buffer_view([128, 129], {scope: scope})
+    }
+    expect E.read_vint_at(equivalent_nested, 0).value to be 0
+    for each candidate in [bad_list, bad_nested]
+        set caught to no
+        set message to ""
+        try
+            set ignored to E.read_vint_at(candidate, 0)
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "media_ebml_varint:") to be yes
+        expect E.verify_view(candidate).ok to be no
+    end
+    expect E.release_view(view).released to be yes
+    expect E.release_view(other).released to be yes
+end
+
+test "read_all_vints rejects non-record options and contradictory partitions"
+    import media_ebml_varint to E
+    for each bad in [5, "5", yes, [128], decimal.from_text("1")]
+        set caught to no
+        set message to ""
+        try
+            set ignored to E.read_all_vints([128, 129, 255], bad)
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "media_ebml_varint:") to be yes
+        expect contains(message, "options must be a record or nothing") to be yes
+    end
+    expect length(E.read_all_vints([128, 129, 255])) to be 3
+    expect length(E.read_all_vints([128, 129, 255], {offset: 1})) to be 2
+    expect length(E.read_all_vints([128, 129, 255], {scope: "r19-rav"})) to be 3
+    set view to E.buffer_view([128, 129], {scope: "r19-rav-a"})
+    set caught_scope to no
+    try
+        set ignored to E.read_all_vints(view, {scope: "r19-rav-b"})
+    catch error of Runtime failure
+        set caught_scope to yes
+        expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+    end
+    expect caught_scope to be yes
+    set SECRET_A to "caller-secret-for-deterministic-host-01"
+    set SECRET_B to "caller-secret-for-deterministic-host-02"
+    set secret_view to E.buffer_view([128, 129], {scope: "r19-rav-secret", secret: SECRET_A})
+    set caught_secret to no
+    try
+        set ignored to E.read_all_vints(secret_view, {scope: "r19-rav-secret", secret: SECRET_B})
+    catch error of Runtime failure
+        set caught_secret to yes
+        expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+    end
+    expect caught_secret to be yes
+    expect length(E.read_all_vints(secret_view, {scope: "r19-rav-secret", secret: SECRET_A})) to be 2
+    expect E.release_view(view).released to be yes
+    expect E.release_view(secret_view).released to be yes
+end

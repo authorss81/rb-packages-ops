@@ -1,0 +1,138 @@
+// Regression coverage for review round hardening:
+// 1) oversized text inputs are rejected before UTF-8 allocation on data and
+//    owner-label boundaries;
+// 2) two arbitrary key principals cannot exhaust the global key registry
+//    (fair-share per-principal quota reserves room for at least eight);
+// 3) a persistently failing/stalled clock source fails closed instead of
+//    freezing the monotonic clock and extending key-handle lifetime forever.
+
+test "review round: oversized text rejected before encoding"
+    import crypto_blake3 to B
+    set max_input to B.blake3_limits().max_input_bytes
+    expect max_input to be 32768
+    set huge to "a"
+    while length(huge) <= max_input
+        set huge to huge + huge
+    end
+    expect length(huge) > max_input to be yes
+    // Typed result API rejects oversized data without allocating bytes.
+    set state to B.blake3_init()
+    set result to B.blake3_update_result(state, huge)
+    expect result.ok to be no
+    expect result.kind to be "unsupported_range"
+    // Throwing API also rejects the oversized text input.
+    set caught_data to no
+    try
+        B.blake3_hash(huge)
+    catch error of Runtime failure
+        set caught_data to yes
+    end
+    expect caught_data to be yes
+    // Owner labels are pre-checked against key_owner_max scalar count before
+    // UTF-8 encoding; both multibyte and ASCII oversized labels fail closed.
+    set owner_max to B.blake3_limits().key_owner_max
+    set huge_owner to "x"
+    while length(huge_owner) <= owner_max + 100
+        set huge_owner to huge_owner + huge_owner
+    end
+    set key to "whats the Elvish word for friend"
+    set before to B.blake3_registry_stats()
+    set owner_variants to [huge_owner, huge_owner + "x"]
+    set index to 0
+    while index < length(owner_variants)
+        set caught_keyed to no
+        try
+            B.blake3_keyed_init_owned(key, owner_variants[index])
+        catch error of Runtime failure
+            set caught_keyed to yes
+        end
+        expect caught_keyed to be yes
+        set caught_derive to no
+        try
+            B.blake3_derive_key_init_owned("ctx", owner_variants[index])
+        catch error of Runtime failure
+            set caught_derive to yes
+        end
+        expect caught_derive to be yes
+        set index to index + 1
+    end
+    set after to B.blake3_registry_stats()
+    expect after.handles to be before.handles
+    expect after.owners to be before.owners
+end
+
+test "review round: two principals cannot exhaust global registry"
+    import crypto_blake3 to B
+    set limits to B.blake3_limits()
+    expect limits.key_principal_quota * limits.key_min_principals <= limits.key_registry_max to be yes
+    expect limits.key_min_principals to be 8
+    set base to B.blake3_registry_stats()
+    set attacker_a to "whats the Elvish word for friend"
+    set attacker_b to "abcdefghijklmnopqrstuvwxyz012345"
+    set quota to limits.key_principal_quota
+    set handles_a to []
+    set index to 0
+    while index < quota
+        set handles_a to push(handles_a, B.blake3_keyed_init_with_policy(attacker_a, "exhaust-a", 300))
+        set index to index + 1
+    end
+    set handles_b to []
+    set index to 0
+    while index < quota
+        set handles_b to push(handles_b, B.blake3_keyed_init_with_policy(attacker_b, "exhaust-b", 300))
+        set index to index + 1
+    end
+    expect B.blake3_registry_stats().handles - base.handles to be quota * 2
+    // A third unrelated principal can still register its full quota.
+    set victim_key to "0123456789abcdefghijklmnopqrstuv"
+    set victim_handles to []
+    set index to 0
+    while index < quota
+        set victim_handles to push(victim_handles, B.blake3_keyed_init_with_policy(victim_key, "exhaust-victim", 300))
+        set index to index + 1
+    end
+    expect B.blake3_xof_result(victim_handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(victim_handles[quota - 1], 1).ok to be yes
+    // Attacker A at its fair-share cap still fails closed.
+    set caught_a to no
+    try
+        B.blake3_keyed_init_with_policy(attacker_a, "exhaust-a", 300)
+    catch error of Runtime failure
+        set caught_a to yes
+    end
+    expect caught_a to be yes
+    expect B.blake3_xof_result(victim_handles[0], 1).ok to be yes
+end
+
+test "review round: expired handles fail closed without freezing other tenants"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set held to B.blake3_update(B.blake3_keyed_init_with_policy(key, "stalled-clock", 0.1), "abc")
+    set survivor to B.blake3_keyed_init_with_policy(key, "healthy-clock", 10)
+    expect B.blake3_xof_result(held, 1).ok to be yes
+    time.sleep(0.2)
+    // Expired handle must fail closed on verification, reset, and finalize,
+    // while a live unrelated handle remains usable.
+    set caught_verify to no
+    try
+        set result to B.blake3_xof_result(held, 1)
+        expect result.ok to be no
+        expect result.kind to be "invalid_state"
+    catch error of Runtime failure
+        set caught_verify to yes
+    end
+    expect caught_verify to be no
+    set caught_register to no
+    try
+        B.blake3_reset(held)
+    catch error of Runtime failure
+        set caught_register to yes
+    end
+    expect caught_register to be yes
+    expect B.blake3_xof_result(survivor, 1).ok to be yes
+    set replacement to B.blake3_keyed_init_with_policy(key, "replacement-clock", 5)
+    expect B.blake3_xof_result(replacement, 1).ok to be yes
+    B.blake3_invalidate(replacement)
+    B.blake3_invalidate(survivor)
+    expect B.blake3_xof_result(survivor, 1).kind to be "invalid_state"
+end

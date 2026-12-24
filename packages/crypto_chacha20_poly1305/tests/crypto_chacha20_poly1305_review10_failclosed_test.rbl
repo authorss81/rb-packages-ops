@@ -1,0 +1,128 @@
+// Review slice 10 closing tests for tracker/generator integrity findings:
+// tracker secrets fail closed/non-zero, tracker header-MAC key is bound to a
+// module-private process secret, deletion+re-authentication is rejected,
+// direct AEAD-key HMAC reuse is absent, and generator state is authenticated.
+
+test "tracker secrets are canonical, non-zero, and distinct across trackers"
+    import crypto_chacha20_poly1305 to C
+    set t1 to C.chacha20_poly1305_nonce_tracker()
+    set t2 to C.chacha20_poly1305_nonce_tracker()
+    set zero to "0000000000000000000000000000000000000000000000000000000000000000"
+    expect t1.secret is not zero to be yes
+    expect t2.secret is not zero to be yes
+    expect t1.secret is not t2.secret to be yes
+    expect length(t1.secret) to be 64
+    expect length(t1.mac) to be 64
+    expect t1.mac is not zero to be yes
+    // A zero/attacker-chosen secret cannot reproduce the process-bound MAC.
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set seeded to C.chacha20_poly1305_tracked_seal(t1, key, nonce, "payload", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect seeded.ok to be yes
+    set zero_secret to {kind: t1.kind, version: t1.version, secret: zero, entries: t1.entries, mac: t1.mac}
+    expect C.chacha20_poly1305_tracked_encrypt(zero_secret, key, nonce, "x", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tracker"
+end
+
+test "deletion and forged entry re-authentication cannot restore a consumed nonce"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set seeded to C.chacha20_poly1305_tracked_seal(C.chacha20_poly1305_nonce_tracker(), key, nonce, "seed", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect seeded.ok to be yes
+    set victim to seeded.tracker
+    set e to victim.entries[0]
+    // Deleting consumed entries while keeping the old header MAC fails.
+    set deleted to {kind: victim.kind, version: victim.version, secret: victim.secret, entries: [], mac: victim.mac}
+    expect C.chacha20_poly1305_tracked_encrypt(deleted, key, nonce, "replay", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tracker"
+    // Replacing an entry with a different one of the same length fails too.
+    set replaced_entry to {key_id: e.key_id, nonce: hex.encode([9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]), mac: e.mac}
+    set replaced to {kind: victim.kind, version: victim.version, secret: victim.secret, entries: [replaced_entry], mac: victim.mac}
+    expect C.chacha20_poly1305_tracked_encrypt(replaced, key, nonce, "replay", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tracker"
+    // Appending a forged entry while keeping the old header MAC fails.
+    set extended to {kind: victim.kind, version: victim.version, secret: victim.secret, entries: [e, replaced_entry], mac: victim.mac}
+    expect C.chacha20_poly1305_tracked_encrypt(extended, key, nonce, "replay", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tracker"
+    // The untouched copied tracker still rejects replay as nonce_reuse.
+    expect C.chacha20_poly1305_tracked_encrypt(victim, key, nonce, "replay", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+    // The old raw re-signing and entry-minting helpers are not exported.
+    set reauth_removed to no
+    try
+        C._cp_tracker_with_entries(victim, [])
+    catch error of Runtime problem
+        expect contains(problem.message, "_cp_tracker_with_entries") to be yes
+        expect contains(problem.message, "has no function") to be yes
+        set reauth_removed to yes
+    end
+    expect reauth_removed to be yes
+    set mint_removed to no
+    try
+        C._cp_tracker_entry_record(key, nonce)
+    catch error of Runtime problem
+        expect contains(problem.message, "_cp_tracker_entry_record") to be yes
+        expect contains(problem.message, "has no function") to be yes
+        set mint_removed to yes
+    end
+    expect mint_removed to be yes
+    // The batch registration seam authenticates appended entries only from
+    // the supplied owning key and refuses to re-sign a tampered tracker.
+    set fresh0 to C.chacha20_poly1305_nonce_tracker()
+    set fresh_seeded to C.chacha20_poly1305_tracked_seal(fresh0, key, nonce, "seed", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect fresh_seeded.ok to be yes
+    set fresh to fresh_seeded.tracker
+    set other_nonce to hex.decode("1112131415161718191a1b1c")
+    set registered to C._cp_tracker_register_nonces(fresh, key, [other_nonce], C.chacha20_poly1305_non_production_acknowledgment())
+    expect registered.ok to be yes
+    expect length(registered.tracker.entries) to be 2
+    expect registered.tracker.entries[1].nonce to be hex.encode(other_nonce)
+    expect registered.tracker.entries[1].key_id to be e.key_id
+    expect C._cp_tracker_register_nonces(fresh, key, [other_nonce, other_nonce], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+    expect C._cp_tracker_register_nonces(registered.tracker, key, [other_nonce], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+    set tampered_registered to {kind: fresh.kind, version: fresh.version, secret: fresh.secret, entries: [], mac: fresh.mac}
+    set tamper_result to C._cp_tracker_register_nonces(tampered_registered, key, [other_nonce], C.chacha20_poly1305_non_production_acknowledgment())
+    expect tamper_result.error_code to be "invalid_tracker"
+    expect contains(tamper_result.error, "header authentication failed") to be yes
+    expect contains(keys(tamper_result), "tracker") to be no
+    // Filling to capacity still requires valid owned-key entries; overflow
+    // fails closed instead of silently dropping entries or re-signing forged ones.
+    set nonces to []
+    set index to 0
+    while index < 1022
+        set nonces to push(nonces, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, math.floor(index / 256), index % 256])
+        set index to index + 1
+    end
+    set full to C._cp_tracker_register_nonces(registered.tracker, key, nonces, C.chacha20_poly1305_non_production_acknowledgment())
+    expect full.ok to be yes
+    expect length(full.tracker.entries) to be 1024
+    expect C._cp_tracker_register_nonces(full.tracker, key, [hex.decode("222222222222222222222222")], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "tracker_limit"
+end
+
+test "AEAD key is never used directly as an HMAC key and generator state is MACed"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set nonce_id to hex.encode(nonce)
+    set seeded_entry to C.chacha20_poly1305_tracked_seal(C.chacha20_poly1305_nonce_tracker(), key, nonce, "seed", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect seeded_entry.ok to be yes
+    set entry to seeded_entry.tracker.entries[0]
+    set subkey to C._cp_tracker_subkey_hex(key, "entry_mac", C.chacha20_poly1305_non_production_acknowledgment())
+    set direct_mac to C._cp_hmac_sha256_hex(key, bytes.from_text("crypto_chacha20_poly1305:nonce_tracker:entry_mac:hmac_sha256:v3:" + nonce_id), C.chacha20_poly1305_non_production_acknowledgment())
+    expect entry.mac is not direct_mac to be yes
+    expect subkey is not hex.encode(key) to be yes
+    set gen0 to C.chacha20_poly1305_nonce_generator()
+    expect contains(keys(gen0), "mac") to be yes
+    expect length(gen0.mac) to be 64
+    set provenance to C._cp_nonce_raw_from_os_random()
+    set stepped to C._cp_nonce_generator_step(gen0, provenance, "ctx")
+    expect stepped.ok to be yes
+    expect contains(keys(stepped.generator), "mac") to be yes
+    expect stepped.generator.mac is not gen0.mac to be yes
+    // Mutation/forgery of any checked field with stale MAC fails closed.
+    set forged_counter to {kind: stepped.generator.kind, version: stepped.generator.version, counter: stepped.generator.counter + 1, history: stepped.generator.history, mac: stepped.generator.mac}
+    expect C.chacha20_poly1305_generate_nonce_with_state(forged_counter).error_code to be "invalid_generator_state"
+    set forged_mac to {kind: stepped.generator.kind, version: stepped.generator.version, counter: stepped.generator.counter, history: stepped.generator.history, mac: gen0.mac}
+    expect C.chacha20_poly1305_generate_nonce_with_state(forged_mac).error_code to be "invalid_generator_state"
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.nonce_policy.tracker_header_mac_key_bound_to_process_secret to be yes
+    expect profile.nonce_policy.tracker_header_mac_key_stored_in_tracker to be no
+    expect profile.nonce_policy.generator_state_authenticated to be yes
+    expect profile.nonce_policy.generator_state_forgery_rejected to be yes
+end

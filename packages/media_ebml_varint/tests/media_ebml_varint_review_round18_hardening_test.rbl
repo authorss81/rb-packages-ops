@@ -1,0 +1,273 @@
+// Review round-18 hardening regressions:
+// - tokenized reads are O(1) metadata checks over the canonical registry
+//   snapshot; deep alias hashing and comparison stay in verify_view
+// - scope cleanup requires a bound secret or live handle token capability and
+//   only clears its own trust partition
+// - global pressure never evicts live handles across trust partitions
+// - malformed or non-text secrets/scopes always fail as package Runtime errors
+
+test "large same-length forged aliases fail closed on decode and verify"
+    import media_ebml_varint to E
+    set scope to "r18-perf"
+    set text to "a"
+    set step to 0
+    while step < 20
+        set text to text + text
+        set step to step + 1
+    end
+    set raw to bytes.from_text(text)
+    expect length(raw) to be 1048576
+    set view to E.buffer_view(raw, {scope: scope})
+    set forged_data to bytes.from_text(text.slice(text, 0, 1048575) + "b")
+    expect length(forged_data) to be 1048576
+    set forged to {
+        kind: "media_ebml_varint.buffer_view",
+        token: view.token,
+        scope: scope,
+        length: 1048576,
+        data: forged_data,
+        bytes: forged_data,
+        buffer: forged_data
+    }
+    set caught to no
+    set message to ""
+    try
+        set ignored to E.read_vint_at(forged, 0)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "media_ebml_varint:") to be yes
+    expect E.verify_view(forged).ok to be no
+    expect E.read_vint_at(view, 0).value to be 8545
+    expect E.verify_view(view).ok to be yes
+    expect E.release_view(view).released to be yes
+end
+
+test "cleanup requires a bound capability and stays inside its trust partition"
+    import media_ebml_varint to E
+    set SECRET_A to "caller-secret-for-deterministic-host-01"
+    set SECRET_B to "caller-secret-for-deterministic-host-02"
+    set scope to "r18-cleanup"
+    set victim_a to E.buffer_view([128, 129], {scope: scope, secret: SECRET_A})
+    set victim_b to E.buffer_view([191], {scope: scope, secret: SECRET_B})
+    set attacker to E.buffer_view([255], {scope: "r18-attacker", secret: SECRET_B})
+    // Bare scope text, missing credentials, wrong secrets, and tokens from
+    // other scopes or partitions cannot clear the victim partition.
+    set bad_clears to [
+        scope,
+        {scope: scope},
+        {scope: scope, secret: "caller-secret-for-deterministic-host-03"},
+        {scope: scope, token: attacker.token},
+        {scope: scope, capability: attacker.token},
+        {scope: "r18-attacker", token: victim_a.token},
+        {scope: scope, secret: SECRET_B, token: victim_a.token}
+    ]
+    for each bad in bad_clears
+        set caught to no
+        set message to ""
+        try
+            set ignored to E.clear_registry(bad)
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "media_ebml_varint:") to be yes
+    end
+    expect E.verify_view(victim_a).ok to be yes
+    expect E.verify_view(victim_b).ok to be yes
+    // A live token capability clears only its own partition in the scope.
+    set cleared_a to E.clear_registry({scope: scope, token: victim_a.token})
+    expect cleared_a.count to be 1
+    expect E.verify_view(victim_a).ok to be no
+    expect E.verify_view(victim_b).ok to be yes
+    // A matching secret clears only its own partition.
+    set cleared_b to E.clear_registry({scope: scope, secret: SECRET_B})
+    expect cleared_b.count to be 1
+    expect E.verify_view(victim_b).ok to be no
+end
+
+test "cross-partition global pressure does not evict another tenant"
+    import media_ebml_varint to E
+    set SECRET_A to "caller-secret-for-deterministic-host-01"
+    set SECRET_B to "caller-secret-for-deterministic-host-02"
+    set victim to E.buffer_view([128, 129], {scope: "r18-victim-a", secret: SECRET_A})
+    set secretless_victim to E.buffer_view([128, 129], {scope: "r18-victim-default"})
+    set index to 0
+    while index < 512
+        set ignored_filler to E.buffer_view([191], {scope: "r18-fill-b-" + to_text(index % 8), secret: SECRET_B})
+        set index to index + 1
+    end
+    // SECRET_B churn under global pressure may reclaim only its own partition.
+    expect E.verify_view(victim).ok to be yes
+    expect E.verify_view(secretless_victim).ok to be yes
+    expect E.registry_stats().total to be 512
+    set cleared_count to 0
+    set clear_index to 0
+    while clear_index < 8
+        set cleared to E.clear_registry({scope: "r18-fill-b-" + to_text(clear_index), secret: SECRET_B})
+        expect cleared.cleared to be yes
+        set cleared_count to cleared_count + cleared.count
+        set clear_index to clear_index + 1
+    end
+    expect cleared_count to be 510
+    expect E.verify_view(victim).ok to be yes
+    expect E.verify_view(secretless_victim).ok to be yes
+    // Secretless global pressure cannot evict another secretless scope either.
+    set default_anchors to []
+    set anchor_index to 0
+    while anchor_index < 8
+        append("default_anchors", E.buffer_view([191], {scope: "r18-fill-default-" + to_text(anchor_index)}))
+        set anchor_index to anchor_index + 1
+    end
+    set index to 0
+    while index < 502
+        set default_filler to E.buffer_view([191], {scope: "r18-fill-default-" + to_text(index % 8)})
+        set index to index + 1
+    end
+    expect E.registry_stats().total to be 512
+    set caught_full to no
+    try
+        set overflow_view to E.buffer_view([191], {scope: "r18-fill-default-overflow"})
+    catch error of Runtime failure
+        set caught_full to yes
+        expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+    end
+    expect caught_full to be yes
+    expect E.verify_view(victim).ok to be yes
+    expect E.verify_view(secretless_victim).ok to be yes
+    // Cleanup via live tokens reclaims the remaining secretless partitions.
+    for each anchor in default_anchors
+        set cleared_default to E.clear_registry({scope: anchor.scope, token: anchor.token})
+        expect cleared_default.cleared to be yes
+    end
+    expect E.verify_view(secretless_victim).ok to be yes
+    expect E.clear_registry({scope: "r18-victim-default", token: secretless_victim.token}).count to be 1
+    expect E.verify_view(victim).ok to be yes
+    expect E.clear_registry({scope: "r18-victim-a", secret: SECRET_A}).count to be 1
+    expect E.verify_view(victim).ok to be no
+end
+
+test "unicode scopes and malformed option types fail through package Runtime errors"
+    import media_ebml_varint to E
+    set scope to "r18-unicode-😀-é"
+    set secret to "caller-secret-for-deterministic-host-01-😀"
+    set view to E.buffer_view([128], {scope: scope, secret: secret})
+    expect E.verify_view(view).ok to be yes
+    expect E.clear_registry({scope: scope, secret: secret}).count to be 1
+    set bad_options to [
+        7,
+        [yes],
+        {scope: 7},
+        {scope: ""},
+        {scope: yes},
+        {scope: "r18-bad", secret: 7},
+        {scope: "r18-bad", secret: "short"},
+        {scope: "r18-bad", token: 7},
+        {scope: "r18-bad", token: "mevbuf-not-live"},
+        {scope: "r18-bad", token: "mevbuf-not-live", capability: "mevbuf-other"}
+    ]
+    for each bad in bad_options
+        set caught to no
+        set message to ""
+        try
+            set ignored to E.clear_registry(bad)
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "media_ebml_varint:") to be yes
+    end
+    set bad_view_options to [
+        {scope: 7},
+        {scope: ""},
+        {session: 7},
+        {scope: "r18-a", session: "r18-b"},
+        {scope: "r18-a", secret: 7},
+        {scope: "r18-a", secret: "short"}
+    ]
+    for each bad in bad_view_options
+        set caught to no
+        try
+            set ignored to E.buffer_view([128], bad)
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+    set caught_cursor to no
+    try
+        set ignored to E.vint_cursor([128], {scope: 7})
+    catch error of Runtime failure
+        set caught_cursor to yes
+    end
+    expect caught_cursor to be yes
+end
+
+test "malformed UTF-8 boundaries fail as package Runtime errors when constructible"
+    import media_ebml_varint to E
+    // Redblue text is scalar-validated; where a host boundary can still
+    // materialize an unpaired surrogate or malformed UTF-8 text, package
+    // option validators must raise package-prefixed Runtime failures.
+    set malformed_texts to []
+    set surrogate to might fail json.parse("\"\\uD800\"")
+    if surrogate is not nothing then
+        append("malformed_texts", surrogate)
+    end
+    set lone to might fail bytes.text([237, 160, 128])
+    if lone is not nothing then
+        append("malformed_texts", lone)
+    end
+    for each bad_text in malformed_texts
+        set bad_calls to [
+            {scope: "r18-bad-utf8", secret: bad_text},
+            {scope: bad_text},
+            {scope: "r18-bad-utf8", token: bad_text},
+            {scope: "r18-bad-utf8", secret: "caller-secret-for-deterministic-host-01", secret_extra: bad_text}
+        ]
+        for each bad_call in bad_calls
+            set caught to no
+            set message to ""
+            try
+                set ignored to E.buffer_view([128], bad_call)
+            catch error of Runtime failure
+                set caught to yes
+                set message to to_text(failure.message)
+            end
+            expect caught to be yes
+            expect contains(message, "media_ebml_varint:") to be yes
+        end
+        set caught_clear to no
+        set clear_message to ""
+        try
+            set ignored_clear to E.clear_registry({scope: "r18-bad-utf8", token: bad_text})
+        catch error of Runtime failure
+            set caught_clear to yes
+            set clear_message to to_text(failure.message)
+        end
+        expect caught_clear to be yes
+        expect contains(clear_message, "media_ebml_varint:") to be yes
+    end
+    set short_secret to "short"
+    set long_scope to ""
+    set step to 0
+    while step < 257
+        set long_scope to long_scope + "😀"
+        set step to step + 1
+    end
+    set caught_long to no
+    try
+        set ignored_long to E.buffer_view([128], {scope: long_scope})
+    catch error of Runtime failure
+        set caught_long to yes
+        expect contains(to_text(failure.message), "1 to 256") to be yes
+    end
+    expect caught_long to be yes
+    set bad_secret to "caller-secret-for-deterministic-host-01-😀"
+    set view to E.buffer_view([128], {scope: "r18-unicode-boundary", secret: bad_secret})
+    expect E.verify_view(view).ok to be yes
+    expect E.clear_registry({scope: "r18-unicode-boundary", secret: bad_secret}).count to be 1
+end
