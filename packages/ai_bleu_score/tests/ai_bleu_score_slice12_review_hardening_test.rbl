@@ -1,0 +1,190 @@
+// Slice 12 review hardening for ai_bleu_score (pkg-ai-188).
+//
+// Regression coverage for the review findings:
+//   * validation failures fail closed through an assert-independent path
+//   * only the five public functions are exported (every source declaration
+//     outside the public surface is probed, including all helpers/constants)
+//   * separator split-scan accounting charges the full joined raw window
+//     (including separator bytes), so tiny tokens with huge separators are
+//     rejected before any split work
+//   * merged option records filter to known aliases, so reserved or
+//     malformed field names never reach namedtuple construction
+//   * cumulative candidate/reference work guards use the same 4x fragment
+//     construction cost model as the per-map guard
+
+test "ai_bleu_score slice12 review: only public functions are exported"
+    import ai_bleu_score to B
+    import files to F
+    set source to ""
+    for each candidate in ["src/ai_bleu_score.rbl", "packages/ai_bleu_score/src/ai_bleu_score.rbl"]
+        if source is "" and F.exists(candidate) then
+            set source to F.read(candidate)
+        end
+    end
+    expect length(source) > 1000 to be yes
+    set public_names to ["ngram_counts", "modified_precision", "brevity_penalty", "bleu_score", "sentence_bleu"]
+    set hidden_names to []
+    for each line in text.split(source, "\n")
+        if starts_with(line, "    to ") then
+            set rest to text.split(line, "    to ")[1]
+            set name to text.split(rest, "(")[0]
+            if name is in public_names then
+            else
+                append("hidden_names", name)
+            end
+        else if starts_with(line, "    constant ") then
+            set rest to text.split(line, "    constant ")[1]
+            set name to text.split(rest, " to ")[0]
+            if name is in public_names then
+            else
+                append("hidden_names", name)
+            end
+        end
+    end
+    expect length(hidden_names) > 50 to be yes
+    set leaked_names to []
+    for each hidden_name in hidden_names
+        set exposed to no
+        try
+            set probe to B[hidden_name]
+            set exposed to yes
+        catch error of Runtime problem
+            set exposed to no
+        end
+        if exposed then
+            append("leaked_names", hidden_name)
+        end
+    end
+    expect leaked_names to be []
+    expect keys(B.ngram_counts("a a", 1)) to be ["a"]
+    expect B.modified_precision("a b", "a b", 1) to be 1
+    expect B.brevity_penalty(4, 4) to be 1
+    expect math.abs(B.bleu_score("a b c d", "a b c d") - 1) < 0.000000001 to be yes
+    expect math.abs(B.sentence_bleu("a b c d", "a b c d") - 1) < 0.000000001 to be yes
+end
+
+test "ai_bleu_score slice12 review: validation failures stay prefixed and catchable"
+    import ai_bleu_score to B
+    set caught to 0
+    set messages to []
+    try
+        B.ngram_counts("a", 0)
+    catch error of Runtime problem
+        set caught to caught + 1
+        append("messages", to_text(problem.message))
+    end
+    try
+        B.modified_precision("a b", [], 1)
+    catch error of Runtime problem
+        set caught to caught + 1
+        append("messages", to_text(problem.message))
+    end
+    try
+        B.bleu_score("a b", "a b", {max_n: 2, weights: [-1, 1]})
+    catch error of Runtime problem
+        set caught to caught + 1
+        append("messages", to_text(problem.message))
+    end
+    expect caught to be 3
+    set details to ["n must be at least 1", "references must not be empty", "weights must not be negative"]
+    expect length(messages) to be 3
+    set index to 0
+    for each message in messages
+        expect contains(message, "ai_bleu_score:") to be yes
+        expect contains(message, details[index]) to be yes
+        set index to index + 1
+    end
+    expect math.abs(B.bleu_score("a b c d", "a b c d") - 1) < 0.000000001 to be yes
+end
+
+test "ai_bleu_score slice12 review: tiny tokens with near-megabyte separator hit split scan guard"
+    import ai_bleu_score to B
+    set chunk to "0123456789"
+    while length(chunk) < 512000
+        set chunk to chunk + chunk
+    end
+    expect length(chunk) > 500000 to be yes
+    expect length(chunk) < 1000000 to be yes
+    set tiny to ["a", "b"]
+    set split_hit to no
+    set split_message to ""
+    try
+        B.ngram_counts(tiny, 2, {separator: chunk})
+    catch error of Runtime problem
+        set split_hit to yes
+        set split_message to to_text(problem.message)
+    end
+    expect split_hit to be yes
+    expect contains(split_message, "ai_bleu_score:") to be yes
+    expect contains(split_message, "separator scanning exceeds the work limit of 50000000") to be yes
+    expect B.modified_precision(tiny, [tiny], 2, {separator: chunk}) to be 1
+    expect math.abs(B.bleu_score(tiny, [tiny], {max_n: 2, separator: chunk}) - 1) < 0.000000001 to be yes
+    expect keys(B.ngram_counts(tiny, 2, {separator: "::"})) to be ["__ai_bleu_ngram__1:a|1:b|"]
+    expect B.modified_precision(tiny, [tiny], 2, {separator: "::"}) to be 1
+end
+
+test "ai_bleu_score slice12 review: merged option records filter reserved and invalid keys"
+    import ai_bleu_score to B
+    set reserved to {n: 2, lowercase: yes, keys: "x", values: "y", constructor: "z", __proto__: "p"}
+    expect B.modified_precision("A B", "a b", reserved) to be 1
+    set base_reserved to {lowercase: no, keys: "x", __proto__: "p"}
+    expect math.abs(B.modified_precision("A B X", "a b c", base_reserved, {n: 2, lowercase: yes}) - 0) < 0.000000001 to be yes
+    set malformed to collections.namedtuple(["n", "lowercase", "not valid!"], [2, yes, yes])
+    expect B.modified_precision("A B", "a b", malformed) to be 1
+    set ignored to collections.namedtuple(["max_n", "unknown-field"], [2, yes])
+    expect math.abs(B.bleu_score("a b", "a b", ignored) - 1) < 0.000000001 to be yes
+end
+
+test "ai_bleu_score slice12 review: cumulative work guards charge the 4x fragment cost"
+    import ai_bleu_score to B
+    set tokens_7250 to []
+    set index to 0
+    while index < 7250
+        append("tokens_7250", "a")
+        set index to index + 1
+    end
+    set tokens_13500 to []
+    set index to 0
+    while index < 13500
+        append("tokens_13500", "a")
+        set index to index + 1
+    end
+    // Candidate range alone: (13,500 - 1,000 + 1) windows * 1,000 order * 4
+    // = 50,004,000, over the 50,000,000 limit at order 1,000.
+    set candidate_hit to no
+    set candidate_message to ""
+    try
+        B.modified_precision(tokens_13500, "a", 1000)
+    catch error of Runtime problem
+        set candidate_hit to yes
+        set candidate_message to to_text(problem.message)
+    end
+    expect candidate_hit to be yes
+    expect contains(candidate_message, "ai_bleu_score: cumulative n-gram work exceeds the limit of 50000000") to be yes
+    // Combined candidate+reference: each side is (7,250 - 1,000 + 1) * 1,000
+    // * 4 = 25,004,000 after the 4x charge, but the pair reaches 50,008,000
+    // and must fail at the total guard.
+    set combined_hit to no
+    set combined_message to ""
+    try
+        B.modified_precision(tokens_7250, [tokens_7250], 1000)
+    catch error of Runtime problem
+        set combined_hit to yes
+        set combined_message to to_text(problem.message)
+    end
+    expect combined_hit to be yes
+    expect contains(combined_message, "ai_bleu_score: cumulative n-gram work exceeds the limit of 50000000") to be yes
+    // Reference range alone: candidate is under budget at 25,004,000, but the
+    // reference reaches 50,004,000 after the 4x charge.
+    set reference_hit to no
+    set reference_message to ""
+    try
+        B.modified_precision(tokens_7250, [tokens_13500], 1000)
+    catch error of Runtime problem
+        set reference_hit to yes
+        set reference_message to to_text(problem.message)
+    end
+    expect reference_hit to be yes
+    expect contains(reference_message, "ai_bleu_score: cumulative n-gram work exceeds the limit of 50000000") to be yes
+    expect math.abs(B.modified_precision("a b c d", "a b c d", 4) - 1) < 0.000000001 to be yes
+end

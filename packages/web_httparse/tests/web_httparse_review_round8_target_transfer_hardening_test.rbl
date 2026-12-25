@@ -1,0 +1,102 @@
+// web_httparse - round-8 hardening: percent-encoded non-ASCII target policy,
+// opt-in strict percent canonicalization, and fail-closed structured
+// has_transfer_encoding behavior on malformed containers/entries.
+
+test "percent-encoded non-ASCII targets obey strict/default ASCII policy"
+    import web_httparse to H
+    for each target in [
+        "/%80",
+        "/%C2%A1",
+        "/a%ffb",
+        "/%E2%9C%93",
+        "http://example.test/%80",
+        "http://example.test/%C2%A1?q=%FF",
+        "CONNECT evil%80:443"
+    ]
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n").error_code to be "invalid_target"
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n", {strict: yes}).error_code to be "invalid_target"
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n", {allow_non_ascii_target: yes, strict: yes}).error_code to be "invalid_target"
+    end
+    // Explicit non-ASCII target opt-in allows encoded high bytes too.
+    expect H.parse_request_line("GET /%80 HTTP/1.1\r\n", {allow_non_ascii_target: yes}).status to be "complete"
+    expect H.parse_request_line("GET /%C2%A1 HTTP/1.1\r\n", {allow_non_ascii_target: yes}).status to be "complete"
+    expect H.parse_request_line("GET /%C2%A1 HTTP/1.1\r\n", {permissive: yes}).status to be "complete"
+    // ASCII percent escapes remain compatible by default.
+    expect H.parse_request_line("GET /a%20b HTTP/1.1\r\n").status to be "complete"
+    expect H.parse_request_line("GET /ok%41 HTTP/1.1\r\n").status to be "complete"
+    // Skipped start lines enforce the same encoded non-ASCII policy.
+    expect H.parse_headers("GET /%80 HTTP/1.1\r\nHost: x\r\n\r\n", {skip_start_line: yes}).error_code to be "missing_colon"
+    expect H.parse_headers("GET /%C2%A1 HTTP/1.1\r\nHost: x\r\n\r\n", {skip_start_line: yes, permissive: yes}).status to be "complete"
+end
+
+test "strict canonical target mode rejects non-canonical percent encodings"
+    import web_httparse to H
+    for each target in [
+        "/ok%41",
+        "/%2f",
+        "/a%3Fb",
+        "/a%26b",
+        "/a%3db",
+        "/a%2bb"
+    ]
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n", {strict_target_canonical: yes}).error_code to be "invalid_target"
+    end
+    // Default compatibility mode still accepts existing encodings.
+    expect H.parse_request_line("GET /ok%41 HTTP/1.1\r\n").status to be "complete"
+    expect H.parse_request_line("GET /a%20b HTTP/1.1\r\n").status to be "complete"
+    // Canonical escapes still work in strict canonical mode.
+    expect H.parse_request_line("GET /a%20b HTTP/1.1\r\n", {strict_target_canonical: yes, allow_non_ascii_target: yes}).status to be "complete"
+    expect H.parse_request_line("GET /a!b%20 HTTP/1.1\r\n", {canonical_target: yes}).status to be "complete"
+    expect H.parse_request_line("GET /a%2fb HTTP/1.1\r\n", {reject_noncanonical_target: yes}).error_code to be "invalid_target"
+    expect H.parse_headers("GET /ok%41 HTTP/1.1\r\nHost: x\r\n\r\n", {skip_start_line: yes, strict_target_canonical: yes}).error_code to be "missing_colon"
+end
+
+test "has_transfer_encoding fails closed on malformed containers and entries"
+    import web_httparse to H
+    // Malformed containers/parse states cannot prove absence.
+    expect H.has_transfer_encoding(nothing) to be yes
+    expect H.has_transfer_encoding("bad") to be yes
+    expect H.has_transfer_encoding({headers: "bad"}) to be yes
+    expect H.has_transfer_encoding({status: "partial", headers: []}) to be yes
+    expect H.has_transfer_encoding({status: "error", headers: []}) to be yes
+    expect H.has_transfer_encoding({ok: no, headers: []}) to be yes
+    expect H.has_transfer_encoding({partial: yes, headers: []}) to be yes
+    // Malformed entries anywhere around a TE-like record fail closed.
+    expect H.has_transfer_encoding([{name: 1, value: "chunked"}]) to be yes
+    expect H.has_transfer_encoding([{name: "Transfer-Encoding", value: "chunked"}, nothing]) to be yes
+    expect H.has_transfer_encoding([nothing, {name: "Transfer-Encoding", value: "chunked"}]) to be yes
+    expect H.has_transfer_encoding([{name: "", value: "x"}, {name: "Host", value: "a"}]) to be yes
+    expect H.has_transfer_encoding([{name: "Host", value: "a"}, {name: "Transfer-Encoding ", value: "chunked"}]) to be yes
+    expect H.has_transfer_encoding([{name: "Bad Name", value: "x"}]) to be yes
+    expect H.has_transfer_encoding([{name: "Host"}]) to be no
+    expect H.has_transfer_encoding([{name: "Host", value: "x"}]) to be no
+    // Cap and budget overruns fail closed.
+    set oversized to [{name: "Host", value: "x"}]
+    while length(oversized) < 65536
+        set oversized to chain(oversized, oversized)
+    end
+    set oversized to push(oversized, {name: "Host", value: "x"})
+    expect length(oversized) to be 65537
+    expect H.has_transfer_encoding(oversized) to be yes
+    set huge_value to "v"
+    while length(huge_value) <= 1048576
+        set huge_value to huge_value + huge_value
+    end
+    expect H.has_transfer_encoding([{name: "Host", value: huge_value}]) to be yes
+end
+
+test "framing validation stays structured malformed error while boolean guard fails closed"
+    import web_httparse to H
+    set malformed to [{name: 1, value: "chunked"}]
+    expect H.has_transfer_encoding(malformed) to be yes
+    set vf to H.validate_framing(malformed)
+    expect vf.ok to be no
+    expect vf.error_code to be "malformed_headers"
+    expect vf.has_transfer_encoding to be yes
+    set vfh to H.validate_framing_headers(malformed)
+    expect vfh.status to be "error"
+    expect vfh.error_code to be "malformed_headers"
+    set sc to H.smuggling_conflicts(malformed)
+    expect sc.ok to be no
+    expect sc.error_code to be "malformed_headers"
+end

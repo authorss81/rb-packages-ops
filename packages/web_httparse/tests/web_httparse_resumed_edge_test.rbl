@@ -1,0 +1,221 @@
+// web_httparse - resumed hardening pass: one additional edge/failure case for
+// every exported function, focusing on token boundaries, raw-byte precedence,
+// fail-closed lookups, and framing alias consistency.
+
+test "parse_request_line rejects non-token method bytes and DEL targets while tolerating non-record options"
+    import web_httparse to H
+    set bad_method to H.parse_request_line([71, 69, 255, 84, 32, 47, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10])
+    expect bad_method.status to be "error"
+    expect bad_method.error_code to be "invalid_method"
+    expect bad_method.error.position to be 2
+    set del_target to H.parse_request_line("GET /bad\u007F HTTP/1.1\r\n")
+    expect del_target.status to be "error"
+    expect del_target.error_code to be "invalid_target"
+    expect del_target.error.position to be 8
+    set op to H.parse_request_line("GET / HTTP/1.1\r\n", "ignored")
+    expect op.status to be "complete"
+    expect op.method to be "GET"
+end
+
+test "parse_status_line rejects DEL reasons and accepts HTAB inside reason phrases"
+    import web_httparse to H
+    set bad to H.parse_status_line("HTTP/1.1 200 OK\u007F\r\n")
+    expect bad.status to be "error"
+    expect bad.error_code to be "invalid_reason"
+    expect bad.error.position to be 15
+    set tabbed to H.parse_status_line("HTTP/1.1 101 Switching\tProtocols\r\n")
+    expect tabbed.status to be "complete"
+    expect tabbed.code to be 101
+    expect tabbed.reason to be "Switching\tProtocols"
+    expect H.parse_status_line("HTTP/1.1 +20 Bad\r\n").error_code to be "invalid_status_code"
+end
+
+test "parse_headers rejects DEL header names and reports empty-value spans"
+    import web_httparse to H
+    set invalid_name to H.parse_headers([88, 127, 58, 32, 118, 13, 10, 13, 10])
+    expect invalid_name.status to be "error"
+    expect invalid_name.error_code to be "invalid_header_name"
+    expect invalid_name.error.position to be 1
+    set empty_value to H.parse_headers("X:\r\n\r\n")
+    expect empty_value.status to be "complete"
+    expect empty_value.headers[0].value to be ""
+    expect empty_value.headers[0].value_start to be 2
+    expect empty_value.headers[0].value_end to be 2
+    expect empty_value.headers[0].value_span.length to be 0
+end
+
+test "parse_headers_only fails closed on malformed header names"
+    import web_httparse to H
+    set parsed to H.parse_headers_only("Bad Name: x\r\n\r\n")
+    expect parsed.status to be "error"
+    expect parsed.error_code to be "invalid_header_name"
+    expect parsed.count to be 0
+    set ok to H.parse_headers_only("Host: x\r\n\r\n")
+    expect ok.status to be "complete"
+    expect ok.count to be 1
+end
+
+test "parse_headers_strict rejects orphan continuation lines"
+    import web_httparse to H
+    set orphan to H.parse_headers_strict(" folded\r\nHost: x\r\n\r\n")
+    expect orphan.status to be "error"
+    expect orphan.error_code to be "invalid_obs_fold"
+    expect orphan.count to be 0
+    set ok to H.parse_headers_strict("Host: x\r\n\r\n")
+    expect ok.status to be "complete"
+    expect ok.headers[0].value to be "x"
+end
+
+test "parse_message_headers accepts a start line with no headers and rejects an empty start line"
+    import web_httparse to H
+    set bare to H.parse_message_headers("GET / HTTP/1.1\r\n\r\n")
+    expect bare.status to be "complete"
+    expect bare.count to be 0
+    expect bare.consumed to be 18
+    expect H.parse_message_headers("\r\n").error_code to be "missing_colon"
+    expect H.parse_message_headers("HTTP/1.1 200 OK\nX: y\n\n").error_code to be "bare_lf"
+end
+
+test "find_header rejects empty or padded lookup names and decodes raw byte values"
+    import web_httparse to H
+    set headers to [{name: "X-Raw", value_bytes: [118, 49]}]
+    expect H.find_header(headers, "") to be nothing
+    expect H.find_header(headers, " ") to be nothing
+    expect H.find_header(headers, "x-raw\u0000") to be nothing
+    set found to H.find_header(headers, "X-RAW")
+    expect found to be {name: "X-Raw", value_bytes: [118, 49]}
+    expect H.header_values(headers, "x-raw") to be ["v1"]
+end
+
+test "header_values fails closed when a duplicate value is invalid UTF-8"
+    import web_httparse to H
+    set headers to [
+        {name: "X", value: "first"},
+        {name: "x", value_bytes: [255]},
+        {name: "X", value: "last"}
+    ]
+    expect H.header_values(headers, "x") to be []
+    set clean to [{name: "X", value: [97]}, {name: "x", value: "b"}, {name: "X", value_bytes: [99]}]
+    expect H.header_values(clean, "X") to be ["a", "b", "c"]
+end
+
+test "validate_token rejects fractional and boolean elements in byte lists"
+    import web_httparse to H
+    expect H.validate_token([48.5]) to be no
+    expect H.validate_token([yes]) to be no
+    expect H.validate_token([48, 9, 49]) to be no
+    expect H.validate_token("a\nb") to be no
+    expect H.validate_token([48, 49.0]) to be yes
+end
+
+test "lookup_header fails closed on late malformed entries but returns the first valid duplicate"
+    import web_httparse to H
+    set malformed to H.lookup_header([{name: "X", value: "one"}, {name: 42, value: "bad"}], "X")
+    expect malformed.ok to be no
+    expect malformed.error_code to be "malformed_headers"
+    expect malformed.present to be no
+    set valid_dupes to H.lookup_header([{name: "X", value: "one"}, {name: "x", value: "two"}], "X")
+    expect valid_dupes.ok to be yes
+    expect valid_dupes.present to be yes
+    expect valid_dupes.value to be "one"
+    expect H.lookup_header([{name: "X", value: "one"}], "bad:name").error_code to be "invalid_header_name"
+    expect H.lookup_header("not-headers", "X").error_code to be "malformed_headers"
+end
+
+test "header_values_detailed distinguishes invalid names, malformed containers, and mixed values"
+    import web_httparse to H
+    expect H.header_values_detailed([], "bad name").error_code to be "invalid_header_name"
+    expect H.header_values_detailed("bad", "X").error_code to be "malformed_headers"
+    set mixed to H.header_values_detailed([{name: "X", value: "ok"}, {name: "x", value_bytes: [255]}], "X")
+    expect mixed.ok to be no
+    expect mixed.present to be yes
+    expect mixed.status to be "error"
+    expect mixed.invalid_count to be 1
+    expect mixed.values to be []
+    expect length(mixed.entries) to be 2
+    expect mixed.entries[1].valid to be no
+end
+
+test "parse_content_length handles maximum safe integer, overflow, signs, and non-text input"
+    import web_httparse to H
+    expect H.parse_content_length("9007199254740991").value to be 9007199254740991
+    expect H.parse_content_length("9007199254740992").error_code to be "content_length_overflow"
+    expect H.parse_content_length("0000000000000000000000005").value to be 5
+    expect H.parse_content_length("+5").error_code to be "invalid_content_length"
+    expect H.parse_content_length("-5").error_code to be "invalid_content_length"
+    expect H.parse_content_length("5x").error_code to be "invalid_content_length"
+    expect H.parse_content_length(42).error_code to be "invalid_content_length"
+end
+
+test "content_length treats absent headers as ok and raw byte fields with precedence"
+    import web_httparse to H
+    set absent to H.content_length([])
+    expect absent.ok to be yes
+    expect absent.present to be no
+    expect absent.value to be nothing
+    expect absent.count to be 0
+    expect absent.value_count to be 0
+    set raw_empty to H.content_length([{name: "Content-Length", value: "5", value_bytes: []}])
+    expect raw_empty.ok to be no
+    expect raw_empty.error_code to be "invalid_content_length"
+    set wrapper to H.content_length({headers: [{name: "Content-Length", value: "5, 5"}, {name: "content-length", value: "5"}]})
+    expect wrapper.ok to be yes
+    expect wrapper.value to be 5
+    expect wrapper.count to be 2
+    expect wrapper.value_count to be 3
+end
+
+test "has_transfer_encoding is case-insensitive and ignores unrelated names"
+    import web_httparse to H
+    expect H.has_transfer_encoding([]) to be no
+    expect H.has_transfer_encoding([{name: "Transfer-Encoding", value: ""}]) to be yes
+    expect H.has_transfer_encoding([{name: "TRANSFER-ENCODING", value: "bad"}]) to be yes
+    expect H.has_transfer_encoding([{name: "X-Transfer-Encoding", value: "chunked"}]) to be no
+    expect H.has_transfer_encoding({headers: [{name: "X", value: "1"}, {name: 42, value: "bad"}]}) to be yes
+end
+
+test "validate_framing_headers reports conflicting comma lengths and CL plus TE conflicts"
+    import web_httparse to H
+    set comma_conflict to H.validate_framing_headers([{name: "Content-Length", value: "1, 2"}])
+    expect comma_conflict.ok to be no
+    expect comma_conflict.error_code to be "conflicting_content_length"
+    expect comma_conflict.count to be 1
+    expect comma_conflict.content_length to be nothing
+    set both to H.validate_framing_headers([{name: "Content-Length", value: "1"}, {name: "Transfer-Encoding", value: "chunked"}])
+    expect both.ok to be no
+    expect both.error_code to be "transfer_encoding_and_content_length"
+    expect both.has_content_length to be yes
+    expect both.has_transfer_encoding to be yes
+    expect both.chunked to be yes
+    expect both.count to be 1
+end
+
+test "validate_framing mirrors header framing summaries including empty and chunked lists"
+    import web_httparse to H
+    set empty to H.validate_framing([])
+    expect empty.ok to be yes
+    expect empty.status to be "ok"
+    expect empty.content_length to be nothing
+    expect empty.has_content_length to be no
+    expect empty.has_transfer_encoding to be no
+    expect empty.chunked to be no
+    expect empty.transfer_encoding to be []
+    set chunked to H.validate_framing([{name: "Transfer-Encoding", value: "gzip, CHUNKED"}])
+    expect chunked.ok to be yes
+    expect chunked.chunked to be yes
+    expect chunked.transfer_encoding to be ["gzip", "CHUNKED"]
+end
+
+test "smuggling_conflicts returns an empty conflict list for clean headers"
+    import web_httparse to H
+    set clean to H.smuggling_conflicts([{name: "Content-Length", value: "5, 5"}])
+    expect clean.ok to be yes
+    expect clean.has_conflict to be no
+    expect clean.error_code to be nothing
+    expect clean.conflicts to be []
+    expect clean.count to be 0
+    set bad to H.smuggling_conflicts([{name: "Transfer-Encoding", value: "gzip"}])
+    expect bad.ok to be no
+    expect bad.error_code to be "chunked_not_final"
+    expect bad.has_conflict to be yes
+end
