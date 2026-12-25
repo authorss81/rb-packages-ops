@@ -1,0 +1,119 @@
+// Review-round 15 hardening: linear environment-mention fast path, bounded
+// O(log n) prepared-registry eviction churn, and complete five-field shape
+// validation on the internal prepared-state fast path.
+test "environment mention fast path scans near-limit environment in linear time"
+    import sys_shellexpand to S
+    set d to "$"
+    set entries to []
+    set idx to 0
+    while idx < 100000
+        append("entries", "K" + to_text(idx) + "=v")
+        set idx to idx + 1
+    end
+    set piece to "a"
+    while length(piece) < 1048576
+        set piece to piece + piece
+    end
+    set source to d + "MISSING" + text.slice(piece, 0, 1048568)
+    expect length(source) to be 1048576
+    set result to S.expand_env(source, entries)
+    expect result to be source
+end
+test "prepared registry token pressure evicts LRU and reuses released slots"
+    import sys_shellexpand to S
+    set first to S.prepare_environment({A: "first"}, {})
+    expect S.lookup_prepared(first, "A", {}).value to be "first"
+    set fillers to []
+    set last to nothing
+    set idx to 0
+    while idx < 4095
+        set last to S.prepare_environment({A: "v" + to_text(idx)}, {})
+        append("fillers", last)
+        set idx to idx + 1
+    end
+    expect S.lookup_prepared(first, "A", {}).value to be "first"
+    expect S.lookup_prepared(last, "A", {}).value to be "v4094"
+    // The next preparation evicts the least-recently-used token instead of
+    // permanently failing; first was touched by lookup so fillers[0] is LRU.
+    set overflow to S.prepare_environment({B: "overflow"}, {})
+    expect "error_code" is in keys(overflow) to be no
+    expect S.lookup_prepared(fillers[0], "A", {}).error_code to be "capability_invalid"
+    expect S.lookup_prepared(first, "A", {}).value to be "first"
+    expect S.lookup_prepared(last, "A", {}).value to be "v4094"
+    expect S.lookup_prepared(overflow, "B", {}).value to be "overflow"
+    // Releasing a live handle restores capacity without evicting another.
+    expect S.release_prepared(first).released to be yes
+    set reused to S.prepare_environment({C: "reused"}, {})
+    expect "error_code" is in keys(reused) to be no
+    expect S.lookup_prepared(reused, "C", {}).value to be "reused"
+    expect S.release_prepared(reused).released to be yes
+    expect S.release_prepared(overflow).released to be yes
+    for each filler in fillers
+        S.release_prepared(filler)
+    end
+end
+test "malformed five-key prepared records fail closed without host field errors"
+    import sys_shellexpand to S
+    set live to S.prepare_environment({A: "ok"}, {})
+    set cap to collections.field(live, "capability")
+    set malformed to [
+        {__sse_prepared: yes, capability: cap, encoded: no, allow_controls: no, extra: no},
+        {__sse_prepared: yes, capability: cap, list: no, allow_controls: no, extra: no},
+        {__sse_prepared: yes, capability: cap, list: no, encoded: no, extra: no},
+        {__sse_prepared: yes, capability: cap, list: "no", encoded: no, allow_controls: no},
+        {__sse_prepared: yes, capability: cap, list: no, encoded: "no", allow_controls: no},
+        {__sse_prepared: yes, capability: cap, list: no, encoded: yes, allow_controls: no},
+        {__sse_prepared: yes, capability: 42, list: no, encoded: no, allow_controls: no}
+    ]
+    for each bad in malformed
+        set lookup to S.lookup_prepared(bad, "A", {})
+        expect lookup.ok to be no
+        expect lookup.error_code to be "capability_invalid"
+        set release to S.release_prepared(bad)
+        expect release.ok to be no
+        expect release.error_code to be "capability_invalid"
+        set expanded to S.expand_env("$A", bad)
+        expect expanded.ok to be no
+        expect expanded.error_code to be "capability_invalid"
+    end
+    expect S.lookup_prepared(live, "A", {}).value to be "ok"
+    expect S.release_prepared(live).released to be yes
+end
+// Review-round 15 follow-up: stream the environment-mention fast path without
+// splitting the entire source into per-dollar temporary strings.
+test "maximum-length alternating dollar references stay bounded without split allocation"
+    import sys_shellexpand to S
+    set pair to "$A"
+    set source to pair
+    while length(source) < 1048576
+        set source to source + source
+    end
+    set source to text.slice(source, 0, 1048576)
+    expect length(source) to be 1048576
+    set result to S.expand_env(source, {B: "unused"})
+    expect result to be source
+    set hit_source to text.slice(source, 0, 1024)
+    expect S.expand_env(hit_source, {A: "x"}) to be text.replace(hit_source, "$A", "x")
+end
+test "large control-heavy public inputs reject in linear bounded time"
+    import sys_shellexpand to S
+    set piece to "\u0001"
+    set large to piece
+    while length(large) < 1048576
+        set large to large + large
+    end
+    set large to text.slice(large, 0, 1048576)
+    expect length(large) to be 1048576
+    set started to time.now()
+    set rejected to S.expand_env("x" + large, {})
+    expect rejected.ok to be no
+    expect rejected.error_code to be "invalid_argument"
+    // Escape detail via a path-traversal error record and verify control
+    // escaping remains intact without exposing the raw payload.
+    set traversal to S.expand_str(".." + "\u0001" + "/", {})
+    expect traversal.error_code to be "path_traversal"
+    expect contains(traversal.value, "\\u0001") to be yes
+    set finished to time.now()
+    set elapsed to (finished.seconds - started.seconds) + (finished.nanoseconds - started.nanoseconds) / 1000000000
+    expect elapsed < 5 to be yes
+end

@@ -1,0 +1,707 @@
+// Adversarial hardening: formula injection neutralization, resource caps,
+// control-character error sanitization, and normalized record-key headers.
+test "security: formula neutralization is enabled by default and covers spreadsheet triggers"
+    import data_csv_table to C
+    set rows to [["h1", "h2"], ["=SUM(A1:A2)", "plain"], ["+1", "-2"], ["@cmd", " =1"], ["\t=tab", "'already"]]
+    set table to C.from_rows(rows)
+    expect C.to_csv(table, {line_ending: "lf"}) to be "h1,h2\n'=SUM(A1:A2),plain\n'+1,'-2\n'@cmd,' =1\n\"'\t=tab\",'already\n"
+    expect C.to_csv(table, {neutralize_formulas: no, line_ending: "lf"}) to be "h1,h2\n=SUM(A1:A2),plain\n+1,-2\n@cmd,\" =1\"\n\"\t=tab\",'already\n"
+    set safe to C.to_csv(table, {neutralize_formulas: yes, line_ending: "lf"})
+    expect safe to be "h1,h2\n'=SUM(A1:A2),plain\n'+1,'-2\n'@cmd,' =1\n\"'\t=tab\",'already\n"
+    set custom to C.to_csv(table, {neutralize_formulas: yes, formula_prefix: "`", line_ending: "lf"})
+    expect contains(custom, "`=SUM(A1:A2)") to be yes
+    expect contains(custom, "`-2") to be yes
+    set quoted to C.to_csv(C.from_rows([["h"], ["=a,b"]]), {neutralize_formulas: yes, line_ending: "lf"})
+    expect quoted to be "h\n\"'=a,b\"\n"
+    expect C.to_csv([["=raw"], ["+1"]], {neutralize_formulas: yes, include_header: no, line_ending: "lf"}) to be "'=raw\n'+1\n"
+    expect C.to_csv(C.from_rows([["h"], ["safe"]]), {neutralize_formulas: yes, line_ending: "lf"}) to be "h\nsafe\n"
+    expect C.from_rows([["h"], ["=x"]], {neutralize_formulas: yes}).rows to be [["=x"]]
+end
+
+test "security: default projection is strict for ragged to_records and missing from_records fields"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    // Default allow_lossy_projection is no: ragged rows must not silently drop cells.
+    expect raises(to ()
+        C.to_records([["a"], ["1", "2"]])
+    end) to be yes
+    expect raises(to ()
+        C.to_records(C.from_rows([["a", "b"], ["1"]]))
+    end) to be yes
+    expect raises(to ()
+        C.to_records(C.from_rows([["a"], ["1", "2", "3"]]))
+    end) to be yes
+    set ragged_ok to C.from_rows([["a", "b"], ["1"]], {allow_lossy_projection: yes})
+    expect C.to_records(ragged_ok) to be [{a: "1", b: ""}]
+    // Default allow_lossy_projection is no: missing header fields must not be fabricated.
+    expect raises(to ()
+        C.from_records([{a: "1"}], {header: ["a", "b"]})
+    end) to be yes
+    expect raises(to ()
+        C.from_records([{a: "1"}, {b: "2"}])
+    end) to be yes
+    expect raises(to ()
+        C.from_records([{a: "1"}, {}], {header: ["a"]})
+    end) to be yes
+    set missing_ok to C.from_records([{a: "1"}], {header: ["a", "b"], allow_lossy_projection: yes})
+    expect missing_ok.rows to be [["1", ""]]
+    expect C.from_records([{a: "1"}], {header: ["a"]}).rows to be [["1"]]
+end
+
+test "security: serializer quotes control, line-separator, and bidi characters and round-trips"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    set hostile_values to ["\u0000", "a\u0000b", "\u001b[31mred", "x\u0085y", "x\u2028y", "x\u2029y", "\u202eabc", "\u2066bidi\u2069", "\u200frtl", "\ufeffbom", "tab\tinside"]
+    set hostile_rows to [["id", "value"]]
+    set hostile_index to 0
+    for each hostile in hostile_values
+        set hostile_rows to push(hostile_rows, [to_text(hostile_index), hostile])
+        set hostile_index to hostile_index + 1
+    end
+    set hostile_table to C.from_rows(hostile_rows)
+    set rendered to C.to_csv(hostile_table, {line_ending: "lf", neutralize_formulas: no})
+    expect contains(rendered, "\"\u0000\"") to be yes
+    expect contains(rendered, "\"\u001b[31mred\"") to be yes
+    expect contains(rendered, "\"x\u0085y\"") to be yes
+    expect contains(rendered, "\"x\u2028y\"") to be yes
+    expect contains(rendered, "\"x\u2029y\"") to be yes
+    expect contains(rendered, "\"\u202eabc\"") to be yes
+    expect contains(rendered, "\"tab\tinside\"") to be yes
+    set parsed to C.parse_csv(rendered, {line_ending: "lf"})
+    expect parsed.rows to be hostile_table.rows
+    set header_hostile to C.from_rows([[hostile_values[3]], ["v"]])
+    set header_rendered to C.to_csv(header_hostile, {line_ending: "lf", neutralize_formulas: no})
+    expect starts_with(header_rendered, "\"") to be yes
+    expect C.parse_csv(header_rendered, {line_ending: "lf"}).header to be [hostile_values[3]]
+    expect raises(to ()
+        C.to_csv(C.from_rows([["a"], ["x\u0000y"]]), {quote: nothing, neutralize_formulas: no})
+    end) to be yes
+end
+
+test "security: canonical table invariants survive hand-built records and mutations"
+    import data_csv_table to C
+    expect C.parse_rows("a,b\n1,2") to be [["a", "b"], ["1", "2"]]
+    // Hand-built valid tables may contain raw scalar cells; mutators must return
+    // canonical text-only rows with recalculated cache statistics.
+    set raw_table to {kind: "data_csv_table.table", version: 2, header: ["a", "b"], headers: ["a", "b"], columns: ["a", "b"], names: ["a", "b"], rows: [[10, yes, nothing]], data: [[10, yes, nothing]], index: {a: 0, b: 1}, options: {max_columns: 4, max_total_cells: 100, max_total_chars: 1000}}
+    set mutated to C.set_cell(raw_table, 0, "a", 7)
+    expect mutated.rows to be [["7", "true", ""]]
+    expect mutated.header to be ["a", "b"]
+    set added to C.add_row(raw_table, [no, 2.5])
+    expect added.rows to be [["10", "true", ""], ["false", "2.5"]]
+    set with_col to C.add_column(raw_table, "extra", [3.5], no)
+    expect with_col.rows to be [["10", "true", "3.5", ""]]
+    expect with_col.header to be ["a", "b", "extra"]
+    // The canonical cache must match the actual header and rows.
+    expect with_col.dct_cache.dct_total_cells to be 7
+    expect with_col.dct_cache.dct_total_chars to be 16
+end
+
+test "security: formula neutralization option validation is strict"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    set table to C.from_rows([["h"], ["1"]])
+    expect raises(to ()
+        C.to_csv(table, {neutralize_formulas: yes, formula_prefix: ""})
+    end) to be yes
+    expect raises(to ()
+        C.to_csv(table, {neutralize_formulas: yes, formula_prefix: 1})
+    end) to be yes
+    expect raises(to ()
+        C.to_csv(table, {neutralize_formulas: yes, formula_prefix: nothing})
+    end) to be yes
+    expect raises(to ()
+        C.to_csv(C.from_rows([["h"], ["=1234"]], {max_field_chars: 5}), {line_ending: "lf"})
+    end) to be yes
+    set bounded to C.from_rows([["h"], ["=123"]], {max_field_chars: 5})
+    expect C.to_csv(bounded, {line_ending: "lf"}) to be "h\n'=123\n"
+    expect C.parse_csv(C.to_csv(bounded, {line_ending: "lf"}), {line_ending: "lf", max_field_chars: 5}).rows to be [["'=123"]]
+end
+
+test "security: parser resource caps reject at exact boundaries"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    expect C.parse_rows("a,b", {max_input_chars: 3, max_columns: 2, max_rows: 1, max_field_chars: 1}) to be [["a", "b"]]
+    expect raises(to ()
+        C.parse_rows("a,b", {max_input_chars: 2})
+    end) to be yes
+    expect C.parse_rows("a,b\n1,2", {max_rows: 2}) to be [["a", "b"], ["1", "2"]]
+    expect raises(to ()
+        C.parse_rows("a,b\n1,2", {max_rows: 1})
+    end) to be yes
+    expect raises(to ()
+        C.parse_rows("a,b,c", {max_columns: 2})
+    end) to be yes
+    expect raises(to ()
+        C.parse_rows("a,b,", {max_columns: 2})
+    end) to be yes
+    expect raises(to ()
+        C.parse_rows("abc", {max_field_chars: 2})
+    end) to be yes
+    expect raises(to ()
+        C.parse_rows("\"abcd\"", {max_field_chars: 3})
+    end) to be yes
+    expect raises(to ()
+        C.parse_rows(",", {max_columns: 0})
+    end) to be yes
+end
+
+test "security: constructor and mutation resource caps"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    expect C.from_rows([["a", "b"], ["1", "2"]], {max_rows: 2, max_columns: 2, max_field_chars: 1}).rows to be [["1", "2"]]
+    expect C.from_rows([["a"], ["1"], ["2"]], {max_rows: 2}).rows to be [["1"], ["2"]]
+    expect raises(to ()
+        C.from_rows([["a"], ["1"], ["2"]], {max_rows: 1})
+    end) to be yes
+    expect raises(to ()
+        C.from_rows([["a", "b"], ["1", "2"]], {max_columns: 1})
+    end) to be yes
+    expect raises(to ()
+        C.from_rows([["abc"], ["1"]], {max_field_chars: 2})
+    end) to be yes
+    expect raises(to ()
+        C.from_records([{a: "1"}, {a: "2"}], {max_rows: 1})
+    end) to be yes
+    expect raises(to ()
+        C.from_records([{a: "long"}], {max_field_chars: 3})
+    end) to be yes
+    set table to {version: 2, index: collections.namedtuple(["a"], [0]), kind: "data_csv_table.table", header: ["a"], rows: [["1"]], options: {max_rows: 1}, headers: ["a"], columns: ["a"], names: ["a"], data: [["1"]]}
+    expect raises(to ()
+        C.add_row(table, ["2"])
+    end) to be yes
+    set wide to {version: 2, index: collections.namedtuple(["a"], [0]), kind: "data_csv_table.table", header: ["a"], rows: [["1"]], options: {max_columns: 1}, headers: ["a"], columns: ["a"], names: ["a"], data: [["1"]]}
+    expect raises(to ()
+        C.add_column(wide, "b", ["2"], "")
+    end) to be yes
+end
+
+test "security: generated headers enforce budgets before allocation"
+    import data_csv_table to C
+    to raises_with(action, expected)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            expect contains(failure.message, expected) to be yes
+            give back yes
+        end
+        give back no
+    end
+    expect raises_with(to ()
+        C.from_rows([["a", "b"]], {has_header: no, max_total_cells: 3})
+    end, "max_total_cells") to be yes
+    expect raises_with(to ()
+        C.from_rows([["a", "b"]], {has_header: no, max_total_chars: 10})
+    end, "max_total_chars") to be yes
+    expect raises_with(to ()
+        C.from_rows([["a", "b"]], {has_header: no, max_field_chars: 7})
+    end, "max_field_chars") to be yes
+    expect C.from_rows([["a", "b"]], {has_header: no, max_total_cells: 4, max_total_chars: 18, max_field_chars: 8}).header to be ["column_1", "column_2"]
+end
+
+test "security: raw-list writer validates explicit headers and max_rows"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    expect raises(to ()
+        C.to_csv([["1", "2"]], {header: ["a", "a"], line_ending: "lf"})
+    end) to be yes
+    expect raises(to ()
+        C.to_csv([["1", "2"]], {header: ["A", "a"], case_sensitive: no, line_ending: "lf"})
+    end) to be yes
+    expect C.to_csv([["1", "2"]], {header: ["a", "a"], allow_duplicate_headers: yes, line_ending: "lf"}) to be "a,a\n1,2\n"
+    expect C.to_csv([["a"], ["1"], ["2"]], {max_rows: 3, line_ending: "lf"}) to be "a\n1\n2\n"
+    expect raises(to ()
+        C.to_csv([["a"], ["1"], ["2"]], {max_rows: 2, line_ending: "lf"})
+    end) to be yes
+    expect C.to_csv([["a"], ["1"]], {has_header: no, max_rows: 2, line_ending: "lf"}) to be "a\n1\n"
+    expect raises(to ()
+        C.to_csv([["a"], ["1"]], {has_header: no, max_rows: 1, line_ending: "lf"})
+    end) to be yes
+    expect C.to_csv([["1"], ["2"]], {header: ["h"], max_rows: 2, line_ending: "lf"}) to be "h\n1\n2\n"
+    expect raises(to ()
+        C.to_csv([["1"], ["2"]], {header: ["h"], max_rows: 1, line_ending: "lf"})
+    end) to be yes
+end
+
+test "security: serializer output cap boundaries are exact"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    set table to C.from_rows([["h"], ["x"]])
+    expect C.to_csv(table, {line_ending: "lf", max_output_chars: 4}) to be "h\nx\n"
+    expect raises(to ()
+        C.to_csv(table, {line_ending: "lf", max_output_chars: 3})
+    end) to be yes
+    expect C.to_csv(table, {line_ending: "lf", trailing_newline: no, max_output_chars: 3}) to be "h\nx"
+    expect raises(to ()
+        C.to_csv(table, {line_ending: "lf", trailing_newline: no, max_output_chars: 2})
+    end) to be yes
+    expect raises(to ()
+        C.to_csv([["a", "b"], ["1", "2"]], {line_ending: "lf", max_output_chars: 5})
+    end) to be yes
+    expect raises(to ()
+        C.to_csv(table, {line_ending: "lf", max_output_chars: 0})
+    end) to be yes
+    expect C.to_csv(C.from_rows([[]]), {line_ending: "lf", max_output_chars: 0}) to be ""
+    expect C.row_count(C.filter_eq(table, "h", "x", {max_output_chars: 2})) to be 1
+    expect raises(to ()
+        C.filter_eq(table, "h", "x", {max_output_chars: 1})
+    end) to be yes
+    set big_table to C.from_rows([["h"], ["abcdef"]])
+    expect raises(to ()
+        C.filter_eq(big_table, "h", "abcdef", {max_output_chars: 6})
+    end) to be yes
+    expect C.row_count(C.filter_contains(table, "h", "x", {max_output_chars: 2})) to be 1
+    expect raises(to ()
+        C.filter_contains(table, "h", "x", {max_output_chars: 1})
+    end) to be yes
+    expect raises(to ()
+        C.filter_contains(big_table, "h", "abc", {max_output_chars: 6})
+    end) to be yes
+    expect C.row_count(C.filter_contains(table, "h", "missing", {max_output_chars: 1})) to be 0
+end
+
+test "security: invalid resource cap values are rejected"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    set table to C.from_rows([["a"], ["1"]])
+    set bad_limits to [{max_input_chars: -1}, {max_rows: -1}, {max_columns: -1}, {max_field_chars: -1}, {max_output_chars: -1}, {max_rows: 1.5}, {max_columns: "2"}, {max_field_chars: nothing}, {max_output_chars: yes}]
+    for each bad_limit in bad_limits
+        expect raises(to ()
+            C.to_csv(table, bad_limit)
+        end) to be yes
+    end
+end
+
+test "security: error tokens escape every control family including ANSI and bidi"
+    import data_csv_table to C
+    to err_text(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back failure.message
+        end
+        give back ""
+    end
+    set base to C.from_rows([["a"], ["1"]])
+    set hostile to "\u001b[31mred\u0000" + "\u0085\u202e" + "tail"
+    set unknown_msg to err_text(to ()
+        C.select_col(base, hostile)
+    end)
+    expect contains(unknown_msg, "\\x1b[31mred") to be yes
+    expect contains(unknown_msg, "\\x00") to be yes
+    expect contains(unknown_msg, "\\x85") to be yes
+    expect contains(unknown_msg, "\\u202e") to be yes
+    expect contains(unknown_msg, "\u001b") to be no
+    expect contains(unknown_msg, "\u0000") to be no
+    expect contains(unknown_msg, "\u0085") to be no
+    expect contains(unknown_msg, "\u202e") to be no
+    set duplicate_msg to err_text(to ()
+        C.add_column(base, "a", [], "")
+    end)
+    expect contains(duplicate_msg, "\\x00") to be no
+    set ctrl_message to "\u0001\u0002\u0007\u000b\u000c\u007f"
+    set ctrl_msg to err_text(to ()
+        C.select_col(base, ctrl_message)
+    end)
+    expect contains(ctrl_msg, "\\x01") to be yes
+    expect contains(ctrl_msg, "\\x02") to be yes
+    expect contains(ctrl_msg, "\\x07") to be yes
+    expect contains(ctrl_msg, "\\x0b") to be yes
+    expect contains(ctrl_msg, "\\x0c") to be yes
+    expect contains(ctrl_msg, "\\x7f") to be yes
+    expect contains(ctrl_msg, "\u0001") to be no
+    expect contains(ctrl_msg, "\u000b") to be no
+    set bidi to "\u061c\u200b\u200e\u2066\u2028\ufeff"
+    set bidi_msg to err_text(to ()
+        C.select_col(base, bidi)
+    end)
+    expect contains(bidi_msg, "\\u061c") to be yes
+    expect contains(bidi_msg, "\\u200b") to be yes
+    expect contains(bidi_msg, "\\u200e") to be yes
+    expect contains(bidi_msg, "\\u2066") to be yes
+    expect contains(bidi_msg, "\\u2028") to be yes
+    expect contains(bidi_msg, "\\ufeff") to be yes
+    expect contains(bidi_msg, "\u061c") to be no
+    expect contains(bidi_msg, "\u200e") to be no
+    expect contains(bidi_msg, "\u2066") to be no
+    expect contains(bidi_msg, "\ufeff") to be no
+end
+
+test "security: normalized record headers reject coerced duplicate collisions"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    expect raises(to ()
+        C.from_records([{a: "1"}], {header: [1, "1"]})
+    end) to be yes
+    set dup to C.from_records([collections.namedtuple(["1"], ["1"])], {header: [1, "1"], allow_duplicate_headers: yes})
+    expect dup.header to be ["1", "1"]
+    expect dup.rows to be [["1", "1"]]
+    expect C.from_records([{a: yes, b: no}]).header to be ["a", "b"]
+    expect C.from_records([{a: yes, b: no}]).rows to be [["true", "false"]]
+end
+
+test "security: forged canonical flags cannot bypass table validation"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    set dup to {version: 2, index: collections.namedtuple(["a"], [0]), kind: "data_csv_table.table", header: ["a", "a"], rows: [["1", "2"]], options: {}, dct_canonical: yes, headers: ["a", "a"], columns: ["a", "a"], names: ["a", "a"], data: [["1", "2"]]}
+    set bad_row to {version: 2, index: collections.namedtuple(["a"], [0]), kind: "data_csv_table.table", header: ["a"], rows: [["1"], "bad"], options: {}, dct_canonical: yes, headers: ["a"], columns: ["a"], names: ["a"], data: [["1"], "bad"]}
+    set bad_cell to {version: 2, index: collections.namedtuple(["a"], [0]), kind: "data_csv_table.table", header: ["a"], rows: [[{x: 1}]], options: {}, dct_canonical: yes, headers: ["a"], columns: ["a"], names: ["a"], data: [[{x: 1}]]}
+    set strict to {version: 2, index: collections.namedtuple(["a", "b"], [0, 1]), kind: "data_csv_table.table", header: ["a", "b"], rows: [["1"]], options: {strict_width: yes}, dct_canonical: yes, headers: ["a", "b"], columns: ["a", "b"], names: ["a", "b"], data: [["1"]]}
+    set over_rows to {version: 2, index: collections.namedtuple(["a"], [0]), kind: "data_csv_table.table", header: ["a"], rows: [["1"], ["2"]], options: {max_rows: 1}, dct_canonical: yes, headers: ["a"], columns: ["a"], names: ["a"], data: [["1"], ["2"]]}
+    set over_cols to {version: 2, index: collections.namedtuple(["a", "b"], [0, 1]), kind: "data_csv_table.table", header: ["a", "b"], rows: [["1", "2"]], options: {max_columns: 1}, dct_canonical: yes, headers: ["a", "b"], columns: ["a", "b"], names: ["a", "b"], data: [["1", "2"]]}
+    set over_field to {version: 2, index: collections.namedtuple(["a"], [0]), kind: "data_csv_table.table", header: ["a"], rows: [["long"]], options: {max_field_chars: 2}, dct_canonical: yes, headers: ["a"], columns: ["a"], names: ["a"], data: [["long"]]}
+    set bad_options to {version: 2, index: collections.namedtuple(["a"], [0]), kind: "data_csv_table.table", header: ["a"], rows: [["1"]], options: {dct_parse_header_rows: 1}, dct_canonical: yes, headers: ["a"], columns: ["a"], names: ["a"], data: [["1"]]}
+    set bad_alias to {version: 2, index: collections.namedtuple(["a"], [0]), kind: "data_csv_table.table", header: ["a"], rows: [["1"]], data: [["2"]], options: {}, dct_canonical: yes, headers: ["a"], columns: ["a"], names: ["a"]}
+    for each forged in [dup, bad_row, bad_cell, strict, over_rows, over_cols, over_field, bad_options, bad_alias]
+        expect raises(to ()
+            C.headers(forged)
+        end) to be yes
+        expect raises(to ()
+            C.rows(forged)
+        end) to be yes
+        expect raises(to ()
+            C.row_count(forged)
+        end) to be yes
+        expect raises(to ()
+            C.select_col(forged, 0)
+        end) to be yes
+        expect raises(to ()
+            C.group_count(forged, 0)
+        end) to be yes
+        expect raises(to ()
+            C.to_records(forged)
+        end) to be yes
+        expect raises(to ()
+            C.to_csv(forged, {line_ending: "lf"})
+        end) to be yes
+    end
+end
+
+test "security: hand-built mixed-scalar duplicate headers are rejected"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    set dup to {version: 2, index: collections.namedtuple(["1"], [0]), kind: "data_csv_table.table", header: [1, "1"], rows: [[10, 20]], options: {}, headers: [1, "1"], columns: [1, "1"], names: [1, "1"], data: [[10, 20]]}
+    expect raises(to ()
+        C.headers(dup)
+    end) to be yes
+    expect raises(to ()
+        C.rows(dup)
+    end) to be yes
+    expect raises(to ()
+        C.select_col(dup, "1")
+    end) to be yes
+    expect raises(to ()
+        C.get_cell(dup, 0, 1)
+    end) to be yes
+    expect raises(to ()
+        C.to_csv(dup, {line_ending: "lf"})
+    end) to be yes
+    set allowed to {version: 2, index: collections.namedtuple(["1"], [0]), kind: "data_csv_table.table", header: [1, "1"], rows: [[10, 20]], options: {allow_duplicate_headers: yes}, headers: [1, "1"], columns: [1, "1"], names: [1, "1"], data: [[10, 20]]}
+    expect C.headers(allowed) to be ["1", "1"]
+    expect C.select_col(allowed, "1") to be ["10"]
+    expect C.get_cell(allowed, 0, 1) to be "20"
+    expect C.to_csv(allowed, {line_ending: "lf"}) to be "1,1\n10,20\n"
+end
+
+test "security: from_records case-insensitive fold work is charged to max_total_chars"
+    import data_csv_table to C
+    to raises_with(action, expected)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            expect contains(failure.message, expected) to be yes
+            give back yes
+        end
+        give back no
+    end
+    set long_name to ""
+    while length(long_name) < 100
+        set long_name to long_name + "A"
+    end
+    set records to []
+    set record_pos to 0
+    while record_pos < 50
+        set records to push(records, collections.namedtuple([long_name], ["x"]))
+        set record_pos to record_pos + 1
+    end
+    expect raises_with(to ()
+        C.from_records(records, {case_sensitive: no, max_total_chars: 250})
+    end, "max_total_chars") to be yes
+    expect raises_with(to ()
+        C.from_records(records, {header: [long_name], case_sensitive: no, max_total_chars: 250})
+    end, "max_total_chars") to be yes
+    set small to C.from_records([collections.namedtuple(["Name"], ["Ada"])], {case_sensitive: no})
+    expect small.header to be ["Name"]
+    expect small.rows to be [["Ada"]]
+end
+
+test "security: constructors and record adapters reject non-scalar cells"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    expect raises(to ()
+        C.from_rows([["h"], [[1, 2]]])
+    end) to be yes
+    expect raises(to ()
+        C.from_rows([[{x: 1}], ["v"]])
+    end) to be yes
+    expect raises(to ()
+        C.from_rows([["h"], ["ok"]], {header: [[1, 2]]})
+    end) to be yes
+    expect raises(to ()
+        C.from_records([{a: [1, 2]}])
+    end) to be yes
+    expect raises(to ()
+        C.from_records([{a: {x: 1}}])
+    end) to be yes
+    expect raises(to ()
+        C.from_records([collections.namedtuple(["a"], [[1, 2]])])
+    end) to be yes
+    expect raises(to ()
+        C.from_records([collections.namedtuple(["a"], [{x: 1}])])
+    end) to be yes
+    expect raises(to ()
+        C.from_records([{a: "1"}], {header: [[1, 2]]})
+    end) to be yes
+    set base to C.from_rows([["a"], ["1"]])
+    expect raises(to ()
+        C.add_row(base, [{x: 1}])
+    end) to be yes
+    expect raises(to ()
+        C.add_column(base, "b", [[1, 2]], "")
+    end) to be yes
+    expect raises(to ()
+        C.set_cell(base, 0, "a", [1, 2])
+    end) to be yes
+    expect raises(to ()
+        C.from_rows([["h"], [[1]]])
+    end) to be yes
+    expect C.from_rows([["h"], [1, yes, nothing]]).rows to be [["1", "true", ""]]
+    expect C.from_records([{a: 1, b: yes, c: nothing}]).rows to be [["1", "true", ""]]
+end
+
+test "security: oversized column selectors are rejected across all selector paths"
+    import data_csv_table to C
+    to raises_field_length(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            expect contains(failure.message, "max_field_chars") to be yes
+            give back yes
+        end
+        give back no
+    end
+    set table to C.from_rows([["a", "b"], ["1", "2"]], {max_field_chars: 4})
+    set too_long to "abcde"
+    for each selector_call in [
+        to () C.select_col(table, too_long) end,
+        to () C.filter_eq(table, too_long, "1") end,
+        to () C.filter_contains(table, too_long, "1") end,
+        to () C.group_count(table, too_long) end,
+        to () C.get_cell(table, 0, too_long) end,
+        to () C.set_cell(table, 0, too_long, "3") end,
+        to () C.has_column(table, too_long) end
+    ]
+        expect raises_field_length(selector_call) to be yes
+    end
+    set case_insensitive to C.from_rows([["Ab"], ["1"]], {max_field_chars: 3, case_sensitive: no})
+    expect raises_field_length(to () C.select_col(case_insensitive, "aBcd") end) to be yes
+    expect raises_field_length(to () C.filter_eq(case_insensitive, "aBcd", "1") end) to be yes
+    // Oversized case-insensitive selectors must be rejected by raw length
+    // before lowercase expansion allocates a case-folded copy.
+    set huge_parts to []
+    set huge_pos to 0
+    while huge_pos < 2048
+        set huge_parts to push(huge_parts, "AAAA")
+        set huge_pos to huge_pos + 1
+    end
+    set huge_selector to text.join(huge_parts, "")
+    expect raises_field_length(to () C.select_col(case_insensitive, huge_selector) end) to be yes
+    expect raises_field_length(to () C.filter_eq(case_insensitive, huge_selector, "1") end) to be yes
+    expect raises_field_length(to () C.filter_contains(case_insensitive, huge_selector, "1") end) to be yes
+    expect raises_field_length(to () C.group_count(case_insensitive, huge_selector) end) to be yes
+    expect raises_field_length(to () C.has_column(case_insensitive, huge_selector) end) to be yes
+    expect raises_field_length(to () C.get_cell(case_insensitive, 0, huge_selector) end) to be yes
+    expect raises_field_length(to () C.set_cell(case_insensitive, 0, huge_selector, "2") end) to be yes
+    set huge_value_table to C.from_rows([["a"], ["x"]], {max_field_chars: 16, case_sensitive: no})
+    expect raises_field_length(to () C.filter_eq(huge_value_table, "a", huge_selector) end) to be yes
+    expect raises_field_length(to () C.filter_contains(huge_value_table, "a", huge_selector) end) to be yes
+    expect C.select_col(table, "a") to be ["1"]
+end
+
+test "security: quote-empty parsed tables carry zero_width_rows and round-trip"
+    import data_csv_table to C
+    set single to C.parse_csv("\"\"\n")
+    expect single.header to be []
+    expect single.rows to be [[]]
+    expect single.options.zero_width_rows to be yes
+    expect C.to_csv(single, {line_ending: "lf"}) to be "\"\"\n"
+    set multi to C.parse_csv("\"\"\n\"\"\n")
+    expect multi.header to be []
+    expect multi.rows to be [[], []]
+    expect multi.options.zero_width_rows to be yes
+    expect C.to_csv(multi, {line_ending: "lf"}) to be "\"\"\n\"\"\n"
+    set explicit to C.parse_csv("\"\"\n", {line_ending: "lf", zero_width_rows: yes})
+    expect explicit.options.zero_width_rows to be yes
+    expect C.to_csv(explicit, {line_ending: "lf"}) to be "\"\"\n"
+    expect C.parse_rows("\"\"\n") to be [[""]]
+end
+
+test "security: multi-row trusted-token raw scalar tables are rejected"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    set base to C.from_rows([["a", "b"], ["1", "2"]])
+    set raw_rows to {kind: base.kind, version: base.version, header: base.header, headers: base.headers, columns: base.columns, names: base.names, rows: [[1, no], [nothing, 2]], data: [[1, no], [nothing, 2]], index: base.index, options: base.options, dct_cache: base.dct_cache, dct_validated: base.dct_validated}
+    for each action_call in [
+        to () C.select_col(raw_rows, "a") end,
+        to () C.filter_eq(raw_rows, "a", "1") end,
+        to () C.set_cell(raw_rows, 0, "a", "3") end,
+        to () C.add_row(raw_rows, ["3", "4"]) end,
+        to () C.add_column(raw_rows, "c", ["3", "4"], "") end
+    ]
+        expect raises(action_call) to be yes
+    end
+    set raw_header to {kind: base.kind, version: base.version, header: [1, "b"], headers: [1, "b"], columns: [1, "b"], names: [1, "b"], rows: base.rows, data: base.rows, index: base.index, options: base.options, dct_cache: {dct_cache_version: base.dct_cache.dct_cache_version, dct_total_cells: base.dct_cache.dct_total_cells, dct_total_chars: base.dct_cache.dct_total_chars, dct_max_field: base.dct_cache.dct_max_field, dct_min_row_width: base.dct_cache.dct_min_row_width, dct_max_row_width: base.dct_cache.dct_max_row_width}, dct_validated: base.dct_validated}
+    expect raises(to () C.select_col(raw_header, "1") end) to be yes
+    expect raises(to () C.set_cell(raw_header, 0, "1", "9") end) to be yes
+    // Untrusted hand-built raw scalar rows remain supported and canonicalize on mutation.
+    set untrusted to {kind: base.kind, version: base.version, header: base.header, headers: base.headers, columns: base.columns, names: base.names, rows: [[1, no], [nothing, 2]], data: [[1, no], [nothing, 2]], index: base.index, options: base.options}
+    set mutated to C.set_cell(untrusted, 1, "a", "5")
+    expect mutated.rows to be [["1", "false"], ["5", "2"]]
+end
+
+test "security: untrusted forged cache metadata is rejected exactly"
+    import data_csv_table to C
+    to raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            expect contains(failure.message, "data_csv_table:") to be yes
+            give back yes
+        end
+        give back no
+    end
+    set base to {kind: "data_csv_table.table", version: 2, header: ["a"], headers: ["a"], columns: ["a"], names: ["a"], rows: [["1"]], data: [["1"]], index: {a: 0}, options: {max_field_chars: 10, max_total_chars: 100, max_total_cells: 100, max_columns: 10, max_rows: 10, max_output_chars: 100}}
+    set exact_cache to {dct_total_cells: 2, dct_total_chars: 2, dct_max_field: 1, dct_min_row_width: 1, dct_max_row_width: 1}
+    set valid_untrusted to {kind: base.kind, version: base.version, header: base.header, headers: base.headers, columns: base.columns, names: base.names, rows: base.rows, data: base.data, index: base.index, options: base.options, dct_cache: exact_cache}
+    expect C.select_col(valid_untrusted, "a") to be ["1"]
+    expect C.set_cell(valid_untrusted, 0, "a", "2").rows to be [["2"]]
+    set bad_total_cells to {kind: base.kind, version: base.version, header: base.header, headers: base.headers, columns: base.columns, names: base.names, rows: base.rows, data: base.data, index: base.index, options: base.options, dct_cache: {dct_total_cells: 3, dct_total_chars: 2, dct_max_field: 1, dct_min_row_width: 1, dct_max_row_width: 1}}
+    set bad_total_chars to {kind: base.kind, version: base.version, header: base.header, headers: base.headers, columns: base.columns, names: base.names, rows: base.rows, data: base.data, index: base.index, options: base.options, dct_cache: {dct_total_cells: 2, dct_total_chars: 3, dct_max_field: 1, dct_min_row_width: 1, dct_max_row_width: 1}}
+    set bad_max_field to {kind: base.kind, version: base.version, header: base.header, headers: base.headers, columns: base.columns, names: base.names, rows: base.rows, data: base.data, index: base.index, options: base.options, dct_cache: {dct_total_cells: 2, dct_total_chars: 2, dct_max_field: 2, dct_min_row_width: 1, dct_max_row_width: 1}}
+    set bad_width to {kind: base.kind, version: base.version, header: base.header, headers: base.headers, columns: base.columns, names: base.names, rows: base.rows, data: base.data, index: base.index, options: base.options, dct_cache: {dct_total_cells: 2, dct_total_chars: 2, dct_max_field: 1, dct_min_row_width: 2, dct_max_row_width: 2}}
+    set multi to {kind: "data_csv_table.table", version: 2, header: ["a", "b"], headers: ["a", "b"], columns: ["a", "b"], names: ["a", "b"], rows: [["1"], ["22", "333"]], data: [["1"], ["22", "333"]], index: {a: 0, b: 1}, options: {max_field_chars: 10, max_total_chars: 100, max_total_cells: 100, max_columns: 10, max_rows: 10, max_output_chars: 100}, dct_cache: {dct_total_cells: 6, dct_total_chars: 10, dct_max_field: 2, dct_min_row_width: 1, dct_max_row_width: 2}}
+    for each forged in [bad_total_cells, bad_total_chars, bad_max_field, bad_width, multi]
+        expect raises(to () C.select_col(forged, "a") end) to be yes
+        expect raises(to () C.filter_eq(forged, "a", "1") end) to be yes
+        expect raises(to () C.row_count(forged) end) to be yes
+        expect raises(to () C.set_cell(forged, 0, "a", "9") end) to be yes
+    end
+end

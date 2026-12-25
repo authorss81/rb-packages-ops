@@ -1,0 +1,531 @@
+// Slice 5 review-remediation coverage:
+// - CSPRNG nonce minting and stateful nonce-reuse prevention.
+// - Explicit educational acknowledgment gate for unique/tracked wrappers.
+// - Production entry points that route through the always-failing gate.
+// - Host-independent numeric/byte validation probes and boundary metadata.
+// - Mutable-input and tracker-tampering edge cases.
+
+test "remediation: CSPRNG nonce generator returns fresh 96-bit nonces"
+    import crypto_aes_gcm to A
+    set seen to []
+    set index to 0
+    while index < 16
+        set nonce to A.aes_gcm_generate_nonce()
+        expect is_list(nonce) to be yes
+        expect length(nonce) to be 12
+        set byte_index to 0
+        while byte_index < length(nonce)
+            set value to nonce[byte_index]
+            expect is_number(value) to be yes
+            expect value >= 0 to be yes
+            expect value <= 255 to be yes
+            expect value is math.floor(value) to be yes
+            set byte_index to byte_index + 1
+        end
+        set previous_index to 0
+        while previous_index < length(seen)
+            expect nonce is not seen[previous_index] to be yes
+            set previous_index to previous_index + 1
+        end
+        set seen to push(seen, nonce)
+        set index to index + 1
+    end
+    // Returned nonce lists are independent values: reassigning/pushing one
+    // must not alter the stored list, another returned nonce, or later module
+    // output. Redblue lists have value semantics, so alias mutation is
+    // impossible by construction; assert both non-aliasing and fresh state.
+    set first to seen[0]
+    set extended to push(first, 255)
+    expect length(first) to be 12
+    expect length(extended) to be 13
+    expect extended is not first to be yes
+    expect length(seen[0]) to be 12
+    set second_independent to seen[1]
+    expect second_independent is not first to be yes
+    expect second_independent is not extended to be yes
+    set fresh to A.aes_gcm_generate_nonce()
+    expect length(fresh) to be 12
+    expect fresh is not seen[0] to be yes
+    expect fresh is not second_independent to be yes
+    expect fresh is not extended to be yes
+    // Repeated public generator calls mint fresh canonical values with no
+    // caller-selectable deterministic source exposed.
+    set repeat_i to 0
+    while repeat_i < 4
+        set candidate to A.aes_gcm_generate_nonce()
+        expect length(candidate) to be 12
+        expect candidate is not first to be yes
+        set repeat_i to repeat_i + 1
+    end
+    set boundary to A.aes_gcm_security_boundary()
+    expect boundary.nonce_policy.generated_by_module to be yes
+    expect boundary.nonce_policy.generator_bytes to be 12
+    expect boundary.nonce_policy.generator_export to be "aes_gcm_generate_nonce"
+    expect boundary.nonce_policy.generator_test_seam_public_export to be no
+    expect boundary.nonce_policy.generator_test_seam_predictable to be no
+    expect boundary.nonce_policy.tracked_reuse_prevention to be yes
+    expect boundary.nonce_policy.max_tracked_entries to be 1024
+    expect contains(boundary.nonce_policy.generator_source, "CSPRNG") to be yes
+    expect contains(boundary.nonce_policy.reuse_prevention, "aes_gcm_nonce_tracker") to be yes
+end
+
+test "remediation: educational acknowledgment gate fails closed before crypto"
+    import crypto_aes_gcm to A
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set nonce to hex.decode("101112131415161718191a1b")
+    set plaintext to bytes.from_text("ack gate")
+    set ack to A.aes_gcm_educational_acknowledgment()
+    expect ack.acknowledged to be yes
+    expect ack.classification to be "educational-non-production"
+    expect ack.production_ready to be no
+    expect ack.side_channel_resistant to be no
+    expect contains(ack.scope, "not production") to be yes
+    set bad_acks to [nothing, [], {}, {acknowledged: no, classification: "educational-non-production", production_ready: no, side_channel_resistant: no}, {acknowledged: yes, classification: "production", production_ready: no, side_channel_resistant: no}, {acknowledged: yes, classification: "educational-non-production", production_ready: yes, side_channel_resistant: no}, {acknowledged: yes, classification: "educational-non-production", production_ready: no, side_channel_resistant: yes}]
+    set index to 0
+    while index < length(bad_acks)
+        set rejected to 0
+        try
+            A.aes_gcm_encrypt_random_nonce(bad_acks[index], key, plaintext, nothing)
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_aes_gcm:") to be yes
+            expect contains(problem.message, "educational acknowledgment") to be yes
+            set rejected to rejected + 1
+        end
+        expect rejected to be 1
+        set rejected to 0
+        try
+            A.aes_gcm_seal_random_nonce(bad_acks[index], key, plaintext, nothing, 16)
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_aes_gcm:") to be yes
+            expect contains(problem.message, "educational acknowledgment") to be yes
+            set rejected to rejected + 1
+        end
+        expect rejected to be 1
+        set rejected to 0
+        try
+            A.aes_gcm_nonce_tracker(bad_acks[index])
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_aes_gcm:") to be yes
+            expect contains(problem.message, "educational acknowledgment") to be yes
+            set rejected to rejected + 1
+        end
+        expect rejected to be 1
+        set index to index + 1
+    end
+    expect A.aes_gcm_nonce_tracker(ack).entries to be []
+end
+
+test "remediation: unique wrappers mint nonces and round-trip full and truncated tags"
+    import crypto_aes_gcm to A
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set plaintext to bytes.from_text("unique nonce round trip")
+    set aad to bytes.from_text("unique aad")
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set first to A.aes_gcm_encrypt_random_nonce(ack, key, plaintext, aad)
+    expect length(first.nonce) to be 12
+    expect length(first.tag) to be 16
+    expect A.aes_gcm_educational_decrypt(key, first.nonce, first.ciphertext, first.tag, aad, nothing, A.aes_gcm_educational_acknowledgment()) to be plaintext
+    set second to A.aes_gcm_encrypt_random_nonce(ack, key, plaintext, aad)
+    expect second.nonce is not first.nonce to be yes
+    expect second.ciphertext is not first.ciphertext to be yes
+    set full_sealed to A.aes_gcm_seal_random_nonce(ack, key, plaintext, aad)
+    expect length(full_sealed.nonce) to be 12
+    expect length(full_sealed.sealed) to be length(plaintext) + 16
+    expect A.aes_gcm_educational_open(key, full_sealed.nonce, full_sealed.sealed, aad, nothing, A.aes_gcm_educational_acknowledgment()) to be plaintext
+    set short_sealed to A.aes_gcm_seal_random_nonce(ack, key, plaintext, aad, 12)
+    expect length(short_sealed.sealed) to be length(plaintext) + 12
+    expect short_sealed.sealed is not full_sealed.sealed to be yes
+    expect A.aes_gcm_educational_open(key, short_sealed.nonce, short_sealed.sealed, aad, 12, A.aes_gcm_educational_acknowledgment()) to be plaintext
+    set rejected to 0
+    try
+        A.aes_gcm_educational_open(key, short_sealed.nonce, short_sealed.sealed, aad, 13, A.aes_gcm_educational_acknowledgment())
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+end
+
+test "remediation: malformed unique-wrapper arguments fail with module-prefixed errors"
+    import crypto_aes_gcm to A
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set rejected to 0
+    try
+        A.aes_gcm_seal_random_nonce(ack, key, "data", nothing, 11)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "between 12 and 16") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    set rejected to 0
+    try
+        A.aes_gcm_encrypt_random_nonce(ack, nothing, "data", nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    set rejected to 0
+    try
+        A.aes_gcm_seal_random_nonce(ack, key, [256], nothing, 16)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+end
+
+test "remediation: tracked wrappers reject nonce reuse for the same key"
+    import crypto_aes_gcm to A
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set key2 to hex.decode("101112131415161718191a1b1c1d1e1f")
+    set nonce1 to hex.decode("000000000000000000000001")
+    set nonce2 to hex.decode("000000000000000000000002")
+    set plaintext to bytes.from_text("tracked nonce")
+    set aad to bytes.from_text("tracked aad")
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set tracker to A.aes_gcm_nonce_tracker(ack)
+    expect tracker.entries to be []
+    set step1 to A.aes_gcm_tracked_seal(tracker, key, nonce1, plaintext, aad)
+    expect length(step1.tracker.entries) to be 1
+    expect A.aes_gcm_educational_open(key, nonce1, step1.sealed, aad, nothing, A.aes_gcm_educational_acknowledgment()) to be plaintext
+    expect length(tracker.entries) to be 0
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_seal(step1.tracker, key, nonce1, plaintext, aad)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "nonce reuse rejected") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    // Text and byte-list forms of the same key and nonce must collide.
+    set ascii_key to "0123456789abcdef"
+    set ascii_key_bytes to bytes.from_text(ascii_key)
+    set ascii_nonce to "abcdefghijkl"
+    set ascii_nonce_bytes to bytes.from_text(ascii_nonce)
+    set text_step to A.aes_gcm_tracked_seal(tracker, ascii_key, ascii_nonce, plaintext, aad)
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(text_step.tracker, ascii_key_bytes, ascii_nonce_bytes, plaintext, aad)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "nonce reuse rejected") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    // A different nonce under the same key is accepted.
+    set step2 to A.aes_gcm_tracked_encrypt(step1.tracker, key, nonce2, plaintext, aad)
+    expect length(step2.tracker.entries) to be 2
+    expect A.aes_gcm_educational_decrypt(key, nonce2, step2.result.ciphertext, step2.result.tag, aad, nothing, A.aes_gcm_educational_acknowledgment()) to be plaintext
+    // A different key may not join an authenticated non-empty tracker without
+    // verifying its full-state HMAC; this prevents stale-key_macs rewrite attacks.
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_seal(step2.tracker, key2, nonce1, plaintext, aad, 12)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "authentication failed") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    // A fresh tracker is per-key, so the same nonce under a different key works.
+    set key2_step to A.aes_gcm_tracked_seal(A.aes_gcm_nonce_tracker(ack), key2, nonce1, plaintext, aad, 12)
+    expect length(key2_step.tracker.entries) to be 1
+    expect length(key2_step.sealed) to be length(plaintext) + 12
+    expect A.aes_gcm_educational_open(key2, nonce1, key2_step.sealed, aad, 12, A.aes_gcm_educational_acknowledgment()) to be plaintext
+    // Replaying the original step with the original tracker still rejects.
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(step1.tracker, key, nonce1, plaintext, aad)
+    catch error of Runtime problem
+        expect contains(problem.message, "nonce reuse rejected") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+end
+
+test "remediation: tracked unique seal mints fresh nonces and advances tracker"
+    import crypto_aes_gcm to A
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set plaintext to bytes.from_text("tracked unique")
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set tracker to A.aes_gcm_nonce_tracker(ack)
+    set first to A.aes_gcm_tracked_seal_unique(tracker, key, plaintext, nothing, 16)
+    expect length(first.nonce) to be 12
+    expect length(first.tracker.entries) to be 1
+    expect A.aes_gcm_educational_open(key, first.nonce, first.sealed, nothing, nothing, A.aes_gcm_educational_acknowledgment()) to be plaintext
+    set second to A.aes_gcm_tracked_seal_unique(first.tracker, key, plaintext, nothing, 12)
+    expect length(second.nonce) to be 12
+    expect second.nonce is not first.nonce to be yes
+    expect length(second.tracker.entries) to be 2
+    expect A.aes_gcm_educational_open(key, second.nonce, second.sealed, nothing, 12, A.aes_gcm_educational_acknowledgment()) to be plaintext
+    // Reusing the generated nonce manually through the tracked API rejects.
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_seal(second.tracker, key, first.nonce, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "nonce reuse rejected") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+end
+
+test "remediation: malformed, tampered, and full nonce trackers fail closed"
+    import crypto_aes_gcm to A
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set nonce to hex.decode("000000000000000000000001")
+    set plaintext to bytes.from_text("tracker tamper")
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set base_tracker to A.aes_gcm_nonce_tracker(ack)
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_seal([], key, nonce, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt({}, key, nonce, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    set mutated_tracker to A.aes_gcm_nonce_tracker(ack)
+    set mutated_tracker.production_ready to yes
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_seal(mutated_tracker, key, nonce, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    set missing_entries to A.aes_gcm_nonce_tracker(ack)
+    set missing_entries.entries to nothing
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_seal(missing_entries, key, nonce, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    set malformed_entry to A.aes_gcm_nonce_tracker(ack)
+    set malformed_entry.entries to [{key: [1, 2], nonce: [3]}]
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_seal(malformed_entry, key, nonce, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "malformed entry") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    // A tracker at the capacity bound fails closed instead of growing without
+    // bound or silently forgetting entries.
+    set full_entries to []
+    set index to 0
+    while index < 1024
+        set full_entries to push(full_entries, {key: key, nonce: [index % 256]})
+        set index to index + 1
+    end
+    set full_tracker to {acknowledged: yes, classification: "educational-non-production", production_ready: no, side_channel_resistant: no, entries: full_entries}
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_seal(full_tracker, key, nonce, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "maximum") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+end
+
+test "remediation: production entry points enforce gate before any validation"
+    import crypto_aes_gcm to A
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set nonce to hex.decode("101112131415161718191a1b")
+    set plaintext to bytes.from_text("production gate")
+    set attempts to 0
+    try
+        A.aes_gcm_production_encrypt(key, nonce, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "quarantined as educational/non-production") to be yes
+        set attempts to attempts + 1
+    end
+    expect attempts to be 1
+    set attempts to 0
+    try
+        A.aes_gcm_production_decrypt(key, nonce, [], [], nothing, 16)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "quarantined as educational/non-production") to be yes
+        set attempts to attempts + 1
+    end
+    expect attempts to be 1
+    set attempts to 0
+    try
+        A.aes_gcm_production_seal(key, nonce, plaintext, nothing, 12)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "quarantined as educational/non-production") to be yes
+        set attempts to attempts + 1
+    end
+    expect attempts to be 1
+    set attempts to 0
+    try
+        A.aes_gcm_production_open(key, nonce, [], nothing, 12)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "quarantined as educational/non-production") to be yes
+        set attempts to attempts + 1
+    end
+    expect attempts to be 1
+    // Even deliberately invalid arguments must hit the production gate first:
+    // no key expansion, nonce conversion, or authentication work may run.
+    set attempts to 0
+    try
+        A.aes_gcm_production_encrypt(nothing, nothing, [999], nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "quarantined as educational/non-production") to be yes
+        set attempts to attempts + 1
+    end
+    expect attempts to be 1
+    // The gate stays fail-closed even when the caller passes a nonce tracker.
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set attempts to 0
+    try
+        A.aes_gcm_production_seal(A.aes_gcm_nonce_tracker(ack), key, nonce, plaintext, nothing, 16)
+    catch error of Runtime problem
+        expect contains(problem.message, "quarantined as educational/non-production") to be yes
+        set attempts to attempts + 1
+    end
+    expect attempts to be 1
+end
+
+test "remediation: validation probes and precedence are host-independent"
+    import crypto_aes_gcm to A
+    // Module finite probe covers all constructible number shapes and rejects
+    // non-number inputs without relying on non-finite constructors.
+    set finite_values to [0, 0.0, -0, 0.0 - 0.0, 1, -1, 12.5, 0.0 - 12.5, 1e308, 0.0 - 1e308]
+    set index to 0
+    while index < length(finite_values)
+        expect A.aes_gcm_is_finite(finite_values[index]) to be yes
+        set index to index + 1
+    end
+    set non_numbers to ["", "NaN", "Infinity", nothing, yes, no, [], {}, [1], {value: 1}]
+    set index to 0
+    while index < length(non_numbers)
+        expect A.aes_gcm_is_finite(non_numbers[index]) to be no
+        set index to index + 1
+    end
+    set valid_bytes to [0, 1, 15, 16, 127, 128, 254, 255, 0.0, 255.0, -0]
+    set index to 0
+    while index < length(valid_bytes)
+        expect A.aes_gcm_is_valid_byte(valid_bytes[index]) to be yes
+        set index to index + 1
+    end
+    set invalid_bytes to [-1, 256, 12.5, -0.5, 1e308, "1", yes, no, nothing, [], {}]
+    set index to 0
+    while index < length(invalid_bytes)
+        expect A.aes_gcm_is_valid_byte(invalid_bytes[index]) to be no
+        set index to index + 1
+    end
+    // Validation ordering: malformed tag_length is rejected before key or
+    // plaintext conversion, so no crypto work can occur.
+    set rejected to 0
+    try
+        A.aes_gcm_educational_seal(nothing, nothing, nothing, nothing, 11, A.aes_gcm_educational_acknowledgment())
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "between 12 and 16") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    set rejected to 0
+    try
+        A.aes_gcm_educational_decrypt(nothing, nothing, nothing, nothing, nothing, 17, A.aes_gcm_educational_acknowledgment())
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "between 12 and 16") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    // Even when a valid tag_length is supplied, invalid key/byte inputs fail
+    // closed with the module prefix.
+    set rejected to 0
+    try
+        A.aes_gcm_educational_encrypt([1, 2, 3], "nonce", "data", nothing, A.aes_gcm_educational_acknowledgment())
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "key") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    set rejected to 0
+    try
+        A.aes_gcm_educational_encrypt("0123456789abcdef", "nonce", [12.5], nothing, A.aes_gcm_educational_acknowledgment())
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+end
+
+test "remediation: side-channel boundary reports remaining quarantine and mitigation"
+    import crypto_aes_gcm to A
+    set boundary to A.aes_gcm_security_boundary()
+    expect boundary.production_ready to be no
+    expect boundary.side_channel_resistant to be no
+    expect boundary.constant_time to be no
+    expect boundary.side_channel_policy.constant_time_enforced to be no
+    expect boundary.side_channel_policy.secret_independent_table_indexing to be no
+    expect boundary.side_channel_policy.branchless_gf128_and_xtime to be no
+    expect contains(boundary.side_channel_policy.branchless_note, "32M budget") to be yes
+    expect boundary.side_channel_policy.fixed_iteration_tag_compare to be yes
+    expect boundary.side_channel_policy.raw_exports_educational_only to be yes
+    expect boundary.side_channel_policy.production_entry_points_fail_closed to be yes
+    expect contains(boundary.side_channel_policy.required_mitigation, "constant-time AES-GCM") to be yes
+    // Mutating a nested policy record must not leak into later boundary calls.
+    set policy to boundary.side_channel_policy
+    set policy.constant_time_enforced to yes
+    set boundary.side_channel_policy to policy
+    set later to A.aes_gcm_security_boundary()
+    expect later.side_channel_policy.constant_time_enforced to be no
+    expect later.production_ready to be no
+end
+
+test "remediation: branchless GF helpers preserve known-answer correctness"
+    import crypto_aes_gcm to A
+    // Spot-check the modified branchless GF(2^128)/xtime path through public
+    // NIST SP 800-38D vectors (including empty AAD/nonce boundaries).
+    set key to hex.decode("feffe9928665731c6d6a8f9467308308")
+    set nonce to hex.decode("cafebabefacedbaddecaf888")
+    set plaintext to hex.decode("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+    set aad to hex.decode("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    set sealed to A.aes_gcm_educational_seal(key, nonce, plaintext, aad, nothing, A.aes_gcm_educational_acknowledgment())
+    expect hex.encode(sealed) to be "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47"
+    set ct to []
+    set index to 0
+    while index < length(plaintext)
+        set ct to push(ct, sealed[index])
+        set index to index + 1
+    end
+    set tag to []
+    while index < length(sealed)
+        set tag to push(tag, sealed[index])
+        set index to index + 1
+    end
+    expect A.aes_gcm_educational_decrypt(key, nonce, ct, tag, aad, nothing, A.aes_gcm_educational_acknowledgment()) to be plaintext
+    // Empty plaintext/AAD with a 96-bit nonce.
+    set empty_sealed to A.aes_gcm_educational_seal(key, nonce, [], nothing, nothing, A.aes_gcm_educational_acknowledgment())
+    expect length(empty_sealed) to be 16
+    expect A.aes_gcm_educational_open(key, nonce, empty_sealed, nothing, nothing, A.aes_gcm_educational_acknowledgment()) to be []
+end
