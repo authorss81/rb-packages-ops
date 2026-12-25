@@ -1,0 +1,116 @@
+// Slice 39 review hardening for web_cookie_parse.
+//
+// Covers nested lookup fail-closed behavior, pre-cap huge list/record items,
+// explicit duplicate-name policy differential coverage, Unicode-whitespace
+// drift in flags/enums, and per-call budget isolation.
+
+test "slice39 nested cookies failure does not fall through to pairs"
+    import web_cookie_parse to W
+    expect W.get_cookie_value({cookies: {a: "bad;value"}, pairs: [["a", "good"]]}, "a") is nothing to be yes
+    expect W.get_cookie_value({cookies: {a: "bad\nvalue"}, pairs: [["a", "good"]]}, "a") is nothing to be yes
+    expect W.get_cookie_value({cookies: {a: nothing}, pairs: [["a", "good"]]}, "a") is nothing to be yes
+    expect W.get_cookie_value_first_wins({cookies: {a: "bad;value"}, pairs: [["a", "good"]]}, "a") is nothing to be yes
+    // A valid nested value still wins over the fallback, and absent keys may
+    // still use pairs.
+    expect W.get_cookie_value({cookies: {a: " nested "}, pairs: [["a", "fallback"]]}, "a") to be "nested"
+    expect W.get_cookie_value({cookies: {b: "1"}, pairs: [["a", "fallback"]]}, "a") to be "fallback"
+end
+
+test "slice39 oversized list and record text is rejected before byte materialisation"
+    import web_cookie_parse to W
+    set huge to text.pad("", 1000000, "x") + text.pad("", 50000, "x")
+    expect length(huge) to be 1050000
+    expect length(keys(W.parse_cookie_header([huge]))) to be 0
+    expect W.get_cookie_value([huge], "a") is nothing to be yes
+    expect length(W.parse_set_cookie([huge])) to be 0
+    expect length(keys(W.cookie_attributes([huge]))) to be 0
+    expect length(keys(W.parse_cookie_header({a: huge}))) to be 0
+    expect W.parse_set_cookie({name: "a", value: "b", path: huge}).name to be ""
+    expect length(keys(W.cookie_attributes({path: huge}))) to be 0
+    expect W.serialize_cookie("a", "b", {attributes: [huge]}) to be "a=b"
+    // Ordinary small list/record entries still parse after the oversized calls.
+    expect W.parse_cookie_header([{name: "a", value: "b"}]).a to be "b"
+    expect W.parse_set_cookie([{name: "a", value: "b", path: "/"}])[0].path to be "/"
+end
+
+test "slice39 duplicate ordering is explicit and differential across public parsers"
+    import web_cookie_parse to W
+    set wire to "id=legit; id=attacker"
+    expect W.parse_cookie_header(wire).id to be "attacker"
+    set first_wire to W.parse_cookie_header_first_wins(wire)
+    expect keys(first_wire) to be ["id"]
+    expect first_wire.id to be "legit"
+    expect W.get_cookie_value(wire, "id") to be "attacker"
+    expect W.get_cookie_value_first_wins(wire, "id") to be "legit"
+
+    set mixed_list to [{name: "id", value: "legit"}, "id=attacker"]
+    expect W.parse_cookie_header(mixed_list).id to be "attacker"
+    expect W.parse_cookie_header_first_wins(mixed_list).id to be "legit"
+    expect W.get_cookie_value(mixed_list, "id") to be "attacker"
+    expect W.get_cookie_value_first_wins(mixed_list, "id") to be "legit"
+
+    set trimmed_record to collections.namedtuple([" id ", "id"], ["legit", "attacker"])
+    expect W.parse_cookie_header(trimmed_record).id to be "attacker"
+    expect W.parse_cookie_header_first_wins(trimmed_record).id to be "legit"
+    expect W.get_cookie_value({cookies: trimmed_record}, "id") to be "attacker"
+    expect W.get_cookie_value_first_wins({cookies: trimmed_record}, "id") to be "legit"
+
+    set pair_source to {pairs: [["id", "legit"], ["id", "attacker"]]}
+    expect W.get_cookie_value(pair_source, "id") to be "attacker"
+    expect W.get_cookie_value_first_wins(pair_source, "id") to be "legit"
+    // Invalid duplicate values are skipped consistently in first-wins mode.
+    expect W.get_cookie_value_first_wins({pairs: [["id", "bad;value"], ["id", "good"]]}, "id") to be "good"
+end
+
+test "slice39 Unicode edge whitespace is rejected in flags and enums"
+    import web_cookie_parse to W
+    set nbsp to "\u00a0"
+    expect W.serialize_cookie("a", "b", {secure: nbsp + "yes"}) to be ""
+    expect W.serialize_cookie("a", "b", {secure: "yes" + nbsp}) to be ""
+    expect W.serialize_cookie("a", "b", {http_only: nbsp + "true"}) to be ""
+    expect W.serialize_cookie("a", "b", {partitioned: nbsp + "on"}) to be ""
+    expect W.serialize_cookie("a", "b", {same_site: nbsp + "Lax"}) to be ""
+    expect W.serialize_cookie("a", "b", {same_site: "None" + nbsp}) to be ""
+    expect W.serialize_cookie("a", "b", {priority: nbsp + "High"}) to be ""
+    expect W.serialize_cookie("a", "b", {priority: "Low" + nbsp}) to be ""
+    set parsed_same_site to W.parse_set_cookie("a=b; SameSite=" + nbsp + "Lax")
+    expect parsed_same_site.name to be "a"
+    expect parsed_same_site.same_site is nothing to be yes
+    set parsed_priority to W.parse_set_cookie("a=b; Priority=" + nbsp + "High")
+    expect parsed_priority.name to be "a"
+    expect parsed_priority.priority is nothing to be yes
+    // A Unicode-space edge at the end of a segment fails the header closed.
+    expect W.parse_set_cookie("a=b; Priority=High" + nbsp).name to be ""
+    set structured_flag to W.parse_set_cookie({name: "a", value: "b", secure: nbsp + "yes"})
+    expect structured_flag.name to be "a"
+    expect structured_flag.secure to be no
+    // ASCII OWS around valid words still works as before.
+    expect W.serialize_cookie("a", "b", {secure: " yes ", same_site: " lax "}) to be "a=b; SameSite=Lax; Secure"
+end
+
+test "slice39 per-call budget state isolates overflows and later valid calls"
+    import web_cookie_parse to W
+    // Exhaust the raw-node budget through an aliased record field, then ensure
+    // independent public calls start from fresh state with no global restore.
+    set wide_items to []
+    set index to 0
+    while index < 5500
+        append("wide_items", {name: "a", value: "b"})
+        set index to index + 1
+    end
+    set aliased to collections.namedtuple(["name", "value", "extra"], ["a", "b", wide_items])
+    expect W.parse_set_cookie(aliased).name to be ""
+    expect W.parse_set_cookie({name: "a", value: "b", path: "/"}).path to be "/"
+    expect W.parse_cookie_header({a: "b", c: "d"}).c to be "d"
+    expect W.get_cookie_value([{name: "a", value: "b"}], "a") to be "b"
+    expect W.cookie_attributes({path: "/", secure: yes}).secure to be yes
+    set listed to []
+    set index to 0
+    while index < 2500
+        append("listed", {name: "a", value: "b", attributes: {path: "/"}})
+        set index to index + 1
+    end
+    // 2500 * 5 nodes = 12500, below the 16384 per-call cap after the overflow.
+    expect length(W.parse_set_cookie(listed)) to be 2500
+    expect length(W.parse_set_cookie(listed)) to be 2500
+end
