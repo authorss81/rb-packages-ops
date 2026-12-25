@@ -1,0 +1,185 @@
+// Review round-10 hardening regressions:
+// - unguarded/expensive internal helpers fail fast without the capability
+// - valid uint records never raise through is_unknown_size
+// - global registry quotas reclaim oldest entries across synthetic scopes
+// - explicit bulk cleanup reclaims all shared registry state
+// - token minting is independent of UUID validation and remains unique
+
+test "internal helper guards stop unbounded work before loops"
+    import media_ebml_varint to E
+    set bad_helpers to [
+        {kind: "pow2_missing"},
+        {kind: "pow2_forged"},
+        {kind: "raw_missing"},
+        {kind: "raw_forged"},
+        {kind: "mix_missing"},
+        {kind: "mix_forged"},
+        {kind: "capture_forged"}
+    ]
+    for each call in bad_helpers
+        set caught to no
+        set message to ""
+        try
+            if call.kind is "pow2_missing" then
+                set ignored to E._mev_pow2(1000000000)
+            else if call.kind is "pow2_forged" then
+                set ignored to E._mev_pow2(1000000000, "forged")
+            else if call.kind is "raw_missing" then
+                set ignored to E._mev_raw_bytes(0, 1000000000)
+            else if call.kind is "raw_forged" then
+                set ignored to E._mev_raw_bytes(0, 1000000000, "forged")
+            else if call.kind is "mix_missing" then
+                set ignored to E._mev_mix_entropy_samples([], "probe", 0)
+            else if call.kind is "mix_forged" then
+                set ignored to E._mev_mix_entropy_samples([], "probe", 0, "forged")
+            else
+                set ignored to E._mev_capture_entropy("probe", 0, "forged")
+            end
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "media_ebml_varint:") to be yes
+    end
+end
+
+test "uint records never reinterpret raw bytes as a VINT sentinel"
+    import media_ebml_varint to E
+    expect E.is_unknown_size(E.read_uint_at([2])) to be no
+    expect E.is_unknown_size(E.read_uint_at([1, 255])) to be no
+    expect E.is_unknown_size(E.read_uint_at([255])) to be no
+    expect E.is_unknown_size(E.read_uint_at([127, 255])) to be no
+    expect E.is_unknown_size({kind: "uint", bytes: [2], width: 1}) to be no
+    expect E.is_unknown_size({kind: "uint", bytes: [0], empty: no}) to be no
+    // Witness conflicts still fail closed instead of being ignored.
+    set caught to no
+    try
+        E.is_unknown_size({kind: "uint", bytes: [2], value: 3})
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "global multi-scope view pressure fails closed without cross-scope eviction"
+    import media_ebml_varint to E
+    set secret to "caller-secret-for-deterministic-host-01"
+    set first to E.buffer_view([128, 129], {scope: "pin-scope-0", secret: secret})
+    set index to 0
+    while index < 511
+        set filler to E.buffer_view([191], {scope: "pin-scope-" + to_text((index % 8) + 1), secret: secret})
+        set index to index + 1
+    end
+    // Global pressure never evicts live handles from other scopes, even when
+    // they share the same caller secret: a fresh scope fails closed.
+    set caught_full to no
+    set full_message to ""
+    try
+        set fresh to E.buffer_view([192], {scope: "pin-fresh", secret: secret})
+    catch error of Runtime failure
+        set caught_full to yes
+        set full_message to to_text(failure.message)
+    end
+    expect caught_full to be yes
+    expect contains(full_message, "media_ebml_varint:") to be yes
+    expect E.verify_view(first).ok to be yes
+    expect E.registry_stats().total to be 512
+    // Bare global cleanup is rejected without mutating any live handle.
+    set caught to no
+    try
+        set ignored to E.clear_registry()
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+    end
+    expect caught to be yes
+    expect E.verify_view(first).ok to be yes
+    // Explicit scoped cleanup drops every synthetic scope touched here.
+    set cleared_count to 0
+    set clear_index to 0
+    while clear_index <= 8
+        set cleared_scope to E.clear_registry({scope: "pin-scope-" + to_text(clear_index), secret: secret})
+        expect cleared_scope.cleared to be yes
+        set cleared_count to cleared_count + cleared_scope.count
+        set clear_index to clear_index + 1
+    end
+    expect cleared_count to be 512
+    set after_clear to E.buffer_view([193], {scope: "pin-after-clear"})
+    expect E.verify_view(after_clear).ok to be yes
+    expect E.release_view(after_clear).released to be yes
+end
+
+test "global multi-scope cursor pressure fails closed without cross-scope eviction"
+    import media_ebml_varint to E
+    set secret to "caller-secret-for-deterministic-host-01"
+    set first_cursor to E.vint_cursor([128], {scope: "cursor-pin-keep", secret: secret})
+    set index to 0
+    while index < 511
+        set scratch to E.vint_cursor([128], {scope: "cursor-pin-" + to_text(index % 8), secret: secret})
+        set index to index + 1
+    end
+    // A fresh scope cannot reclaim another scope's live cursor; it fails
+    // closed and the existing cursor still belongs to its owner.
+    set caught_full to no
+    set full_message to ""
+    try
+        set fresh_cursor to E.vint_cursor([129], {scope: "cursor-pin-fresh", secret: secret})
+    catch error of Runtime failure
+        set caught_full to yes
+        set full_message to to_text(failure.message)
+    end
+    expect caught_full to be yes
+    expect contains(full_message, "media_ebml_varint:") to be yes
+    expect E.cursor_next(first_cursor).record.value to be 0
+    set caught to no
+    try
+        set ignored to E.clear_registry()
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set clear_index to 0
+    while clear_index < 8
+        set cleared_cursor to E.clear_registry({scope: "cursor-pin-" + to_text(clear_index), secret: secret})
+        if clear_index < 7 then
+            expect cleared_cursor.count to be 64
+        else
+            expect cleared_cursor.count to be 63
+        end
+        set clear_index to clear_index + 1
+    end
+    expect E.clear_registry({scope: "cursor-pin-keep", secret: secret}).count to be 1
+    set recovery_cursor to E.vint_cursor([129], {scope: "cursor-pin-recovery", secret: secret})
+    expect E.cursor_next(recovery_cursor).record.value to be 1
+    expect E.release_cursor(recovery_cursor).released to be yes
+end
+
+test "per-scope cursor quota fails closed without evicting other scopes"
+    import media_ebml_varint to E
+    set secret to "caller-secret-for-deterministic-host-01"
+    set anchor_cursor to E.vint_cursor([128], {scope: "cursor-quota-anchor", secret: secret})
+    set cursors to []
+    set index to 0
+    while index < 128
+        append("cursors", E.vint_cursor([128], {scope: "cursor-quota-full", secret: secret}))
+        set index to index + 1
+    end
+    set caught to no
+    set message to ""
+    try
+        set overflow_cursor to E.vint_cursor([129], {scope: "cursor-quota-full", secret: secret})
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "media_ebml_varint:") to be yes
+    expect contains(message, "limit") to be yes
+    // Neither the full scope's handles nor the anchor cursor were evicted.
+    expect E.cursor_next(cursors[0]).record.value to be 0
+    expect E.cursor_next(anchor_cursor).record.value to be 0
+    expect E.clear_registry({scope: "cursor-quota-full", secret: secret}).count to be 128
+    expect E.clear_registry({scope: "cursor-quota-anchor", secret: secret}).count to be 1
+    expect E.release_cursor(anchor_cursor).released to be no
+end

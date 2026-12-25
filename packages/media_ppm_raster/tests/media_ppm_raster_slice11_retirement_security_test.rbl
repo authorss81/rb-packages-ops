@@ -1,0 +1,310 @@
+// Slice 11 review remediation: lifecycle capability lockdown for internal
+// state mutators, bounded per-owner tombstone budgets with safe fallback,
+// constant-time handle/owner lookups on real paths, and strict errors.
+
+test "slice11: hostile direct retire and set_buffer_at calls fail closed"
+    import media_ppm_raster to M
+    M.clear_buffers()
+    set canvas to M.new_buffer(1, 1, [1, 2, 3])
+    set handle to canvas.handle
+    set bad_calls to [
+        "retire-one-arg",
+        "retire-forged",
+        "retire-guess",
+        "retire-blank",
+        "set-two-args",
+        "set-guess"
+    ]
+    for each label in bad_calls
+        set rejected to no
+        set message to ""
+        try
+            if label is "retire-one-arg" then
+                M._mpr_retire(handle)
+            else if label is "retire-forged" then
+                M._mpr_retire("forged-handle", "forged-key", "default")
+            else if label is "retire-guess" then
+                M._mpr_retire(handle, "not-the-secret", "default")
+            else if label is "retire-blank" then
+                M._mpr_retire("", "not-the-secret", "default")
+            else if label is "set-two-args" then
+                M._mpr_set_buffer_at(0, {handle: handle, width: 1, height: 1, pixels: [9, 9, 9]})
+            else
+                M._mpr_set_buffer_at(0, {handle: handle, width: 1, height: 1, pixels: [9, 9, 9]}, "guess")
+            end
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect text.contains(message, "media_ppm_raster: ") to be yes
+        if label is "retire-one-arg" or label is "retire-forged" or label is "retire-guess" then
+            expect text.contains(message, "buffer retirement capability is invalid") to be yes
+        else if label is "retire-blank" then
+            expect text.contains(message, "buffer retirement capability is invalid") to be yes
+        else
+            expect text.contains(message, "buffer mutation capability is invalid") to be yes
+        end
+    end
+    expect M._mpr_handle_is_retired(handle) to be no
+    expect M.buffer_width(canvas) to be 1
+    expect M.get_pixel(canvas, 0, 0).b to be 3
+    // Many hostile calls cannot consume the tombstone budget.
+    set attempt to 0
+    while attempt < 4200
+        set caught to no
+        try
+            M._mpr_retire(handle, "hostile", "default")
+        catch error of Runtime
+            set caught to yes
+        end
+        expect caught to be yes
+        set attempt to attempt + 1
+    end
+    expect M._mpr_handle_is_retired(handle) to be no
+    expect M.get_pixel(canvas, 0, 0).r to be 1
+    M.delete_buffer(canvas)
+    expect M._mpr_handle_is_retired(handle) to be yes
+end
+
+test "slice11: bounded fixed-work comparator and owner-isolated lookups behave correctly"
+    import media_ppm_raster to M
+    M.clear_buffers()
+    expect M._mpr_handle_equal("", "") to be yes
+    expect M._mpr_handle_equal("a", "a") to be yes
+    expect M._mpr_handle_equal("a", "b") to be no
+    expect M._mpr_handle_equal("a", "") to be no
+    expect M._mpr_handle_equal("", "a") to be no
+    expect M._mpr_handle_equal("abc111:1", "abc111:1") to be yes
+    expect M._mpr_handle_equal("abc111:1", "abc111:2") to be no
+    expect M._mpr_handle_equal("abc111:1", "Abc111:1") to be no
+    expect M._mpr_handle_equal("abc111:1", "abc111:") to be no
+    expect M._mpr_handle_equal("abc111:1", "abc111:10") to be no
+    expect M._mpr_handle_equal(nothing, "a") to be no
+    expect M._mpr_handle_equal("a", nothing) to be no
+    expect M._mpr_handle_equal(["a"], "a") to be no
+    // Exercise mismatches at the first, middle, and last character positions.
+    set long_parts to []
+    set k to 0
+    while k < 256
+        append("long_parts", "x")
+        set k to k + 1
+    end
+    set long_a to join(long_parts, "")
+    set long_b to join(long_parts, "")
+    expect M._mpr_handle_equal(long_a, long_b) to be yes
+    expect M._mpr_handle_equal("x" + text.slice(long_a, 1, 255), "y" + text.slice(long_b, 1, 255)) to be no
+    expect M._mpr_handle_equal(long_a, long_b) to be yes
+    expect M._mpr_handle_equal(text.slice(long_a, 0, 128) + "y" + text.slice(long_a, 129, 127), long_b) to be no
+    expect M._mpr_handle_equal(text.slice(long_a, 0, 255) + "y", long_b) to be no
+    expect M._mpr_handle_equal(long_a + "x", long_b + "x") to be no
+    expect M._mpr_handle_equal(long_a + "x", long_a) to be no
+    // Live lookup behavior for boundary/length probes and owner scopes.
+    set owner_a to M.new_owner()
+    set owner_b to M.new_owner()
+    set canvas_a to M.new_buffer(2, 1, [1, 2, 3], owner_a)
+    set canvas_b to M.new_buffer(1, 1, [4, 5, 6], owner_b)
+    expect M._mpr_find_index(canvas_a, owner_a) is M._mpr_find_index(canvas_a, owner_a) to be yes
+    expect M.get_pixel(canvas_a, 1, 0, owner_a).b to be 3
+    expect M.get_pixel(canvas_b, 0, 0, owner_b).r to be 4
+    set handle_a to canvas_a.handle
+    for each probe in [text.slice(handle_a, 0, length(handle_a) - 1), handle_a + "0", text.lowercase(handle_a), text.uppercase(handle_a), " " + handle_a, handle_a + " "]
+        if probe is not handle_a then
+            set rejected to no
+            try
+                M.get_pixel({handle: probe}, 0, 0, owner_a)
+            catch error of Runtime
+                set rejected to yes
+            end
+            expect rejected to be yes
+        end
+    end
+    set rejected to no
+    try
+        M.get_pixel(canvas_a, 0, 0, owner_b)
+    catch error of Runtime
+        set rejected to yes
+        expect text.contains(to_text(error), "unknown buffer") to be yes
+    end
+    expect rejected to be yes
+    M.clear_buffers(owner_a)
+    M.clear_buffers(owner_b)
+end
+
+test "slice11: bucket collisions and prefix probes never match other handles"
+    import media_ppm_raster to M
+    set bucket_a to M._mpr_bucket_coords("abc111-0000-0000-0000-000000000001:1")
+    set bucket_b to M._mpr_bucket_coords("abc999-ffff-ffff-ffff-ffffffffffff:2")
+    expect bucket_a to be bucket_b
+    expect bucket_a to be [10, 11, 12]
+    expect M._mpr_handle_equal("abc111:1", "abc111:2") to be no
+    expect M._mpr_handle_equal("abc111:1", "ABC111:1") to be no
+    expect M._mpr_handle_equal("abc111:1", "abc111:") to be no
+    expect M._mpr_handle_equal("abc111:1", "abc111:1") to be yes
+    set tree to M._mpr_empty_bucket_tree()
+    set first_entry to {handle: "abc111-0000-0000-0000-000000000001:1", index: 0}
+    set second_entry to {handle: "abc999-ffff-ffff-ffff-ffffffffffff:2", index: 1}
+    set tree to M._mpr_tree_put(tree, first_entry.handle, first_entry)
+    set tree to M._mpr_tree_put(tree, second_entry.handle, second_entry)
+    set entries to M._mpr_tree_entries(tree, first_entry.handle)
+    expect length(entries) to be 2
+    expect entries[0].handle to be first_entry.handle
+    expect entries[1].handle to be second_entry.handle
+    set rejected to no
+    set message to ""
+    try
+        set tree to M._mpr_tree_remove(tree, "abc111-0000-0000-0000-000000000009:9")
+    catch error of Runtime
+        set rejected to yes
+        set message to to_text(error)
+    end
+    expect rejected to be yes
+    expect text.contains(message, "media_ppm_raster: buffer index is inconsistent") to be yes
+    expect length(M._mpr_tree_entries(tree, first_entry.handle)) to be 2
+    set tree to M._mpr_tree_remove(tree, first_entry.handle)
+    set remaining to M._mpr_tree_entries(tree, second_entry.handle)
+    expect length(remaining) to be 1
+    expect remaining[0].handle to be second_entry.handle
+    set live to M.new_buffer(2, 1, [4, 5, 6])
+    set handle to live.handle
+    set prefix to text.slice(handle, 0, length(handle) - 1)
+    for each probe in [prefix, prefix + "x", " " + handle, handle + " ", text.lowercase(handle), text.uppercase(handle)]
+        if probe is not handle then
+            set rejected to no
+            set message to ""
+            try
+                M.get_pixel({handle: probe}, 0, 0)
+            catch error of Runtime
+                set rejected to yes
+                set message to to_text(error)
+            end
+            expect rejected to be yes
+            expect text.contains(message, "media_ppm_raster: unknown buffer") to be yes
+        end
+    end
+    expect M.to_ppm(live) to be "P3\n2 1\n255\n4 5 6 4 5 6\n"
+    M.clear_buffers()
+end
+
+test "slice11: per-owner retirement quota falls back safely without blocking others"
+    import media_ppm_raster to M
+    M.clear_buffers()
+    set cap_owner to M.new_owner()
+    set handles to []
+    set i to 0
+    while i < 4096
+        set b to M.new_buffer(1, 1, [0, 0, 0], cap_owner)
+        append("handles", b.handle)
+        set i to i + 1
+    end
+    M.clear_buffers(cap_owner)
+    expect M._mpr_handle_is_retired(handles[0]) to be yes
+    expect M._mpr_handle_is_retired(handles[4095]) to be yes
+    // A different tenant still gets a tombstone while the first is at quota.
+    set other_owner to M.new_owner()
+    set other_buf to M.new_buffer(1, 1, [7, 8, 9], other_owner)
+    set other_handle to other_buf.handle
+    M.delete_buffer(other_buf, other_owner)
+    expect M._mpr_handle_is_retired(other_handle) to be yes
+    expect M._mpr_handle_is_retired(handles[0]) to be yes
+    // The exhausted tenant rotates its own tombstones safely and keeps working.
+    set replacement to M.new_buffer(1, 1, [1, 2, 3], cap_owner)
+    set replacement_handle to replacement.handle
+    expect M._mpr_handle_is_retired(handles[0]) to be yes
+    M.delete_buffer(replacement, cap_owner)
+    expect replacement_handle is not handles[0] to be yes
+    expect M._mpr_handle_is_retired(replacement_handle) to be yes
+    expect M._mpr_handle_is_retired(handles[0]) to be no
+    expect M._mpr_handle_is_retired(other_handle) to be yes
+    // Rotating the bounded owner-scope table purges only the oldest scope.
+    set scope_handles to []
+    set scope_owners to []
+    set scope_num to 0
+    while scope_num < 16
+        set scope_owner to M.new_owner()
+        append("scope_owners", scope_owner)
+        set scoped to M.new_buffer(1, 1, [scope_num % 256, 0, 0], scope_owner)
+        append("scope_handles", scoped.handle)
+        M.delete_buffer(scoped, scope_owner)
+        set scope_num to scope_num + 1
+    end
+    expect M._mpr_handle_is_retired(scope_handles[15]) to be yes
+    expect M._mpr_handle_is_retired(other_handle) to be no
+    set fresh_owner to M.new_owner()
+    set fresh to M.new_buffer(1, 1, [5, 5, 5], fresh_owner)
+    expect M.buffer_width(fresh, fresh_owner) to be 1
+    M.clear_buffers(other_owner)
+    M.clear_buffers(fresh_owner)
+    for each cleanup_scope_owner in scope_owners
+        M.clear_buffers(cleanup_scope_owner)
+    end
+    M.clear_buffers(cap_owner)
+end
+
+test "slice11: strict package errors on forged public and internal calls"
+    import media_ppm_raster to M
+    M.clear_buffers()
+    set canvas to M.new_buffer(2, 2, [1, 2, 3])
+    set bad_calls to [
+        ["new_buffer-width", "buffer width must be a whole number"],
+        ["new_buffer-zero", "buffer width must be positive"],
+        ["set_pixel-x", "pixel x must be a whole number"],
+        ["set_pixel-color", "pixel color channel must be between 0 and 255"],
+        ["get_pixel-out", "pixel coordinate is outside the buffer"],
+        ["fill_rect-width", "rect width must not be negative"],
+        ["draw_line-color", "line color channel must be a number"],
+        ["to_ppm-missing", "unknown buffer"],
+        ["buffer_width-missing", "unknown buffer"],
+        ["delete-missing", "unknown buffer"],
+        ["retire-direct", "buffer retirement capability is invalid"],
+        ["set_direct", "buffer mutation capability is invalid"],
+        ["repeat-negative", "repeat count must be a non-negative whole number"],
+        ["plot_many-index", "pixel index is outside the buffer"],
+        ["plot_colors-order", "pixel update order must be a non-negative whole number"]
+    ]
+    for each bad in bad_calls
+        set rejected to no
+        set message to ""
+        try
+            if bad[0] is "new_buffer-width" then
+                M.new_buffer(1.5, 1)
+            else if bad[0] is "new_buffer-zero" then
+                M.new_buffer(0, 1)
+            else if bad[0] is "set_pixel-x" then
+                M.set_pixel(canvas, 0.5, 0, [1, 2, 3])
+            else if bad[0] is "set_pixel-color" then
+                M.set_pixel(canvas, 0, 0, [1, 256, 3])
+            else if bad[0] is "get_pixel-out" then
+                M.get_pixel(canvas, -1, 0)
+            else if bad[0] is "fill_rect-width" then
+                M.fill_rect(canvas, 0, 0, -1, 1, [1, 2, 3])
+            else if bad[0] is "draw_line-color" then
+                M.draw_line(canvas, 0, 0, 1, 1, [1, 2, "3"])
+            else if bad[0] is "to_ppm-missing" then
+                M.to_ppm({handle: "missing"})
+            else if bad[0] is "buffer_width-missing" then
+                M.buffer_width({handle: "missing"})
+            else if bad[0] is "delete-missing" then
+                M.delete_buffer({handle: "missing"})
+            else if bad[0] is "retire-direct" then
+                M._mpr_retire(canvas.handle)
+            else if bad[0] is "set_direct" then
+                M._mpr_set_buffer_at(0, canvas)
+            else if bad[0] is "repeat-negative" then
+                M._mpr_repeat_values([1], -1)
+            else if bad[0] is "plot_many-index" then
+                M._mpr_plot_many(canvas, [99], [1, 2, 3])
+            else
+                M._mpr_plot_colors(canvas, [{index: 0, order: -1, color: [1, 2, 3]}])
+            end
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect text.contains(message, "media_ppm_raster: ") to be yes
+        expect text.contains(message, bad[1]) to be yes
+    end
+    expect M.to_ppm(canvas) to be "P3\n2 2\n255\n1 2 3 1 2 3\n1 2 3 1 2 3\n"
+    M.clear_buffers()
+end

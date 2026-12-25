@@ -1,0 +1,256 @@
+// Review round-16 hardening regressions:
+// - multi-scope global quota pressure fails closed without evicting live
+//   handles from another scope; cleanup reliably reclaims capacity
+// - scoped cleanup reclaims every entry and restarts clean accounting
+// - wrong-scope and absent tokens are indistinguishable error oracles
+// - empty-buffer is_unknown_size validates offsets and widths before "no"
+// - public operations hold a fail-closed single-flight guard that rejects
+//   reentrant calls and always releases its lease, including on failure
+
+test "multi-scope view pressure fails closed and cleanup restores capacity"
+    import media_ebml_varint to E
+    set secret to "caller-secret-for-deterministic-host-01"
+    set first_filler to E.buffer_view([255], {scope: "r16-star-v-0", secret: secret})
+    set index to 1
+    while index < 512
+        set ignored_filler to E.buffer_view([255], {scope: "r16-star-v-" + to_text(index % 8), secret: secret})
+        set index to index + 1
+    end
+    expect E.registry_stats().total to be 512
+    // Eight synthetic scopes exhausted the global count. A fresh scope fails
+    // closed instead of evicting another scope's live handles.
+    set caught_full to no
+    set full_message to ""
+    try
+        set fresh to E.buffer_view([191], {scope: "r16-star-v-fresh", secret: secret})
+    catch error of Runtime failure
+        set caught_full to yes
+        set full_message to to_text(failure.message)
+    end
+    expect caught_full to be yes
+    expect contains(full_message, "media_ebml_varint:") to be yes
+    expect E.verify_view(first_filler).ok to be yes
+    expect E.registry_stats().total to be 512
+    // Explicit cleanup of every touched scope reclaims all entries.
+    set clear_index to 0
+    while clear_index < 8
+        set cleared to E.clear_registry({scope: "r16-star-v-" + to_text(clear_index), secret: secret})
+        expect cleared.cleared to be yes
+        set clear_index to clear_index + 1
+    end
+    expect E.registry_stats().total to be 0
+    set fresh to E.buffer_view([191], {scope: "r16-star-v-fresh", secret: secret})
+    expect E.verify_view(fresh).ok to be yes
+    expect E.is_unknown_size(fresh) to be no
+    expect E.read_vint(fresh, 0) to be 63
+    expect E.clear_registry({scope: "r16-star-v-fresh", secret: secret}).count to be 1
+end
+
+test "multi-scope cursor pressure fails closed and cleanup restores capacity"
+    import media_ebml_varint to E
+    set secret to "caller-secret-for-deterministic-host-01"
+    set first_cursor to E.vint_cursor([128], {scope: "r16-star-c-0", secret: secret})
+    set index to 1
+    while index < 512
+        set ignored_cursor to E.vint_cursor([128], {scope: "r16-star-c-" + to_text(index % 4), secret: secret})
+        set index to index + 1
+    end
+    expect E.registry_stats().cursors to be 512
+    set caught_full to no
+    set full_message to ""
+    try
+        set fresh_cursor to E.vint_cursor([129], {scope: "r16-star-c-fresh", secret: secret})
+    catch error of Runtime failure
+        set caught_full to yes
+        set full_message to to_text(failure.message)
+    end
+    expect caught_full to be yes
+    expect contains(full_message, "media_ebml_varint:") to be yes
+    expect E.cursor_next(first_cursor).record.value to be 0
+    expect E.registry_stats().cursors to be 512
+    set clear_index to 0
+    while clear_index < 4
+        set cleared to E.clear_registry({scope: "r16-star-c-" + to_text(clear_index), secret: secret})
+        expect cleared.cleared to be yes
+        set clear_index to clear_index + 1
+    end
+    expect E.registry_stats().cursors to be 0
+    set fresh_cursor to E.vint_cursor([129], {scope: "r16-star-c-fresh", secret: secret})
+    expect E.cursor_next(fresh_cursor).record.value to be 1
+    expect E.clear_registry({scope: "r16-star-c-fresh", secret: secret}).count to be 1
+end
+
+test "wrong-scope and absent tokens produce indistinguishable failures"
+    import media_ebml_varint to E
+    set view to E.buffer_view([128, 129], {scope: "r16-oracle-a"})
+    set wrong_scope to {
+        kind: "media_ebml_varint.buffer_view",
+        token: view.token,
+        scope: "r16-oracle-b",
+        session: "r16-oracle-b",
+        length: 2
+    }
+    set absent to {
+        kind: "media_ebml_varint.buffer_view",
+        token: "mevbuf-absent-token-not-live",
+        scope: "r16-oracle-b",
+        session: "r16-oracle-b",
+        length: 2
+    }
+    set wrong_message to ""
+    set caught_wrong to no
+    try
+        set ignored_wrong to E.read_vint_at(wrong_scope, 0)
+    catch error of Runtime failure
+        set caught_wrong to yes
+        set wrong_message to to_text(failure.message)
+    end
+    expect caught_wrong to be yes
+    set absent_message to ""
+    set caught_absent to no
+    try
+        set ignored_absent to E.read_vint_at(absent, 0)
+    catch error of Runtime failure
+        set caught_absent to yes
+        set absent_message to to_text(failure.message)
+    end
+    expect caught_absent to be yes
+    expect wrong_message is absent_message to be yes
+    expect contains(wrong_message, "media_ebml_varint:") to be yes
+    // Release path also hides existence with the same idempotent result.
+    set released_wrong to E.release_view(wrong_scope)
+    set released_absent to E.release_view(absent)
+    expect released_wrong.released to be no
+    expect released_absent.released to be no
+    expect released_wrong.length is released_absent.length to be yes
+    // Cursor cross-scope and absent-token errors are identical too.
+    set cursor to E.vint_cursor([128], {scope: "r16-oracle-cursor-a"})
+    set cursor_wrong to {
+        kind: "media_ebml_varint.buffer_view",
+        view: yes,
+        validated: yes,
+        immutable: yes,
+        cursor: yes,
+        cursor_kind: "size",
+        scope: "r16-oracle-cursor-b",
+        session: "r16-oracle-cursor-b",
+        length: 1,
+        size: 1,
+        offset: 0,
+        start: 0,
+        lenient: yes,
+        allow_unknown: no,
+        max_id_length: 4,
+        done: no,
+        binding: cursor.binding,
+        token: cursor.token,
+        view_token: cursor.token,
+        handle: cursor.token
+    }
+    set cursor_absent to {
+        kind: "media_ebml_varint.buffer_view",
+        view: yes,
+        validated: yes,
+        immutable: yes,
+        cursor: yes,
+        cursor_kind: "size",
+        scope: "r16-oracle-cursor-b",
+        session: "r16-oracle-cursor-b",
+        length: 1,
+        size: 1,
+        offset: 0,
+        start: 0,
+        lenient: yes,
+        allow_unknown: no,
+        max_id_length: 4,
+        done: no,
+        binding: cursor.binding,
+        token: "mevbuf-absent-cursor-token",
+        view_token: "mevbuf-absent-cursor-token",
+        handle: "mevbuf-absent-cursor-token"
+    }
+    set cursor_wrong_message to ""
+    set caught_cw to no
+    try
+        set ignored_cw to E.cursor_next(cursor_wrong)
+    catch error of Runtime failure
+        set caught_cw to yes
+        set cursor_wrong_message to to_text(failure.message)
+    end
+    expect caught_cw to be yes
+    set cursor_absent_message to ""
+    set caught_ca to no
+    try
+        set ignored_ca to E.cursor_next(cursor_absent)
+    catch error of Runtime failure
+        set caught_ca to yes
+        set cursor_absent_message to to_text(failure.message)
+    end
+    expect caught_ca to be yes
+    expect cursor_wrong_message is cursor_absent_message to be yes
+    expect E.registry_stats("r16-oracle-a").views to be 1
+    expect E.release_view(view).released to be yes
+    expect E.release_cursor(cursor).released to be yes
+end
+
+test "empty-buffer is_unknown_size validates offsets and widths before no"
+    import media_ebml_varint to E
+    expect E.is_unknown_size([], nothing) to be no
+    expect E.is_unknown_size([], {offset: 0}) to be no
+    expect E.is_unknown_size("", nothing) to be no
+    expect E.is_unknown_size("", {offset: 0}) to be no
+    set bad_cases to [
+        {value: [], second: {offset: 999999}},
+        {value: "", second: {offset: 1}},
+        {value: [], second: {width: 1}},
+        {value: "", second: {width: 2, offset: 0}},
+        {value: [255], second: {offset: 2}},
+        {value: "x", second: {offset: 2}}
+    ]
+    for each bad in bad_cases
+        set caught to no
+        set message to ""
+        try
+            set ignored_empty to E.is_unknown_size(bad.value, bad.second)
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "media_ebml_varint:") to be yes
+    end
+end
+
+test "single-flight guard rejects reentrancy and releases after failures"
+    import media_ebml_varint to E
+    set before to E.registry_stats("r16-guard")
+    set probe to E.debug_guard_probe()
+    expect probe.ok to be yes
+    expect probe.reentrant_rejected to be yes
+    expect probe.races to be 0
+    // A failed public call must not leave the guard stuck for later calls.
+    set caught to no
+    try
+        set ignored_view to E.buffer_view([999], {scope: "r16-guard"})
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set view to E.buffer_view([128], {scope: "r16-guard"})
+    expect E.read_vint(view, 0) to be 0
+    set caught_missing to no
+    try
+        set ignored_missing to E.read_vint(view, 99)
+    catch error of Runtime failure
+        set caught_missing to yes
+    end
+    expect caught_missing to be yes
+    // Guard is still available after an error raised inside a guarded call.
+    set second_probe to E.debug_guard_probe()
+    expect second_probe.reentrant_rejected to be yes
+    expect second_probe.races to be 0
+    expect second_probe.guard_epoch is greater than probe.guard_epoch to be yes
+    expect E.registry_stats("r16-guard").views to be before.views + 1
+    expect E.release_view(view).released to be yes
+    expect E.registry_stats("r16-guard").views to be before.views
+end
