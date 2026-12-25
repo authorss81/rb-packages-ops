@@ -1,0 +1,1 @@
+../packages/ai_bm25_rank/src/ai_bm25_rank.rb
