@@ -1,0 +1,194 @@
+// Review round 18 hardening for sys_os_release (pkg-sys-249):
+// cwd under denied roots, bounded unlinked snapshot for exact raw bytes,
+// refusal to enumerate unvalidated external records, and richer-host
+// directory metadata checks on trusted roots and path components.
+test "round18: denied working roots cannot anchor trusted fixtures"
+    import sys_os_release as O
+    for each osr_bad in ["/tmp", "/tmp/", "/var/tmp", "/var/tmp/", "/", "", "/dev", "/proc", "/sys", "/run", "/run/lock", "/etc", "/var"]
+        expect O._osr_working_root_is_allowed(osr_bad) to be no
+        expect O._osr_is_allowed_private_tmp_root("/tmp/tests/fixtures", osr_bad) to be no
+    end
+    expect O._osr_working_root_is_allowed("/tmp/private_worktree") to be yes
+    expect O._osr_working_root_is_allowed("/var/tmp/private_worktree") to be yes
+    expect O._osr_working_root_is_allowed("/home/work") to be yes
+    expect O._osr_is_allowed_private_tmp_root("/tmp/private_worktree/tests/fixtures", "/tmp/private_worktree") to be yes
+    for each osr_bad in ["/tmp", "/var/tmp", "/", "relative-not-real"]
+        set osr_msg to ""
+        try
+            O._osr_private_working_root_from(osr_bad)
+        catch error of Runtime failure
+            set osr_msg to failure.message
+        end
+        expect contains(osr_msg, "sys_os_release:") to be yes
+        expect contains(osr_msg, "could not be anchored") to be yes
+    end
+end
+
+test "round18: ordered_keys refuses unvalidated external records before keys allocation"
+    import sys_os_release as O
+    import collections
+    set osr_parsed to O.parse_os_release("ID=debian\nNAME=Debian\n")
+    expect O.ordered_keys(osr_parsed) to be ["ID", "NAME"]
+    expect O.ordered_keys(osr_parsed) to be ["ID", "NAME"]
+    // A literal record or caller-built namedtuple is not a validated package
+    // record and is refused with a package-prefixed error.
+    for each osr_ext in [{ID: "debian"}, collections.namedtuple(["ID", "NAME"], ["a", "b"])]
+        set osr_msg to ""
+        try
+            O.ordered_keys(osr_ext)
+        catch error of Runtime failure
+            set osr_msg to failure.message
+        end
+        expect contains(osr_msg, "sys_os_release:") to be yes
+        expect contains(osr_msg, "requires a record returned by this package") to be yes
+    end
+    // A large external record is refused for the validation reason, not the
+    // too-many-keys reason, proving keys() was never materialized for it.
+    set osr_many_keys to []
+    set osr_many_vals to []
+    set osr_i to 0
+    while osr_i < 256
+        append("osr_many_keys", "K" + to_text(osr_i))
+        append("osr_many_vals", "v")
+        set osr_i to osr_i + 1
+    end
+    set osr_many to collections.namedtuple(osr_many_keys, osr_many_vals)
+    set osr_many_msg to ""
+    try
+        O.ordered_keys(osr_many)
+    catch error of Runtime failure
+        set osr_many_msg to failure.message
+    end
+    expect contains(osr_many_msg, "sys_os_release:") to be yes
+    expect contains(osr_many_msg, "requires a record returned by this package") to be yes
+    expect contains(osr_many_msg, "too many keys") to be no
+    // Mutating a validated record by adding fields invalidates it against the
+    // registered construction snapshot and fails closed.
+    set osr_mutable to O.parse_os_release("ID=ok\n")
+    expect O.ordered_keys(osr_mutable) to be ["ID"]
+    set osr_mutable.extra_field to "x"
+    set osr_mut_msg to ""
+    try
+        O.ordered_keys(osr_mutable)
+    catch error of Runtime failure
+        set osr_mut_msg to failure.message
+    end
+    expect contains(osr_mut_msg, "sys_os_release:") to be yes
+    expect contains(osr_mut_msg, "requires a record returned by this package") to be yes
+end
+
+test "round18: directory metadata validator covers root and every component"
+    import sys_os_release as O
+    import path
+    expect O._osr_validate_directory_stat_records([{kind: "directory"}]) to be yes
+    expect O._osr_validate_directory_stat_records([{kind: "directory", is_symlink: no, nlink: 3, mode: 493}]) to be yes
+    expect O._osr_validate_directory_stat_records([{kind: "directory", is_symlink: no, nlink: 2, mode: "755"}, {kind: "directory"}]) to be yes
+    expect O._osr_validate_directory_stat_records([]) to be no
+    expect O._osr_validate_directory_stat_records(nothing) to be no
+    expect O._osr_validate_directory_stat_records([{kind: "file", mode: 420}]) to be no
+    expect O._osr_validate_directory_stat_records([{kind: "directory", is_symlink: yes, nlink: 2, mode: 493}]) to be no
+    expect O._osr_validate_directory_stat_records([{kind: "directory", is_symlink: no, nlink: 1, mode: 493}]) to be no
+    expect O._osr_validate_directory_stat_records([{kind: "directory", is_symlink: no, nlink: 2, mode: 511}]) to be no
+    expect O._osr_validate_directory_stat_records([{kind: "directory"}, {kind: "directory", is_symlink: no, nlink: 2, mode: 509}]) to be no
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_fixture to osr_root + "/ubuntu_22_04_os-release"
+    set osr_abs_root to to_text(path.realpath(osr_root))
+    set osr_abs_fixture to to_text(path.realpath(osr_fixture))
+    expect O._osr_validate_private_components_under(osr_abs_fixture, osr_abs_root) to be yes
+    expect O._osr_validate_private_components_under(osr_abs_root, osr_abs_root) to be no
+    expect O._osr_validate_private_components_under("/etc/os-release", osr_abs_root) to be no
+    expect O._osr_validate_private_components_under(osr_abs_fixture, "/") to be no
+end
+
+test "round18: bounded raw snapshot rejects growth after the copy hook"
+    import sys_os_release as O
+    import path
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_path to osr_root + "/sys_os_release_r18_raw_" + to_text(random_number()) + ".txt"
+    set osr_content to "ID=a\nNAME=b\n"
+    try
+        files_write(osr_path, osr_content)
+        set osr_abs to to_text(path.realpath(osr_path))
+        set osr_pin to O._osr_open_pinned_file(osr_abs)
+        expect is_record(osr_pin) to be yes
+        to osr_grow_after_copy()
+            files_append(osr_path, "EXTRA=1\n")
+        end
+        expect O._osr_bounded_raw_fd_read_impl_with_hook(osr_pin.fd_name, length(osr_content), nothing, osr_grow_after_copy) to be nothing
+        O._osr_close_handle_quietly(osr_pin.handle)
+        files_write(osr_path, osr_content)
+        set osr_pin2 to O._osr_open_pinned_file(osr_abs)
+        expect O._osr_bounded_raw_fd_snapshot(osr_pin2.fd_name, length(osr_content), nothing) to be osr_content
+        expect O._osr_bounded_raw_fd_snapshot(osr_pin2.fd_name, 8388609, nothing) to be nothing
+        expect O._osr_bounded_raw_fd_snapshot("not-a-fd", 1, nothing) to be nothing
+        expect O._osr_bounded_raw_fd_snapshot("999999", 1, nothing) to be nothing
+        O._osr_close_handle_quietly(osr_pin2.handle)
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+end
+
+test "round18: hardened open validates root components and bounded snapshot removes live reread"
+    import sys_os_release as O
+    import path
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_fixture to osr_root + "/ubuntu_22_04_os-release"
+    set osr_abs_root to to_text(path.realpath(osr_root))
+    set osr_abs_fixture to to_text(path.realpath(osr_fixture))
+    // Direct hardened open succeeds only when the target is inside the
+    // validated private trusted root; outside roots fail before any open.
+    set osr_pin to O._osr_open_pinned_file_under(osr_abs_fixture, osr_abs_root)
+    expect is_record(osr_pin) to be yes
+    O._osr_close_handle_quietly(osr_pin.handle)
+    set osr_msg to ""
+    try
+        O._osr_open_pinned_file_under(osr_abs_fixture, "/etc")
+    catch error of Runtime failure
+        set osr_msg to failure.message
+    end
+    expect contains(osr_msg, "sys_os_release:") to be yes
+    expect contains(osr_msg, "trusted_root and its path components") to be yes
+    // A pre-open hook that removes the target is still caught by the tight
+    // lstat and fails closed before the descriptor is returned.
+    set osr_tmp_path to osr_root + "/sys_os_release_r18_open_" + to_text(random_number()) + ".txt"
+    try
+        files_write(osr_tmp_path, "ID=open\n")
+        set osr_tmp_abs to to_text(path.realpath(osr_tmp_path))
+        to osr_remove_target_before_open()
+            files_delete(osr_tmp_path)
+        end
+        set osr_hook_msg to ""
+        try
+            O._osr_open_pinned_file_under_with_pre_open_hook(osr_tmp_abs, osr_abs_root, osr_remove_target_before_open)
+        catch error of Runtime failure
+            set osr_hook_msg to failure.message
+        end
+        expect contains(osr_hook_msg, "sys_os_release:") to be yes
+        expect contains(osr_hook_msg, "cannot read file") to be yes
+    finally
+        if files_exists(osr_tmp_path) then
+            files_delete(osr_tmp_path)
+        end
+    end
+    // Production trusted reads revalidate components before the lstat/open
+    // sequence, and the exact raw snapshot reads only a size-verified unlinked
+    // inode rather than the live pinned descriptor.
+    set osr_src to files_read("src/sys_os_release.rbl")
+    expect contains(osr_src, "_osr_validate_private_components_under(canonical_path, trusted_root)") to be yes
+    expect contains(osr_src, "O_NONBLOCK") to be yes
+    expect contains(osr_src, "files_read(\"/proc/self/fd/\" + fd_name)") to be no
+    expect contains(osr_src, "files.copy(\"/proc/self/fd/\" + fd_name, osr_brfs_tmp)") to be yes
+    expect contains(osr_src, "set osr_brfs_unlinked_ident to _osr_fdinfo_identity(osr_brfs_fd)") to be yes
+    expect contains(osr_src, "files.delete(osr_brfs_tmp)") to be yes
+end

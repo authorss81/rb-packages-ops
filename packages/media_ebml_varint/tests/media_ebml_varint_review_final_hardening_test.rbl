@@ -1,0 +1,253 @@
+// Final review hardening regressions for media_ebml_varint:
+// fail-closed verify_view, bounded nested-handle recursion, scoped
+// non-evicting cursors, and isolation of the global view registry cap.
+
+test "verify_view returns ok: no instead of raising on malformed handles"
+    import media_ebml_varint to E
+    set view to E.buffer_view([128, 129], {scope: "verify-hardening"})
+    expect E.verify_view(view).ok to be yes
+    // Nested handle-shaped data under a live token.
+    set nested to {
+        kind: "media_ebml_varint.buffer_view",
+        token: view.token,
+        scope: "verify-hardening",
+        length: 2,
+        data: {kind: "media_ebml_varint.buffer_view", token: view.token, scope: "verify-hardening", length: 2}
+    }
+    set long_scope to ""
+    set index to 0
+    while index < 257
+        set long_scope to long_scope + "x"
+        set index to index + 1
+    end
+    set malformed to [
+        // Live token copied into another scope.
+        {kind: "media_ebml_varint.buffer_view", token: view.token, scope: "other-scope"},
+        // Malformed numeric length/size witnesses.
+        {kind: "media_ebml_varint.buffer_view", token: view.token, scope: "verify-hardening", length: "not-a-number"},
+        {kind: "media_ebml_varint.buffer_view", token: view.token, scope: "verify-hardening", size: -1},
+        {kind: "media_ebml_varint.buffer_view", token: view.token, scope: "verify-hardening", length: 9007199254740992},
+        {kind: "media_ebml_varint.buffer_view", token: view.token, scope: "verify-hardening", size: yes},
+        // Malformed payload/binding/alias/scope metadata.
+        {kind: "media_ebml_varint.buffer_view", token: view.token, scope: "verify-hardening", binding: 7},
+        {kind: "media_ebml_varint.buffer_view", token: view.token, scope: "verify-hardening", length: 2, data: "xx"},
+        {kind: "media_ebml_varint.buffer_view", token: view.token, scope: "verify-hardening", length: 2, data: [999, 999]},
+        {kind: "media_ebml_varint.buffer_view", token: view.token, scope: 100},
+        {kind: "media_ebml_varint.buffer_view", token: view.token, scope: long_scope},
+        {kind: "media_ebml_varint.buffer_view", token: view.token, scope: "verify-hardening", length: 2, data: nested},
+        // Unknown token and deeply nested data-only records.
+        {kind: "media_ebml_varint.buffer_view", token: "unknown", scope: "verify-hardening", length: 2},
+        {kind: "media_ebml_varint.buffer_view", data: nested},
+        {kind: "media_ebml_varint.buffer_view", scope: "verify-hardening", length: 2, data: nested}
+    ]
+    for each candidate in malformed
+        set result to nothing
+        set raised to no
+        try
+            set result to E.verify_view(candidate)
+        catch error of Runtime failure
+            set raised to yes
+        end
+        expect raised to be no
+        expect result.ok to be no
+        expect result.verified to be no
+    end
+    expect E.verify_view(7).ok to be no
+    expect E.verify_view("not-a-view").ok to be no
+    expect E.verify_view([128, 129]).ok to be no
+end
+
+test "nested forged view records hit a bounded recursion limit"
+    import media_ebml_varint to E
+    set view to E.buffer_view([128, 129])
+    set current to {kind: "media_ebml_varint.buffer_view", token: view.token, scope: "default", length: 2}
+    set depth to 0
+    while depth < 12
+        set current to {
+            kind: "media_ebml_varint.buffer_view",
+            token: view.token,
+            scope: "default",
+            length: 2,
+            data: current
+        }
+        set depth to depth + 1
+    end
+    set caught to no
+    set message to ""
+    try
+        E.read_vint_at(current, 0)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "media_ebml_varint:") to be yes
+    expect contains(message, "nesting") to be yes
+    // The live original handle remains usable after the rejected nesting.
+    expect E.read_vint_at(view, 0).value to be 0
+end
+
+test "cursors are scoped and are never evicted by view cache pressure"
+    import media_ebml_varint to E
+    set cursor to E.vint_cursor([128, 129], {scope: "cursor-tenant-a"})
+    expect cursor.scope to be "cursor-tenant-a"
+    expect cursor.session to be "cursor-tenant-a"
+    // Overflow the same scope's view cache well past its limit.
+    set step to 0
+    while step < 80
+        set scratch to E.buffer_view([255], {scope: "cursor-tenant-a"})
+        set step to step + 1
+    end
+    set first to E.cursor_next(cursor)
+    expect first.record.value to be 0
+    set second to E.cursor_next(first.cursor)
+    expect second.record.value to be 1
+    expect second.done to be yes
+    // A cursor token cannot be smuggled into another scope.
+    set crossed to {
+        kind: "media_ebml_varint.buffer_view",
+        view: yes,
+        validated: yes,
+        immutable: yes,
+        cursor: yes,
+        cursor_kind: "size",
+        scope: "cursor-tenant-b",
+        session: "cursor-tenant-b",
+        length: 2,
+        size: 2,
+        offset: 0,
+        start: 0,
+        lenient: yes,
+        allow_unknown: no,
+        max_id_length: 4,
+        done: no,
+        binding: cursor.binding,
+        token: cursor.token,
+        view_token: cursor.token,
+        handle: cursor.token
+    }
+    set caught to no
+    try
+        E.cursor_next(crossed)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "scope") to be yes
+    end
+    expect caught to be yes
+    // Element ID cursors accept the same scope/session options.
+    set id_cursor to E.element_id_cursor([191], 0, {session: "cursor-tenant-c"})
+    expect id_cursor.scope to be "cursor-tenant-c"
+    expect E.cursor_next(id_cursor).record.value to be 191
+    // Contradictory cursor scope/session options fail closed.
+    set caught to no
+    try
+        E.vint_cursor([128], {scope: "a", session: "b"})
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "contradictory") to be yes
+    end
+    expect caught to be yes
+end
+
+test "per-scope quotas prevent cursor and view starvation across scopes"
+    import media_ebml_varint to E
+    set one_mib_text to "a"
+    set step to 0
+    while step < 20
+        set one_mib_text to one_mib_text + one_mib_text
+        set step to step + 1
+    end
+    set one_mib to bytes.from_text(one_mib_text)
+    set source_view to E.buffer_view(one_mib, {scope: "starvation-source"})
+    // Reuse the validated source handle so quota tests do not rescan 1 MiB.
+    set source_handle to {
+        kind: "media_ebml_varint.buffer_view",
+        token: source_view.token,
+        scope: "starvation-source",
+        length: 1048576
+    }
+    // A cursor hog is bounded by its own-scope byte quota and cannot consume
+    // the global byte budget needed by other scopes.
+    set hog_cursors to []
+    set blocked to no
+    set step to 0
+    while step < 8 and blocked is no
+        try
+            append("hog_cursors", E.vint_cursor(source_handle, 0, {scope: "starvation-cursor-hog"}))
+        catch error of Runtime failure
+            set blocked to yes
+        end
+        set step to step + 1
+    end
+    expect blocked to be yes
+    expect length(hog_cursors) to be 4
+    // A victim scope can still allocate both a view and a cursor.
+    set victim_view to E.buffer_view([128, 129], {scope: "starvation-victim"})
+    expect E.read_vint(victim_view, 0) to be 0
+    set victim_cursor to E.vint_cursor([128, 129], {scope: "starvation-victim"})
+    expect E.cursor_next(victim_cursor).record.value to be 0
+    expect E.release_cursor(victim_cursor).released to be yes
+    expect E.release_view(victim_view).released to be yes
+    // A view hog only cycles within its own scope quota; another scope keeps
+    // independent view bytes and cursor capacity.
+    set hog_views to []
+    set step to 0
+    while step < 5
+        append("hog_views", E.buffer_view(source_handle, {scope: "starvation-view-hog"}))
+        set step to step + 1
+    end
+    expect length(hog_views) to be 5
+    set fresh_view to E.buffer_view([191], {scope: "starvation-victim-2"})
+    expect E.read_vint(fresh_view, 0) to be 63
+    set fresh_cursor to E.vint_cursor([191], {scope: "starvation-victim-2"})
+    expect E.cursor_next(fresh_cursor).record.value to be 63
+    expect E.release_view(fresh_view).released to be yes
+    expect E.release_cursor(fresh_cursor).released to be yes
+    for each item in hog_cursors
+        expect E.release_cursor(item).released to be yes
+    end
+    for each item in hog_views
+        E.release_view(item)
+    end
+    expect E.release_view(source_view).released to be yes
+end
+
+test "global registry pressure fails closed without evicting other scopes"
+    import media_ebml_varint to E
+    set secret to "caller-secret-for-deterministic-host-01"
+    set index to 0
+    while index < 511
+        set filler to E.buffer_view([255], {scope: "filler-" + to_text(index % 10), secret: secret})
+        set index to index + 1
+    end
+    // A new tenant may take the final free slot but global pressure never
+    // evicts a live handle from an unrelated scope.
+    set protected_view to E.buffer_view([128, 129], {scope: "protected-tenant", secret: secret})
+    expect E.verify_view(protected_view).ok to be yes
+    expect E.read_vint_at(protected_view, 1).value to be 1
+    set caught_full to no
+    set full_message to ""
+    try
+        set fresh to E.buffer_view([191], {scope: "fresh-tenant-at-cap", secret: secret})
+    catch error of Runtime failure
+        set caught_full to yes
+        set full_message to to_text(failure.message)
+    end
+    expect caught_full to be yes
+    expect contains(full_message, "media_ebml_varint:") to be yes
+    expect E.verify_view(protected_view).ok to be yes
+    // Bare global cleanup is still rejected without mutating live handles.
+    set caught_global to no
+    try
+        set ignored_clear to E.clear_registry({all: yes, identity: "test-suite"})
+    catch error of Runtime failure
+        set caught_global to yes
+    end
+    expect caught_global to be yes
+    expect E.verify_view(protected_view).ok to be yes
+    set clear_scopes to ["protected-tenant", "filler-0", "filler-1", "filler-2", "filler-3", "filler-4", "filler-5", "filler-6", "filler-7", "filler-8", "filler-9"]
+    for each clear_scope in clear_scopes
+        set ignored_clear_scope to E.clear_registry({scope: clear_scope, secret: secret})
+    end
+    expect E.verify_view(protected_view).ok to be no
+end

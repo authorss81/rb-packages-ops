@@ -1,0 +1,982 @@
+// ai_cosine_similarity — pure Redblue vector cosine similarity primitives.
+//
+// A vector is a non-empty list of finite numbers. Public functions validate
+// their arguments, never modify them, and fail through Redblue's runtime
+// assertion path so callers can recover with try/catch.
+//
+// Numerical stability:
+//   Cosine similarity and normalization scale every component by the largest
+//   component magnitude before squaring. This keeps very large and very small
+//   finite vectors from overflowing or underflowing prematurely. Sums use
+//   compensated (Kahan) accumulation so high-dimensional vectors keep accuracy.
+//   Dot products and norms whose true result leaves the finite number range are
+//   rejected with a catchable package error instead of leaking a non-finite
+//   value.
+//
+// Hardening:
+//   Inputs are checked for finiteness (NaN and infinity are rejected even if a
+//   future runtime starts producing them from arithmetic), every vector is
+//   capped at ACS_MAX_VECTOR_LENGTH entries so a single call stays inside the
+//   VM step budget, and result lists use in-place append rather than
+//   copy-on-push so large inputs stay linear.
+//
+// Ported conventions:
+//   NumPy dot / linalg.norm           BSD-3-Clause  https://numpy.org
+//   scikit-learn cosine_similarity    BSD-3-Clause  https://scikit-learn.org
+module ai_cosine_similarity
+    constant ACS_MAX_VECTOR_LENGTH to 131072
+    constant ACS_MAX_CANDIDATES to 131072
+    constant ACS_MAX_RANK_WORK to 1048576
+    constant ACS_MAX_FINITE to 1.7976931348623157e308
+    constant ACS_DOT_SCALE to math.pow(2, 0 - 600)
+    constant ACS_DOT_UNSCALE to math.pow(2, 600)
+    constant ACS_DOT_SUM_GUARD to math.pow(10, 308)
+    constant ACS_DOT_SUM_SPLIT to math.pow(2, 0 - 600)
+    constant ACS_DOT_MAX_POW2 to math.pow(2, 1023)
+
+    to _acs_fail(reason)
+        assert(no, "ai_cosine_similarity: " + reason)
+        // Defense in depth: an out-of-bounds index is an unconditional runtime
+        // error in every host, so a disabled assertion cannot fail open.
+        set acs_fail_empty to []
+        if acs_fail_empty[0] is nothing then
+            give back nothing
+        end
+    end
+
+    to _acs_finite_add(left, right, reason)
+        // Arithmetic overflow in Redblue raises a bare runtime failure; map it
+        // onto the package error path so callers always see a prefixed message.
+        set acs_fa_sum to 0
+        set acs_fa_ok to yes
+        try
+            set acs_fa_sum to left + right
+        catch acs_fa_problem
+            set acs_fa_ok to no
+        end
+        if acs_fa_ok is no then
+            give back _acs_fail(reason)
+        end
+        if not _acs_is_finite_number(acs_fa_sum) then
+            give back _acs_fail(reason)
+        end
+        give back acs_fa_sum
+    end
+
+    to _acs_finite_mul(left, right, reason)
+        set acs_fm_product to 0
+        set acs_fm_ok to yes
+        try
+            set acs_fm_product to left * right
+        catch acs_fm_problem
+            set acs_fm_ok to no
+        end
+        if acs_fm_ok is no then
+            give back _acs_fail(reason)
+        end
+        if not _acs_is_finite_number(acs_fm_product) then
+            give back _acs_fail(reason)
+        end
+        give back acs_fm_product
+    end
+
+    to _acs_is_finite_number(value)
+        if not is_number(value) then
+            give back no
+        end
+        set acs_ifn_finite to yes
+        try
+            if value is not value then
+                set acs_ifn_finite to no
+            end
+            if acs_ifn_finite is yes then
+                if value - value is not 0 then
+                    set acs_ifn_finite to no
+                end
+            end
+        catch acs_ifn_problem
+            set acs_ifn_finite to no
+        end
+        give back acs_ifn_finite
+    end
+
+    to _acs_is_vector(value)
+        if not is_list(value) then
+            give back no
+        end
+        if length(value) is 0 then
+            give back no
+        end
+        if length(value) > ACS_MAX_VECTOR_LENGTH then
+            give back no
+        end
+        for each acs_iv_item in value
+            if not _acs_is_finite_number(acs_iv_item) then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to _acs_vector(value)
+        if not is_list(value) then
+            give back _acs_fail("vector must be a non-empty list of finite numbers")
+        end
+        if length(value) is 0 then
+            give back _acs_fail("vector must be a non-empty list of finite numbers")
+        end
+        if length(value) > ACS_MAX_VECTOR_LENGTH then
+            give back _acs_fail("vector must contain at most " + to_text(ACS_MAX_VECTOR_LENGTH) + " finite numbers")
+        end
+        set acs_v_copy to []
+        set acs_v_bad to no
+        try
+            for each acs_v_item in value
+                if not is_number(acs_v_item) then
+                    set acs_v_bad to yes
+                else
+                    if acs_v_item is not acs_v_item then
+                        set acs_v_bad to yes
+                    else
+                        if acs_v_item - acs_v_item is not 0 then
+                            set acs_v_bad to yes
+                        end
+                    end
+                end
+                if acs_v_bad is yes then
+                    break
+                end
+                append("acs_v_copy", acs_v_item)
+            end
+        catch acs_v_problem
+            set acs_v_bad to yes
+        end
+        if acs_v_bad is yes then
+            give back _acs_fail("vector must be a non-empty list of finite numbers")
+        end
+        give back acs_v_copy
+    end
+
+    to _acs_vector_scale(value)
+        if not is_list(value) then
+            give back _acs_fail("vector must be a non-empty list of finite numbers")
+        end
+        if length(value) is 0 then
+            give back _acs_fail("vector must be a non-empty list of finite numbers")
+        end
+        if length(value) > ACS_MAX_VECTOR_LENGTH then
+            give back _acs_fail("vector must contain at most " + to_text(ACS_MAX_VECTOR_LENGTH) + " finite numbers")
+        end
+        set acs_vs_scale to 0
+        set acs_vs_bad to no
+        try
+            for each acs_vs_item in value
+                if not is_number(acs_vs_item) then
+                    set acs_vs_bad to yes
+                else
+                    if acs_vs_item is not acs_vs_item then
+                        set acs_vs_bad to yes
+                    else
+                        if acs_vs_item - acs_vs_item is not 0 then
+                            set acs_vs_bad to yes
+                        else
+                            set acs_vs_abs to math.abs(acs_vs_item)
+                            if acs_vs_abs > acs_vs_scale then
+                                set acs_vs_scale to acs_vs_abs
+                            end
+                        end
+                    end
+                end
+                if acs_vs_bad is yes then
+                    break
+                end
+            end
+        catch acs_vs_problem
+            set acs_vs_bad to yes
+        end
+        if acs_vs_bad is yes then
+            give back _acs_fail("vector must be a non-empty list of finite numbers")
+        end
+        give back acs_vs_scale
+    end
+
+    to _acs_pair(first, second)
+        set acs_p_first to _acs_vector(first)
+        set acs_p_second to _acs_vector(second)
+        if length(acs_p_first) is not length(acs_p_second) then
+            give back _acs_fail("vectors must have equal length")
+        end
+        give back [acs_p_first, acs_p_second]
+    end
+
+    to _acs_max_abs(vector)
+        set acs_ma_scale to 0
+        for each acs_ma_item in vector
+            set acs_ma_abs to math.abs(acs_ma_item)
+            if acs_ma_abs > acs_ma_scale then
+                set acs_ma_scale to acs_ma_abs
+            end
+        end
+        give back acs_ma_scale
+    end
+
+    to _acs_clamp(value)
+        if not _acs_is_finite_number(value) then
+            give back _acs_fail("cosine similarity is outside the finite number range")
+        end
+        if value > 1 then
+            give back 1
+        end
+        if value < -1 then
+            give back -1
+        end
+        give back value
+    end
+
+    to _acs_limit_value(value)
+        if not _acs_is_finite_number(value) then
+            give back _acs_fail("limit must be a non-negative finite whole number")
+        end
+        if value < 0 then
+            give back _acs_fail("limit must not be negative")
+        end
+        if value % 1 is not 0 then
+            give back _acs_fail("limit must be a whole number")
+        end
+        give back value
+    end
+
+    to _acs_vector_length(value)
+        if not is_list(value) then
+            give back _acs_fail("vector must be a non-empty list of finite numbers")
+        end
+        if length(value) is 0 then
+            give back _acs_fail("vector must be a non-empty list of finite numbers")
+        end
+        if length(value) > ACS_MAX_VECTOR_LENGTH then
+            give back _acs_fail("vector must contain at most " + to_text(ACS_MAX_VECTOR_LENGTH) + " finite numbers")
+        end
+        give back length(value)
+    end
+
+    to _acs_candidate_source_info(candidate, remaining)
+        if is_list(candidate) then
+            give back {source: candidate, key_work: 0}
+        end
+        if is_record(candidate) then
+            set acs_csi_keys to keys(candidate)
+            set acs_csi_key_work to length(acs_csi_keys) * 4
+            // Charge the single cached key scan before reading any field.
+            if acs_csi_key_work > remaining then
+                give back _acs_fail("ranking work exceeds the total work limit of " + to_text(ACS_MAX_RANK_WORK) + " work units")
+            end
+            for each acs_csi_name in ["vector", "embedding", "vec"]
+                if acs_csi_name is in acs_csi_keys then
+                    set acs_csi_value to collections.field(candidate, acs_csi_name)
+                    if acs_csi_value is not nothing then
+                        give back {source: acs_csi_value, key_work: acs_csi_key_work}
+                    end
+                end
+            end
+            give back _acs_fail("candidate record must contain a vector field")
+        end
+        give back _acs_fail("candidate must be a vector or a record with a vector field")
+    end
+
+    to _acs_sort_work(count)
+        if count <= 1 then
+            give back 0
+        end
+        set acs_sw_levels to 0
+        set acs_sw_span to 1
+        while acs_sw_span < count
+            set acs_sw_span to acs_sw_span * 2
+            set acs_sw_levels to acs_sw_levels + 1
+        end
+        // Each comparator call checks two keys (score then index).
+        give back count * acs_sw_levels * 2
+    end
+
+    to _acs_options_info(options)
+        if options is nothing then
+            give back {mode: nothing, limit: nothing, key_work: 0}
+        end
+        if is_number(options) then
+            set acs_oi_number_limit to _acs_limit_value(options)
+            give back {mode: nothing, limit: acs_oi_number_limit, key_work: 0}
+        end
+        if not is_record(options) then
+            give back _acs_fail("options must be a limit number or a record")
+        end
+        set acs_oi_keys to keys(options)
+        set acs_oi_key_work to length(acs_oi_keys) * 4
+        if acs_oi_key_work > ACS_MAX_RANK_WORK then
+            give back _acs_fail("ranking work exceeds the total work limit of " + to_text(ACS_MAX_RANK_WORK) + " work units")
+        end
+        set acs_oi_mode to nothing
+        if "mode" is in acs_oi_keys then
+            set acs_oi_mode_value to collections.field(options, "mode")
+            if acs_oi_mode_value is not nothing then
+                if not is_text(acs_oi_mode_value) then
+                    give back _acs_fail("options mode must be \"vector\" or \"score\"")
+                end
+                if acs_oi_mode_value is not "vector" and acs_oi_mode_value is not "score" then
+                    give back _acs_fail("options mode must be \"vector\" or \"score\"")
+                end
+                set acs_oi_mode to acs_oi_mode_value
+            end
+        end
+        set acs_oi_limit_found to no
+        set acs_oi_limit_value_raw to nothing
+        for each acs_oi_name in ["limit", "top_k", "topk", "k"]
+            if acs_oi_name is in acs_oi_keys then
+                if acs_oi_limit_found is no then
+                    set acs_oi_limit_candidate to collections.field(options, acs_oi_name)
+                    if acs_oi_limit_candidate is not nothing then
+                        set acs_oi_limit_value_raw to acs_oi_limit_candidate
+                        set acs_oi_limit_found to yes
+                    end
+                end
+            end
+        end
+        set acs_oi_limit to nothing
+        if acs_oi_limit_found is yes then
+            set acs_oi_limit to _acs_limit_value(acs_oi_limit_value_raw)
+        end
+        give back {mode: acs_oi_mode, limit: acs_oi_limit, key_work: acs_oi_key_work}
+    end
+
+    to _acs_check_candidate_count(candidates)
+        if length(candidates) > ACS_MAX_CANDIDATES then
+            give back _acs_fail("candidates must contain at most " + to_text(ACS_MAX_CANDIDATES) + " entries")
+        end
+        give back yes
+    end
+
+    to _acs_truncate(ranked, limit)
+        set acs_t_count to length(ranked)
+        if limit is not nothing then
+            if limit < acs_t_count then
+                set acs_t_count to limit
+            end
+        end
+        set acs_t_out to []
+        set acs_t_index to 0
+        while acs_t_index < acs_t_count
+            append("acs_t_out", ranked[acs_t_index])
+            set acs_t_index to acs_t_index + 1
+        end
+        give back acs_t_out
+    end
+
+    to _acs_score_candidate_info(candidate, remaining)
+        if _acs_is_finite_number(candidate) then
+            give back {score: candidate, value: candidate, key_work: 0}
+        end
+        if is_record(candidate) then
+            set acs_sci_keys to keys(candidate)
+            set acs_sci_key_work to length(acs_sci_keys) * 4
+            if acs_sci_key_work > remaining then
+                give back _acs_fail("ranking work exceeds the total work limit of " + to_text(ACS_MAX_RANK_WORK) + " work units")
+            end
+            if "score" is in acs_sci_keys then
+                set acs_sci_value to collections.field(candidate, "score")
+                if not _acs_is_finite_number(acs_sci_value) then
+                    give back _acs_fail("candidate score must be a finite number")
+                end
+                give back {score: acs_sci_value, value: candidate, key_work: acs_sci_key_work}
+            end
+        end
+        give back _acs_fail("scored candidate must be a number or a record with a score field")
+    end
+
+    to _acs_rank_scores_prepared(candidates, options_info)
+        if options_info.mode is "vector" then
+            give back _acs_fail("rank_scores does not accept vector mode")
+        end
+        if not is_list(candidates) then
+            give back _acs_fail("candidates must be a list")
+        end
+        set acs_rsp_checked to _acs_check_candidate_count(candidates)
+        if acs_rsp_checked is not yes then
+            give back _acs_fail("candidates must contain at most " + to_text(ACS_MAX_CANDIDATES) + " entries")
+        end
+        set acs_rsp_work to options_info.key_work + length(candidates) + _acs_sort_work(length(candidates))
+        if acs_rsp_work > ACS_MAX_RANK_WORK then
+            give back _acs_fail("ranking work exceeds the total work limit of " + to_text(ACS_MAX_RANK_WORK) + " work units")
+        end
+        set acs_rsp_candidates to []
+        set acs_rsp_index to 0
+        for each acs_rsp_candidate in candidates
+            set acs_rsp_remaining to ACS_MAX_RANK_WORK - acs_rsp_work
+            set acs_rsp_scored to _acs_score_candidate_info(acs_rsp_candidate, acs_rsp_remaining)
+            set acs_rsp_work to acs_rsp_work + acs_rsp_scored.key_work
+            if acs_rsp_work > ACS_MAX_RANK_WORK then
+                give back _acs_fail("ranking work exceeds the total work limit of " + to_text(ACS_MAX_RANK_WORK) + " work units")
+            end
+            set acs_rsp_item to {index: acs_rsp_index, score: acs_rsp_scored.score, neg: 0 - acs_rsp_scored.score, value: acs_rsp_scored.value}
+            append("acs_rsp_candidates", acs_rsp_item)
+            set acs_rsp_index to acs_rsp_index + 1
+        end
+        set acs_rsp_ranked to []
+        for each acs_rsp_sorted in _acs_sort_ranked(acs_rsp_candidates)
+            set acs_rsp_out to {index: acs_rsp_sorted.index, score: acs_rsp_sorted.score, value: acs_rsp_sorted.value}
+            append("acs_rsp_ranked", acs_rsp_out)
+        end
+        give back _acs_truncate(acs_rsp_ranked, options_info.limit)
+    end
+
+    to _acs_rank_scores(candidates, options)
+        set acs_rs_options to _acs_options_info(options)
+        give back _acs_rank_scores_prepared(candidates, acs_rs_options)
+    end
+
+    to _acs_rank_before(left, right)
+        if left.score > right.score then
+            give back yes
+        end
+        if left.score < right.score then
+            give back no
+        end
+        if left.index < right.index then
+            give back yes
+        end
+        give back no
+    end
+
+    to _acs_sort_ranked(items)
+        // Explicit composite comparator: descending numeric score, then
+        // ascending numeric original index. Does not depend on sort stability
+        // or stringified field ordering.
+        set acs_sr_count to length(items)
+        if acs_sr_count <= 1 then
+            set acs_sr_single to []
+            for each acs_sr_one in items
+                append("acs_sr_single", acs_sr_one)
+            end
+            give back acs_sr_single
+        end
+        set acs_sr_source to items
+        set acs_sr_width to 1
+        while acs_sr_width < acs_sr_count
+            set acs_sr_target to []
+            set acs_sr_start to 0
+            while acs_sr_start < acs_sr_count
+                set acs_sr_mid to acs_sr_start + acs_sr_width
+                if acs_sr_mid > acs_sr_count then
+                    set acs_sr_mid to acs_sr_count
+                end
+                set acs_sr_end to acs_sr_start + (acs_sr_width * 2)
+                if acs_sr_end > acs_sr_count then
+                    set acs_sr_end to acs_sr_count
+                end
+                set acs_sr_left_i to acs_sr_start
+                set acs_sr_right_i to acs_sr_mid
+                while acs_sr_left_i < acs_sr_mid and acs_sr_right_i < acs_sr_end
+                    if _acs_rank_before(acs_sr_source[acs_sr_right_i], acs_sr_source[acs_sr_left_i]) then
+                        append("acs_sr_target", acs_sr_source[acs_sr_right_i])
+                        set acs_sr_right_i to acs_sr_right_i + 1
+                    else
+                        append("acs_sr_target", acs_sr_source[acs_sr_left_i])
+                        set acs_sr_left_i to acs_sr_left_i + 1
+                    end
+                end
+                while acs_sr_left_i < acs_sr_mid
+                    append("acs_sr_target", acs_sr_source[acs_sr_left_i])
+                    set acs_sr_left_i to acs_sr_left_i + 1
+                end
+                while acs_sr_right_i < acs_sr_end
+                    append("acs_sr_target", acs_sr_source[acs_sr_right_i])
+                    set acs_sr_right_i to acs_sr_right_i + 1
+                end
+                set acs_sr_start to acs_sr_start + (acs_sr_width * 2)
+            end
+            set acs_sr_source to acs_sr_target
+            set acs_sr_width to acs_sr_width * 2
+        end
+        give back acs_sr_source
+    end
+
+    to _acs_pow2_scale(value)
+        if value <= 0 then
+            give back 0
+        end
+        if value > ACS_DOT_MAX_POW2 then
+            give back ACS_DOT_MAX_POW2
+        end
+        // Bounded O(1) exponent estimate with local correction instead of a
+        // linear loop over up to 1074 powers of two.
+        set acs_p2_exp to math.floor(math.log(value) / math.log(2))
+        if acs_p2_exp > 1023 then
+            set acs_p2_exp to 1023
+        end
+        if acs_p2_exp < 0 - 1074 then
+            set acs_p2_exp to 0 - 1074
+        end
+        set acs_p2_unit to math.pow(2, acs_p2_exp)
+        if acs_p2_unit <= 0 then
+            set acs_p2_unit to math.pow(2, 0 - 1074)
+        end
+        while acs_p2_unit < value
+            set acs_p2_unit to acs_p2_unit * 2
+        end
+        while acs_p2_unit / 2 >= value
+            set acs_p2_unit to acs_p2_unit / 2
+        end
+        if acs_p2_unit > ACS_DOT_MAX_POW2 then
+            give back ACS_DOT_MAX_POW2
+        end
+        give back acs_p2_unit
+    end
+
+    to _acs_fsum(values)
+        // Neumaier compensated summation keeps O(1) state per call instead of
+        // rebuilding a Shewchuk partials list for every element.
+        set acs_fsum_total to 0
+        set acs_fsum_correction to 0
+        for each acs_fsum_item in values
+            set acs_fsum_next to acs_fsum_total + acs_fsum_item
+            if math.abs(acs_fsum_total) >= math.abs(acs_fsum_item) then
+                set acs_fsum_correction to acs_fsum_correction + ((acs_fsum_total - acs_fsum_next) + acs_fsum_item)
+            else
+                set acs_fsum_correction to acs_fsum_correction + ((acs_fsum_item - acs_fsum_next) + acs_fsum_total)
+            end
+            set acs_fsum_total to acs_fsum_next
+        end
+        give back acs_fsum_total + acs_fsum_correction
+    end
+
+    to _acs_sum_values(values)
+        set acs_sv_remaining to values
+        set acs_sv_total to 0
+        while length(acs_sv_remaining) > 0
+            set acs_sv_max to _acs_max_abs(acs_sv_remaining)
+            if acs_sv_max is 0 then
+                give back acs_sv_total
+            end
+            if acs_sv_max <= ACS_DOT_SUM_GUARD / length(acs_sv_remaining) then
+                set acs_sv_direct to _acs_fsum(acs_sv_remaining)
+                give back _acs_finite_add(acs_sv_total, acs_sv_direct, "dot product is outside the finite number range")
+            end
+            set acs_sv_scale to _acs_pow2_scale(acs_sv_max)
+            if acs_sv_scale <= 0 then
+                give back _acs_fail("dot product is outside the finite number range")
+            end
+            set acs_sv_threshold to acs_sv_scale * ACS_DOT_SUM_SPLIT
+            set acs_sv_high to []
+            set acs_sv_low to []
+            for each acs_sv_item in acs_sv_remaining
+                if math.abs(acs_sv_item) >= acs_sv_threshold then
+                    append("acs_sv_high", acs_sv_item)
+                else
+                    append("acs_sv_low", acs_sv_item)
+                end
+            end
+            set acs_sv_normalized to []
+            for each acs_sv_high_item in acs_sv_high
+                append("acs_sv_normalized", acs_sv_high_item / acs_sv_scale)
+            end
+            set acs_sv_normalized_sum to _acs_fsum(acs_sv_normalized)
+            set acs_sv_high_sum to _acs_finite_mul(acs_sv_normalized_sum, acs_sv_scale, "dot product is outside the finite number range")
+            set acs_sv_total to _acs_finite_add(acs_sv_total, acs_sv_high_sum, "dot product is outside the finite number range")
+            set acs_sv_remaining to acs_sv_low
+        end
+        give back acs_sv_total
+    end
+
+    to _acs_scaled_dot(first, second)
+        set acs_sd_finite to []
+        set acs_sd_huge to []
+        set acs_sd_index to 0
+        while acs_sd_index < length(first)
+            set acs_sd_product to nothing
+            set acs_sd_ok to no
+            try
+                set acs_sd_product to first[acs_sd_index] * second[acs_sd_index]
+                set acs_sd_ok to yes
+            catch acs_sd_problem
+                set acs_sd_ok to no
+            end
+            set acs_sd_is_finite_product to no
+            if acs_sd_ok is yes then
+                if _acs_is_finite_number(acs_sd_product) then
+                    set acs_sd_is_finite_product to yes
+                end
+            end
+            if acs_sd_is_finite_product is yes then
+                append("acs_sd_finite", acs_sd_product)
+            else
+                set acs_sd_left to first[acs_sd_index] * ACS_DOT_SCALE
+                set acs_sd_right to second[acs_sd_index] * ACS_DOT_SCALE
+                set acs_sd_scaled to acs_sd_left * acs_sd_right
+                if not _acs_is_finite_number(acs_sd_scaled) then
+                    give back _acs_fail("dot product is outside the finite number range")
+                end
+                append("acs_sd_huge", acs_sd_scaled)
+            end
+            set acs_sd_index to acs_sd_index + 1
+        end
+        if length(acs_sd_huge) is 0 then
+            give back _acs_sum_values(acs_sd_finite)
+        end
+        set acs_sd_huge_total to _acs_fsum(acs_sd_huge)
+        if not _acs_is_finite_number(acs_sd_huge_total) then
+            give back _acs_fail("dot product is outside the finite number range")
+        end
+        if acs_sd_huge_total is 0 then
+            give back _acs_sum_values(acs_sd_finite)
+        end
+        set acs_sd_finite_scaled to []
+        for each acs_sd_finite_item in acs_sd_finite
+            append("acs_sd_finite_scaled", (acs_sd_finite_item * ACS_DOT_SCALE) * ACS_DOT_SCALE)
+        end
+        set acs_sd_finite_scaled_sum to _acs_fsum(acs_sd_finite_scaled)
+        set acs_sd_combined to _acs_finite_add(acs_sd_huge_total, acs_sd_finite_scaled_sum, "dot product is outside the finite number range")
+        if acs_sd_combined is 0 then
+            give back 0
+        end
+        set acs_sd_candidate to nothing
+        set acs_sd_ok to no
+        try
+            set acs_sd_candidate to (acs_sd_combined * ACS_DOT_UNSCALE) * ACS_DOT_UNSCALE
+            set acs_sd_ok to yes
+        catch acs_sd_problem
+            set acs_sd_ok to no
+        end
+        if acs_sd_ok is yes then
+            if _acs_is_finite_number(acs_sd_candidate) then
+                give back acs_sd_candidate
+            end
+        end
+        give back _acs_fail("dot product is outside the finite number range")
+    end
+
+    to dot_product(first, second)
+        set acs_dp_pair to _acs_pair(first, second)
+        set acs_dp_first to acs_dp_pair[0]
+        set acs_dp_second to acs_dp_pair[1]
+        set acs_dp_total to 0
+        set acs_dp_adjust to 0
+        set acs_dp_max to 0
+        set acs_dp_index to 0
+        set acs_dp_ok to yes
+        try
+            while acs_dp_index < length(acs_dp_first)
+                set acs_dp_product to acs_dp_first[acs_dp_index] * acs_dp_second[acs_dp_index]
+                set acs_dp_abs to math.abs(acs_dp_product)
+                if acs_dp_abs > acs_dp_max then
+                    set acs_dp_max to acs_dp_abs
+                end
+                set acs_dp_y to acs_dp_product - acs_dp_adjust
+                set acs_dp_next to acs_dp_total + acs_dp_y
+                set acs_dp_adjust to (acs_dp_next - acs_dp_total) - acs_dp_y
+                set acs_dp_total to acs_dp_next
+                set acs_dp_index to acs_dp_index + 1
+            end
+        catch acs_dp_problem
+            set acs_dp_ok to no
+        end
+        if acs_dp_ok is yes then
+            if _acs_is_finite_number(acs_dp_total) then
+                if acs_dp_total is 0 then
+                    give back _acs_scaled_dot(acs_dp_first, acs_dp_second)
+                end
+                if math.abs(acs_dp_total) < acs_dp_max then
+                    give back _acs_scaled_dot(acs_dp_first, acs_dp_second)
+                end
+                give back acs_dp_total
+            end
+        end
+        give back _acs_scaled_dot(acs_dp_first, acs_dp_second)
+    end
+
+    to vector_norm(vector)
+        set acs_vn_vector to _acs_vector(vector)
+        set acs_vn_scale to _acs_max_abs(acs_vn_vector)
+        if acs_vn_scale is 0 then
+            give back 0
+        end
+        set acs_vn_total to 0
+        set acs_vn_adjust to 0
+        for each acs_vn_item in acs_vn_vector
+            set acs_vn_scaled to acs_vn_item / acs_vn_scale
+            set acs_vn_square to acs_vn_scaled * acs_vn_scaled
+            set acs_vn_y to acs_vn_square - acs_vn_adjust
+            set acs_vn_next to acs_vn_total + acs_vn_y
+            set acs_vn_adjust to (acs_vn_next - acs_vn_total) - acs_vn_y
+            set acs_vn_total to acs_vn_next
+        end
+        set acs_vn_root to math.sqrt(acs_vn_total)
+        if acs_vn_scale > ACS_MAX_FINITE / acs_vn_root then
+            give back _acs_fail("vector norm is outside the finite number range")
+        end
+        give back _acs_finite_mul(acs_vn_scale, acs_vn_root, "vector norm is outside the finite number range")
+    end
+
+    to normalize_vector(vector)
+        set acs_nv_vector to _acs_vector(vector)
+        set acs_nv_scale to _acs_max_abs(acs_nv_vector)
+        if acs_nv_scale is 0 then
+            give back _acs_fail("cannot normalize a zero vector")
+        end
+        set acs_nv_total to 0
+        set acs_nv_adjust to 0
+        for each acs_nv_item in acs_nv_vector
+            set acs_nv_scaled to acs_nv_item / acs_nv_scale
+            set acs_nv_square to acs_nv_scaled * acs_nv_scaled
+            set acs_nv_y to acs_nv_square - acs_nv_adjust
+            set acs_nv_next to acs_nv_total + acs_nv_y
+            set acs_nv_adjust to (acs_nv_next - acs_nv_total) - acs_nv_y
+            set acs_nv_total to acs_nv_next
+        end
+        set acs_nv_root to math.sqrt(acs_nv_total)
+        if acs_nv_root is 0 then
+            give back _acs_fail("cannot normalize a zero vector")
+        end
+        set acs_nv_out to []
+        for each acs_nv_item in acs_nv_vector
+            if acs_nv_item is 0 then
+                append("acs_nv_out", 0)
+            else
+                set acs_nv_scaled to acs_nv_item / acs_nv_scale
+                append("acs_nv_out", acs_nv_scaled / acs_nv_root)
+            end
+        end
+        give back acs_nv_out
+    end
+
+    to cosine_similarity(first, second)
+        set acs_cs_pair to _acs_pair(first, second)
+        set acs_cs_first to acs_cs_pair[0]
+        set acs_cs_second to acs_cs_pair[1]
+        set acs_cs_first_scale to _acs_max_abs(acs_cs_first)
+        set acs_cs_second_scale to _acs_max_abs(acs_cs_second)
+        if acs_cs_first_scale is 0 then
+            give back _acs_fail("cosine similarity is undefined for a zero vector")
+        end
+        if acs_cs_second_scale is 0 then
+            give back _acs_fail("cosine similarity is undefined for a zero vector")
+        end
+        set acs_cs_dot to 0
+        set acs_cs_dot_adjust to 0
+        set acs_cs_first_total to 0
+        set acs_cs_first_adjust to 0
+        set acs_cs_second_total to 0
+        set acs_cs_second_adjust to 0
+        set acs_cs_index to 0
+        while acs_cs_index < length(acs_cs_first)
+            set acs_cs_left to acs_cs_first[acs_cs_index] / acs_cs_first_scale
+            set acs_cs_right to acs_cs_second[acs_cs_index] / acs_cs_second_scale
+            set acs_cs_product to acs_cs_left * acs_cs_right
+            set acs_cs_dot_y to acs_cs_product - acs_cs_dot_adjust
+            set acs_cs_dot_next to acs_cs_dot + acs_cs_dot_y
+            set acs_cs_dot_adjust to (acs_cs_dot_next - acs_cs_dot) - acs_cs_dot_y
+            set acs_cs_dot to acs_cs_dot_next
+            set acs_cs_left_square to acs_cs_left * acs_cs_left
+            set acs_cs_left_y to acs_cs_left_square - acs_cs_first_adjust
+            set acs_cs_left_next to acs_cs_first_total + acs_cs_left_y
+            set acs_cs_first_adjust to (acs_cs_left_next - acs_cs_first_total) - acs_cs_left_y
+            set acs_cs_first_total to acs_cs_left_next
+            set acs_cs_right_square to acs_cs_right * acs_cs_right
+            set acs_cs_right_y to acs_cs_right_square - acs_cs_second_adjust
+            set acs_cs_right_next to acs_cs_second_total + acs_cs_right_y
+            set acs_cs_second_adjust to (acs_cs_right_next - acs_cs_second_total) - acs_cs_right_y
+            set acs_cs_second_total to acs_cs_right_next
+            set acs_cs_index to acs_cs_index + 1
+        end
+        set acs_cs_denominator to math.sqrt(acs_cs_first_total) * math.sqrt(acs_cs_second_total)
+        if acs_cs_denominator is 0 then
+            give back _acs_fail("cosine similarity is undefined for a zero vector")
+        end
+        set acs_cs_score to acs_cs_dot / acs_cs_denominator
+        if not _acs_is_finite_number(acs_cs_score) then
+            give back _acs_fail("cosine similarity is outside the finite number range")
+        end
+        give back _acs_clamp(acs_cs_score)
+    end
+
+    to _acs_prepare_query(query)
+        set acs_pq_scale to _acs_vector_scale(query)
+        if acs_pq_scale is 0 then
+            give back _acs_fail("cosine similarity is undefined for a zero vector")
+        end
+        set acs_pq_scaled to []
+        set acs_pq_total to 0
+        set acs_pq_adjust to 0
+        for each acs_pq_item in query
+            set acs_pq_component to acs_pq_item / acs_pq_scale
+            append("acs_pq_scaled", acs_pq_component)
+            set acs_pq_square to acs_pq_component * acs_pq_component
+            set acs_pq_y to acs_pq_square - acs_pq_adjust
+            set acs_pq_next to acs_pq_total + acs_pq_y
+            set acs_pq_adjust to (acs_pq_next - acs_pq_total) - acs_pq_y
+            set acs_pq_total to acs_pq_next
+        end
+        set acs_pq_norm to math.sqrt(acs_pq_total)
+        if acs_pq_norm is 0 then
+            give back _acs_fail("cosine similarity is undefined for a zero vector")
+        end
+        give back {length: length(query), scaled: acs_pq_scaled, norm: acs_pq_norm}
+    end
+
+    to _acs_prepare_candidate(prepared_query, source)
+        set acs_pc_scale to _acs_vector_scale(source)
+        if acs_pc_scale is 0 then
+            give back _acs_fail("cannot normalize a zero vector")
+        end
+        if length(source) is not prepared_query.length then
+            give back _acs_fail("vectors must have equal length")
+        end
+        set acs_pc_total to 0
+        set acs_pc_adjust to 0
+        set acs_pc_dot to 0
+        set acs_pc_dot_adjust to 0
+        set acs_pc_index to 0
+        while acs_pc_index < length(source)
+            set acs_pc_right to source[acs_pc_index] / acs_pc_scale
+            set acs_pc_square to acs_pc_right * acs_pc_right
+            set acs_pc_y to acs_pc_square - acs_pc_adjust
+            set acs_pc_next to acs_pc_total + acs_pc_y
+            set acs_pc_adjust to (acs_pc_next - acs_pc_total) - acs_pc_y
+            set acs_pc_total to acs_pc_next
+            set acs_pc_product to prepared_query.scaled[acs_pc_index] * acs_pc_right
+            set acs_pc_dot_y to acs_pc_product - acs_pc_dot_adjust
+            set acs_pc_dot_next to acs_pc_dot + acs_pc_dot_y
+            set acs_pc_dot_adjust to (acs_pc_dot_next - acs_pc_dot) - acs_pc_dot_y
+            set acs_pc_dot to acs_pc_dot_next
+            set acs_pc_index to acs_pc_index + 1
+        end
+        set acs_pc_norm to math.sqrt(acs_pc_total)
+        if acs_pc_norm is 0 then
+            give back _acs_fail("cannot normalize a zero vector")
+        end
+        set acs_pc_denominator to prepared_query.norm * acs_pc_norm
+        if acs_pc_denominator is 0 then
+            give back _acs_fail("cosine similarity is undefined for a zero vector")
+        end
+        set acs_pc_score to acs_pc_dot / acs_pc_denominator
+        if not _acs_is_finite_number(acs_pc_score) then
+            give back _acs_fail("cosine similarity is outside the finite number range")
+        end
+        give back {score: _acs_clamp(acs_pc_score), norm: acs_pc_norm, scale: acs_pc_scale, source: source}
+    end
+
+    to _acs_unit_vector(source, scale, norm)
+        set acs_uv_unit to []
+        for each acs_uv_item in source
+            if acs_uv_item is 0 then
+                append("acs_uv_unit", 0)
+            else
+                append("acs_uv_unit", (acs_uv_item / scale) / norm)
+            end
+        end
+        give back acs_uv_unit
+    end
+
+    to rank_by_score(query, candidates, options)
+        set acs_rbs_options to _acs_options_info(options)
+        set acs_rbs_mode to acs_rbs_options.mode
+        if candidates is nothing then
+            if acs_rbs_mode is not "score" then
+                give back _acs_fail("candidates must be a list; pass {mode: \"score\"} or use rank_scores to rank raw scores")
+            end
+            give back _acs_rank_scores_prepared(query, acs_rbs_options)
+        end
+        if acs_rbs_mode is "score" then
+            give back _acs_fail("score mode requires nothing as candidates")
+        end
+        if not is_list(candidates) then
+            give back _acs_fail("candidates must be a list")
+        end
+        set acs_rbs_checked to _acs_check_candidate_count(candidates)
+        if acs_rbs_checked is not yes then
+            give back _acs_fail("candidates must contain at most " + to_text(ACS_MAX_CANDIDATES) + " entries")
+        end
+        // Cheap scalar checks (options/limit/count) run before query costing.
+        set acs_rbs_query to _acs_prepare_query(query)
+        if length(candidates) is 0 then
+            give back []
+        end
+        set acs_rbs_limit to acs_rbs_options.limit
+        set acs_rbs_sources to []
+        set acs_rbs_work to acs_rbs_options.key_work + (acs_rbs_query.length * 2) + _acs_sort_work(length(candidates))
+        if acs_rbs_work > ACS_MAX_RANK_WORK then
+            give back _acs_fail("ranking work exceeds the total work limit of " + to_text(ACS_MAX_RANK_WORK) + " work units")
+        end
+        set acs_rbs_scan to 0
+        while acs_rbs_scan < length(candidates)
+            set acs_rbs_remaining to ACS_MAX_RANK_WORK - acs_rbs_work
+            set acs_rbs_info to _acs_candidate_source_info(candidates[acs_rbs_scan], acs_rbs_remaining)
+            set acs_rbs_work to acs_rbs_work + acs_rbs_info.key_work
+            if acs_rbs_work > ACS_MAX_RANK_WORK then
+                give back _acs_fail("ranking work exceeds the total work limit of " + to_text(ACS_MAX_RANK_WORK) + " work units")
+            end
+            set acs_rbs_source to acs_rbs_info.source
+            set acs_rbs_source_length to _acs_vector_length(acs_rbs_source)
+            // Charge the full pre-emptive preparation cost (scale + norm +
+            // dot = 3n) for every candidate, including candidates later
+            // discarded by a limit.
+            set acs_rbs_work to acs_rbs_work + (acs_rbs_source_length * 3)
+            if acs_rbs_work > ACS_MAX_RANK_WORK then
+                give back _acs_fail("candidate vectors exceed the total work limit of " + to_text(ACS_MAX_RANK_WORK) + " components")
+            end
+            append("acs_rbs_sources", acs_rbs_source)
+            set acs_rbs_scan to acs_rbs_scan + 1
+        end
+        set acs_rbs_candidates to []
+        set acs_rbs_index to 0
+        while acs_rbs_index < length(candidates)
+            set acs_rbs_prepared to _acs_prepare_candidate(acs_rbs_query, acs_rbs_sources[acs_rbs_index])
+            set acs_rbs_item to {index: acs_rbs_index, score: acs_rbs_prepared.score, neg: 0 - acs_rbs_prepared.score, norm: acs_rbs_prepared.norm, scale: acs_rbs_prepared.scale, source: acs_rbs_prepared.source, value: candidates[acs_rbs_index]}
+            append("acs_rbs_candidates", acs_rbs_item)
+            set acs_rbs_index to acs_rbs_index + 1
+        end
+        set acs_rbs_sorted_list to _acs_sort_ranked(acs_rbs_candidates)
+        set acs_rbs_truncated to _acs_truncate(acs_rbs_sorted_list, acs_rbs_limit)
+        set acs_rbs_ranked to []
+        for each acs_rbs_sorted in acs_rbs_truncated
+            set acs_rbs_work to acs_rbs_work + length(acs_rbs_sorted.source)
+            if acs_rbs_work > ACS_MAX_RANK_WORK then
+                give back _acs_fail("candidate vectors exceed the total work limit of " + to_text(ACS_MAX_RANK_WORK) + " components")
+            end
+            set acs_rbs_unit to _acs_unit_vector(acs_rbs_sorted.source, acs_rbs_sorted.scale, acs_rbs_sorted.norm)
+            set acs_rbs_out to {index: acs_rbs_sorted.index, score: acs_rbs_sorted.score, vector: acs_rbs_unit, value: acs_rbs_sorted.value}
+            append("acs_rbs_ranked", acs_rbs_out)
+        end
+        give back acs_rbs_ranked
+    end
+
+    to dot(first, second)
+        give back dot_product(first, second)
+    end
+
+    to norm(vector)
+        give back vector_norm(vector)
+    end
+
+    to normalize(vector)
+        give back normalize_vector(vector)
+    end
+
+    to cosine(first, second)
+        give back cosine_similarity(first, second)
+    end
+
+    to cosine_sim(first, second)
+        give back cosine_similarity(first, second)
+    end
+
+    to cosine_distance(first, second)
+        give back 1 - cosine_similarity(first, second)
+    end
+
+    to rank(query, candidates, options)
+        give back rank_by_score(query, candidates, options)
+    end
+
+    to rank_scores(scores, options)
+        give back _acs_rank_scores(scores, options)
+    end
+
+    export dot_product, vector_norm, normalize_vector, cosine_similarity, rank_by_score, rank_scores, dot, norm, normalize, cosine, cosine_sim, cosine_distance, rank
+end
