@@ -1,0 +1,339 @@
+// Slice 23 review remediation: tenant-isolated idle reclamation, clamped
+// monotonic idle timing, fail-closed bounded revocation capacity, sealed
+// owner-ledger/default helpers, owner-free public records, and cheap run
+// validation coverage.
+
+test "slice23: idle reclamation is tenant-scoped, monotonic, and atomic on rejection"
+    import media_ppm_raster to M
+    import time
+    M.clear_buffers()
+    set victim to M.new_owner()
+    set attacker to M.new_owner()
+    set default_canvas to M.new_buffer(1, 1, [1, 2, 3])
+    set victim_canvas to M.new_buffer(2, 1, [4, 5, 6], victim)
+    set victim_handle to victim_canvas.handle
+    set attacker_canvas to M.new_buffer(1, 1, [7, 8, 9], attacker)
+    set bad_timeouts to [nothing, 0, 1, 999, 1000.5, "1000", 0 - 1]
+    for each bad_timeout in bad_timeouts
+        set rejected to no
+        set message to ""
+        try
+            M.reclaim_idle_buffers(bad_timeout, victim)
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect text.contains(message, "media_ppm_raster:") to be yes
+    end
+    set clock_before to M._mpr_now_ms()
+    time.sleep(1.05)
+    set clock_after to M._mpr_now_ms()
+    expect clock_after >= clock_before + 1000 to be yes
+
+    // Invalid new_buffer calls with a stale owner must reject before any
+    // touch, handle reservation, or reclamation: the scope remains stale and
+    // reclaimable after these failures.
+    set rejected to no
+    set message to ""
+    try
+        M.new_buffer(1, 1, "not-a-color", victim)
+    catch error of Runtime
+        set rejected to yes
+        set message to to_text(error)
+    end
+    expect rejected to be yes
+    expect text.contains(message, "media_ppm_raster:") to be yes
+    set rejected to no
+    try
+        M.new_buffer(1, 1, [1, 2, 3], "default")
+    catch error of Runtime
+        set rejected to yes
+        set message to to_text(error)
+    end
+    expect rejected to be yes
+    expect text.contains(message, "owner capability is invalid") to be yes
+    // The rejected calls must not retire, clear, or refresh the victim scope.
+    expect M._mpr_handle_in_use(victim_handle) to be yes
+
+    // Refresh the attacker after the idle window; victim and default remain
+    // idle. Omitted owner reclaims only the implicit default scope.
+    expect M.get_pixel(attacker_canvas, 0, 0, attacker).g to be 8
+    expect M.reclaim_idle_buffers(1000) to be 1
+    expect M._mpr_handle_is_retired(default_canvas.handle) to be yes
+    // Check liveness without touching the victim scope, which must stay idle.
+    expect M._mpr_handle_in_use(victim_handle) to be yes
+    expect M.get_pixel(attacker_canvas, 0, 0, attacker).b to be 9
+
+    // An explicit attacker capability cannot reclaim the victim's stale
+    // tenant, and literal "default" is not an addressable capability label.
+    expect M.reclaim_idle_buffers(1000, attacker) to be 0
+    expect M._mpr_handle_in_use(victim_handle) to be yes
+    set rejected to no
+    set message to ""
+    try
+        M.reclaim_idle_buffers(1000, "default")
+    catch error of Runtime
+        set rejected to yes
+        set message to to_text(error)
+    end
+    expect rejected to be yes
+    expect text.contains(message, "owner capability is invalid") to be yes
+    expect M._mpr_handle_in_use(victim_handle) to be yes
+
+    // The owning capability reclaims only its own expired scope, preserving
+    // the attacker and releasing the victim's handles and quota.
+    expect M.reclaim_idle_buffers(1000, victim) to be 1
+    expect M._mpr_owner_index_of(victim) to be 0 - 1
+    expect M._mpr_handle_is_retired(victim_handle) to be yes
+    expect M._mpr_owner_capability_valid(victim) to be yes
+    expect M.get_pixel(attacker_canvas, 0, 0, attacker).b to be 9
+    // Reclamation clears (does not revoke) the idle capability, so the same
+    // token can open a fresh scope and reclaim its quota.
+    set reopened to M.new_buffer(1000, 1000, [10, 11, 12], victim)
+    expect M.get_pixel(reopened, 0, 0, victim).b to be 12
+    M.clear_buffers(victim)
+    M.clear_buffers(attacker)
+    M.clear_buffers()
+end
+
+test "slice23: revocation page overflow fails closed and preserves live tenants"
+    import media_ppm_raster to M
+    import math
+    M.clear_buffers()
+    set old_owner to M.new_owner()
+    set old_canvas to M.new_buffer(2, 1, [10, 20, 30], old_owner)
+    set old_handle to old_canvas.handle
+    set bystander to M.new_owner()
+    set bystander_canvas to M.new_buffer(1, 1, [31, 32, 33], bystander)
+    set default_canvas to M.new_buffer(1, 1, [41, 42, 43])
+    // Align the monotonic owner sequence to the start of a 4096-sequence page.
+    set probe_owner to M.new_owner()
+    set probe_prefix to text.slice(probe_owner, 0, 8)
+    set probe_seq to 0
+    set parse_i to 0
+    while parse_i < 8
+        set parse_digit to text.index_of("0123456789abcdef", text.slice(probe_prefix, parse_i, 1))
+        set probe_seq to probe_seq * 16 + parse_digit
+        set parse_i to parse_i + 1
+    end
+    set boundary to math.floor(probe_seq / 4096) * 4096 + 4096
+    set discard to boundary - probe_seq - 1
+    if discard > 0 then
+        set discard_i to 0
+        while discard_i < discard
+            M.new_owner()
+            set discard_i to discard_i + 1
+        end
+    end
+    // Collect one authenticated token from each of seven distinct pages.
+    // MAX_REVOKED_PAGES is six, so the seventh revocation must fail closed
+    // instead of rotating the epoch or clearing unrelated tenants.
+    set page_tokens to []
+    set page_index to 0
+    while page_index < 7
+        append("page_tokens", M.new_owner())
+        set skip_i to 0
+        while skip_i < 4095
+            M.new_owner()
+            set skip_i to skip_i + 1
+        end
+        set page_index to page_index + 1
+    end
+    set overflow_canvas to M.new_buffer(2, 1, [70, 71, 72], page_tokens[6])
+    set overflow_handle to overflow_canvas.handle
+    set page_index to 0
+    while page_index < 6
+        M.revoke_owner(page_tokens[page_index])
+        set page_index to page_index + 1
+    end
+    set rejected to no
+    set message to ""
+    try
+        M.revoke_owner(page_tokens[6])
+    catch error of Runtime
+        set rejected to yes
+        set message to to_text(error)
+    end
+    expect rejected to be yes
+    expect text.contains(message, "media_ppm_raster:") to be yes
+    expect text.contains(message, "owner revocation capacity exhausted") to be yes
+    // The failed overflow left every unrelated live capability, buffer, and
+    // handle intact, including the overflow candidate whose revocation failed.
+    expect M._mpr_owner_capability_valid(old_owner) to be yes
+    expect M.get_pixel(old_canvas, 0, 0, old_owner).r to be 10
+    expect M._mpr_handle_is_retired(old_handle) to be no
+    expect M._mpr_owner_capability_valid(bystander) to be yes
+    expect M.get_pixel(bystander_canvas, 0, 0, bystander).g to be 32
+    expect M.get_pixel(default_canvas, 0, 0).b to be 43
+    expect M._mpr_owner_capability_valid(page_tokens[6]) to be yes
+    expect M.get_pixel(overflow_canvas, 1, 0, page_tokens[6]).b to be 72
+    expect M._mpr_handle_is_retired(overflow_handle) to be no
+    // Previously revoked pages stay revoked, and idempotent re-revocation is
+    // still a no-op rather than an overflow failure.
+    expect M._mpr_owner_capability_valid(page_tokens[0]) to be no
+    expect M._mpr_owner_capability_valid(page_tokens[5]) to be no
+    M.revoke_owner(page_tokens[0])
+    // Fresh issuance remains usable; attempting to revoke onto a new page
+    // fails closed atomically and leaves its live scope untouched.
+    set fresh to M.new_owner()
+    set fresh_canvas to M.new_buffer(1, 1, [11, 12, 13], fresh)
+    set fresh_handle to fresh_canvas.handle
+    set rejected to no
+    set message to ""
+    try
+        M.revoke_owner(fresh)
+    catch error of Runtime
+        set rejected to yes
+        set message to to_text(error)
+    end
+    expect rejected to be yes
+    expect text.contains(message, "owner revocation capacity exhausted") to be yes
+    expect M._mpr_owner_capability_valid(fresh) to be yes
+    expect M.get_pixel(fresh_canvas, 0, 0, fresh).b to be 13
+    expect M._mpr_handle_is_retired(fresh_handle) to be no
+    M.clear_buffers(old_owner)
+    M.clear_buffers(bystander)
+    M.clear_buffers(page_tokens[6])
+    M.clear_buffers(fresh)
+    M.clear_buffers()
+end
+
+test "slice23: rejected epoch reset is fully atomic and preserves live scopes"
+    import media_ppm_raster to M
+    M.clear_buffers()
+    set owner to M.new_owner()
+    set canvas to M.new_buffer(2, 1, [14, 15, 16], owner)
+    set handle to canvas.handle
+    set rejected to no
+    set message to ""
+    try
+        M._mpr_reset_owner_epoch("forged")
+    catch error of Runtime
+        set rejected to yes
+        set message to to_text(error)
+    end
+    expect rejected to be yes
+    expect text.contains(message, "media_ppm_raster:") to be yes
+    expect text.contains(message, "capability is invalid") to be yes
+    expect M._mpr_owner_capability_valid(owner) to be yes
+    expect M._mpr_handle_is_retired(handle) to be no
+    expect M.get_pixel(canvas, 1, 0, owner).b to be 16
+    set rejected to no
+    try
+        M._mpr_rotate_owner_epoch("forged")
+    catch error of Runtime
+        set rejected to yes
+    end
+    expect rejected to be yes
+    expect M._mpr_owner_capability_valid(owner) to be yes
+    expect M.get_pixel(canvas, 0, 0, owner).g to be 15
+    M.clear_buffers(owner)
+    M.clear_buffers()
+end
+
+test "slice23: public records omit owner tokens and owner/default helpers fail closed"
+    import media_ppm_raster to M
+    M.clear_buffers()
+    set owner to M.new_owner()
+    set default_canvas to M.new_buffer(2, 1, [1, 2, 3])
+    set owned to M.new_buffer(2, 1, [4, 5, 6], owner)
+    set mutated to M.set_pixel(owned, 0, 0, [7, 8, 9], owner)
+    set copied to M._mpr_find(owned, owner)
+    set live_copy to M._mpr_live_buffer(owned, owner)
+    for each public_view in [default_canvas, owned, mutated, copied, live_copy]
+        expect "owner" is in keys(public_view) to be no
+        expect "handle" is in keys(public_view) to be yes
+    end
+    expect M._mpr_owner_index_of(owner) to be 0
+    set owner_view to M._mpr_owner_entry(owner)
+    expect owner_view.buffers to be 1
+    expect owner_view.handles[0] to be owned.handle
+
+    // Unauthenticated owner-ledger probes, including the literal default
+    // scope and omitted owner, must fail closed and never disclose handles.
+    for each mode in ["entry", "record", "index", "internal-default", "internal-nothing"]
+        set rejected to no
+        set message to ""
+        set leaked to nothing
+        try
+            if mode is "entry" then
+                set leaked to M._mpr_owner_entry("default")
+            else if mode is "record" then
+                set leaked to M._mpr_owner_record("default")
+            else if mode is "index" then
+                set leaked to M._mpr_owner_index_of("default")
+            else if mode is "internal-default" then
+                set leaked to M._mpr_internal_owner_name("default")
+            else
+                set leaked to M._mpr_internal_owner_name(nothing)
+            end
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect leaked is nothing to be yes
+        expect text.contains(message, "media_ppm_raster:") to be yes
+        expect text.contains(message, "capability is invalid") to be yes
+    end
+    set rejected to no
+    try
+        set leaked to M._mpr_owner_entry(nothing)
+    catch error of Runtime
+        set rejected to yes
+    end
+    expect rejected to be yes
+    expect M._mpr_internal_owner_name(owner) to be owner
+
+    // Reachable default-scope wrappers must reject the literal "default"
+    // label instead of letting owner-name normalization bypass public checks.
+    set forged_store to {id: default_canvas.id, handle: default_canvas.handle, width: 2, height: 1, pixels: [9, 9, 9, 9, 9, 9], background: [0, 0, 0]}
+    for each bypass in ["find", "find-index", "live-entry", "store", "plot", "plot-run"]
+        set rejected to no
+        set message to ""
+        try
+            if bypass is "find" then
+                M._mpr_find(default_canvas, "default")
+            else if bypass is "find-index" then
+                M._mpr_find_index(default_canvas, "default")
+            else if bypass is "live-entry" then
+                M._mpr_live_entry(default_canvas, "default")
+            else if bypass is "store" then
+                M._mpr_store_with(forged_store, no, no, "default")
+            else if bypass is "plot" then
+                M._mpr_plot(default_canvas, 0, 0, [9, 9, 9], 0, "default")
+            else
+                M._mpr_plot_run(default_canvas, 0, 1, [9, 9, 9], 0, "default")
+            end
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect text.contains(message, "media_ppm_raster:") to be yes
+        expect text.contains(message, "owner capability is invalid") to be yes
+    end
+    expect M.get_pixel(default_canvas, 0, 0).r to be 1
+    expect M.get_pixel(default_canvas, 1, 0).b to be 3
+    expect M._mpr_handle_is_retired(default_canvas.handle) to be no
+
+    // Zero-length plot runs still validate the starting index before their
+    // no-op early return.
+    for each bad_index in [0 - 1, 2, 999]
+        set rejected to no
+        set message to ""
+        try
+            M._mpr_plot_run(owned, bad_index, 0, [9, 9, 9], 0, owner)
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect text.contains(message, "pixel index is outside the buffer") to be yes
+    end
+    set zero_view to M._mpr_plot_run(owned, 1, 0, [9, 9, 9], 0, owner)
+    expect M.get_pixel(zero_view, 1, 0, owner).b to be 6
+    M.clear_buffers(owner)
+    M.clear_buffers()
+end
