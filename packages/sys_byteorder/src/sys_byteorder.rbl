@@ -1,0 +1,2421 @@
+// sys_byteorder - explicit-endian integer read/write primitives.
+//
+// Public read functions:
+//   read_u8   read_i8
+//   read_u16_le / read_u16_be / read_u16_native
+//   read_u32_le / read_u32_be / read_u32_native
+//   read_u64_le / read_u64_be / read_u64_native
+//   read_i16_le / read_i16_be / read_i16_native
+//   read_i32_le / read_i32_be / read_i32_native
+//   read_i64_le / read_i64_be / read_i64_native
+//
+// Public write functions:
+//   write_u8  write_i8
+//   write_u16_le / write_u16_be / write_u16_native
+//   write_u32_le / write_u32_be / write_u32_native
+//   write_u64_le / write_u64_be / write_u64_native
+//   write_i16_le / write_i16_be / write_i16_native
+//   write_i32_le / write_i32_be / write_i32_native
+//   write_i64_le / write_i64_be / write_i64_native
+//
+// A read takes a byte slice (a list of 0..255 values or text, which is read as
+// its UTF-8 bytes) and an optional zero-based byte offset. Every read checks
+// the requested offset and width before touching the slice, so an empty or
+// short slice always raises a catchable "bounds error" instead of reading out
+// of bounds. Unaligned offsets are fully supported.
+//
+// A write takes a signed or unsigned whole number (a number or an exact
+// decimal) and always returns a byte list (never text). An optional target
+// slice and offset can be supplied; the target is bounds-checked and a new
+// list with the bytes replaced at that offset is returned. Text targets are
+// spliced as their UTF-8 bytes and still yield a byte list, so a multibyte
+// target preserves its full byte length. Values too large for an exact host
+// number should be passed as a decimal, for example
+// decimal.from_text("18446744073709551615").
+//
+// Reads return an ordinary number when the value is in the exact integer range
+// and an exact decimal for larger u64/i64 values, so the full 64-bit range
+// round-trips without loss. Decimal validation first applies bounded canonical
+// form guards (length, scale, and exponent-form rejection), then early range
+// comparisons before floor/subtraction, so attacker-controlled precision or
+// scale cannot drive unbounded arithmetic. Text inputs are converted
+// defensively; any UTF-8 conversion failure is wrapped as a "sys_byteorder:"
+// package error.
+//
+// Native order is resolved only from an authenticated runtime contract, never
+// by reading procfs. On Windows the compiled runtime path separator contract
+// selects little-endian. On every other runtime live detection fails closed
+// instead of reading /proc/version, /proc/cpuinfo, /proc/self/exe,
+// /proc/self/comm, or /proc/self/maps: procfs pseudo-files describe the host
+// execution domain (so a renamed user-mode emulator with a tokenless path
+// would receive the wrong order), and unbounded pseudo-file reads cannot be
+// memory-bounded after the fact. Live native APIs therefore raise the
+// catchable "sys_byteorder: native byte order cannot be determined on this
+// runtime" error on non-Windows hosts, and callers needing portability must
+// use the explicit _le/_be APIs.
+// native_is_little_endian and endian_name take no caller-supplied override;
+// callers cannot force an untrusted order token. native_* is formally scoped
+// as emulation-unsafe because host evidence cannot authenticate the guest
+// process domain.
+// The pure diagnostics remain available for trusted, caller-supplied evidence:
+// native_order_from_evidence applies the anchored, bounded parser to supplied
+// kernel evidence (never untrusted user data as a security boundary; its
+// grammar accepts numeric triplet groups), native_order_from_platform
+// classifies explicit platform evidence without OS-only Darwin/BSD fallbacks,
+// native_order_from_runtime_evidence checks supplied execution markers and map
+// pathnames for explicit emulator tokens as negative-only evidence, and
+// native_order_from_process_maps is a non-authoritative structural diagnostic.
+// Those pure diagnostics never feed live native detection.
+// The API is modelled on the Rust byteorder crate (MIT OR Apache-2.0), the Go
+// encoding/binary package (BSD-3-Clause), and Python int.from_bytes /
+// int.to_bytes (PSF-2.0). The implementation is original pure Redblue with no
+// FFI, native shim, external process, or copied upstream source.
+module sys_byteorder
+    set _sbo_zero to decimal.from_text("0")
+    set _sbo_one to decimal.from_text("1")
+    set _sbo_ten to decimal.from_text("10")
+    set _sbo_255 to decimal.from_text("255")
+    set _sbo_256 to decimal.from_text("256")
+    set _sbo_safe_max to 9007199254740991
+    set _sbo_safe_dec to decimal.from_text("9007199254740991")
+    set _sbo_neg_safe_dec to decimal.from_text("-9007199254740991")
+    set _sbo_pow256 to [decimal.from_text("1"), decimal.from_text("256"), decimal.from_text("65536"), decimal.from_text("16777216"), decimal.from_text("4294967296"), decimal.from_text("1099511627776"), decimal.from_text("281474976710656"), decimal.from_text("72057594037927936")]
+    set _sbo_modulus to [decimal.from_text("256"), decimal.from_text("65536"), decimal.from_text("16777216"), decimal.from_text("4294967296"), decimal.from_text("1099511627776"), decimal.from_text("281474976710656"), decimal.from_text("72057594037927936"), decimal.from_text("18446744073709551616")]
+    set _sbo_signbit to [decimal.from_text("128"), decimal.from_text("32768"), decimal.from_text("8388608"), decimal.from_text("2147483648"), decimal.from_text("549755813888"), decimal.from_text("140737488355328"), decimal.from_text("36028797018963968"), decimal.from_text("9223372036854775808")]
+    set _sbo_max_finite to 1.0e308
+    set _sbo_neg_max_finite to -1.0e308
+    set _sbo_max_pad_offset to 65536
+    // Hard cap on target slices before any text-to-byte materialization or
+    // byte-list copy. Bounds the work/allocation of attacker-sized targets.
+    set _sbo_max_target_chars to 65536
+    // Text inputs longer than this get an O(1) 4-bytes-per-char upper-bound
+    // rejection before chunk conversion; short text keeps exact reporting.
+    set _sbo_text_precheck_chars to 4096
+    // Hard cap for one bounded UTF-8 conversion window.
+    set _sbo_max_text_chunk_chars to 256
+    // Decimal work is bounded before any floor/subtraction: supported operands
+    // never exceed 20 integer digits + sign + 18 fractional digits. Longer
+    // canonical forms are rejected before arithmetic as a DoS guard. The
+    // 38-digit bound matches the runtime's exact decimal precision and is
+    // capped by _sbo_max_decimal_chars below.
+    set _sbo_u64_max_dec to decimal.from_text("18446744073709551615")
+    set _sbo_i64_min_dec to decimal.from_text("-9223372036854775808")
+    set _sbo_max_decimal_chars to 64
+    set _sbo_max_decimal_scale to 18
+    // Precomputed bounded decimal guards (runtime exact decimals cap at 38
+    // integer digits and 18 fractional places). Kept as constants for O(1)
+    // range/envelope comparisons after the bounded canonical guard.
+    set _sbo_dec_bound to decimal.from_text("99999999999999999999999999999999999999")
+    set _sbo_dec_scale to decimal.from_text("1000000000000000000")
+    set _sbo_max_version_chars to 4096
+    set _sbo_max_cpuinfo_chars to 262144
+    set _sbo_max_probe_tokens to 128
+    set _sbo_max_probe_pieces to 16
+    set _sbo_max_cpuinfo_lines to 2048
+    set _sbo_max_probe_line_chars to 2048
+    set _sbo_max_maps_chars to 1048576
+    set _sbo_max_maps_lines to 65536
+    set _sbo_max_maps_line_chars to 16384
+    set _sbo_max_runtime_marker_chars to 16384
+    set _sbo_max_runtime_marker_tokens to 131072
+    set _sbo_max_proc_meta_chars to 4096
+    set _sbo_native_probe_done to no
+    set _sbo_native_probe_little to nothing
+
+    to _sbo_fail(reason)
+        set sbo_fail_message to "sys_byteorder: " + reason
+        assert(no, sbo_fail_message)
+        // Assert-independent fail-closed barriers. Each one is documented to
+        // raise a runtime failure in Redblue, and they use independent host
+        // paths (text parse, arithmetic, math domain, bounds, call depth) so a
+        // host that strips assertions or rewrites one path cannot turn a
+        // validation failure into a normal return.
+        set sbo_fail_never_number to to_number(sbo_fail_message)
+        set sbo_fail_zero_divisor to 0
+        set sbo_fail_zero_div to 1 / sbo_fail_zero_divisor
+        set sbo_fail_log_guard to math.log(-1)
+        set sbo_fail_items to []
+        set sbo_fail_pos to length(sbo_fail_message) + 1
+        set sbo_fail_index_guard to sbo_fail_items[sbo_fail_pos]
+        // Final barrier: indexing an empty list aborts unconditionally in
+        // every runtime configuration and cannot be optimized into a normal
+        // return value. There is deliberately no normal-value fallback.
+        set sbo_fail_impossible to [][0]
+        give back sbo_fail_impossible
+    end
+
+    to _sbo_normalize_zero(value)
+        // Canonicalize negative zero to exact numeric zero before range or
+        // integrality checks so identity-style comparisons cannot reject -0.0.
+        try
+            if value == 0 then
+                give back 0
+            end
+        catch sbo_nz_problem
+            give back value
+        end
+        give back value
+    end
+
+    to _sbo_is_finite(value)
+        if not is_number(value) then
+            give back no
+        end
+        // Reject non-finite numbers defensively without locale/format-sensitive
+        // text sniffing: self-identity catches NaN, value-value catches any
+        // non-finite residue, and the finite range catches +/-infinity.
+        try
+            if value is not value then
+                give back no
+            end
+            if value - value is not 0 then
+                give back no
+            end
+            if value > _sbo_max_finite or value < _sbo_neg_max_finite then
+                give back no
+            end
+        catch sbo_if_problem
+            give back no
+        end
+        give back yes
+    end
+
+    to _sbo_decimal_canonical_ok(value)
+        // Bounded canonical-form guard. The runtime's decimal value caps at
+        // 38 integer digits and 18 fractional places, so its canonical text is
+        // itself bounded; still enforce the package's explicit length, scale,
+        // and exponent-form caps before any floor/subtraction/multiplication.
+        // Exponent, sign placement, dot count, and digit characters are
+        // validated linearly, and non-text or over-limit forms fail closed.
+        set sbo_dc_text to nothing
+        try
+            set sbo_dc_text to decimal.to_text(value)
+        catch sbo_dc_text_problem
+            give back no
+        end
+        if not is_text(sbo_dc_text) then
+            give back no
+        end
+        set sbo_dc_len to length(sbo_dc_text)
+        if sbo_dc_len is 0 or sbo_dc_len > _sbo_max_decimal_chars then
+            give back no
+        end
+        set sbo_dc_lower to lowercase(sbo_dc_text)
+        if text.contains(sbo_dc_lower, "e") or text.contains(sbo_dc_lower, "inf") or text.contains(sbo_dc_lower, "nan") then
+            give back no
+        end
+        set sbo_dc_dot to text.index_of(sbo_dc_text, ".")
+        if sbo_dc_dot is not nothing then
+            set sbo_dc_scale to sbo_dc_len - sbo_dc_dot - 1
+            if sbo_dc_scale > _sbo_max_decimal_scale then
+                give back no
+            end
+        end
+        set sbo_dc_i to 0
+        set sbo_dc_digits to 0
+        set sbo_dc_dots to 0
+        while sbo_dc_i < sbo_dc_len
+            set sbo_dc_ch to text.slice(sbo_dc_text, sbo_dc_i, 1)
+            if sbo_dc_ch is "-" or sbo_dc_ch is "+" then
+                if sbo_dc_i is not 0 then
+                    give back no
+                end
+            else if sbo_dc_ch is "." then
+                set sbo_dc_dots to sbo_dc_dots + 1
+                if sbo_dc_dots > 1 then
+                    give back no
+                end
+            else if text.index_of("0123456789", sbo_dc_ch) is nothing then
+                give back no
+            else
+                set sbo_dc_digits to sbo_dc_digits + 1
+            end
+            set sbo_dc_i to sbo_dc_i + 1
+        end
+        if sbo_dc_digits is 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    // Decimal whole-number validation is pure bounded arithmetic. Before any
+    // canonical comparison, floor, subtraction, multiplication, or modulo
+    // work, _sbo_decimal_canonical_ok enforces bounded canonical length
+    // (_sbo_max_decimal_chars), fractional scale (_sbo_max_decimal_scale),
+    // and rejects exponent/non-finite spellings. The operand is then checked
+    // against the supported 64-bit range before multiplication/modulo. The
+    // fractional scale is bounded with _sbo_max_decimal_scale by multiplying
+    // by 10^scale and requiring an exact multiple, so no floor() call is
+    // needed for in-range values.
+    to _sbo_decimal_is_whole(value)
+        if type_of(value) is not "decimal" then
+            give back no
+        end
+        try
+            if not _sbo_decimal_canonical_ok(value) then
+                give back no
+            end
+            if value is not value then
+                give back no
+            end
+            // Reject NaN/Infinity-like decimal values before ordering or
+            // arithmetic. A value equal to itself is a finite decimal; the
+            // subtraction guard also catches non-finite arithmetic results.
+            if value - value is not _sbo_zero then
+                give back no
+            end
+            // Bounded range guards run before subtraction work. The canonical
+            // form guard above has already enforced the length/scale/exponent
+            // bounds, and comparisons against the precomputed 38-digit
+            // envelope are O(1) in decimal precision.
+            if value > _sbo_u64_max_dec or value < _sbo_i64_min_dec then
+                if value > _sbo_dec_bound or value < _sbo_zero - _sbo_dec_bound then
+                    give back no
+                end
+                // Bounded-magnitude out-of-range value: floor work is capped
+                // at 38 integer digits; the caller reports the range error.
+                set sbo_dw_floor to math.floor(value)
+                if sbo_dw_floor is sbo_dw_floor and value is sbo_dw_floor then
+                    give back yes
+                end
+                give back no
+            end
+            // In-range values: 10^18 multiplication stays within exact decimal
+            // precision (20 integer + 18 fractional digits). Work on the
+            // non-negative magnitude so negative modulo cannot mask a
+            // fractional remainder. Exact multiple of 10^18 <=> whole value
+            // with fractional scale bounded by _sbo_max_decimal_scale.
+            set sbo_dw_magnitude to value
+            if sbo_dw_magnitude < _sbo_zero then
+                set sbo_dw_magnitude to _sbo_zero - sbo_dw_magnitude
+            end
+            set sbo_dw_scaled to sbo_dw_magnitude * _sbo_dec_scale
+            if sbo_dw_scaled is not sbo_dw_scaled then
+                give back no
+            end
+            if sbo_dw_scaled - sbo_dw_scaled is not _sbo_zero then
+                give back no
+            end
+            if sbo_dw_scaled % _sbo_dec_scale is _sbo_zero then
+                give back yes
+            end
+        catch sbo_dw_problem
+            give back no
+        end
+        give back no
+    end
+
+    to _sbo_text_bytes(data, label)
+        set sbo_tb_bytes to nothing
+        try
+            set sbo_tb_bytes to bytes.from_text(data)
+        catch sbo_tb_problem
+            give back _sbo_fail(label + " must be valid UTF-8 text")
+        end
+        if not is_list(sbo_tb_bytes) then
+            give back _sbo_fail(label + " must be valid UTF-8 text")
+        end
+        give back sbo_tb_bytes
+    end
+
+    to _sbo_text_chunk_bytes(data, pos, max_chars, label)
+        // Convert a bounded text window defensively. If the host text slice is
+        // UTF-16 code-unit based, a fixed chunk boundary can split an astral
+        // character into an unpaired surrogate; shrink the window by one unit
+        // until the chunk is valid UTF-8. Bounded memory is preserved and the
+        // next window starts exactly at the first unconverted unit. Defensive
+        // internal clamp: reject malformed bounds and never slice more than
+        // the fixed chunk cap even if an internal caller passes a huge window.
+        if not is_number(pos) or pos < 0 then
+            give back _sbo_fail(label + " must be valid UTF-8 text")
+        end
+        if not is_number(max_chars) or max_chars < 1 then
+            give back _sbo_fail(label + " must be valid UTF-8 text")
+        end
+        if max_chars > _sbo_max_text_chunk_chars then
+            set max_chars to _sbo_max_text_chunk_chars
+        end
+        set sbo_tcb_try to max_chars
+        while sbo_tcb_try > 0
+            set sbo_tcb_chunk to text.slice(data, pos, sbo_tcb_try)
+            set sbo_tcb_bytes to nothing
+            set sbo_tcb_ok to no
+            try
+                set sbo_tcb_bytes to bytes.from_text(sbo_tcb_chunk)
+                if is_list(sbo_tcb_bytes) then
+                    set sbo_tcb_ok to yes
+                end
+            catch sbo_tcb_problem
+                set sbo_tcb_ok to no
+            end
+            if sbo_tcb_ok is yes then
+                give back {chars: sbo_tcb_try, bytes: sbo_tcb_bytes}
+            end
+            if sbo_tcb_try <= 1 then
+                give back _sbo_fail(label + " must be valid UTF-8 text")
+            end
+            set sbo_tcb_try to sbo_tcb_try - 1
+        end
+        give back _sbo_fail(label + " must be valid UTF-8 text")
+    end
+
+    to _sbo_text_byte_slice(data, offset, count, fname, label)
+        // Convert text in bounded chunks and retain only the requested byte
+        // range, so reading a small field from huge text never materializes
+        // the whole UTF-8 byte list.
+        set sbo_tbs_out to []
+        set sbo_tbs_total to 0
+        set sbo_tbs_pos to 0
+        set sbo_tbs_chars to length(data)
+        while sbo_tbs_pos < sbo_tbs_chars and length(sbo_tbs_out) < count
+            set sbo_tbs_chunk_chars to _sbo_max_text_chunk_chars
+            if sbo_tbs_chars - sbo_tbs_pos < sbo_tbs_chunk_chars then
+                set sbo_tbs_chunk_chars to sbo_tbs_chars - sbo_tbs_pos
+            end
+            set sbo_tbs_piece to _sbo_text_chunk_bytes(data, sbo_tbs_pos, sbo_tbs_chunk_chars, label)
+            set sbo_tbs_bytes to sbo_tbs_piece.bytes
+            set sbo_tbs_chunk_len to length(sbo_tbs_bytes)
+            if sbo_tbs_total + sbo_tbs_chunk_len > offset then
+                set sbo_tbs_i to 0
+                if offset > sbo_tbs_total then
+                    set sbo_tbs_i to offset - sbo_tbs_total
+                end
+                while sbo_tbs_i < sbo_tbs_chunk_len and length(sbo_tbs_out) < count
+                    append("sbo_tbs_out", sbo_tbs_bytes[sbo_tbs_i])
+                    set sbo_tbs_i to sbo_tbs_i + 1
+                end
+            end
+            set sbo_tbs_total to sbo_tbs_total + sbo_tbs_chunk_len
+            set sbo_tbs_pos to sbo_tbs_pos + sbo_tbs_piece.chars
+        end
+        if length(sbo_tbs_out) < count then
+            set sbo_tbs_available to sbo_tbs_total - offset
+            if sbo_tbs_available < 0 then
+                set sbo_tbs_available to 0
+            end
+            give back _sbo_fail("bounds error: " + fname + " requires " + to_text(count) + " bytes at offset " + to_text(offset) + " but only " + to_text(sbo_tbs_available) + " are available")
+        end
+        give back sbo_tbs_out
+    end
+
+    to _sbo_text_total_bytes(data, label)
+        // Count UTF-8 bytes using bounded chunks without retaining the byte
+        // list. Used to validate target bounds before materializing output.
+        set sbo_ttb_total to 0
+        set sbo_ttb_pos to 0
+        set sbo_ttb_chars to length(data)
+        while sbo_ttb_pos < sbo_ttb_chars
+            set sbo_ttb_chunk_chars to _sbo_max_text_chunk_chars
+            if sbo_ttb_chars - sbo_ttb_pos < sbo_ttb_chunk_chars then
+                set sbo_ttb_chunk_chars to sbo_ttb_chars - sbo_ttb_pos
+            end
+            set sbo_ttb_piece to _sbo_text_chunk_bytes(data, sbo_ttb_pos, sbo_ttb_chunk_chars, label)
+            set sbo_ttb_total to sbo_ttb_total + length(sbo_ttb_piece.bytes)
+            set sbo_ttb_pos to sbo_ttb_pos + sbo_ttb_piece.chars
+        end
+        give back sbo_ttb_total
+    end
+
+    to _sbo_required_bytes(offset, count)
+        if offset > _sbo_safe_max - count then
+            give back decimal.to_text(decimal.from_number(offset) + decimal.from_number(count))
+        end
+        give back to_text(offset + count)
+    end
+
+    to _sbo_write_bounds(fname, offset, count, available)
+        give back _sbo_fail("bounds error: " + fname + " requires " + _sbo_required_bytes(offset, count) + " bytes of target but only " + to_text(available) + " are available")
+    end
+
+    to _sbo_byte(value, label)
+        if type_of(value) is "decimal" then
+            if not _sbo_decimal_is_whole(value) then
+                give back _sbo_fail(label + " must be a whole number from 0 to 255")
+            end
+            set sbo_byte_dec_ok to no
+            set sbo_byte_dec_num to 0
+            try
+                if value >= _sbo_zero and value <= _sbo_255 then
+                    set sbo_byte_dec_num to decimal.to_number(value)
+                    if sbo_byte_dec_num >= 0 and sbo_byte_dec_num <= 255 then
+                        set sbo_byte_dec_ok to yes
+                    end
+                end
+            catch sbo_byte_dec_problem
+                set sbo_byte_dec_ok to no
+            end
+            if sbo_byte_dec_ok is not yes then
+                give back _sbo_fail(label + " must be a whole number from 0 to 255")
+            end
+            give back sbo_byte_dec_num
+        end
+        if not _sbo_is_finite(value) then
+            give back _sbo_fail(label + " must be a whole number from 0 to 255")
+        end
+        set value to _sbo_normalize_zero(value)
+        set sbo_byte_num_ok to no
+        try
+            if value is math.floor(value) and value >= 0 and value <= 255 then
+                set sbo_byte_num_ok to yes
+            end
+        catch sbo_byte_num_problem
+            set sbo_byte_num_ok to no
+        end
+        if sbo_byte_num_ok is not yes then
+            give back _sbo_fail(label + " must be a whole number from 0 to 255")
+        end
+        give back value
+    end
+
+    to _sbo_bytes(data, label)
+        if is_text(data) then
+            give back _sbo_text_bytes(data, label)
+        end
+        if not is_list(data) then
+            give back _sbo_fail(label + " must be a list of byte values or text")
+        end
+        set sbo_b_out to []
+        set sbo_b_index to 0
+        while sbo_b_index < length(data)
+            append("sbo_b_out", _sbo_byte(data[sbo_b_index], label + " byte at index " + to_text(sbo_b_index)))
+            set sbo_b_index to sbo_b_index + 1
+        end
+        give back sbo_b_out
+    end
+
+    to _sbo_offset(offset, label)
+        if offset is nothing then
+            give back _sbo_fail(label + " must be a whole number that is not negative")
+        end
+        if type_of(offset) is "decimal" then
+            if not _sbo_decimal_is_whole(offset) then
+                give back _sbo_fail(label + " must be a whole number that is not negative")
+            end
+            set sbo_off_dec_ok to no
+            set sbo_off_dec_large to no
+            set sbo_off_dec_num to 0
+            try
+                if offset < _sbo_zero then
+                    set sbo_off_dec_ok to no
+                else if offset > _sbo_safe_dec then
+                    set sbo_off_dec_large to yes
+                else
+                    set sbo_off_dec_num to decimal.to_number(offset)
+                    if sbo_off_dec_num >= 0 and sbo_off_dec_num <= _sbo_safe_max then
+                        set sbo_off_dec_ok to yes
+                    else
+                        set sbo_off_dec_large to yes
+                    end
+                end
+            catch sbo_offset_dec_problem
+                set sbo_off_dec_ok to no
+            end
+            if sbo_off_dec_large is yes then
+                give back _sbo_fail(label + " is too large")
+            end
+            if sbo_off_dec_ok is not yes then
+                give back _sbo_fail(label + " must be a whole number that is not negative")
+            end
+            give back sbo_off_dec_num
+        end
+        if not _sbo_is_finite(offset) then
+            give back _sbo_fail(label + " must be a whole number that is not negative")
+        end
+        set offset to _sbo_normalize_zero(offset)
+        set sbo_off_num_ok to no
+        set sbo_off_num_large to no
+        try
+            if offset is not math.floor(offset) or offset < 0 then
+                set sbo_off_num_ok to no
+            else if offset > _sbo_safe_max then
+                set sbo_off_num_large to yes
+            else
+                set sbo_off_num_ok to yes
+            end
+        catch sbo_offset_num_problem
+            set sbo_off_num_ok to no
+        end
+        if sbo_off_num_large is yes then
+            give back _sbo_fail(label + " is too large")
+        end
+        if sbo_off_num_ok is not yes then
+            give back _sbo_fail(label + " must be a whole number that is not negative")
+        end
+        give back offset
+    end
+
+    to _sbo_need(data, offset, count, fname)
+        set sbo_n_available to length(data) - offset
+        if sbo_n_available < count then
+            if sbo_n_available < 0 then
+                set sbo_n_available to 0
+            end
+            give back _sbo_fail("bounds error: " + fname + " requires " + to_text(count) + " bytes at offset " + to_text(offset) + " but only " + to_text(sbo_n_available) + " are available")
+        end
+    end
+
+    to _sbo_read(data, offset, count, little, signed, fname)
+        set sbo_r_offset to 0
+        if offset is not nothing then
+            set sbo_r_offset to _sbo_offset(offset, "offset")
+        end
+        set sbo_r_source to nothing
+        set sbo_r_text_slice to no
+        if is_text(data) then
+            // Large-text cheap upper-bound rejection before any UTF-8
+            // scanning: UTF-8 text of N characters encodes to at most 4*N
+            // bytes, so an offset/width past that bound can never fit. This
+            // rejects huge attacker-supplied offsets against huge text in
+            // O(1) without chunk slicing/conversion and reports the remaining
+            // byte upper bound (4*N minus offset). Short text (<= precheck
+            // threshold) uses exact fresh-chunk conversion so bounds messages
+            // report the honest exact remaining byte count.
+            if length(data) > _sbo_text_precheck_chars and sbo_r_offset > length(data) * 4 - count then
+                // O(1) early reject: the text can hold at most 4*N bytes,
+                // so the remaining availability is bounded above by the
+                // maximum length minus the requested offset.
+                set sbo_r_avail_ub to length(data) * 4 - sbo_r_offset
+                if sbo_r_avail_ub < 0 then
+                    set sbo_r_avail_ub to 0
+                end
+                give back _sbo_fail("bounds error: " + fname + " requires " + to_text(count) + " bytes at offset " + to_text(sbo_r_offset) + " but at most " + to_text(sbo_r_avail_ub) + " are available")
+            end
+            set sbo_r_source to _sbo_text_byte_slice(data, sbo_r_offset, count, fname, "data")
+            set sbo_r_text_slice to yes
+        else if is_list(data) then
+            set sbo_r_source to data
+        else
+            give back _sbo_fail("data must be a list of byte values or text")
+        end
+        if sbo_r_text_slice is not yes then
+            // Bounds-before-touch applies to lists: check the full requested
+            // width before validating any byte value in the slice.
+            _sbo_need(sbo_r_source, sbo_r_offset, count, fname)
+        end
+        // Slice reads validate only bytes inside the requested window; bytes
+        // outside [offset, offset+count) are never inspected (documented and
+        // tested for compatibility, matching typical byte-slice APIs).
+        if little is "native" then
+            set little to _sbo_native_little()
+        end
+        set sbo_r_value to _sbo_zero
+        set sbo_r_index to 0
+        while sbo_r_index < count
+            set sbo_r_pos to sbo_r_offset + sbo_r_index
+            if sbo_r_text_slice is yes then
+                set sbo_r_src_index to sbo_r_index
+            else
+                if sbo_r_pos >= length(sbo_r_source) then
+                    give back _sbo_fail("bounds error: " + fname + " requires " + to_text(count) + " bytes at offset " + to_text(sbo_r_offset))
+                end
+                set sbo_r_src_index to sbo_r_pos
+            end
+            set sbo_r_byte to _sbo_byte(sbo_r_source[sbo_r_src_index], "data byte at index " + to_text(sbo_r_pos))
+            set sbo_r_shift to sbo_r_index
+            if little is not yes then
+                set sbo_r_shift to count - 1 - sbo_r_index
+            end
+            set sbo_r_value to sbo_r_value + decimal.from_number(sbo_r_byte) * _sbo_pow256[sbo_r_shift]
+            set sbo_r_index to sbo_r_index + 1
+        end
+        if signed is yes then
+            if sbo_r_value >= _sbo_signbit[count - 1] then
+                set sbo_r_value to sbo_r_value - _sbo_modulus[count - 1]
+            end
+        end
+        if sbo_r_value >= _sbo_neg_safe_dec and sbo_r_value <= _sbo_safe_dec then
+            give back decimal.to_number(sbo_r_value)
+        end
+        give back sbo_r_value
+    end
+
+    to _sbo_value_decimal(value, label)
+        if type_of(value) is "decimal" then
+            if not _sbo_decimal_is_whole(value) then
+                give back _sbo_fail(label + " must be a whole number")
+            end
+            give back value
+        end
+        if not _sbo_is_finite(value) then
+            give back _sbo_fail(label + " must be a whole number")
+        end
+        set value to _sbo_normalize_zero(value)
+        set sbo_vd_ok to no
+        set sbo_vd_range to no
+        set sbo_vd_dec to _sbo_zero
+        try
+            if value is not math.floor(value) then
+                set sbo_vd_ok to no
+            else if value > _sbo_safe_max or value < 0 - _sbo_safe_max then
+                set sbo_vd_range to yes
+            else
+                set sbo_vd_dec to decimal.from_number(value)
+                set sbo_vd_ok to yes
+            end
+        catch sbo_value_num_problem
+            set sbo_vd_ok to no
+        end
+        if sbo_vd_range is yes then
+            give back _sbo_fail(label + " exceeds the exact numeric range; pass a decimal for 64-bit values")
+        end
+        if sbo_vd_ok is not yes then
+            give back _sbo_fail(label + " must be a whole number")
+        end
+        give back sbo_vd_dec
+    end
+
+    to _sbo_unsigned_value(value, count, label)
+        set sbo_u_value to _sbo_value_decimal(value, label)
+        set sbo_u_ok to no
+        set sbo_u_neg to no
+        try
+            if sbo_u_value is not sbo_u_value then
+                set sbo_u_ok to no
+            else if sbo_u_value < _sbo_zero then
+                set sbo_u_neg to yes
+            else if sbo_u_value > _sbo_modulus[count - 1] - _sbo_one then
+                set sbo_u_ok to no
+            else
+                set sbo_u_ok to yes
+            end
+        catch sbo_unsigned_problem
+            set sbo_u_ok to no
+        end
+        if sbo_u_neg is yes then
+            give back _sbo_fail(label + " must not be negative")
+        end
+        if sbo_u_ok is not yes then
+            give back _sbo_fail(label + " does not fit in " + to_text(count) + " unsigned bytes")
+        end
+        give back sbo_u_value
+    end
+
+    to _sbo_signed_value(value, count, label)
+        set sbo_s_value to _sbo_value_decimal(value, label)
+        set sbo_s_ok to no
+        try
+            set sbo_s_half to _sbo_signbit[count - 1]
+            if sbo_s_value is not sbo_s_value then
+                set sbo_s_ok to no
+            else if sbo_s_value < _sbo_zero - sbo_s_half or sbo_s_value > sbo_s_half - _sbo_one then
+                set sbo_s_ok to no
+            else
+                set sbo_s_ok to yes
+            end
+        catch sbo_signed_problem
+            set sbo_s_ok to no
+        end
+        if sbo_s_ok is not yes then
+            give back _sbo_fail(label + " does not fit in " + to_text(count) + " signed bytes")
+        end
+        give back sbo_s_value
+    end
+
+    to _sbo_encode(value, count, little)
+        set sbo_e_value to value
+        set sbo_e_out to []
+        set sbo_e_index to 0
+        set sbo_e_ok to yes
+        try
+            while sbo_e_index < count and sbo_e_ok is yes
+                set sbo_e_byte to sbo_e_value % _sbo_256
+                if sbo_e_byte is not sbo_e_byte then
+                    set sbo_e_ok to no
+                else if sbo_e_byte < _sbo_zero or sbo_e_byte > _sbo_255 then
+                    set sbo_e_ok to no
+                else if math.floor(sbo_e_byte) is not sbo_e_byte then
+                    // Byte-integrality re-validation: fractional residues
+                    // from imprecise arithmetic are never truncated silently.
+                    set sbo_e_ok to no
+                else
+                    set sbo_e_byte_num to decimal.to_number(sbo_e_byte)
+                    if sbo_e_byte_num is not math.floor(sbo_e_byte_num) or sbo_e_byte_num < 0 or sbo_e_byte_num > 255 then
+                        set sbo_e_ok to no
+                    else
+                        append("sbo_e_out", sbo_e_byte_num)
+                        set sbo_e_next to math.floor(sbo_e_value / _sbo_256) + _sbo_zero
+                        if sbo_e_next is not sbo_e_next or sbo_e_next < _sbo_zero or sbo_e_next > sbo_e_value then
+                            set sbo_e_ok to no
+                        else
+                            set sbo_e_value to sbo_e_next
+                            set sbo_e_index to sbo_e_index + 1
+                        end
+                    end
+                end
+            end
+        catch sbo_e_problem
+            set sbo_e_ok to no
+        end
+        if sbo_e_ok is not yes or sbo_e_index is not count or sbo_e_value is not _sbo_zero or length(sbo_e_out) is not count then
+            give back _sbo_fail("write value could not be encoded")
+        end
+        // Encode/decode invariant: the emitted little-order bytes must
+        // reconstruct the original non-negative value exactly.
+        set sbo_e_check to _sbo_zero
+        set sbo_e_ci to 0
+        while sbo_e_ci < count
+            set sbo_e_check to sbo_e_check + decimal.from_number(sbo_e_out[sbo_e_ci]) * _sbo_pow256[sbo_e_ci]
+            set sbo_e_ci to sbo_e_ci + 1
+        end
+        if sbo_e_check is not value then
+            give back _sbo_fail("write value could not be encoded")
+        end
+        if little is not yes then
+            set sbo_e_out to reverse(sbo_e_out)
+        end
+        give back sbo_e_out
+    end
+
+    to _sbo_write(value, count, little, signed, target, offset, fname)
+        set sbo_w_value to _sbo_zero
+        if signed is yes then
+            set sbo_w_value to _sbo_signed_value(value, count, fname + " value")
+            if sbo_w_value < _sbo_zero then
+                set sbo_w_value to sbo_w_value + _sbo_modulus[count - 1]
+            end
+        else
+            set sbo_w_value to _sbo_unsigned_value(value, count, fname + " value")
+        end
+        set sbo_w_offset to 0
+        if offset is not nothing then
+            set sbo_w_offset to _sbo_offset(offset, "offset")
+        else if target is not nothing then
+            // Target writes require an explicit (or omitted-at-position-2)
+            // offset. A missing/nothing offset for a sufficient target is
+            // rejected instead of silently writing at zero. Short targets
+            // still report their precise bounds failure for compatibility.
+            if is_list(target) and length(target) < count then
+                give back _sbo_write_bounds(fname, 0, count, length(target))
+            end
+            if is_text(target) and length(target) is 0 then
+                give back _sbo_write_bounds(fname, 0, count, 0)
+            end
+            give back _sbo_fail("offset must be a whole number that is not negative")
+        end
+        if target is nothing then
+            if little is "native" then
+                set little to _sbo_native_little()
+            end
+            set sbo_w_bytes to _sbo_encode(sbo_w_value, count, little)
+            if sbo_w_offset is 0 then
+                give back sbo_w_bytes
+            end
+            if sbo_w_offset > _sbo_max_pad_offset then
+                give back _sbo_fail("offset is too large: write padding is limited to " + to_text(_sbo_max_pad_offset) + " bytes")
+            end
+            set sbo_w_new to []
+            set sbo_w_index to 0
+            while sbo_w_index < sbo_w_offset and sbo_w_offset <= _sbo_max_pad_offset
+                append("sbo_w_new", 0)
+                set sbo_w_index to sbo_w_index + 1
+            end
+            if sbo_w_index is not sbo_w_offset then
+                give back _sbo_fail("write padding could not be produced")
+            end
+            set sbo_w_index to 0
+            while sbo_w_index < length(sbo_w_bytes)
+                append("sbo_w_new", sbo_w_bytes[sbo_w_index])
+                set sbo_w_index to sbo_w_index + 1
+            end
+            give back sbo_w_new
+        end
+        if is_list(target) then
+            set sbo_w_target_len to length(target)
+            if sbo_w_target_len > _sbo_max_target_chars then
+                give back _sbo_fail("target is too large: target slices are limited to " + to_text(_sbo_max_target_chars) + " bytes")
+            end
+            set sbo_w_short to no
+            if sbo_w_offset > sbo_w_target_len then
+                set sbo_w_short to yes
+            else if count > sbo_w_target_len - sbo_w_offset then
+                set sbo_w_short to yes
+            end
+            if sbo_w_short is yes then
+                set sbo_w_target_avail to sbo_w_target_len - sbo_w_offset
+                if sbo_w_target_avail < 0 then
+                    set sbo_w_target_avail to 0
+                end
+                give back _sbo_write_bounds(fname, sbo_w_offset, count, sbo_w_target_avail)
+            end
+            // Validate every target byte, including positions that will be
+            // preserved, so invalid values can never leak into the result.
+            set sbo_w_target to _sbo_bytes(target, "target")
+        else if is_text(target) then
+            // Large-target cheap upper-bound rejection before any UTF-8
+            // scanning: N characters have at most 4*N bytes, so an
+            // out-of-range offset/width is rejected in O(1) without chunk
+            // conversion; short targets keep exact remaining-byte messages.
+            if length(target) is 0 then
+                give back _sbo_write_bounds(fname, sbo_w_offset, count, 0)
+            end
+            if length(target) > _sbo_max_target_chars then
+                give back _sbo_fail("target is too large: target text is limited to " + to_text(_sbo_max_target_chars) + " characters")
+            end
+            if length(target) > _sbo_text_precheck_chars and sbo_w_offset > length(target) * 4 - count then
+                // O(1) early reject: N characters encode to at most 4*N
+                // bytes, so remaining target availability is bounded above
+                // by 4*N minus the requested offset.
+                set sbo_w_avail_ub to length(target) * 4 - sbo_w_offset
+                if sbo_w_avail_ub < 0 then
+                    set sbo_w_avail_ub to 0
+                end
+                give back _sbo_fail("bounds error: " + fname + " requires " + _sbo_required_bytes(sbo_w_offset, count) + " bytes of target but at most " + to_text(sbo_w_avail_ub) + " are available")
+            end
+            // Count actual UTF-8 bytes in bounded chunks before materializing
+            // the complete target output; bounds messages report remaining
+            // bytes after the requested offset, not a 4x character estimate.
+            set sbo_w_text_total to _sbo_text_total_bytes(target, "target")
+            if sbo_w_text_total > _sbo_max_target_chars then
+                give back _sbo_fail("target is too large: target slices are limited to " + to_text(_sbo_max_target_chars) + " bytes")
+            end
+            if sbo_w_offset > sbo_w_text_total or count > sbo_w_text_total - sbo_w_offset then
+                set sbo_w_text_avail to sbo_w_text_total - sbo_w_offset
+                if sbo_w_text_avail < 0 then
+                    set sbo_w_text_avail to 0
+                end
+                give back _sbo_write_bounds(fname, sbo_w_offset, count, sbo_w_text_avail)
+            end
+            set sbo_w_target to _sbo_bytes(target, "target")
+        else
+            give back _sbo_fail("target must be a list of byte values or text")
+        end
+        if little is "native" then
+            set little to _sbo_native_little()
+        end
+        set sbo_w_bytes to _sbo_encode(sbo_w_value, count, little)
+        set sbo_w_out to []
+        set sbo_w_index to 0
+        while sbo_w_index < sbo_w_offset
+            append("sbo_w_out", sbo_w_target[sbo_w_index])
+            set sbo_w_index to sbo_w_index + 1
+        end
+        set sbo_w_index to 0
+        while sbo_w_index < length(sbo_w_bytes)
+            append("sbo_w_out", sbo_w_bytes[sbo_w_index])
+            set sbo_w_index to sbo_w_index + 1
+        end
+        set sbo_w_index to sbo_w_offset + count
+        while sbo_w_index < length(sbo_w_target)
+            append("sbo_w_out", sbo_w_target[sbo_w_index])
+            set sbo_w_index to sbo_w_index + 1
+        end
+        give back sbo_w_out
+    end
+
+    to _sbo_write_args(first, second, third)
+        if is_list(first) or is_text(first) then
+            // Buffer-first writes require all three positions explicitly:
+            // target, offset, and value. Missing or nothing values are never
+            // reinterpreted as offsets, eliminating sentinel bypasses.
+            if second is nothing then
+                give back _sbo_fail("ambiguous write arguments: buffer-first writes require an offset and a whole-number value")
+            end
+            if third is nothing then
+                give back _sbo_fail("ambiguous write arguments: write value must be a whole number (buffer-first writes require target, offset, and value)")
+            end
+            give back {value: third, target: first, offset: second}
+        end
+        if second is nothing and third is not nothing then
+            give back _sbo_fail("ambiguous write arguments: target must be a byte slice or text")
+        end
+        if second is not nothing and not is_list(second) and not is_text(second) then
+            if third is not nothing then
+                give back _sbo_fail("ambiguous write arguments: target must be a byte slice or text")
+            end
+            if not is_number(second) and type_of(second) is not "decimal" then
+                give back _sbo_fail("ambiguous write arguments: target must be a byte slice or text (or the second argument must be a whole-number offset)")
+            end
+            give back {value: first, target: nothing, offset: second}
+        end
+        give back {value: first, target: second, offset: third}
+    end
+
+    to _sbo_check_into_args(fname, target, offset)
+        // Shared explicit-form validation so the *_into wrappers cannot drift
+        // from each other or from the base writes.
+        if target is nothing then
+            give back _sbo_fail(fname + " target must be a byte slice or text")
+        end
+        if offset is nothing then
+            give back _sbo_fail(fname + " offset must be a whole number that is not negative")
+        end
+    end
+
+    to _sbo_check_at_offset(fname, offset)
+        if offset is nothing then
+            give back _sbo_fail(fname + " offset must be a whole number that is not negative")
+        end
+    end
+
+    to _sbo_clean_token(token)
+        set sbo_ct_token to trim(token)
+        set sbo_ct_guard to 0
+        while length(sbo_ct_token) > 0 and sbo_ct_guard < 6
+            if text.starts_with(sbo_ct_token, "(") or text.starts_with(sbo_ct_token, ",") then
+                set sbo_ct_token to text.slice(sbo_ct_token, 1, length(sbo_ct_token) - 1)
+            else if text.ends_with(sbo_ct_token, ")") or text.ends_with(sbo_ct_token, ",") then
+                set sbo_ct_token to text.slice(sbo_ct_token, 0, length(sbo_ct_token) - 1)
+            else
+                set sbo_ct_guard to 6
+            end
+            set sbo_ct_guard to sbo_ct_guard + 1
+        end
+        give back sbo_ct_token
+    end
+
+    to _sbo_arch_suffix_valid(suffix)
+        // Validated architecture-triplet suffix grammar shared by the version
+        // and cpuinfo anchored matchers. Accepts real-world ELF/triplet forms
+        // such as "-pc-linux-gnu", "-unknown-linux-gnu", "-linux-gnueabihf",
+        // "-linux-gnuabi64", and compiler version groups such as "gcc-13.2.0"
+        // (digits/dots only). Arbitrary hyphen suffixes such as "-spoof",
+        // "-evil", or "-fake" never match. Tokenized linear checks replace
+        // per-character slicing scans.
+        if length(suffix) is 0 then
+            give back no
+        end
+        set sbo_as_groups to text.split(suffix, "-")
+        if length(sbo_as_groups) > 6 then
+            give back no
+        end
+        set sbo_as_allowed to ["linux", "gnu", "musl", "gcc", "uclibc", "android", "gnueabi", "gnueabihf", "musleabi", "musleabihf", "gnuabi64", "gnuabin32", "eabi", "elf", "pc", "unknown", "redhat", "suse", "debian", "ubuntu"]
+        for each sbo_as_group in sbo_as_groups
+            if length(sbo_as_group) is 0 then
+                give back no
+            end
+            if text.contains(sbo_as_group, ".") then
+                // Only pure numeric version segments may contain dots.
+                set sbo_as_dot_parts to text.split(sbo_as_group, ".")
+                for each sbo_as_dot_part in sbo_as_dot_parts
+                    if not _sbo_text_is_digits(sbo_as_dot_part) then
+                        give back no
+                    end
+                end
+            else if _sbo_text_is_digits(sbo_as_group) then
+                // Plain numeric groups are valid.
+            else if not _sbo_text_is_alnum(sbo_as_group) then
+                give back no
+            else
+                set sbo_as_known to no
+                for each sbo_as_ok in sbo_as_allowed
+                    if sbo_as_group is sbo_as_ok then
+                        set sbo_as_known to yes
+                    end
+                end
+                if sbo_as_known is no then
+                    give back no
+                end
+            end
+        end
+        give back yes
+    end
+
+    to _sbo_text_has_arch(token, arch)
+        if token is arch then
+            give back yes
+        end
+        if text.starts_with(token, arch + "-") then
+            set sbo_tha_suffix to text.slice(token, length(arch) + 1, length(token) - length(arch) - 1)
+            if _sbo_arch_suffix_valid(sbo_tha_suffix) then
+                give back yes
+            end
+        end
+        // Standard GNU toolchain machine tokens such as alphaev67-linux-gnu
+        // and alphapca56-linux-gnu omit the hyphen after the base arch name.
+        // Accept only the explicit allowlisted suffix grammar, optionally
+        // followed by a validated "-" triplet tail.
+        if (arch is "alpha" or arch is "coldfire" or arch is "loongson") and length(token) > length(arch) and text.starts_with(token, arch) then
+            set sbo_tha_rest to text.slice(token, length(arch), length(token) - length(arch))
+            set sbo_tha_head to sbo_tha_rest
+            set sbo_tha_tail to nothing
+            set sbo_tha_dash to text.index_of(sbo_tha_rest, "-")
+            if sbo_tha_dash is not nothing then
+                set sbo_tha_head to text.slice(sbo_tha_rest, 0, sbo_tha_dash)
+                set sbo_tha_tail to text.slice(sbo_tha_rest, sbo_tha_dash + 1, length(sbo_tha_rest) - sbo_tha_dash - 1)
+            end
+            if length(sbo_tha_head) > 0 then
+                set sbo_tha_allowed to nothing
+                if arch is "alpha" then
+                    set sbo_tha_allowed to ["ev4", "ev45", "ev5", "ev56", "ev6", "ev67", "ev68", "ev7", "ev8", "pca56", "pca57", "tsunami", "generic"]
+                else if arch is "coldfire" then
+                    set sbo_tha_allowed to ["v2", "v3", "v3e", "v4", "v4e", "m5206", "m5206e", "m5249", "m5272", "m5282", "m5307", "m5407", "m54455", "m5475", "m5485"]
+                else if arch is "loongson" then
+                    set sbo_tha_allowed to ["1", "1a", "1b", "1c", "2", "2e", "2f", "2h", "2k", "3", "3a", "3b", "3c", "3d", "3e", "3a1000", "3a2000", "3a3000", "3a4000", "3a5000", "3a6000", "3b1000", "3b1500", "3c5000", "3c5000l", "2k1000", "2k0500", "2p0500"]
+                end
+                if sbo_tha_allowed is not nothing and _sbo_mode_suffix_allowed(sbo_tha_head, sbo_tha_allowed) then
+                    if sbo_tha_tail is nothing then
+                        give back yes
+                    end
+                    if _sbo_arch_suffix_valid(sbo_tha_tail) then
+                        give back yes
+                    end
+                end
+            end
+        end
+        give back no
+    end
+
+    to _sbo_split_tokens(value)
+        // Single tokenization pass shared by cpuinfo field classification so
+        // each field value is split once instead of once per candidate token.
+        set sbo_st_out to []
+        for each sbo_st_part in text.split(value, " ")
+            for each sbo_st_sub in text.split(sbo_st_part, "\t")
+                set sbo_st_tok to trim(sbo_st_sub)
+                if length(sbo_st_tok) > 0 then
+                    append("sbo_st_out", sbo_st_tok)
+                end
+            end
+        end
+        give back sbo_st_out
+    end
+
+    to _sbo_token_matches(tok, token)
+        if tok is token then
+            give back yes
+        end
+        if text.starts_with(tok, token + "-") then
+            set sbo_tm_suffix to text.slice(tok, length(token) + 1, length(tok) - length(token) - 1)
+            if _sbo_arch_suffix_valid(sbo_tm_suffix) then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to _sbo_tokens_has_token(tokens, token)
+        // Anchored token match over pre-tokenized input: the token must equal
+        // the architecture name or carry a validated triplet suffix. Arbitrary
+        // hyphen suffixes such as "ppc64le-spoof", "armeb-evil", or
+        // "GenuineIntel-fake" and substrings like "notppc64le" never match.
+        for each sbo_tht_tok in tokens
+            if _sbo_token_matches(sbo_tht_tok, token) then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to _sbo_value_has_token(value, token)
+        give back _sbo_tokens_has_token(_sbo_split_tokens(value), token)
+    end
+
+    to _sbo_strip_chars(value, chars)
+        // Linear scan with a constant-size alphabet: removes every character
+        // in chars without per-input-character slicing loops.
+        set sbo_sc_out to value
+        set sbo_sc_i to 0
+        while sbo_sc_i < length(chars)
+            set sbo_sc_out to text.replace(sbo_sc_out, text.slice(chars, sbo_sc_i, 1), "")
+            set sbo_sc_i to sbo_sc_i + 1
+        end
+        give back sbo_sc_out
+    end
+
+    to _sbo_text_is_alnum(token)
+        if length(token) is 0 then
+            give back no
+        end
+        give back length(_sbo_strip_chars(token, "abcdefghijklmnopqrstuvwxyz0123456789")) is 0
+    end
+
+    to _sbo_text_is_digits(token)
+        if length(token) is 0 then
+            give back no
+        end
+        give back length(_sbo_strip_chars(token, "0123456789")) is 0
+    end
+
+    to _sbo_riscv_suffix_valid(prefix, suffix)
+        if length(suffix) is 0 then
+            give back no
+        end
+        set sbo_rs_groups to text.split(suffix, "_")
+        set sbo_rs_base to sbo_rs_groups[0]
+        if length(sbo_rs_base) is 0 then
+            give back no
+        end
+        set sbo_rs_allowed to "imafdcglqbjtxzvn"
+        if prefix is "rv32" then
+            // RV32E exists; RV64E is not a standard base ISA.
+            set sbo_rs_allowed to "imafdceglqbjtxzvn"
+        end
+        if length(_sbo_strip_chars(sbo_rs_base, sbo_rs_allowed)) is not 0 then
+            give back no
+        end
+        set sbo_rs_g to 1
+        while sbo_rs_g < length(sbo_rs_groups)
+            if not _sbo_text_is_alnum(sbo_rs_groups[sbo_rs_g]) then
+                give back no
+            end
+            set sbo_rs_g to sbo_rs_g + 1
+        end
+        give back yes
+    end
+
+    to _sbo_mips_suffix_valid(suffix)
+        // Anchored MIPS/MIPS64 grammar: ISA names (mips1, mips32r2, mips64r6,
+        // mips64n32) and board names (mips-malta, mips64-loongson-3a). Only
+        // alphanumeric board groups are accepted so arbitrary hyphen suffixes
+        // such as "-evil" never match a real machine field. Tokenized linear
+        // checks replace per-character digit scanning.
+        if length(suffix) is 0 then
+            // A dangling hyphen ("mips-", "mipsel-") leaves an empty suffix:
+            // reject it so malformed machine tokens fail closed.
+            give back no
+        end
+        if text.starts_with(suffix, "-") then
+            set sbo_msv_groups to text.split(text.slice(suffix, 1, length(suffix) - 1), "-")
+            if length(sbo_msv_groups) > 4 then
+                give back no
+            end
+            for each sbo_msv_group in sbo_msv_groups
+                if not _sbo_text_is_alnum(sbo_msv_group) then
+                    give back no
+                end
+            end
+            // Only exact known MIPS board tokens are accepted. Single-group
+            // boards must match an allowlisted token exactly; legitimate
+            // multi-group boards must match an explicit multi-group allowlist.
+            // Prefix/substring matching would let "mips-maltaevil",
+            // "mips-malta-evil", or "mips-qemuevil" masquerade as real boards.
+            set sbo_msv_single to ["malta", "boston", "sead3", "generic", "loongson", "lemote", "fuloong", "yeeloong", "cavium", "octeon", "brcm", "bcm", "ath", "ar7", "ralink", "mt7", "jz4", "ci2", "img", "pistachio", "netlogic", "xlp", "sgi", "ip2", "ip3", "decstation", "cobalt", "qemu", "mti", "lantiq", "amazon", "xilfpga", "microchip", "pic32"]
+            set sbo_msv_multi to ["loongson-1", "loongson-1a", "loongson-1b", "loongson-1c", "loongson-2", "loongson-2e", "loongson-2f", "loongson-2h", "loongson-3", "loongson-3a", "loongson-3b", "loongson-3c", "loongson-3d", "loongson-3e", "cavium-octeon", "cavium-octeon2", "cavium-octeon3", "octeon-2", "octeon-3", "brcm-bcm3384", "brcm-bcm7425", "brcm-bcm7435", "bcm-7425", "bcm-7435", "ralink-mt7620", "ralink-mt7621", "ralink-mt7628", "ralink-rt2880", "ralink-rt3050", "ralink-rt3883", "img-pistachio", "lantiq-xrx200", "netlogic-xlp", "netlogic-xlr", "mti-malta", "sgi-ip27", "sgi-ip28", "sgi-ip30", "decstation-5000", "microchip-pic32"]
+            if length(sbo_msv_groups) is 1 then
+                set sbo_msv_known to no
+                for each sbo_msv_board in sbo_msv_single
+                    if sbo_msv_groups[0] is sbo_msv_board then
+                        set sbo_msv_known to yes
+                    end
+                end
+                if sbo_msv_known is no then
+                    give back no
+                end
+                give back yes
+            end
+            set sbo_msv_joined to sbo_msv_groups[0]
+            set sbo_msv_gi to 1
+            while sbo_msv_gi < length(sbo_msv_groups)
+                set sbo_msv_joined to sbo_msv_joined + "-" + sbo_msv_groups[sbo_msv_gi]
+                set sbo_msv_gi to sbo_msv_gi + 1
+            end
+            set sbo_msv_known to no
+            for each sbo_msv_board in sbo_msv_multi
+                if sbo_msv_joined is sbo_msv_board then
+                    set sbo_msv_known to yes
+                end
+            end
+            if sbo_msv_known is no then
+                give back no
+            end
+            give back yes
+        end
+        // Non-board suffixes: bare ISA digits, digits + "n32", or
+        // digits + "r" + digits (e.g. 32, 64n32, 32r2). Every operation below
+        // is a bounded token split/replace, never a per-character scan.
+        if _sbo_text_is_digits(suffix) then
+            give back yes
+        end
+        if text.ends_with(suffix, "n32") then
+            set sbo_msv_prefix to text.slice(suffix, 0, length(suffix) - 3)
+            if _sbo_text_is_digits(sbo_msv_prefix) then
+                give back yes
+            end
+        end
+        set sbo_msv_rev_parts to text.split(suffix, "r")
+        if length(sbo_msv_rev_parts) is 2 then
+            if _sbo_text_is_digits(sbo_msv_rev_parts[0]) and _sbo_text_is_digits(sbo_msv_rev_parts[1]) then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to _sbo_arm_model_endian(value)
+        // Real ARM32/Linux cpuinfo reports e.g.
+        // "model name : ARMv7 Processor rev 4 (v7l)". The kernel-provided
+        // platform token in parentheses is authoritative for endianness:
+        // v* l is little-endian, v* b is big-endian. Generic/free-text model
+        // names without that token remain inert; contradictory l/b tokens in
+        // one model line fail closed as "conflict".
+        set sbo_ame_lower to lowercase(value)
+        if not (text.contains(sbo_ame_lower, "armv") or text.contains(sbo_ame_lower, "arm ")) then
+            give back nothing
+        end
+        set sbo_ame_little to no
+        set sbo_ame_big to no
+        for each sbo_ame_part in text.split(sbo_ame_lower, " ")
+            set sbo_ame_tok to trim(sbo_ame_part)
+            if sbo_ame_tok is "(v5l)" or sbo_ame_tok is "(v6l)" or sbo_ame_tok is "(v7l)" or sbo_ame_tok is "(v8l)" or sbo_ame_tok is "(v9l)" then
+                set sbo_ame_little to yes
+            end
+            if sbo_ame_tok is "(v5b)" or sbo_ame_tok is "(v6b)" or sbo_ame_tok is "(v7b)" or sbo_ame_tok is "(v8b)" or sbo_ame_tok is "(v9b)" then
+                set sbo_ame_big to yes
+            end
+        end
+        if sbo_ame_little is yes and sbo_ame_big is yes then
+            give back "conflict"
+        end
+        if sbo_ame_little is yes then
+            give back "little"
+        end
+        if sbo_ame_big is yes then
+            give back "big"
+        end
+        give back nothing
+    end
+
+    to _sbo_mips_endian(value, field)
+        // Little-endian MIPS variants are always spelled with an "el" suffix
+        // (mipsel, mips64el). Generic ISA/model fields such as
+        // "isa : mips32r2" or "cpu model : MIPS 24Kc" are endianness-neutral
+        // because mipsel kernels report the same text. Explicit big-endian
+        // evidence is limited to bare machine/cpu machine tokens (mips/mips64)
+        // and validated MIPS/MIPS64 board names (mips-malta,
+        // mips64-loongson-3a). Evaluate little and big markers independently
+        // so mixed explicit evidence propagates as "conflict".
+        set sbo_me_little to no
+        set sbo_me_big to no
+        for each sbo_me_part in text.split(value, " ")
+            for each sbo_me_sub in text.split(sbo_me_part, "\t")
+                set sbo_me_tok to trim(sbo_me_sub)
+                if length(sbo_me_tok) > 0 then
+                    if sbo_me_tok is "mipsel" or sbo_me_tok is "mips64el" or sbo_me_tok is "mips64n32el" or sbo_me_tok is "mipsn32el" then
+                        set sbo_me_little to yes
+                    else if text.starts_with(sbo_me_tok, "mips64n32el-") then
+                        set sbo_me_suffix to text.slice(sbo_me_tok, 11, length(sbo_me_tok) - 11)
+                        if _sbo_mips_suffix_valid(sbo_me_suffix) then
+                            set sbo_me_little to yes
+                        end
+                    else if text.starts_with(sbo_me_tok, "mipsn32el-") then
+                        set sbo_me_suffix to text.slice(sbo_me_tok, 9, length(sbo_me_tok) - 9)
+                        if _sbo_mips_suffix_valid(sbo_me_suffix) then
+                            set sbo_me_little to yes
+                        end
+                    else if text.starts_with(sbo_me_tok, "mips64el-") then
+                        set sbo_me_suffix to text.slice(sbo_me_tok, 8, length(sbo_me_tok) - 8)
+                        if _sbo_mips_suffix_valid(sbo_me_suffix) then
+                            set sbo_me_little to yes
+                        end
+                    else if text.starts_with(sbo_me_tok, "mipsel-") then
+                        set sbo_me_suffix to text.slice(sbo_me_tok, 6, length(sbo_me_tok) - 6)
+                        if _sbo_mips_suffix_valid(sbo_me_suffix) then
+                            set sbo_me_little to yes
+                        end
+                    else if text.starts_with(sbo_me_tok, "mips64n32el") or text.starts_with(sbo_me_tok, "mipsn32el") or text.starts_with(sbo_me_tok, "mips64el") or text.starts_with(sbo_me_tok, "mipsel") then
+                        // Reject malformed little-prefixed tokens such as
+                        // mipsel32 or mipseljunk; only bare names and
+                        // validated hyphen board forms are accepted.
+                        set sbo_me_ignored to sbo_me_tok
+                    else if sbo_me_tok is "mips64" or sbo_me_tok is "mips" then
+                        // Bare MIPS/MIPS64 machine strings are endianness-neutral:
+                        // Linux reports them for little-endian kernels too (the
+                        // ELF/ISA name carries no endianness). Require an explicit
+                        // mipsel/mips64el marker or validated board name.
+                        set sbo_me_ignored to sbo_me_tok
+                    else if text.starts_with(sbo_me_tok, "mips64-") then
+                        set sbo_me_suffix to text.slice(sbo_me_tok, 6, length(sbo_me_tok) - 6)
+                        if _sbo_mips_suffix_valid(sbo_me_suffix) then
+                            set sbo_me_big to yes
+                        end
+                    else if text.starts_with(sbo_me_tok, "mips-") then
+                        set sbo_me_suffix to text.slice(sbo_me_tok, 4, length(sbo_me_tok) - 4)
+                        if _sbo_mips_suffix_valid(sbo_me_suffix) then
+                            set sbo_me_big to yes
+                        end
+                    else if text.starts_with(sbo_me_tok, "mips64") then
+                        // Numeric-only machine tokens (mips64... archive
+                        // validation probes) are explicit in machine/cpu
+                        // fields; r/n32 ISA suffixes stay neutral.
+                        set sbo_me_suffix to text.slice(sbo_me_tok, 6, length(sbo_me_tok) - 6)
+                        if field is "machine" or field is "cpu" or field is "platform" then
+                            if _sbo_text_is_digits(sbo_me_suffix) then
+                                set sbo_me_big to yes
+                            end
+                        end
+                    else if text.starts_with(sbo_me_tok, "mips") then
+                        set sbo_me_suffix to text.slice(sbo_me_tok, 4, length(sbo_me_tok) - 4)
+                        if field is "machine" or field is "cpu" or field is "platform" then
+                            if _sbo_text_is_digits(sbo_me_suffix) then
+                                set sbo_me_big to yes
+                            end
+                        end
+                    end
+                    if sbo_me_little is yes and sbo_me_big is yes then
+                        give back "conflict"
+                    end
+                end
+            end
+        end
+        if sbo_me_little is yes then
+            give back "little"
+        end
+        if sbo_me_big is yes then
+            give back "big"
+        end
+        give back nothing
+    end
+
+    to _sbo_mode_suffix_allowed(suffix, allowed)
+        // Accept both hyphen-separated suffixes ("-ev67") and anchored
+        // hyphenless forms ("ev67") used by real cpuinfo/GNU tokens such as
+        // alphaev67, alphapca56, coldfire5206, and loongson3a1000.
+        set sbo_msa_body to suffix
+        if text.starts_with(suffix, "-") then
+            set sbo_msa_body to text.slice(suffix, 1, length(suffix) - 1)
+        end
+        if length(sbo_msa_body) is 0 then
+            give back no
+        end
+        if _sbo_text_is_digits(sbo_msa_body) then
+            give back yes
+        end
+        for each sbo_msa_item in allowed
+            if sbo_msa_body is sbo_msa_item then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to _sbo_token_has_prefix(tok, prefix, mode)
+        if tok is prefix then
+            give back yes
+        end
+        if length(tok) > length(prefix) and text.starts_with(tok, prefix) then
+            set sbo_thp_suffix to text.slice(tok, length(prefix), length(tok) - length(prefix))
+            if mode is "sun4" then
+                if sbo_thp_suffix is "c" or sbo_thp_suffix is "m" or sbo_thp_suffix is "u" or sbo_thp_suffix is "v" then
+                    give back yes
+                end
+            else if mode is "alpha" then
+                if _sbo_mode_suffix_allowed(sbo_thp_suffix, ["ev4", "ev45", "ev5", "ev56", "ev6", "ev67", "ev68", "ev7", "ev8", "pca56", "pca57", "tsunami", "generic"]) then
+                    give back yes
+                end
+            else if mode is "coldfire" then
+                if _sbo_mode_suffix_allowed(sbo_thp_suffix, ["v2", "v3", "v3e", "v4", "v4e", "m5206", "m5206e", "m5249", "m5272", "m5282", "m5307", "m5407", "m54455", "m5475", "m5485"]) then
+                    give back yes
+                end
+            else if mode is "loongson" then
+                if _sbo_mode_suffix_allowed(sbo_thp_suffix, ["1", "1a", "1b", "1c", "2", "2e", "2f", "2h", "2k", "3", "3a", "3b", "3c", "3d", "3e", "3a1000", "3a2000", "3a3000", "3a4000", "3a5000", "3a6000", "3b1000", "3b1500", "3c5000", "3c5000l", "2k1000", "2k0500", "2p0500"]) then
+                    give back yes
+                end
+            else if mode is "m68k" then
+                if _sbo_text_is_digits(sbo_thp_suffix) and length(sbo_thp_suffix) >= 2 and length(sbo_thp_suffix) <= 3 then
+                    give back yes
+                end
+            else if mode is "mips" then
+                if _sbo_mips_suffix_valid(sbo_thp_suffix) then
+                    give back yes
+                end
+            else if mode is "loongarch" then
+                if _sbo_text_is_digits(sbo_thp_suffix) and length(sbo_thp_suffix) <= 2 then
+                    give back yes
+                end
+            else if mode is "riscv" then
+                if _sbo_riscv_suffix_valid(prefix, sbo_thp_suffix) then
+                    give back yes
+                end
+            end
+        end
+        give back no
+    end
+
+    to _sbo_tokens_has_prefix(tokens, prefix, mode)
+        // Fully anchored prefix token match over pre-tokenized input: prefix
+        // alone or an explicitly validated architecture/numeric suffix.
+        // Arbitrary trailing text such as alphabet, sun4evil, 68000junk, or
+        // rv64spoof never matches.
+        for each sbo_thpt_tok in tokens
+            if _sbo_token_has_prefix(sbo_thpt_tok, prefix, mode) then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to _sbo_value_has_prefix_token(value, prefix, mode)
+        give back _sbo_tokens_has_prefix(_sbo_split_tokens(value), prefix, mode)
+    end
+
+    to _sbo_order_from_version_text(raw)
+        // /proc/version is kernel-generated. Parse only the bounded first line
+        // and only parenthesized build/compiler fields (where the kernel build
+        // machine triplet lives), anchoring to an actual machine token instead
+        // of scanning arbitrary free text. Token and piece counts are capped and
+        // any overflow fails closed as unknown.
+        if raw is nothing then
+            give back nothing
+        end
+        if not is_text(raw) then
+            give back "conflict"
+        end
+        if length(raw) is 0 then
+            give back nothing
+        end
+        if length(raw) > _sbo_max_version_chars then
+            give back "conflict"
+        end
+        set sbo_ov_line to lowercase(raw)
+        set sbo_ov_nl to text.index_of(sbo_ov_line, "\n")
+        if sbo_ov_nl is not nothing then
+            set sbo_ov_line to text.slice(sbo_ov_line, 0, sbo_ov_nl)
+        end
+        if length(sbo_ov_line) is 0 or length(sbo_ov_line) > _sbo_max_probe_line_chars then
+            give back "conflict"
+        end
+        if not text.contains(sbo_ov_line, "(") then
+            give back nothing
+        end
+        set sbo_ov_pieces to text.split(sbo_ov_line, "(")
+        if length(sbo_ov_pieces) > _sbo_max_probe_pieces + 1 then
+            give back "conflict"
+        end
+        set sbo_ov_little to no
+        set sbo_ov_big to no
+        set sbo_ov_tokens_seen to 0
+        set sbo_ov_piece_index to 1
+        while sbo_ov_piece_index < length(sbo_ov_pieces)
+            set sbo_ov_piece to sbo_ov_pieces[sbo_ov_piece_index]
+            set sbo_ov_close to text.index_of(sbo_ov_piece, ")")
+            if sbo_ov_close is not nothing then
+                set sbo_ov_piece to text.slice(sbo_ov_piece, 0, sbo_ov_close)
+            end
+            set sbo_ov_tokens to text.split(sbo_ov_piece, " ")
+            for each sbo_ov_raw_token in sbo_ov_tokens
+                set sbo_ov_norm to _sbo_clean_token(sbo_ov_raw_token)
+                if length(sbo_ov_norm) > 0 then
+                    set sbo_ov_tokens_seen to sbo_ov_tokens_seen + 1
+                    if sbo_ov_tokens_seen > _sbo_max_probe_tokens then
+                        give back "conflict"
+                    end
+                    for each sbo_ov_small in ["x86_64", "amd64", "i386", "i486", "i586", "i686", "aarch64", "armv5l", "armv6l", "armv7l", "armv8l", "armv9l", "arm", "ppc64le", "powerpc64le", "riscv32", "riscv64", "loongarch32", "loongarch64", "mipsel", "mips64el", "mips64n32el", "mipsn32el", "sh4", "alpha", "ia64"]
+                        if _sbo_text_has_arch(sbo_ov_norm, sbo_ov_small) then
+                            set sbo_ov_little to yes
+                        end
+                    end
+                    for each sbo_ov_large in ["s390", "s390x", "sparc", "sparc64", "hppa", "hppa64", "parisc", "parisc64", "m68k", "sh4eb", "armeb", "armv5b", "armv6b", "armv7b", "armv8b", "armv9b", "aarch64_be", "ppc64", "powerpc", "powerpc64"]
+                        if _sbo_text_has_arch(sbo_ov_norm, sbo_ov_large) then
+                            set sbo_ov_big to yes
+                        end
+                    end
+                    if sbo_ov_little is yes and sbo_ov_big is yes then
+                        give back "conflict"
+                    end
+                end
+            end
+            set sbo_ov_piece_index to sbo_ov_piece_index + 1
+        end
+        if sbo_ov_little is yes then
+            give back "little"
+        end
+        if sbo_ov_big is yes then
+            give back "big"
+        end
+        give back nothing
+    end
+
+    to _sbo_order_from_cpuinfo_text(raw)
+        // Kernel-generated /proc/cpuinfo fields. Parse key: value lines and
+        // only trust actual machine fields (vendor_id, machine, cpu, cpu model,
+        // system type, isa, CPU architecture, Features). Free text in model
+        // names, flags, or comments can never flip the result. Input size,
+        // scanned line count, and line length are capped; scanning exits early
+        // on a conflict and over-limit input fails closed.
+        if raw is nothing then
+            give back nothing
+        end
+        if not is_text(raw) then
+            give back "conflict"
+        end
+        if length(raw) is 0 then
+            give back nothing
+        end
+        if length(raw) > _sbo_max_cpuinfo_chars then
+            give back "conflict"
+        end
+        set sbo_oc_scan to lowercase(raw)
+        // Raw length was already capped at _sbo_max_cpuinfo_chars above, so
+        // the scan never needs a second truncation guard.
+        // Enforce the line cap before splitting so a newline flood cannot
+        // allocate an unbounded list only to be truncated afterwards.
+        if text.count(sbo_oc_scan, "\n") + 1 > _sbo_max_cpuinfo_lines then
+            give back "conflict"
+        end
+        set sbo_oc_lines to text.split(sbo_oc_scan, "\n")
+        set sbo_oc_limit to length(sbo_oc_lines)
+        set sbo_oc_little to no
+        set sbo_oc_big to no
+        set sbo_oc_line_poisoned to no
+        set sbo_oc_index to 0
+        while sbo_oc_index < sbo_oc_limit
+            set sbo_oc_line to sbo_oc_lines[sbo_oc_index]
+            if length(sbo_oc_line) > _sbo_max_probe_line_chars then
+                // An overlong line is poisoned evidence, never silently
+                // skipped: another valid source must not mask the anomaly.
+                set sbo_oc_line_poisoned to yes
+            end
+            if length(sbo_oc_line) > 0 and length(sbo_oc_line) <= _sbo_max_probe_line_chars then
+                set sbo_oc_colon to text.index_of(sbo_oc_line, ":")
+                if sbo_oc_colon is not nothing then
+                    set sbo_oc_key to trim(text.slice(sbo_oc_line, 0, sbo_oc_colon))
+                    set sbo_oc_val to trim(text.slice(sbo_oc_line, sbo_oc_colon + 1, length(sbo_oc_line) - sbo_oc_colon - 1))
+                    // Tokenize the field value once; every candidate check below
+                    // scans this single list instead of re-splitting the value.
+                    set sbo_oc_toks to _sbo_split_tokens(sbo_oc_val)
+                    if sbo_oc_key is "vendor_id" then
+                        if _sbo_tokens_has_token(sbo_oc_toks, "authenticamd") or _sbo_tokens_has_token(sbo_oc_toks, "genuineintel") or _sbo_tokens_has_token(sbo_oc_toks, "hygon") then
+                            set sbo_oc_little to yes
+                        end
+                        if _sbo_tokens_has_token(sbo_oc_toks, "ibm/s390") or _sbo_tokens_has_token(sbo_oc_toks, "s390") or _sbo_tokens_has_token(sbo_oc_toks, "s390x") then
+                            set sbo_oc_big to yes
+                        end
+                    else if sbo_oc_key is "machine" or sbo_oc_key is "platform" then
+                        if _sbo_tokens_has_token(sbo_oc_toks, "s390") or _sbo_tokens_has_token(sbo_oc_toks, "s390x") then
+                            set sbo_oc_big to yes
+                        end
+                        if _sbo_tokens_has_token(sbo_oc_toks, "aarch64_be") then
+                            set sbo_oc_big to yes
+                        end
+                        if _sbo_tokens_has_token(sbo_oc_toks, "aarch64") or _sbo_tokens_has_token(sbo_oc_toks, "arm64") then
+                            set sbo_oc_little to yes
+                        end
+                        if _sbo_tokens_has_token(sbo_oc_toks, "ppc64le") or _sbo_tokens_has_token(sbo_oc_toks, "powerpc64le") then
+                            set sbo_oc_little to yes
+                        end
+                        if _sbo_tokens_has_token(sbo_oc_toks, "ppc64") or _sbo_tokens_has_token(sbo_oc_toks, "powerpc") or _sbo_tokens_has_token(sbo_oc_toks, "powerpc64") or _sbo_tokens_has_token(sbo_oc_toks, "m68k") then
+                            set sbo_oc_big to yes
+                        end
+                        set sbo_oc_mips to _sbo_mips_endian(sbo_oc_val, "machine")
+                        if sbo_oc_mips is "conflict" then
+                            give back "conflict"
+                        end
+                        if sbo_oc_mips is "little" then
+                            set sbo_oc_little to yes
+                        end
+                        if sbo_oc_mips is "big" then
+                            set sbo_oc_big to yes
+                        end
+                    else if sbo_oc_key is "cpu" then
+                        if _sbo_tokens_has_token(sbo_oc_toks, "aarch64_be") or _sbo_tokens_has_token(sbo_oc_toks, "armeb") or _sbo_tokens_has_token(sbo_oc_toks, "sh4eb") then
+                            set sbo_oc_big to yes
+                        end
+                        if _sbo_tokens_has_token(sbo_oc_toks, "aarch64") or _sbo_tokens_has_token(sbo_oc_toks, "arm64") or _sbo_tokens_has_token(sbo_oc_toks, "riscv64") or _sbo_tokens_has_token(sbo_oc_toks, "loongarch64") then
+                            set sbo_oc_little to yes
+                        end
+                        if _sbo_tokens_has_prefix(sbo_oc_toks, "sun4", "sun4") or _sbo_tokens_has_token(sbo_oc_toks, "sparc") then
+                            set sbo_oc_big to yes
+                        end
+                        if _sbo_tokens_has_token(sbo_oc_toks, "hppa") or _sbo_tokens_has_token(sbo_oc_toks, "parisc") or _sbo_tokens_has_token(sbo_oc_toks, "pa-risc") then
+                            set sbo_oc_big to yes
+                        end
+                        if _sbo_tokens_has_prefix(sbo_oc_toks, "alpha", "alpha") then
+                            set sbo_oc_little to yes
+                        end
+                        if _sbo_tokens_has_token(sbo_oc_toks, "ppc64le") or _sbo_tokens_has_token(sbo_oc_toks, "powerpc64le") then
+                            set sbo_oc_little to yes
+                        end
+                        if _sbo_tokens_has_token(sbo_oc_toks, "ppc64") or _sbo_tokens_has_token(sbo_oc_toks, "powerpc") or _sbo_tokens_has_token(sbo_oc_toks, "powerpc64") then
+                            set sbo_oc_big to yes
+                        end
+                        if _sbo_tokens_has_token(sbo_oc_toks, "m68k") or _sbo_tokens_has_prefix(sbo_oc_toks, "680", "m68k") or _sbo_tokens_has_prefix(sbo_oc_toks, "coldfire", "coldfire") then
+                            set sbo_oc_big to yes
+                        end
+                        set sbo_oc_mips to _sbo_mips_endian(sbo_oc_val, "cpu")
+                        if sbo_oc_mips is "conflict" then
+                            give back "conflict"
+                        end
+                        if sbo_oc_mips is "little" then
+                            set sbo_oc_little to yes
+                        end
+                        if sbo_oc_mips is "big" then
+                            set sbo_oc_big to yes
+                        end
+                    else if sbo_oc_key is "model name" then
+                        set sbo_oc_arm to _sbo_arm_model_endian(sbo_oc_val)
+                        if sbo_oc_arm is "conflict" then
+                            give back "conflict"
+                        end
+                        if sbo_oc_arm is "little" then
+                            set sbo_oc_little to yes
+                        end
+                        if sbo_oc_arm is "big" then
+                            set sbo_oc_big to yes
+                        end
+                    else if sbo_oc_key is "cpu model" then
+                        if _sbo_tokens_has_token(sbo_oc_toks, "hppa") or _sbo_tokens_has_token(sbo_oc_toks, "parisc") or _sbo_tokens_has_token(sbo_oc_toks, "pa-risc") or _sbo_tokens_has_prefix(sbo_oc_toks, "sun4", "sun4") or _sbo_tokens_has_token(sbo_oc_toks, "sparc") or _sbo_tokens_has_token(sbo_oc_toks, "sparc64") or _sbo_tokens_has_token(sbo_oc_toks, "ultrasparc") then
+                            set sbo_oc_big to yes
+                        end
+                        set sbo_oc_mips to _sbo_mips_endian(sbo_oc_val, "cpu model")
+                        if sbo_oc_mips is "conflict" then
+                            give back "conflict"
+                        end
+                        if sbo_oc_mips is "little" then
+                            set sbo_oc_little to yes
+                        end
+                        if sbo_oc_mips is "big" then
+                            set sbo_oc_big to yes
+                        end
+                    else if sbo_oc_key is "system type" then
+                        if _sbo_tokens_has_prefix(sbo_oc_toks, "loongarch", "loongarch") or _sbo_tokens_has_prefix(sbo_oc_toks, "loongson", "loongson") then
+                            set sbo_oc_little to yes
+                        end
+                        if _sbo_tokens_has_prefix(sbo_oc_toks, "sun4", "sun4") or _sbo_tokens_has_token(sbo_oc_toks, "sparc") or _sbo_tokens_has_token(sbo_oc_toks, "sparc64") or _sbo_tokens_has_token(sbo_oc_toks, "ultrasparc") then
+                            set sbo_oc_big to yes
+                        end
+                        set sbo_oc_mips to _sbo_mips_endian(sbo_oc_val, "system type")
+                        if sbo_oc_mips is "conflict" then
+                            give back "conflict"
+                        end
+                        if sbo_oc_mips is "little" then
+                            set sbo_oc_little to yes
+                        end
+                        if sbo_oc_mips is "big" then
+                            set sbo_oc_big to yes
+                        end
+                    else if sbo_oc_key is "isa" then
+                        if _sbo_tokens_has_prefix(sbo_oc_toks, "rv32", "riscv") or _sbo_tokens_has_prefix(sbo_oc_toks, "rv64", "riscv") or _sbo_tokens_has_prefix(sbo_oc_toks, "loongarch", "loongarch") then
+                            set sbo_oc_little to yes
+                        end
+                        set sbo_oc_mips to _sbo_mips_endian(sbo_oc_val, "isa")
+                        if sbo_oc_mips is "conflict" then
+                            give back "conflict"
+                        end
+                        if sbo_oc_mips is "little" then
+                            set sbo_oc_little to yes
+                        end
+                        if sbo_oc_mips is "big" then
+                            set sbo_oc_big to yes
+                        end
+                    else if sbo_oc_key is "cpu architecture" then
+                        // ARM CPU architecture (for example "8") is shared by
+                        // little-endian aarch64 and big-endian aarch64_be, so
+                        // it is never authoritative endianness evidence. It is
+                        // retained for explicit ARM32 model-name corroboration
+                        // only; on stock ARM64 the kernel version triplet must
+                        // disambiguate aarch64 from aarch64_be.
+                        set sbo_oc_ignored to sbo_oc_val
+                    else if sbo_oc_key is "cpu implementer" then
+                        // "0x41" identifies ARM Ltd. but is shared by LE and
+                        // BE ARM builds; endianness still comes from the model
+                        // platform token (ARM32) or kernel triplet (ARM64).
+                        set sbo_oc_ignored to sbo_oc_val
+                    end
+                end
+            end
+            if sbo_oc_little is yes and sbo_oc_big is yes then
+                give back "conflict"
+            end
+            set sbo_oc_index to sbo_oc_index + 1
+        end
+        if sbo_oc_line_poisoned is yes then
+            // Overlong-line or over-limit evidence is never silently
+            // dropped: it poisons the source so another source cannot mask
+            // ambiguity.
+            give back "conflict"
+        end
+        // Generic MIPS/MIPS64 ISA and model text is endianness-neutral and
+        // never promoted to big: mipsel kernels report the same fields, so
+        // missing or ambiguous explicit markers fail closed as unknown.
+        // Fail closed: ARM feature flags (e.g. asimd, which big-endian
+        // aarch64_be also reports) and generic model/flag field presence are
+        // not authoritative endianness evidence. Unrecognized signatures stay
+        // unknown instead of being inferred little-endian.
+        if sbo_oc_little is yes and sbo_oc_big is yes then
+            give back "conflict"
+        end
+        if sbo_oc_little is yes then
+            give back "little"
+        end
+        if sbo_oc_big is yes then
+            give back "big"
+        end
+        give back nothing
+    end
+
+    to native_order_from_evidence(version_text, cpuinfo_text, untrusted_maps_text)
+        // Pure, I/O-free evidence classifier shared with adversarial tests.
+        // Returns "little", "big", "conflict", or "unknown". Inputs are
+        // TRUSTED kernel-generated evidence (for example /proc/version and
+        // /proc/cpuinfo contents), never untrusted user data: the anchored
+        // parser is bounded and rejects malformed fields, but callers must not
+        // treat it as a security boundary for arbitrary untrusted text. Only
+        // anchored kernel machine fields (version machine token and cpuinfo
+        // machine fields) are trusted. Any source-level conflict, overflow, or
+        // ambiguity propagates as "conflict" and can never be masked by the
+        // other source. The third argument is accepted solely so tests can
+        // prove map-path evidence is ignored.
+        set sbo_ne_version to _sbo_order_from_version_text(version_text)
+        set sbo_ne_cpuinfo to _sbo_order_from_cpuinfo_text(cpuinfo_text)
+        if sbo_ne_version is "conflict" or sbo_ne_cpuinfo is "conflict" then
+            give back "conflict"
+        end
+        if sbo_ne_version is "little" and sbo_ne_cpuinfo is "big" then
+            give back "conflict"
+        end
+        if sbo_ne_version is "big" and sbo_ne_cpuinfo is "little" then
+            give back "conflict"
+        end
+        if sbo_ne_version is "little" or sbo_ne_cpuinfo is "little" then
+            give back "little"
+        end
+        if sbo_ne_version is "big" or sbo_ne_cpuinfo is "big" then
+            give back "big"
+        end
+        give back "unknown"
+    end
+
+    to native_order_from_platform(platform_name, version_text, cpuinfo_text, untrusted_maps_text)
+        // Pure cross-platform diagnostic: Windows selects little-endian from
+        // the compiled runtime path-separator contract; Linux applies the
+        // anchored evidence classifier with conflict propagation. Darwin and
+        // BSD have no OS-only fallback (Darwin has historically shipped both
+        // byte orders and BSD supports both), so supplied kernel evidence must
+        // decide and missing evidence fails closed as "unknown". The third
+        // argument is ignored so callers and tests can prove map-path spoof
+        // resistance.
+        if not is_text(platform_name) then
+            give back "unknown"
+        end
+        set sbo_np_name to lowercase(trim(platform_name))
+        // Emulated platform scenarios fail closed: under user-mode emulation
+        // or translation layers the host kernel evidence can describe a
+        // different byte order from the guest process, so never guess.
+        for each sbo_np_emu in ["qemu", "qemu-user", "qemu-system", "rosetta", "box64", "box86", "fex", "wine"]
+            if sbo_np_name is sbo_np_emu or text.starts_with(sbo_np_name, sbo_np_emu + "-") then
+                give back "unknown"
+            end
+        end
+        if sbo_np_name is "windows" then
+            give back "little"
+        end
+        if sbo_np_name is "linux" then
+            give back native_order_from_evidence(version_text, cpuinfo_text, untrusted_maps_text)
+        end
+        if sbo_np_name is "darwin" or sbo_np_name is "macos" or sbo_np_name is "osx" or sbo_np_name is "freebsd" or sbo_np_name is "openbsd" or sbo_np_name is "netbsd" or sbo_np_name is "dragonfly" then
+            // No OS-only fallback on Darwin/BSD: supplied kernel evidence must
+            // decide; an OS-only guess would be unsound. Conflicts propagate
+            // and missing evidence fails closed.
+            set sbo_np_ev to native_order_from_evidence(version_text, cpuinfo_text, untrusted_maps_text)
+            if sbo_np_ev is "conflict" then
+                give back "conflict"
+            end
+            if sbo_np_ev is "big" then
+                give back "big"
+            end
+            if sbo_np_ev is "little" then
+                give back "little"
+            end
+            give back "unknown"
+        end
+        give back "unknown"
+    end
+
+    to _sbo_runtime_text_has_emulator(raw)
+        // Anchored token classifier over runtime execution evidence and maps
+        // pathnames. Emulator markers are only ever negative evidence: finding
+        // one fails closed as unknown, while absence proves nothing. Tokens
+        // are split on path/list separators after lowercasing so common names
+        // such as "/usr/bin/qemu-x86_64", "box64_2", "FEX_emulator" or
+        // "wine64-preloader" cannot hide behind prefixes or suffixes.
+        if not is_text(raw) then
+            give back no
+        end
+        if length(raw) is 0 then
+            give back no
+        end
+        set sbo_rt_lower to lowercase(raw)
+        // Tokenize on ANY non-alphanumeric boundary so unlisted separators such
+        // as "~", "@", "#", "%", or "!" cannot hide a prefixed emulator token.
+        // Tokenize with the native regex splitter so the whole input is
+        // scanned in one linear pass. A manual character-by-character scan
+        // would be slow and could exceed the runtime loop-iteration cap on a
+        // max-size single token within the maps limit.
+        set sbo_rt_tokens to regex.split(sbo_rt_lower, "[^a-z0-9]+")
+        set sbo_rt_count to 0
+        for each sbo_rt_token in sbo_rt_tokens
+            if length(sbo_rt_token) > 0 then
+                set sbo_rt_count to sbo_rt_count + 1
+                if sbo_rt_count > _sbo_max_runtime_marker_tokens then
+                    give back yes
+                end
+                for each sbo_rt_emu in ["qemu", "rosetta", "oahd", "box64", "box86", "fex", "wine"]
+                    // Prefix matching is intentional over-matching: an `fex`-prefixed
+                    // user binary is negative-only evidence, so a false positive degrades
+                    // native detection to fail-closed unknown rather than guessing wrong.
+                    if sbo_rt_token is sbo_rt_emu or text.starts_with(sbo_rt_token, sbo_rt_emu) then
+                        give back yes
+                    end
+                end
+            end
+        end
+        give back no
+    end
+
+    to native_order_from_runtime_evidence(platform_name, version_text, cpuinfo_text, execution_markers_text, untrusted_maps_text)
+        // Pure runtime-evidence classifier shared with tests. Runtime execution
+        // markers (readlink /proc/self/exe and /proc/self/comm) and actual
+        // /proc/self/maps pathnames are checked only for anchored emulator
+        // tokens; any match fails closed as "unknown" so host kernel evidence
+        // cannot return host endianness for an emulated guest. Absence of
+        // emulator markers proves nothing, and map pathnames still never
+        // contribute positive architecture evidence.
+        if not is_text(platform_name) then
+            give back "unknown"
+        end
+        if execution_markers_text is not nothing then
+            if not is_text(execution_markers_text) then
+                give back "unknown"
+            end
+            if length(execution_markers_text) > _sbo_max_runtime_marker_chars then
+                give back "unknown"
+            end
+            if _sbo_runtime_text_has_emulator(execution_markers_text) then
+                give back "unknown"
+            end
+        end
+        if untrusted_maps_text is not nothing then
+            if not is_text(untrusted_maps_text) then
+                give back "unknown"
+            end
+            if length(untrusted_maps_text) > _sbo_max_maps_chars then
+                give back "unknown"
+            end
+            if _sbo_runtime_text_has_emulator(untrusted_maps_text) then
+                give back "unknown"
+            end
+        end
+        give back native_order_from_platform(platform_name, version_text, cpuinfo_text, nothing)
+    end
+
+    to _sbo_validate_maps_text(raw)
+        // Structural bounds only. /proc/self/maps pathnames come from the
+        // mutable rootfs and are attacker-controlled, so they are never parsed
+        // here as architecture proof or positive emulator evidence. Runtime
+        // marker rejection uses a separate negative-only token check. Oversized, malformed, or
+        // flood inputs fail closed as "conflict"; absent/empty input is
+        // "unknown"; otherwise "valid".
+        if raw is nothing then
+            give back "unknown"
+        end
+        if not is_text(raw) then
+            give back "conflict"
+        end
+        if length(raw) is 0 then
+            give back "unknown"
+        end
+        if length(raw) > _sbo_max_maps_chars then
+            give back "conflict"
+        end
+        if text.count(raw, "\n") + 1 > _sbo_max_maps_lines then
+            give back "conflict"
+        end
+        for each sbo_vm_line in text.split(raw, "\n")
+            if length(sbo_vm_line) > _sbo_max_maps_line_chars then
+                give back "conflict"
+            end
+        end
+        give back "valid"
+    end
+
+    to _sbo_order_from_process_maps_text(raw)
+        // Pure, non-authoritative diagnostic for /proc/self/maps-shaped text.
+        // Runtime native-order detection never consults this source. Because
+        // rootfs pathnames (including /lib and /usr/lib) are mutable and can be
+        // forged by any process, no pathname is trusted as architecture proof
+        // or emulator evidence; only structural bounds are enforced. Valid
+        // maps therefore return "unknown" instead of letting attacker-created
+        // mmap paths spoof or block detection.
+        set sbo_mp_check to _sbo_validate_maps_text(raw)
+        if sbo_mp_check is "conflict" then
+            give back "conflict"
+        end
+        give back "unknown"
+    end
+
+    to native_order_from_process_maps(maps_text)
+        // Pure non-authoritative diagnostic mirror of the fail-closed mapping
+        // classifier. Never used by the native read/write APIs.
+        give back _sbo_order_from_process_maps_text(maps_text)
+    end
+
+    to _sbo_process_maps_proves_order(order, raw)
+        // Fail-closed proof classifier. /proc/self/maps pathnames are mutable
+        // rootfs strings, so neither trusted-looking prefixes (/lib,
+        // /usr/lib, /lib64) nor executable/emulator tokens in a pathname can
+        // prove architecture or rule out a renamed dynamic emulator. Only
+        // structural bounds are checked; valid maps never return "proven" and
+        // callers must fail closed ("unknown"). Malformed/oversized maps
+        // propagate "conflict".
+        if order is not "little" and order is not "big" then
+            give back "unknown"
+        end
+        set sbo_pm_check to _sbo_validate_maps_text(raw)
+        if sbo_pm_check is "conflict" then
+            give back "conflict"
+        end
+        give back "unknown"
+    end
+
+    to native_order_from_process_probe(version_text, cpuinfo_text, maps_text)
+        // Pure end-to-end probe classifier: kernel evidence must resolve an
+        // order and maps must pass structural bounds. Since map pathnames are
+        // mutable rootfs data and cannot authenticate an executable, a valid
+        // maps snapshot fails closed as "unknown" (including renamed dynamic
+        // emulators whose host loader looks little-endian, and token-less
+        // dynamic-loader/static environments). Conflicts in kernel evidence or
+        // malformed maps still propagate as "conflict".
+        // Validate maps unconditionally before classifying kernel evidence so
+        // malformed/oversized/non-text maps always propagate "conflict" even
+        // when the kernel evidence itself is absent or unknown.
+        set sbo_np_maps_check to _sbo_validate_maps_text(maps_text)
+        if sbo_np_maps_check is "conflict" then
+            give back "conflict"
+        end
+        set sbo_np_evidence to native_order_from_evidence(version_text, cpuinfo_text, nothing)
+        if sbo_np_evidence is "conflict" then
+            give back "conflict"
+        end
+        if sbo_np_evidence is "little" or sbo_np_evidence is "big" then
+            set sbo_np_proof to _sbo_process_maps_proves_order(sbo_np_evidence, maps_text)
+            if sbo_np_proof is "conflict" then
+                give back "conflict"
+            end
+        end
+        give back "unknown"
+    end
+
+    to _sbo_native_from_platform()
+        // Windows contract: the compiled runtime path separator is a backslash
+        // and all supported Windows targets are little-endian.
+        try
+            if to_text(path_join("a", "b")) is "a\\b" then
+                give back yes
+            end
+        catch sbo_np_windows_problem
+            set sbo_np_windows_problem to nothing
+        end
+        // Fail closed on every procfs-based platform. Kernel proc files
+        // describe the host execution domain, not the guest process domain, so
+        // a renamed user-mode emulator with tokenless paths would receive the
+        // wrong host order. There is no positively authenticated process-arch
+        // source available here, and unbounded proc files must not be read, so
+        // native order is reported as unknown instead of guessed.
+        give back nothing
+    end
+
+    to _sbo_detect_native_little()
+        if _sbo_native_probe_done is yes then
+            give back _sbo_native_probe_little
+        end
+        // Cache only successful detections; a fail-closed result is retried
+        // on the next native call rather than cached as an order.
+        set sbo_np_order to _sbo_native_from_platform()
+        if sbo_np_order is yes or sbo_np_order is no then
+            set _sbo_native_probe_done to yes
+            set _sbo_native_probe_little to sbo_np_order
+        end
+        give back sbo_np_order
+    end
+
+    to _sbo_native_little()
+        set sbo_nl_order to _sbo_detect_native_little()
+        if sbo_nl_order is nothing then
+            give back _sbo_fail("native byte order cannot be determined on this runtime")
+        end
+        give back sbo_nl_order
+    end
+
+    to read_u8(data, offset)
+        give back _sbo_read(data, offset, 1, yes, no, "read_u8")
+    end
+
+    to read_i8(data, offset)
+        give back _sbo_read(data, offset, 1, yes, yes, "read_i8")
+    end
+
+    to read_u16_le(data, offset)
+        give back _sbo_read(data, offset, 2, yes, no, "read_u16_le")
+    end
+
+    to read_u16_be(data, offset)
+        give back _sbo_read(data, offset, 2, no, no, "read_u16_be")
+    end
+
+    to read_u16_native(data, offset)
+        give back _sbo_read(data, offset, 2, "native", no, "read_u16_native")
+    end
+
+    to read_u32_le(data, offset)
+        give back _sbo_read(data, offset, 4, yes, no, "read_u32_le")
+    end
+
+    to read_u32_be(data, offset)
+        give back _sbo_read(data, offset, 4, no, no, "read_u32_be")
+    end
+
+    to read_u32_native(data, offset)
+        give back _sbo_read(data, offset, 4, "native", no, "read_u32_native")
+    end
+
+    to read_u64_le(data, offset)
+        give back _sbo_read(data, offset, 8, yes, no, "read_u64_le")
+    end
+
+    to read_u64_be(data, offset)
+        give back _sbo_read(data, offset, 8, no, no, "read_u64_be")
+    end
+
+    to read_u64_native(data, offset)
+        give back _sbo_read(data, offset, 8, "native", no, "read_u64_native")
+    end
+
+    to read_i16_le(data, offset)
+        give back _sbo_read(data, offset, 2, yes, yes, "read_i16_le")
+    end
+
+    to read_i16_be(data, offset)
+        give back _sbo_read(data, offset, 2, no, yes, "read_i16_be")
+    end
+
+    to read_i16_native(data, offset)
+        give back _sbo_read(data, offset, 2, "native", yes, "read_i16_native")
+    end
+
+    to read_i32_le(data, offset)
+        give back _sbo_read(data, offset, 4, yes, yes, "read_i32_le")
+    end
+
+    to read_i32_be(data, offset)
+        give back _sbo_read(data, offset, 4, no, yes, "read_i32_be")
+    end
+
+    to read_i32_native(data, offset)
+        give back _sbo_read(data, offset, 4, "native", yes, "read_i32_native")
+    end
+
+    to read_i64_le(data, offset)
+        give back _sbo_read(data, offset, 8, yes, yes, "read_i64_le")
+    end
+
+    to read_i64_be(data, offset)
+        give back _sbo_read(data, offset, 8, no, yes, "read_i64_be")
+    end
+
+    to read_i64_native(data, offset)
+        give back _sbo_read(data, offset, 8, "native", yes, "read_i64_native")
+    end
+
+    to write_u8(value, target, offset)
+        set sbo_wu8_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wu8_args.value, 1, yes, no, sbo_wu8_args.target, sbo_wu8_args.offset, "write_u8")
+    end
+
+    to write_i8(value, target, offset)
+        set sbo_wi8_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wi8_args.value, 1, yes, yes, sbo_wi8_args.target, sbo_wi8_args.offset, "write_i8")
+    end
+
+    to write_u16_le(value, target, offset)
+        set sbo_wu16le_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wu16le_args.value, 2, yes, no, sbo_wu16le_args.target, sbo_wu16le_args.offset, "write_u16_le")
+    end
+
+    to write_u16_be(value, target, offset)
+        set sbo_wu16be_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wu16be_args.value, 2, no, no, sbo_wu16be_args.target, sbo_wu16be_args.offset, "write_u16_be")
+    end
+
+    to write_u16_native(value, target, offset)
+        set sbo_wu16n_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wu16n_args.value, 2, "native", no, sbo_wu16n_args.target, sbo_wu16n_args.offset, "write_u16_native")
+    end
+
+    to write_u32_le(value, target, offset)
+        set sbo_wu32le_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wu32le_args.value, 4, yes, no, sbo_wu32le_args.target, sbo_wu32le_args.offset, "write_u32_le")
+    end
+
+    to write_u32_be(value, target, offset)
+        set sbo_wu32be_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wu32be_args.value, 4, no, no, sbo_wu32be_args.target, sbo_wu32be_args.offset, "write_u32_be")
+    end
+
+    to write_u32_native(value, target, offset)
+        set sbo_wu32n_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wu32n_args.value, 4, "native", no, sbo_wu32n_args.target, sbo_wu32n_args.offset, "write_u32_native")
+    end
+
+    to write_u64_le(value, target, offset)
+        set sbo_wu64le_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wu64le_args.value, 8, yes, no, sbo_wu64le_args.target, sbo_wu64le_args.offset, "write_u64_le")
+    end
+
+    to write_u64_be(value, target, offset)
+        set sbo_wu64be_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wu64be_args.value, 8, no, no, sbo_wu64be_args.target, sbo_wu64be_args.offset, "write_u64_be")
+    end
+
+    to write_u64_native(value, target, offset)
+        set sbo_wu64n_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wu64n_args.value, 8, "native", no, sbo_wu64n_args.target, sbo_wu64n_args.offset, "write_u64_native")
+    end
+
+    to write_i16_le(value, target, offset)
+        set sbo_wi16le_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wi16le_args.value, 2, yes, yes, sbo_wi16le_args.target, sbo_wi16le_args.offset, "write_i16_le")
+    end
+
+    to write_i16_be(value, target, offset)
+        set sbo_wi16be_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wi16be_args.value, 2, no, yes, sbo_wi16be_args.target, sbo_wi16be_args.offset, "write_i16_be")
+    end
+
+    to write_i16_native(value, target, offset)
+        set sbo_wi16n_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wi16n_args.value, 2, "native", yes, sbo_wi16n_args.target, sbo_wi16n_args.offset, "write_i16_native")
+    end
+
+    to write_i32_le(value, target, offset)
+        set sbo_wi32le_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wi32le_args.value, 4, yes, yes, sbo_wi32le_args.target, sbo_wi32le_args.offset, "write_i32_le")
+    end
+
+    to write_i32_be(value, target, offset)
+        set sbo_wi32be_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wi32be_args.value, 4, no, yes, sbo_wi32be_args.target, sbo_wi32be_args.offset, "write_i32_be")
+    end
+
+    to write_i32_native(value, target, offset)
+        set sbo_wi32n_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wi32n_args.value, 4, "native", yes, sbo_wi32n_args.target, sbo_wi32n_args.offset, "write_i32_native")
+    end
+
+    to write_i64_le(value, target, offset)
+        set sbo_wi64le_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wi64le_args.value, 8, yes, yes, sbo_wi64le_args.target, sbo_wi64le_args.offset, "write_i64_le")
+    end
+
+    to write_i64_be(value, target, offset)
+        set sbo_wi64be_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wi64be_args.value, 8, no, yes, sbo_wi64be_args.target, sbo_wi64be_args.offset, "write_i64_be")
+    end
+
+    to write_i64_native(value, target, offset)
+        set sbo_wi64n_args to _sbo_write_args(value, target, offset)
+        give back _sbo_write(sbo_wi64n_args.value, 8, "native", yes, sbo_wi64n_args.target, sbo_wi64n_args.offset, "write_i64_native")
+    end
+
+    to write_u8_into(value, target, offset)
+        _sbo_check_into_args("write_u8_into", target, offset)
+        give back _sbo_write(value, 1, yes, no, target, offset, "write_u8_into")
+    end
+
+    to write_u8_at(value, offset)
+        _sbo_check_at_offset("write_u8_at", offset)
+        give back _sbo_write(value, 1, yes, no, nothing, offset, "write_u8_at")
+    end
+
+    to write_i8_into(value, target, offset)
+        _sbo_check_into_args("write_i8_into", target, offset)
+        give back _sbo_write(value, 1, yes, yes, target, offset, "write_i8_into")
+    end
+
+    to write_i8_at(value, offset)
+        _sbo_check_at_offset("write_i8_at", offset)
+        give back _sbo_write(value, 1, yes, yes, nothing, offset, "write_i8_at")
+    end
+
+    to write_u16_le_into(value, target, offset)
+        _sbo_check_into_args("write_u16_le_into", target, offset)
+        give back _sbo_write(value, 2, yes, no, target, offset, "write_u16_le_into")
+    end
+
+    to write_u16_le_at(value, offset)
+        _sbo_check_at_offset("write_u16_le_at", offset)
+        give back _sbo_write(value, 2, yes, no, nothing, offset, "write_u16_le_at")
+    end
+
+    to write_u16_be_into(value, target, offset)
+        _sbo_check_into_args("write_u16_be_into", target, offset)
+        give back _sbo_write(value, 2, no, no, target, offset, "write_u16_be_into")
+    end
+
+    to write_u16_be_at(value, offset)
+        _sbo_check_at_offset("write_u16_be_at", offset)
+        give back _sbo_write(value, 2, no, no, nothing, offset, "write_u16_be_at")
+    end
+
+    to write_u16_native_into(value, target, offset)
+        _sbo_check_into_args("write_u16_native_into", target, offset)
+        give back _sbo_write(value, 2, "native", no, target, offset, "write_u16_native_into")
+    end
+
+    to write_u16_native_at(value, offset)
+        _sbo_check_at_offset("write_u16_native_at", offset)
+        give back _sbo_write(value, 2, "native", no, nothing, offset, "write_u16_native_at")
+    end
+
+    to write_i16_le_into(value, target, offset)
+        _sbo_check_into_args("write_i16_le_into", target, offset)
+        give back _sbo_write(value, 2, yes, yes, target, offset, "write_i16_le_into")
+    end
+
+    to write_i16_le_at(value, offset)
+        _sbo_check_at_offset("write_i16_le_at", offset)
+        give back _sbo_write(value, 2, yes, yes, nothing, offset, "write_i16_le_at")
+    end
+
+    to write_i16_be_into(value, target, offset)
+        _sbo_check_into_args("write_i16_be_into", target, offset)
+        give back _sbo_write(value, 2, no, yes, target, offset, "write_i16_be_into")
+    end
+
+    to write_i16_be_at(value, offset)
+        _sbo_check_at_offset("write_i16_be_at", offset)
+        give back _sbo_write(value, 2, no, yes, nothing, offset, "write_i16_be_at")
+    end
+
+    to write_i16_native_into(value, target, offset)
+        _sbo_check_into_args("write_i16_native_into", target, offset)
+        give back _sbo_write(value, 2, "native", yes, target, offset, "write_i16_native_into")
+    end
+
+    to write_i16_native_at(value, offset)
+        _sbo_check_at_offset("write_i16_native_at", offset)
+        give back _sbo_write(value, 2, "native", yes, nothing, offset, "write_i16_native_at")
+    end
+
+    to write_u32_le_into(value, target, offset)
+        _sbo_check_into_args("write_u32_le_into", target, offset)
+        give back _sbo_write(value, 4, yes, no, target, offset, "write_u32_le_into")
+    end
+
+    to write_u32_le_at(value, offset)
+        _sbo_check_at_offset("write_u32_le_at", offset)
+        give back _sbo_write(value, 4, yes, no, nothing, offset, "write_u32_le_at")
+    end
+
+    to write_u32_be_into(value, target, offset)
+        _sbo_check_into_args("write_u32_be_into", target, offset)
+        give back _sbo_write(value, 4, no, no, target, offset, "write_u32_be_into")
+    end
+
+    to write_u32_be_at(value, offset)
+        _sbo_check_at_offset("write_u32_be_at", offset)
+        give back _sbo_write(value, 4, no, no, nothing, offset, "write_u32_be_at")
+    end
+
+    to write_u32_native_into(value, target, offset)
+        _sbo_check_into_args("write_u32_native_into", target, offset)
+        give back _sbo_write(value, 4, "native", no, target, offset, "write_u32_native_into")
+    end
+
+    to write_u32_native_at(value, offset)
+        _sbo_check_at_offset("write_u32_native_at", offset)
+        give back _sbo_write(value, 4, "native", no, nothing, offset, "write_u32_native_at")
+    end
+
+    to write_i32_le_into(value, target, offset)
+        _sbo_check_into_args("write_i32_le_into", target, offset)
+        give back _sbo_write(value, 4, yes, yes, target, offset, "write_i32_le_into")
+    end
+
+    to write_i32_le_at(value, offset)
+        _sbo_check_at_offset("write_i32_le_at", offset)
+        give back _sbo_write(value, 4, yes, yes, nothing, offset, "write_i32_le_at")
+    end
+
+    to write_i32_be_into(value, target, offset)
+        _sbo_check_into_args("write_i32_be_into", target, offset)
+        give back _sbo_write(value, 4, no, yes, target, offset, "write_i32_be_into")
+    end
+
+    to write_i32_be_at(value, offset)
+        _sbo_check_at_offset("write_i32_be_at", offset)
+        give back _sbo_write(value, 4, no, yes, nothing, offset, "write_i32_be_at")
+    end
+
+    to write_i32_native_into(value, target, offset)
+        _sbo_check_into_args("write_i32_native_into", target, offset)
+        give back _sbo_write(value, 4, "native", yes, target, offset, "write_i32_native_into")
+    end
+
+    to write_i32_native_at(value, offset)
+        _sbo_check_at_offset("write_i32_native_at", offset)
+        give back _sbo_write(value, 4, "native", yes, nothing, offset, "write_i32_native_at")
+    end
+
+    to write_u64_le_into(value, target, offset)
+        _sbo_check_into_args("write_u64_le_into", target, offset)
+        give back _sbo_write(value, 8, yes, no, target, offset, "write_u64_le_into")
+    end
+
+    to write_u64_le_at(value, offset)
+        _sbo_check_at_offset("write_u64_le_at", offset)
+        give back _sbo_write(value, 8, yes, no, nothing, offset, "write_u64_le_at")
+    end
+
+    to write_u64_be_into(value, target, offset)
+        _sbo_check_into_args("write_u64_be_into", target, offset)
+        give back _sbo_write(value, 8, no, no, target, offset, "write_u64_be_into")
+    end
+
+    to write_u64_be_at(value, offset)
+        _sbo_check_at_offset("write_u64_be_at", offset)
+        give back _sbo_write(value, 8, no, no, nothing, offset, "write_u64_be_at")
+    end
+
+    to write_u64_native_into(value, target, offset)
+        _sbo_check_into_args("write_u64_native_into", target, offset)
+        give back _sbo_write(value, 8, "native", no, target, offset, "write_u64_native_into")
+    end
+
+    to write_u64_native_at(value, offset)
+        _sbo_check_at_offset("write_u64_native_at", offset)
+        give back _sbo_write(value, 8, "native", no, nothing, offset, "write_u64_native_at")
+    end
+
+    to write_i64_le_into(value, target, offset)
+        _sbo_check_into_args("write_i64_le_into", target, offset)
+        give back _sbo_write(value, 8, yes, yes, target, offset, "write_i64_le_into")
+    end
+
+    to write_i64_le_at(value, offset)
+        _sbo_check_at_offset("write_i64_le_at", offset)
+        give back _sbo_write(value, 8, yes, yes, nothing, offset, "write_i64_le_at")
+    end
+
+    to write_i64_be_into(value, target, offset)
+        _sbo_check_into_args("write_i64_be_into", target, offset)
+        give back _sbo_write(value, 8, no, yes, target, offset, "write_i64_be_into")
+    end
+
+    to write_i64_be_at(value, offset)
+        _sbo_check_at_offset("write_i64_be_at", offset)
+        give back _sbo_write(value, 8, no, yes, nothing, offset, "write_i64_be_at")
+    end
+
+    to write_i64_native_into(value, target, offset)
+        _sbo_check_into_args("write_i64_native_into", target, offset)
+        give back _sbo_write(value, 8, "native", yes, target, offset, "write_i64_native_into")
+    end
+
+    to write_i64_native_at(value, offset)
+        _sbo_check_at_offset("write_i64_native_at", offset)
+        give back _sbo_write(value, 8, "native", yes, nothing, offset, "write_i64_native_at")
+    end
+
+    to native_is_little_endian()
+        give back _sbo_native_little()
+    end
+
+    to endian_name()
+        if _sbo_native_little() is yes then
+            give back "little"
+        end
+        give back "big"
+    end
+
+    export read_u8, read_i8, read_u16_le, read_u16_be, read_u16_native, read_u32_le, read_u32_be, read_u32_native, read_u64_le, read_u64_be, read_u64_native, read_i16_le, read_i16_be, read_i16_native, read_i32_le, read_i32_be, read_i32_native, read_i64_le, read_i64_be, read_i64_native, write_u8, write_i8, write_u16_le, write_u16_be, write_u16_native, write_u32_le, write_u32_be, write_u32_native, write_u64_le, write_u64_be, write_u64_native, write_i16_le, write_i16_be, write_i16_native, write_i32_le, write_i32_be, write_i32_native, write_i64_le, write_i64_be, write_i64_native, native_is_little_endian, endian_name, native_order_from_evidence, native_order_from_platform, native_order_from_runtime_evidence, native_order_from_process_maps, native_order_from_process_probe, write_u8_into, write_u8_at, write_i8_into, write_i8_at, write_u16_le_into, write_u16_le_at, write_u16_be_into, write_u16_be_at, write_u16_native_into, write_u16_native_at, write_i16_le_into, write_i16_le_at, write_i16_be_into, write_i16_be_at, write_i16_native_into, write_i16_native_at, write_u32_le_into, write_u32_le_at, write_u32_be_into, write_u32_be_at, write_u32_native_into, write_u32_native_at, write_i32_le_into, write_i32_le_at, write_i32_be_into, write_i32_be_at, write_i32_native_into, write_i32_native_at, write_u64_le_into, write_u64_le_at, write_u64_be_into, write_u64_be_at, write_u64_native_into, write_u64_native_at, write_i64_le_into, write_i64_le_at, write_i64_be_into, write_i64_be_at, write_i64_native_into, write_i64_native_at
+end
