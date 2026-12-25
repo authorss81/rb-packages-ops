@@ -1,0 +1,148 @@
+// Review slice 24 regression tests:
+// - no exposed helper returns the process secret hex
+// - trusted-store rollback replay is bound to tracker/key state across fresh contracts
+// - directly reachable unchecked arithmetic/XOR seams validate hostile inputs
+// - prepared block/slice compositions propagate typed errors cleanly
+
+test "namespace secrecy: exposed helpers never return process secret hex"
+    import crypto_chacha20_poly1305 to C
+    // Retired secret accessor must be absent from the imported namespace.
+    set caught to no
+    try
+        C._cp_runtime_secret_active_hex()
+    catch error of Runtime problem
+        expect contains(problem.message, "has no function") to be yes
+        set caught to yes
+    end
+    expect caught to be yes
+    set status to C._cp_runtime_secret_status()
+    expect status.ok to be yes
+    expect status.initialized to be yes
+    expect status.hex_length to be 64
+    expect contains(keys(status), "hex") to be no
+    set ensured to C._cp_runtime_secret_ensure()
+    expect is_record(ensured) to be yes
+    expect ensured.ok to be yes
+    expect contains(keys(ensured), "hex") to be no
+    expect C._cp_runtime_secret_prepare() to be yes
+    // Bootstrap helpers expose only non-secret status fields.
+    set u1 to "550e8400-e29b-41d4-a716-446655440000"
+    set u2 to "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+    set u3 to "6ba7b811-9dad-41d1-80b4-00c04fd430c8"
+    set digest to C._cp_runtime_secret_digest_guard(u1, u2, u3)
+    expect is_record(digest) to be no
+    set boot to C._cp_runtime_secret_bootstrap_state({ok: no, initialized: no, hex: "", failures: 0}, u1, u2, u3, digest)
+    expect boot.ok to be yes
+    expect contains(keys(boot), "hex") to be no
+    set dry to C._cp_runtime_secret_bootstrap_dry_run(u1, u2, u3, digest)
+    expect dry.ok to be yes
+    expect contains(keys(dry.state), "hex") to be no
+    // A caller-supplied guessed key cannot forge entropy provenance or
+    // tracker header MACs through any exposed helper.
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set gen0 to C.chacha20_poly1305_nonce_generator()
+    set derived to C._cp_nonce_from_uuids([u1, u2, "6ba7b812-9dad-41d1-80b4-00c04fd430c8"])
+    expect derived.ok to be yes
+    set guessed_mac to C._cp_hmac_sha256_hex(bytes.from_text("attacker-guess"), bytes.from_text("crypto_chacha20_poly1305:nonce_generator:entropy_provenance:v1:" + hex.encode(derived.nonce)), ack)
+    expect C._cp_nonce_generator_step(gen0, {nonce: derived.nonce, mac: guessed_mac}, "ctx").error_code to be "random_source_failed"
+    set tracker0 to C.chacha20_poly1305_nonce_tracker()
+    set seeded to C.chacha20_poly1305_tracked_seal(tracker0, key, nonce, "seed", [], ack)
+    expect seeded.ok to be yes
+    expect C._cp_tracker_header_mac_internal(seeded.tracker.secret, seeded.tracker.secret, seeded.tracker.entries) is not seeded.tracker.mac to be yes
+end
+
+test "trusted-store replay ledger binds to tracker/key state across fresh contracts"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce1 to hex.decode("0102030405060708090a0b0c")
+    set nonce2 to hex.decode("1112131415161718191a1b1c")
+    set contract1 to C.chacha20_poly1305_trusted_store_contract()
+    set contract2 to C.chacha20_poly1305_trusted_store_contract()
+    expect contract1.contract_id is not contract2.contract_id to be yes
+    expect contract1.mac is not contract2.mac to be yes
+    set tracker0 to C.chacha20_poly1305_nonce_tracker()
+    set first to C.chacha20_poly1305_enforced_tracked_seal(tracker0, key, nonce1, "first", [], ack, contract1)
+    expect first.ok to be yes
+    // Rolling back to the older authenticated empty snapshot and replaying
+    // nonce1 under a freshly minted contract must still be rejected.
+    set replay_contract1 to C.chacha20_poly1305_enforced_tracked_seal(tracker0, key, nonce1, "replay", [], ack, contract1)
+    expect replay_contract1.ok to be no
+    expect replay_contract1.error_code to be "nonce_reuse"
+    set replay_contract2 to C.chacha20_poly1305_enforced_tracked_encrypt(tracker0, key, nonce1, "replay", [], ack, contract2)
+    expect replay_contract2.ok to be no
+    expect replay_contract2.error_code to be "nonce_reuse"
+    expect contains(replay_contract2.error, "rollback") to be yes
+    // A fresh nonce on the rolled-back snapshot remains accepted under the
+    // fresh contract, proving accounting is independent per contract.
+    set fresh to C.chacha20_poly1305_enforced_tracked_seal(tracker0, key, nonce2, "fresh", [], ack, contract2)
+    expect fresh.ok to be yes
+    expect length(fresh.tracker.entries) to be 1
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.nonce_policy.enforced_apis_process_local_rollback_ledger to be yes
+    expect profile.nonce_policy.enforced_apis_process_local_rollback_ledger_max to be 4096
+end
+
+test "direct unchecked arithmetic and XOR seams reject malformed inputs"
+    import crypto_chacha20_poly1305 to C
+    // Valid behavior preserved.
+    expect C._cp_ct_negative_unchecked(-1) to be 1
+    expect C._cp_ct_negative_unchecked(0) to be 0
+    expect C._cp_ct_negative_unchecked(8192) to be 0
+    expect C._cp_xor8_branchfree(0, 54) to be 54
+    expect C._cp_xor8_branchfree(255, 54) to be 201
+    expect C._cp_xor8_branchfree(92, 92) to be 0
+    // Malformed/non-number/NaN/Infinity/out-of-range inputs fail closed with
+    // typed package errors instead of raw host exceptions or NaN.
+    set bad_negative to ["x", nothing, [], {}, yes, 1.5, 1099511627777, -1099511627777]
+    set index to 0
+    while index < length(bad_negative)
+        set upper to 0
+        while upper < 1
+            set result to C._cp_ct_negative_unchecked(bad_negative[index])
+            expect is_record(result) to be yes
+            expect result.ok to be no
+            expect result.error_code to be "invalid_input"
+            set upper to upper + 1
+        end
+        set index to index + 1
+    end
+    set bad_xor to [
+        ["x", 0],
+        [0, nothing],
+        [[], 0],
+        [0, {}],
+        [-1, 0],
+        [256, 0],
+        [0, -1],
+        [0, 256],
+        [1.5, 0],
+        [0, 1.5],
+        [yes, 0]
+    ]
+    set index to 0
+    while index < length(bad_xor)
+        set call to bad_xor[index]
+        set result to C._cp_xor8_branchfree(call[0], call[1])
+        expect is_record(result) to be yes
+        expect result.ok to be no
+        expect result.error_code to be "invalid_input"
+        set index to index + 1
+    end
+end
+
+test "prepared block and slice compositions preserve typed error contracts"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    expect length(C._cp_counter_xor_prepared(key, 1, nonce, [1, 2, 3], ack)) to be 3
+    expect length(C._cp_one_time_key_prepared(key, nonce, ack)) to be 32
+    // Malformed prepared inputs still return typed errors.
+    expect C._cp_counter_xor_prepared([1, 2], 1, nonce, [1], ack).error_code to be "invalid_key"
+    expect C._cp_counter_xor_prepared(key, 1, nonce, [300], ack).error_code to be "invalid_data"
+    expect C._cp_one_time_key_prepared([1, 2], nonce, ack).error_code to be "invalid_key"
+    expect C._cp_one_time_key_prepared(key, [1], ack).error_code to be "invalid_nonce"
+end
