@@ -1,0 +1,223 @@
+// Review round-20 hardening regressions:
+// - dense 1 MiB one-byte VINT input is rejected by read_all_vints' output
+//   budget without allocating millions of records or poisoning the guard
+// - unknown-size sentinel records with value/value_decimal: nothing reconcile
+//   through is_unknown_size and verify_view
+// - caller secrets are additional keying over host CSPRNG entropy, never the
+//   sole capability-token entropy source
+// - global saturation fails closed without cross-scope capability eviction
+// - failed guarded mutations release ownership so later mutations succeed
+
+test "unknown-size value nothing witnesses reconcile across decode and verify"
+    import media_ebml_varint to E
+    set scope to "r20-unknown-witness"
+    set at to E.read_vint_at([255])
+    expect at.unknown to be yes
+    expect at.value to be nothing
+    expect at.value_decimal to be nothing
+    expect at.raw to be 255
+    expect at.allow_unknown to be no
+    expect E.is_unknown_size(at) to be yes
+    set view to E.buffer_view([255], {scope: scope})
+    set witness to {
+        kind: "media_ebml_varint.buffer_view",
+        token: view.token,
+        scope: scope,
+        length: 1,
+        data: [255],
+        width: at.width,
+        value: at.value,
+        value_decimal: at.value_decimal,
+        raw: at.raw,
+        raw_decimal: at.raw_decimal,
+        start: at.start,
+        offset: at.offset,
+        next: at.next,
+        end_offset: at.end_offset,
+        unknown: at.unknown,
+        is_unknown: at.is_unknown,
+        unknown_size: at.unknown_size,
+        sentinel: at.sentinel,
+        all_ones: at.all_ones,
+        marker_included: at.marker_included,
+        marker: at.marker,
+        max: at.max,
+        sentinel_value: at.sentinel_value,
+        minimal: at.minimal,
+        allow_unknown: at.allow_unknown
+    }
+    expect E.is_unknown_size(witness) to be yes
+    expect E.verify_view(witness).ok to be yes
+    expect E.verify_view(witness).verified to be yes
+    // Reader-with-allowed-unknown records carry the numeric sentinel instead.
+    set allowed to E.read_vint_at([255], 0, {allow_unknown: yes})
+    expect allowed.value is nothing to be no
+    expect E.is_unknown_size(allowed) to be yes
+    // Nil values remain rejected when they are not a sentinel-with-nothing
+    // witness, even with an unrelated raw field present.
+    set bad to {
+        kind: "media_ebml_varint.buffer_view",
+        token: view.token,
+        scope: scope,
+        length: 1,
+        data: [255],
+        width: 1,
+        value: nothing,
+        raw: 255,
+        allow_unknown: yes
+    }
+    expect E.verify_view(bad).ok to be no
+    expect E.release_view(view).released to be yes
+end
+
+test "read_all_vints rejects one megabyte of one-byte vints promptly"
+    import media_ebml_varint to E
+    // U+0080 encodes as two UTF-8 bytes [0xC2, 0x80], each starting with a
+    // set high bit and therefore a valid one-byte VINT. Doubling 19 times
+    // yields 524288 characters = 1048576 bytes of dense one-byte VINTs.
+    set encoded_text to "\u0080"
+    set step to 0
+    while step < 19
+        set encoded_text to encoded_text + encoded_text
+        set step to step + 1
+    end
+    set dense to bytes.from_text(encoded_text)
+    expect length(dense) to be 1048576
+    set before to E.registry_stats("r20-dense")
+    set caught to no
+    set message to ""
+    try
+        set ignored to E.read_all_vints(dense, {scope: "r20-dense"})
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "media_ebml_varint:") to be yes
+    expect contains(message, "output budget") to be yes
+    expect E.registry_stats("r20-dense").total is before.total to be yes
+    // Both the pure decode path and a later guarded mutation still work.
+    expect length(E.read_all_vints([128, 129, 255])) to be 3
+    set view to E.buffer_view([128, 129], {scope: "r20-dense"})
+    expect E.verify_view(view).ok to be yes
+    expect E.release_view(view).released to be yes
+end
+
+test "caller secret tokens mix host entropy and stay unique per registration"
+    import media_ebml_varint to E
+    set scope to "r20-secret-entropy"
+    // This predictable alphabet sequence satisfies the heuristic validation
+    // checks (32 distinct chars, no period) but must never determine a token
+    // on its own because host CSPRNG entropy is always mixed in.
+    set predictable to "abcdefghijklmnopqrstuvwxyz012345"
+    set first to E.buffer_view([255], {scope: scope, secret: predictable})
+    set second to E.buffer_view([255], {scope: scope, secret: predictable})
+    expect length(first.token) to be 71
+    expect contains(first.token, "mevbuf-") to be yes
+    expect first.binding is second.binding to be yes
+    expect first.token is not second.token to be yes
+    expect E.verify_view(first).verified to be yes
+    expect E.verify_view(second).verified to be yes
+    expect E.release_view(first).released to be yes
+    expect E.release_view(second).released to be yes
+end
+
+test "cross-scope saturation fails closed for views and cursors without eviction"
+    import media_ebml_varint to E
+    set secret to "caller-secret-for-deterministic-host-01"
+    set oldest_view to E.buffer_view([128, 129], {scope: "r20-sat-view-0", secret: secret})
+    set index to 1
+    while index < 512
+        set ignored_view to E.buffer_view([191], {scope: "r20-sat-view-" + to_text(index % 8), secret: secret})
+        set index to index + 1
+    end
+    expect E.registry_stats().views to be 512
+    set fresh_caught to no
+    set fresh_message to ""
+    try
+        set fresh_view to E.buffer_view([192], {scope: "r20-sat-view-fresh", secret: secret})
+    catch error of Runtime failure
+        set fresh_caught to yes
+        set fresh_message to to_text(failure.message)
+    end
+    expect fresh_caught to be yes
+    expect contains(fresh_message, "media_ebml_varint:") to be yes
+    expect E.verify_view(oldest_view).ok to be yes
+    expect E.registry_stats().views to be 512
+    set clear_index to 0
+    while clear_index < 8
+        set ignored_clear_view to E.clear_registry({scope: "r20-sat-view-" + to_text(clear_index), secret: secret})
+        set clear_index to clear_index + 1
+    end
+    expect E.registry_stats().views to be 0
+
+    set oldest_cursor to E.vint_cursor([128], {scope: "r20-sat-cursor-0", secret: secret})
+    set index to 1
+    while index < 512
+        set ignored_cursor to E.vint_cursor([128], {scope: "r20-sat-cursor-" + to_text(index % 4), secret: secret})
+        set index to index + 1
+    end
+    expect E.registry_stats().cursors to be 512
+    set cursor_caught to no
+    set cursor_message to ""
+    try
+        set fresh_cursor to E.vint_cursor([129], {scope: "r20-sat-cursor-fresh", secret: secret})
+    catch error of Runtime failure
+        set cursor_caught to yes
+        set cursor_message to to_text(failure.message)
+    end
+    expect cursor_caught to be yes
+    expect contains(cursor_message, "media_ebml_varint:") to be yes
+    expect E.cursor_next(oldest_cursor).record.value to be 0
+    expect E.registry_stats().cursors to be 512
+    set clear_index to 0
+    while clear_index < 4
+        set ignored_clear_cursor to E.clear_registry({scope: "r20-sat-cursor-" + to_text(clear_index), secret: secret})
+        set clear_index to clear_index + 1
+    end
+    expect E.registry_stats().cursors to be 0
+end
+
+test "failed guarded mutations release ownership for later calls"
+    import media_ebml_varint to E
+    set caught_bad_view to no
+    try
+        set ignored_bad_view to E.buffer_view([999])
+    catch error of Runtime failure
+        set caught_bad_view to yes
+    end
+    expect caught_bad_view to be yes
+    set caught_bad_clear to no
+    try
+        set ignored_bad_clear to E.clear_registry({scope: "r20-guard", secret: "short"})
+    catch error of Runtime failure
+        set caught_bad_clear to yes
+    end
+    expect caught_bad_clear to be yes
+    set view to E.buffer_view([128, 129], {scope: "r20-guard"})
+    expect E.verify_view(view).ok to be yes
+    set probe to E.debug_guard_probe()
+    expect probe.ok to be yes
+    expect probe.reentrant_rejected to be yes
+    expect E.read_vint_at(view, 1).value to be 1
+    expect E.release_view(view).released to be yes
+end
+
+test "raced guard begin clears ownership and later mutations proceed"
+    import media_ebml_varint to E
+    set race to E.debug_guard_race_probe()
+    expect race.ok to be yes
+    expect race.raced_rejected to be yes
+    expect race.owner_cleared to be yes
+    expect race.races is greater than 0 to be yes
+    // The failed raced begin must not poison ownership: normal guarded
+    // registration, decode, and release all proceed immediately.
+    set view to E.buffer_view([128, 129], {scope: "r20-guard-race"})
+    expect E.verify_view(view).ok to be yes
+    expect E.read_vint_at(view, 1).value to be 1
+    set probe to E.debug_guard_probe()
+    expect probe.ok to be yes
+    expect probe.reentrant_rejected to be yes
+    expect probe.races is race.races to be yes
+    expect E.release_view(view).released to be yes
+end

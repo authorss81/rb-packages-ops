@@ -1,0 +1,1397 @@
+module crypto_siphash
+    // SipHash-1-3 and SipHash-2-4 in pure Redblue.
+    //
+    // Keys are exactly 16 bytes. Message inputs are hashed as UTF-8 bytes
+    // without materializing an entire byte list for streaming text/list input.
+    // Streaming state records are opaque handles ({kind, token}). The working
+    // words, tail buffer, length and round pair live in a private module
+    // registry keyed by a random token; no key or key-word material appears
+    // in a state record, and forged or mutated state records are rejected.
+    set _sp_pow2s to [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648, 4294967296]
+    set _sp_mask32 to 4294967295
+    set _sp_two32 to 4294967296
+    // 4 KiB is deliberately small: pure interpreter SipHash is CPU-expensive
+    // and this cap prevents an input from monopolizing the VM.
+    set _sp_max_input to 4096
+    set _sp_max_safe to 9007199254740991
+    set _sp_text_chunk to 64
+    set _sp_states to []
+    set _sp_next_serial to 0
+    // Serial numbers are emitted as at most 10 decimal digits. The counter is
+    // reduced modulo _sp_serial_span before use, so it can never grow past the
+    // token parser's 10-digit bound and break every newly minted token. Reuse
+    // after a wrap is safe: lookups match the full token (serial plus random
+    // nonce), never the serial alone.
+    set _sp_serial_span to 10000000000
+    set _sp_serial_max to 9999999999
+    set _sp_max_owner_name to 64
+    // Expiry uses a logical monotonic clock derived from wall-clock seconds.
+    // The logical clock never moves backwards, and a single observation may
+    // advance it by at most _sp_max_clock_step. Forward jumps beyond that cap
+    // are kept as pending time and applied by later observations instead of
+    // being discarded, so expiry still converges while no single observation
+    // can instantly expire a legitimate long-lived stream.
+    set _sp_last_clock to 0
+    set _sp_last_wall to 0
+    set _sp_pending_clock to 0
+    set _sp_max_clock_step to 300
+    // Unforgeable module-private capability. Every registry/state helper that
+    // could leak key words, bypass validation, or forge state flow requires
+    // this token, so importers cannot invoke internal helpers even though the
+    // Redblue runtime exposes module functions by name.
+    set _sp_internal_token to "siphash-internal:" + uuid.generate()
+    // Bounded registry: expired snapshots are pruned, and both the global cap
+    // and the per-owner cap fail closed. Live snapshots are never evicted, so
+    // a caller that exhausts its own quota cannot invalidate another caller's
+    // active stream; the worst case is a catchable quota error.
+    set _sp_max_states to 128
+    set _sp_max_owner_states to 32
+    set _sp_default_ttl to 3600
+    set _sp_max_ttl to 86400
+    set _sp_max_finite to 1.7976931348623157e308
+    set _sp_neg_max_finite to 0 - 1.7976931348623157e308
+    set _sp_c0_lo to 1886610805
+    set _sp_c0_hi to 1936682341
+    set _sp_c1_lo to 1852075885
+    set _sp_c1_hi to 1685025377
+    set _sp_c2_lo to 1852142177
+    set _sp_c2_hi to 1819895653
+    set _sp_c3_lo to 2037671283
+    set _sp_c3_hi to 1952801890
+
+    to _sp_fail(reason)
+        assert(no, "crypto_siphash: " + reason)
+        give back nothing
+    end
+
+    to _sp_is_finite_number(value)
+        if not is_number(value) then
+            give back no
+        end
+        // NaN is the only value not equal to itself. Reject it and infinities
+        // with comparisons before any arithmetic (floor, subtraction, etc.).
+        if value is not value then
+            give back no
+        end
+        if value > _sp_max_finite then
+            give back no
+        end
+        if value < _sp_neg_max_finite then
+            give back no
+        end
+        give back yes
+    end
+
+    to _sp_try_whole_number(value)
+        if type_of(value) is "decimal" then
+            set sp_tw_ok to yes
+            set sp_tw_number to 0
+            try
+                set sp_tw_number to decimal.to_number(value)
+            catch sp_tw_problem
+                set sp_tw_ok to no
+            end
+            if sp_tw_ok is no then
+                give back nothing
+            end
+            if not _sp_is_finite_number(sp_tw_number) then
+                give back nothing
+            end
+            if sp_tw_number > _sp_max_safe or sp_tw_number < 0 - _sp_max_safe then
+                give back nothing
+            end
+            if sp_tw_number is not math.floor(sp_tw_number) then
+                give back nothing
+            end
+            try
+                if decimal.from_number(sp_tw_number) is not value then
+                    give back nothing
+                end
+            catch sp_tw_roundtrip_problem
+                give back nothing
+            end
+            // Canonicalize any negative-zero representation to integer zero.
+            if sp_tw_number is 0 then
+                give back 0
+            end
+            give back sp_tw_number
+        end
+        if not _sp_is_finite_number(value) then
+            give back nothing
+        end
+        if value > _sp_max_safe or value < 0 - _sp_max_safe then
+            give back nothing
+        end
+        if value is not math.floor(value) then
+            give back nothing
+        end
+        if value is 0 then
+            give back 0
+        end
+        give back value
+    end
+
+    to _sp_require_u32(value, label)
+        set sp_ru_number to _sp_try_whole_number(value)
+        if sp_ru_number is nothing then
+            _sp_fail(label + " must be a 32-bit unsigned whole number")
+        end
+        if sp_ru_number < 0 or sp_ru_number > _sp_mask32 then
+            _sp_fail(label + " must be a 32-bit unsigned whole number")
+        end
+        give back sp_ru_number
+    end
+
+    to _sp_variant_name(value)
+        if value is nothing then
+            give back nothing
+        end
+        if is_number(value) or type_of(value) is "decimal" then
+            set sp_vn_number to _sp_try_whole_number(value)
+            if sp_vn_number is nothing then
+                give back nothing
+            end
+            if sp_vn_number is 1 or sp_vn_number is 13 then
+                give back "13"
+            end
+            if sp_vn_number is 2 or sp_vn_number is 24 then
+                give back "24"
+            end
+            give back nothing
+        end
+        if not is_text(value) then
+            give back nothing
+        end
+        if length(value) > 64 then
+            give back nothing
+        end
+        set sp_vn_text to text.lowercase(text.trim(value))
+        if sp_vn_text is "13" or sp_vn_text is "1-3" or sp_vn_text is "1_3" or sp_vn_text is "sip13" or sp_vn_text is "siphash13" or sp_vn_text is "siphash-13" or sp_vn_text is "siphash-1-3" or sp_vn_text is "siphash_1_3" or sp_vn_text is "siphash 1-3" then
+            give back "13"
+        end
+        if sp_vn_text is "24" or sp_vn_text is "2-4" or sp_vn_text is "2_4" or sp_vn_text is "sip24" or sp_vn_text is "siphash24" or sp_vn_text is "siphash-24" or sp_vn_text is "siphash-2-4" or sp_vn_text is "siphash_2_4" or sp_vn_text is "siphash 2-4" then
+            give back "24"
+        end
+        give back nothing
+    end
+
+    to _sp_variant(value)
+        if value is nothing then
+            give back [2, 4]
+        end
+        set sp_v_name to _sp_variant_name(value)
+        if sp_v_name is "13" then
+            give back [1, 3]
+        end
+        if sp_v_name is "24" then
+            give back [2, 4]
+        end
+        _sp_fail("variant must be SipHash-1-3 or SipHash-2-4")
+        give back [2, 4]
+    end
+
+    to _sp_style_name(value)
+        if value is nothing then
+            give back "hex"
+        end
+        if not is_text(value) then
+            _sp_fail("output style must be text")
+        end
+        if length(value) > 64 then
+            _sp_fail("output style name is too long")
+        end
+        set sp_sn_text to text.lowercase(text.trim(value))
+        if sp_sn_text is "hex" or sp_sn_text is "hexadecimal" or sp_sn_text is "text" or sp_sn_text is "string" then
+            give back "hex"
+        end
+        if sp_sn_text is "decimal" or sp_sn_text is "dec" or sp_sn_text is "integer" or sp_sn_text is "int" or sp_sn_text is "bigint" then
+            give back "decimal"
+        end
+        // "number"/"float" are deliberately rejected: a 64-bit SipHash tag
+        // cannot be represented exactly by a float64 above 2^53.
+        if sp_sn_text is "bytes" or sp_sn_text is "big" or sp_sn_text is "big_endian" or sp_sn_text is "big-endian" or sp_sn_text is "be" or sp_sn_text is "list" then
+            give back "bytes"
+        end
+        if sp_sn_text is "little_bytes" or sp_sn_text is "little-endian" or sp_sn_text is "little_endian" or sp_sn_text is "le" then
+            give back "little_bytes"
+        end
+        if sp_sn_text is "pair" or sp_sn_text is "limbs" then
+            give back "pair"
+        end
+        if sp_sn_text is "record" or sp_sn_text is "state" then
+            give back "record"
+        end
+        _sp_fail("unknown output style")
+        give back "hex"
+    end
+
+    to _sp_require_style(value)
+        if value is nothing then
+            give back nothing
+        end
+        give back _sp_style_name(value)
+    end
+
+    to _sp_is_style(value)
+        if not is_text(value) then
+            give back no
+        end
+        if length(value) > 64 then
+            give back no
+        end
+        set sp_is_text to text.lowercase(text.trim(value))
+        if sp_is_text is "hex" or sp_is_text is "hexadecimal" or sp_is_text is "text" or sp_is_text is "string" then
+            give back yes
+        end
+        if sp_is_text is "decimal" or sp_is_text is "dec" or sp_is_text is "integer" or sp_is_text is "int" or sp_is_text is "bigint" then
+            give back yes
+        end
+        if sp_is_text is "bytes" or sp_is_text is "big" or sp_is_text is "big_endian" or sp_is_text is "big-endian" or sp_is_text is "be" or sp_is_text is "list" then
+            give back yes
+        end
+        if sp_is_text is "little_bytes" or sp_is_text is "little-endian" or sp_is_text is "little_endian" or sp_is_text is "le" then
+            give back yes
+        end
+        if sp_is_text is "pair" or sp_is_text is "limbs" or sp_is_text is "record" or sp_is_text is "state" then
+            give back yes
+        end
+        give back no
+    end
+
+    to _sp_validate_byte_list(value, label)
+        if not is_list(value) then
+            _sp_fail(label + " must be a list of byte values")
+        end
+        if length(value) > _sp_max_input then
+            _sp_fail(label + " must be at most " + to_text(_sp_max_input) + " bytes")
+        end
+        set sp_vbl_out to []
+        set sp_vbl_index to 0
+        set sp_vbl_size to length(value)
+        while sp_vbl_index < sp_vbl_size
+            set sp_vbl_number to _sp_try_whole_number(value[sp_vbl_index])
+            if sp_vbl_number is nothing then
+                _sp_fail(label + " byte at index " + to_text(sp_vbl_index) + " must be a whole number from 0 to 255")
+            end
+            if sp_vbl_number < 0 or sp_vbl_number > 255 then
+                _sp_fail(label + " byte at index " + to_text(sp_vbl_index) + " must be a whole number from 0 to 255")
+            end
+            append("sp_vbl_out", sp_vbl_number)
+            set sp_vbl_index to sp_vbl_index + 1
+        end
+        give back sp_vbl_out
+    end
+
+    // Every helper below is callable by importers through the module namespace,
+    // so each one validates and bounds its inputs before doing any work.
+    to _sp_require_word(value)
+        if not is_list(value) or length(value) is not 2 then
+            _sp_fail("word must be a pair of 32-bit limbs")
+        end
+        give back [_sp_require_u32(value[0], "word low limb"), _sp_require_u32(value[1], "word high limb")]
+    end
+
+    to _sp_require_serial(value)
+        set sp_rsn_number to _sp_try_whole_number(value)
+        if sp_rsn_number is nothing or sp_rsn_number < 0 or sp_rsn_number > _sp_serial_max then
+            _sp_fail("state serial is out of range")
+        end
+        give back sp_rsn_number
+    end
+
+    to _sp_require_owner(value)
+        if value is nothing then
+            give back "default"
+        end
+        if not is_text(value) then
+            _sp_fail("state owner must be text")
+        end
+        set sp_ro_owner to text.trim(value)
+        if length(sp_ro_owner) is 0 or length(sp_ro_owner) > _sp_max_owner_name then
+            _sp_fail("state owner must be 1 to " + to_text(_sp_max_owner_name) + " characters")
+        end
+        give back sp_ro_owner
+    end
+
+    to _sp_require_rounds(c_rounds, d_rounds)
+        set sp_rr_c to _sp_try_whole_number(c_rounds)
+        set sp_rr_d to _sp_try_whole_number(d_rounds)
+        if sp_rr_c is nothing or sp_rr_d is nothing then
+            _sp_fail("round counts must be whole numbers")
+        end
+        if not ((sp_rr_c is 1 and sp_rr_d is 3) or (sp_rr_c is 2 and sp_rr_d is 4)) then
+            _sp_fail("round counts must be SipHash-1-3 or SipHash-2-4")
+        end
+        give back [sp_rr_c, sp_rr_d]
+    end
+
+    to _sp_require_absorbed_length(value)
+        set sp_ral_number to _sp_try_whole_number(value)
+        if sp_ral_number is nothing or sp_ral_number < 0 or sp_ral_number > _sp_max_input then
+            _sp_fail("absorbed length must be from 0 to " + to_text(_sp_max_input) + " bytes")
+        end
+        give back sp_ral_number
+    end
+
+    to _sp_require_tail(buffer)
+        if not is_list(buffer) then
+            _sp_fail("state tail buffer must be a list of byte values")
+        end
+        if length(buffer) > 7 then
+            _sp_fail("state tail buffer must be at most 7 bytes")
+        end
+        give back _sp_validate_byte_list(buffer, "state tail buffer")
+    end
+
+    to _sp_key_bytes(value)
+        if is_text(value) then
+            // UTF-8 is at least one byte per character, so >16 characters
+            // cannot encode a 16-byte key. Check before allocation.
+            if length(value) > 16 then
+                _sp_fail("key must be exactly 16 bytes")
+            end
+            set sp_kb_bytes to bytes.from_text(value)
+            if length(sp_kb_bytes) is not 16 then
+                _sp_fail("key must be exactly 16 bytes")
+            end
+            give back sp_kb_bytes
+        end
+        if not is_list(value) then
+            _sp_fail("key must be text or a list of byte values")
+        end
+        if length(value) is not 16 then
+            _sp_fail("key must be exactly 16 bytes")
+        end
+        set sp_kb_out to []
+        set sp_kb_index to 0
+        while sp_kb_index < 16
+            set sp_kb_number to _sp_try_whole_number(value[sp_kb_index])
+            if sp_kb_number is nothing then
+                _sp_fail("key byte at index " + to_text(sp_kb_index) + " must be a whole number from 0 to 255")
+            end
+            if sp_kb_number < 0 or sp_kb_number > 255 then
+                _sp_fail("key byte at index " + to_text(sp_kb_index) + " must be a whole number from 0 to 255")
+            end
+            append("sp_kb_out", sp_kb_number)
+            set sp_kb_index to sp_kb_index + 1
+        end
+        give back sp_kb_out
+    end
+
+    to _sp_read64le(data, offset)
+        if not is_list(data) then
+            _sp_fail("word source must be a list of byte values")
+        end
+        set sp_r64_offset to _sp_try_whole_number(offset)
+        if sp_r64_offset is nothing or sp_r64_offset < 0 or sp_r64_offset + 8 > length(data) then
+            _sp_fail("word source is too short")
+        end
+        set sp_r64_lo to data[sp_r64_offset] + data[sp_r64_offset + 1] * 256 + data[sp_r64_offset + 2] * 65536 + data[sp_r64_offset + 3] * 16777216
+        set sp_r64_hi to data[sp_r64_offset + 4] + data[sp_r64_offset + 5] * 256 + data[sp_r64_offset + 6] * 65536 + data[sp_r64_offset + 7] * 16777216
+        give back [sp_r64_lo, sp_r64_hi]
+    end
+
+    to _sp_write64le(value)
+        set sp_w64_lo to value[0]
+        set sp_w64_hi to value[1]
+        set sp_w64_out to []
+        append("sp_w64_out", sp_w64_lo % 256)
+        append("sp_w64_out", math.floor(sp_w64_lo / 256) % 256)
+        append("sp_w64_out", math.floor(sp_w64_lo / 65536) % 256)
+        append("sp_w64_out", math.floor(sp_w64_lo / 16777216) % 256)
+        append("sp_w64_out", sp_w64_hi % 256)
+        append("sp_w64_out", math.floor(sp_w64_hi / 256) % 256)
+        append("sp_w64_out", math.floor(sp_w64_hi / 65536) % 256)
+        append("sp_w64_out", math.floor(sp_w64_hi / 16777216) % 256)
+        give back sp_w64_out
+    end
+
+    to _sp_xor_nibble(left, right)
+        set sp_xn_a to left % 16
+        set sp_xn_b to right % 16
+        set sp_xn_d0 to (sp_xn_a % 2) - (sp_xn_b % 2)
+        set sp_xn_d1 to (math.floor(sp_xn_a / 2) % 2) - (math.floor(sp_xn_b / 2) % 2)
+        set sp_xn_d2 to (math.floor(sp_xn_a / 4) % 2) - (math.floor(sp_xn_b / 4) % 2)
+        set sp_xn_d3 to (math.floor(sp_xn_a / 8) % 2) - (math.floor(sp_xn_b / 8) % 2)
+        give back sp_xn_d0 * sp_xn_d0 + sp_xn_d1 * sp_xn_d1 * 2 + sp_xn_d2 * sp_xn_d2 * 4 + sp_xn_d3 * sp_xn_d3 * 8
+    end
+
+    to _sp_xor_byte(left, right)
+        set sp_xb_a to left % 256
+        set sp_xb_b to right % 256
+        give back _sp_xor_nibble(sp_xb_a % 16, sp_xb_b % 16) + _sp_xor_nibble(math.floor(sp_xb_a / 16), math.floor(sp_xb_b / 16)) * 16
+    end
+
+    to _sp_xor32(left, right)
+        set sp_x32_left to left
+        set sp_x32_right to right
+        set sp_x32_result to 0
+        set sp_x32_place to 1
+        set sp_x32_step to 0
+        while sp_x32_step < 8
+            set sp_x32_nibble to _sp_xor_nibble(sp_x32_left % 16, sp_x32_right % 16)
+            set sp_x32_result to sp_x32_result + sp_x32_nibble * sp_x32_place
+            set sp_x32_left to math.floor(sp_x32_left / 16)
+            set sp_x32_right to math.floor(sp_x32_right / 16)
+            set sp_x32_place to sp_x32_place * 16
+            set sp_x32_step to sp_x32_step + 1
+        end
+        give back sp_x32_result
+    end
+
+    to _sp_xor64(left, right)
+        give back [_sp_xor32(left[0], right[0]), _sp_xor32(left[1], right[1])]
+    end
+
+    to _sp_add64(left, right)
+        set sp_a64_lo to left[0] + right[0]
+        set sp_a64_carry to math.floor(sp_a64_lo / _sp_two32)
+        set sp_a64_lo to sp_a64_lo % _sp_two32
+        set sp_a64_hi to (left[1] + right[1] + sp_a64_carry) % _sp_two32
+        give back [sp_a64_lo, sp_a64_hi]
+    end
+
+    to _sp_rotr64(value, count)
+        set sp_r64_count to count % 64
+        set sp_r64_lo to value[0]
+        set sp_r64_hi to value[1]
+        if sp_r64_count is 0 then
+            give back [sp_r64_lo, sp_r64_hi]
+        end
+        if sp_r64_count is 32 then
+            give back [sp_r64_hi, sp_r64_lo]
+        end
+        if sp_r64_count < 32 then
+            set sp_r64_div to _sp_pow2s[sp_r64_count]
+            set sp_r64_mul to _sp_pow2s[32 - sp_r64_count]
+            set sp_r64_out_lo to (math.floor(sp_r64_lo / sp_r64_div) + (sp_r64_hi % sp_r64_div) * sp_r64_mul) % _sp_two32
+            set sp_r64_out_hi to (math.floor(sp_r64_hi / sp_r64_div) + (sp_r64_lo % sp_r64_div) * sp_r64_mul) % _sp_two32
+            give back [sp_r64_out_lo, sp_r64_out_hi]
+        end
+        set sp_r64_left to 64 - sp_r64_count
+        set sp_r64_mul to _sp_pow2s[sp_r64_left]
+        set sp_r64_div to _sp_pow2s[32 - sp_r64_left]
+        set sp_r64_out_lo to ((sp_r64_lo % sp_r64_div) * sp_r64_mul + math.floor(sp_r64_hi / sp_r64_div)) % _sp_two32
+        set sp_r64_out_hi to ((sp_r64_hi % sp_r64_div) * sp_r64_mul + math.floor(sp_r64_lo / sp_r64_div)) % _sp_two32
+        give back [sp_r64_out_lo, sp_r64_out_hi]
+    end
+
+    to _sp_rotl64(value, count)
+        set sp_rl64_count to count % 64
+        if sp_rl64_count is 0 then
+            give back [value[0], value[1]]
+        end
+        give back _sp_rotr64(value, 64 - sp_rl64_count)
+    end
+
+    to _sp_round(v0, v1, v2, v3)
+        set sp_r_v0 to _sp_add64(v0, v1)
+        set sp_r_v1 to _sp_rotl64(v1, 13)
+        set sp_r_v1 to _sp_xor64(sp_r_v1, sp_r_v0)
+        set sp_r_v0 to _sp_rotl64(sp_r_v0, 32)
+        set sp_r_v2 to _sp_add64(v2, v3)
+        set sp_r_v3 to _sp_rotl64(v3, 16)
+        set sp_r_v3 to _sp_xor64(sp_r_v3, sp_r_v2)
+        set sp_r_v0 to _sp_add64(sp_r_v0, sp_r_v3)
+        set sp_r_v3 to _sp_rotl64(sp_r_v3, 21)
+        set sp_r_v3 to _sp_xor64(sp_r_v3, sp_r_v0)
+        set sp_r_v2 to _sp_add64(sp_r_v2, sp_r_v1)
+        set sp_r_v1 to _sp_rotl64(sp_r_v1, 17)
+        set sp_r_v1 to _sp_xor64(sp_r_v1, sp_r_v2)
+        set sp_r_v2 to _sp_rotl64(sp_r_v2, 32)
+        give back [sp_r_v0, sp_r_v1, sp_r_v2, sp_r_v3]
+    end
+
+    to _sp_initial_words(k0, k1)
+        set sp_iw_v0 to _sp_xor64(k0, [_sp_c0_lo, _sp_c0_hi])
+        set sp_iw_v1 to _sp_xor64(k1, [_sp_c1_lo, _sp_c1_hi])
+        set sp_iw_v2 to _sp_xor64(k0, [_sp_c2_lo, _sp_c2_hi])
+        set sp_iw_v3 to _sp_xor64(k1, [_sp_c3_lo, _sp_c3_hi])
+        give back [sp_iw_v0, sp_iw_v1, sp_iw_v2, sp_iw_v3]
+    end
+
+    to _sp_compress_word(v0, v1, v2, v3, message, c_rounds)
+        set sp_cw_rounds to _sp_try_whole_number(c_rounds)
+        if sp_cw_rounds is nothing or (sp_cw_rounds is not 1 and sp_cw_rounds is not 2) then
+            _sp_fail("compression rounds must be 1 or 2")
+        end
+        set sp_cw_message to _sp_require_word(message)
+        set sp_cw_v0 to v0
+        set sp_cw_v1 to v1
+        set sp_cw_v2 to v2
+        set sp_cw_v3 to _sp_xor64(v3, sp_cw_message)
+        set sp_cw_round to 0
+        while sp_cw_round < sp_cw_rounds
+            set sp_cw_next to _sp_round(sp_cw_v0, sp_cw_v1, sp_cw_v2, sp_cw_v3)
+            set sp_cw_v0 to sp_cw_next[0]
+            set sp_cw_v1 to sp_cw_next[1]
+            set sp_cw_v2 to sp_cw_next[2]
+            set sp_cw_v3 to sp_cw_next[3]
+            set sp_cw_round to sp_cw_round + 1
+        end
+        set sp_cw_v0 to _sp_xor64(sp_cw_v0, sp_cw_message)
+        give back [sp_cw_v0, sp_cw_v1, sp_cw_v2, sp_cw_v3]
+    end
+
+    to _sp_finalize_buffer(v0, v1, v2, v3, buffer, length, c_rounds, d_rounds)
+        set sp_fb_rounds to _sp_require_rounds(c_rounds, d_rounds)
+        set sp_fb_c to sp_fb_rounds[0]
+        set sp_fb_d to sp_fb_rounds[1]
+        set sp_fb_total to _sp_require_absorbed_length(length)
+        set sp_fb_tail to _sp_require_tail(buffer)
+        set sp_fb_tail_length to length(sp_fb_tail)
+        set sp_fb_lo to 0
+        set sp_fb_hi to 0
+        set sp_fb_index to 0
+        while sp_fb_index < sp_fb_tail_length and sp_fb_index < 4
+            set sp_fb_lo to sp_fb_lo + sp_fb_tail[sp_fb_index] * _sp_pow2s[sp_fb_index * 8]
+            set sp_fb_index to sp_fb_index + 1
+        end
+        while sp_fb_index < sp_fb_tail_length
+            set sp_fb_hi to sp_fb_hi + sp_fb_tail[sp_fb_index] * _sp_pow2s[(sp_fb_index - 4) * 8]
+            set sp_fb_index to sp_fb_index + 1
+        end
+        set sp_fb_hi to (sp_fb_hi + (sp_fb_total % 256) * 16777216) % _sp_two32
+        set sp_fb_b to [sp_fb_lo % _sp_two32, sp_fb_hi]
+        set sp_fb_v0 to v0
+        set sp_fb_v1 to v1
+        set sp_fb_v2 to v2
+        set sp_fb_v3 to _sp_xor64(v3, sp_fb_b)
+        set sp_fb_round to 0
+        while sp_fb_round < sp_fb_c
+            set sp_fb_next to _sp_round(sp_fb_v0, sp_fb_v1, sp_fb_v2, sp_fb_v3)
+            set sp_fb_v0 to sp_fb_next[0]
+            set sp_fb_v1 to sp_fb_next[1]
+            set sp_fb_v2 to sp_fb_next[2]
+            set sp_fb_v3 to sp_fb_next[3]
+            set sp_fb_round to sp_fb_round + 1
+        end
+        set sp_fb_v0 to _sp_xor64(sp_fb_v0, sp_fb_b)
+        set sp_fb_v2 to _sp_xor64(sp_fb_v2, [255, 0])
+        set sp_fb_round to 0
+        while sp_fb_round < sp_fb_d
+            set sp_fb_next to _sp_round(sp_fb_v0, sp_fb_v1, sp_fb_v2, sp_fb_v3)
+            set sp_fb_v0 to sp_fb_next[0]
+            set sp_fb_v1 to sp_fb_next[1]
+            set sp_fb_v2 to sp_fb_next[2]
+            set sp_fb_v3 to sp_fb_next[3]
+            set sp_fb_round to sp_fb_round + 1
+        end
+        give back _sp_xor64(_sp_xor64(sp_fb_v0, sp_fb_v1), _sp_xor64(sp_fb_v2, sp_fb_v3))
+    end
+
+    // Pure core of the logical monotonic clock, exposed for boundary tests.
+    // Wall-clock rollback never decreases the logical clock or the wall
+    // high-water mark. A forward jump is added to the pending backlog and at
+    // most _sp_max_clock_step is applied per observation, so the unapplied
+    // remainder is preserved rather than discarded and is applied later.
+    to _sp_clock_advance(logical, wall_last, pending, wall)
+        if not _sp_is_finite_number(logical) or logical < 0 then
+            _sp_fail("clock state is invalid")
+        end
+        if not _sp_is_finite_number(wall_last) or wall_last < 0 then
+            _sp_fail("clock state is invalid")
+        end
+        if not _sp_is_finite_number(pending) or pending < 0 then
+            _sp_fail("clock state is invalid")
+        end
+        if not _sp_is_finite_number(wall) or wall < 0 then
+            _sp_fail("clock is unavailable")
+        end
+        set sp_ca_wall to wall_last
+        set sp_ca_pending to pending
+        if sp_ca_wall is 0 then
+            // The first observation only establishes the baseline.
+            set sp_ca_wall to wall
+        end
+        set sp_ca_delta to wall - sp_ca_wall
+        if sp_ca_delta > 0 then
+            set sp_ca_wall to wall
+            set sp_ca_pending to sp_ca_pending + sp_ca_delta
+        end
+        set sp_ca_step to sp_ca_pending
+        if sp_ca_step > _sp_max_clock_step then
+            set sp_ca_step to _sp_max_clock_step
+        end
+        if sp_ca_step < 0 then
+            set sp_ca_step to 0
+        end
+        give back [logical + sp_ca_step, sp_ca_wall, sp_ca_pending - sp_ca_step]
+    end
+
+    to _sp_now_seconds()
+        set sp_ns_next to _sp_clock_advance(_sp_last_clock, _sp_last_wall, _sp_pending_clock, time.now().seconds)
+        set _sp_last_clock to sp_ns_next[0]
+        set _sp_last_wall to sp_ns_next[1]
+        set _sp_pending_clock to sp_ns_next[2]
+        give back _sp_last_clock
+    end
+
+    // Compare text without any data-dependent early exit. Every position of the
+    // longer input is scanned (the shorter input contributes an empty slice)
+    // and length differences are folded into the result, so neither a matching
+    // prefix nor the length difference is revealed by control flow. Inputs are
+    // capped so this helper cannot be used to scan unbounded text.
+    to _sp_secure_equal(left, right)
+        if not is_text(left) or not is_text(right) then
+            give back no
+        end
+        set sp_se_left_length to length(left)
+        set sp_se_right_length to length(right)
+        if sp_se_left_length > 256 or sp_se_right_length > 256 then
+            give back no
+        end
+        set sp_se_different to 0
+        if sp_se_left_length is not sp_se_right_length then
+            set sp_se_different to 1
+        end
+        set sp_se_limit to sp_se_left_length
+        if sp_se_right_length > sp_se_limit then
+            set sp_se_limit to sp_se_right_length
+        end
+        set sp_se_index to 0
+        while sp_se_index < sp_se_limit
+            set sp_se_left_char to ""
+            if sp_se_index < sp_se_left_length then
+                set sp_se_left_char to text.slice(left, sp_se_index, 1)
+            end
+            set sp_se_right_char to ""
+            if sp_se_index < sp_se_right_length then
+                set sp_se_right_char to text.slice(right, sp_se_index, 1)
+            end
+            if sp_se_left_char is not sp_se_right_char then
+                set sp_se_different to 1
+            end
+            set sp_se_index to sp_se_index + 1
+        end
+        give back sp_se_different is 0
+    end
+
+    // Every helper that can read or mutate registry state, or that could leak
+    // key words, funnels its capability check through this one place. The
+    // comparison is constant-time and never short-circuits on a matching
+    // prefix.
+    to _sp_check_internal(token)
+        if not is_text(token) then
+            _sp_fail("internal helper is private")
+        end
+        if not _sp_secure_equal(token, _sp_internal_token) then
+            _sp_fail("internal helper is private")
+        end
+        give back yes
+    end
+
+    to _sp_require_internal(token)
+        give back _sp_check_internal(token)
+    end
+
+    // Streaming states are opaque handles. The working words, tail buffer,
+    // absorbed length and round pair live in a private append-only module
+    // registry; the public record carries only {kind, token}. A token embeds
+    // the registry serial plus a random nonce and is compared exactly before
+    // use, so guessed, forged, stale or tampered tokens are rejected.
+    to _sp_parse_serial(value)
+        if not is_text(value) then
+            give back nothing
+        end
+        set sp_ps_size to length(value)
+        if sp_ps_size is 0 or sp_ps_size > 10 then
+            give back nothing
+        end
+        // Reject non-canonical spellings such as "007": serials are stored as
+        // numbers, so alternate encodings can never name a live state.
+        if sp_ps_size > 1 and text.slice(value, 0, 1) is "0" then
+            give back nothing
+        end
+        set sp_ps_total to 0
+        set sp_ps_index to 0
+        while sp_ps_index < sp_ps_size
+            set sp_ps_digit to text.index_of("0123456789", text.slice(value, sp_ps_index, 1))
+            if sp_ps_digit is nothing then
+                give back nothing
+            end
+            set sp_ps_total to sp_ps_total * 10 + sp_ps_digit
+            set sp_ps_index to sp_ps_index + 1
+        end
+        if sp_ps_total > _sp_serial_max then
+            give back nothing
+        end
+        give back sp_ps_total
+    end
+
+    to _sp_copy_bytes(buffer)
+        if not is_list(buffer) then
+            _sp_fail("byte buffer must be a list of byte values")
+        end
+        if length(buffer) > _sp_max_input then
+            _sp_fail("byte buffer exceeds the maximum supported size of " + to_text(_sp_max_input) + " bytes")
+        end
+        set sp_cb_out to []
+        set sp_cb_index to 0
+        while sp_cb_index < length(buffer)
+            append("sp_cb_out", buffer[sp_cb_index])
+            set sp_cb_index to sp_cb_index + 1
+        end
+        give back sp_cb_out
+    end
+
+    to _sp_states_prune(internal_token)
+        _sp_check_internal(internal_token)
+        set sp_pr_now to _sp_now_seconds()
+        set sp_pr_kept to []
+        set sp_pr_index to 0
+        while sp_pr_index < length(_sp_states)
+            set sp_pr_entry to _sp_states[sp_pr_index]
+            if sp_pr_entry.expiry > sp_pr_now then
+                append("sp_pr_kept", sp_pr_entry)
+            end
+            set sp_pr_index to sp_pr_index + 1
+        end
+        set _sp_states to sp_pr_kept
+        give back length(_sp_states)
+    end
+
+    to _sp_find_state(serial, token, internal_token)
+        _sp_check_internal(internal_token)
+        set sp_fs_index to 0
+        while sp_fs_index < length(_sp_states)
+            set sp_fs_entry to _sp_states[sp_fs_index]
+            // Serial lookup is cheap; only the single matching slot needs the
+            // full-length token comparison.
+            if sp_fs_entry.serial is serial then
+                if _sp_secure_equal(sp_fs_entry.token, token) then
+                    give back sp_fs_entry
+                end
+            end
+            set sp_fs_index to sp_fs_index + 1
+        end
+        give back nothing
+    end
+
+    to _sp_remove_state(token, internal_token)
+        _sp_check_internal(internal_token)
+        set sp_rm_kept to []
+        set sp_rm_removed to no
+        set sp_rm_index to 0
+        while sp_rm_index < length(_sp_states)
+            set sp_rm_entry to _sp_states[sp_rm_index]
+            if sp_rm_removed is no and _sp_secure_equal(sp_rm_entry.token, token) then
+                set sp_rm_removed to yes
+            else
+                append("sp_rm_kept", sp_rm_entry)
+            end
+            set sp_rm_index to sp_rm_index + 1
+        end
+        set _sp_states to sp_rm_kept
+        give back sp_rm_removed
+    end
+
+    to _sp_owner_state_count(owner)
+        set sp_osc_total to 0
+        set sp_osc_index to 0
+        while sp_osc_index < length(_sp_states)
+            if _sp_states[sp_osc_index].owner is owner then
+                set sp_osc_total to sp_osc_total + 1
+            end
+            set sp_osc_index to sp_osc_index + 1
+        end
+        give back sp_osc_total
+    end
+
+    to _sp_pack_state(serial, expiry, c_rounds, d_rounds, total_length, buffer, v0, v1, v2, v3, owner, internal_token)
+        _sp_check_internal(internal_token)
+        set sp_pk_serial to _sp_require_serial(serial)
+        set sp_pk_owner to _sp_require_owner(owner)
+        set sp_pk_rounds to _sp_require_rounds(c_rounds, d_rounds)
+        set sp_pk_length to _sp_require_absorbed_length(total_length)
+        set sp_pk_expiry to _sp_try_whole_number(expiry)
+        if sp_pk_expiry is nothing or sp_pk_expiry < 0 then
+            _sp_fail("state expiry is invalid")
+        end
+        set sp_pk_token to "siphash1:" + to_text(sp_pk_serial) + ":" + uuid.generate()
+        set sp_pk_buffer to _sp_require_tail(buffer)
+        append("_sp_states", {
+            serial: sp_pk_serial,
+            token: sp_pk_token,
+            owner: sp_pk_owner,
+            v0_lo: v0[0],
+            v0_hi: v0[1],
+            v1_lo: v1[0],
+            v1_hi: v1[1],
+            v2_lo: v2[0],
+            v2_hi: v2[1],
+            v3_lo: v3[0],
+            v3_hi: v3[1],
+            buffer: sp_pk_buffer,
+            length: sp_pk_length,
+            c_rounds: sp_pk_rounds[0],
+            d_rounds: sp_pk_rounds[1],
+            expiry: sp_pk_expiry
+        })
+        give back sp_pk_token
+    end
+
+    to _sp_unpack_state(token, internal_token)
+        _sp_check_internal(internal_token)
+        if not is_text(token) or length(token) > 128 then
+            _sp_fail("state authentication failed: forged or unrecognized state")
+        end
+        set sp_us_parts to text.split(token, ":")
+        if length(sp_us_parts) is not 3 then
+            _sp_fail("state authentication failed: forged or unrecognized state")
+        end
+        if sp_us_parts[0] is not "siphash1" then
+            _sp_fail("state authentication failed: forged or unrecognized state")
+        end
+        set sp_us_serial to _sp_parse_serial(sp_us_parts[1])
+        if sp_us_serial is nothing then
+            _sp_fail("state authentication failed: forged or unrecognized state")
+        end
+        set sp_us_snapshot to _sp_find_state(sp_us_serial, token, internal_token)
+        if sp_us_snapshot is nothing then
+            _sp_fail("state authentication failed: forged or unrecognized state")
+        end
+        if _sp_now_seconds() >= sp_us_snapshot.expiry then
+            _sp_remove_state(token, internal_token)
+            _sp_fail("state has expired")
+        end
+        give back sp_us_snapshot
+    end
+
+    to _sp_register_state(v0, v1, v2, v3, buffer, length, c_rounds, d_rounds, expiry, owner, internal_token)
+        _sp_check_internal(internal_token)
+        set sp_rs_owner to _sp_require_owner(owner)
+        _sp_states_prune(internal_token)
+        // Quotas fail closed: live snapshots are never evicted, so one caller
+        // can never invalidate another caller's active stream. The per-owner
+        // quota keeps a single tenant from consuming the whole registry.
+        if _sp_owner_state_count(sp_rs_owner) >= _sp_max_owner_states then
+            _sp_fail("state owner quota exceeded: at most " + to_text(_sp_max_owner_states) + " live states per owner")
+        end
+        if length(_sp_states) >= _sp_max_states then
+            _sp_fail("state registry is full: at most " + to_text(_sp_max_states) + " live states")
+        end
+        // Serial numbers wrap instead of overflowing the 10-digit token format.
+        set sp_rs_serial to _sp_next_serial % _sp_serial_span
+        set _sp_next_serial to (sp_rs_serial + 1) % _sp_serial_span
+        give back _sp_pack_state(sp_rs_serial, expiry, c_rounds, d_rounds, length, buffer, v0, v1, v2, v3, sp_rs_owner, internal_token)
+    end
+
+    to _sp_make_state_record(v0, v1, v2, v3, buffer, length, c_rounds, d_rounds, expiry, owner, internal_token)
+        _sp_check_internal(internal_token)
+        set sp_msr_token to _sp_register_state(v0, v1, v2, v3, buffer, length, c_rounds, d_rounds, expiry, owner, internal_token)
+        give back {kind: "siphash_state", token: sp_msr_token}
+    end
+
+    to _sp_state_from_parts(k0, k1, c_rounds, d_rounds, ttl, owner)
+        set sp_sfp_ttl to _sp_default_ttl
+        if ttl is not nothing then
+            set sp_sfp_ttl to _sp_try_whole_number(ttl)
+            if sp_sfp_ttl is nothing then
+                _sp_fail("state ttl must be a whole number from 0 to " + to_text(_sp_max_ttl) + " seconds")
+            end
+            if sp_sfp_ttl < 0 or sp_sfp_ttl > _sp_max_ttl then
+                _sp_fail("state ttl must be a whole number from 0 to " + to_text(_sp_max_ttl) + " seconds")
+            end
+        end
+        set sp_sfp_expiry to _sp_now_seconds() + sp_sfp_ttl
+        set sp_sfp_owner to _sp_require_owner(owner)
+        set sp_sfp_words to _sp_initial_words(k0, k1)
+        give back _sp_make_state_record(sp_sfp_words[0], sp_sfp_words[1], sp_sfp_words[2], sp_sfp_words[3], [], 0, c_rounds, d_rounds, sp_sfp_expiry, sp_sfp_owner, _sp_internal_token)
+    end
+
+    to _sp_state_guard(state, internal_token)
+        _sp_check_internal(internal_token)
+        if not is_record(state) then
+            _sp_fail("state must be a record returned by siphash_key_from_bytes or siphash_hash")
+        end
+        set sp_sg_keys to keys(state)
+        if not ("kind" is in sp_sg_keys) then
+            _sp_fail("state record must have kind \"siphash_state\"")
+        end
+        if state.kind is not "siphash_state" then
+            _sp_fail("state record kind must be \"siphash_state\"")
+        end
+        set sp_sg_allowed to ["kind", "token"]
+        set sp_sg_name_index to 0
+        while sp_sg_name_index < length(sp_sg_keys)
+            set sp_sg_name to sp_sg_keys[sp_sg_name_index]
+            if not (sp_sg_name is in sp_sg_allowed) then
+                if sp_sg_name is "key" or sp_sg_name is "k0_lo" or sp_sg_name is "k0_hi" or sp_sg_name is "k1_lo" or sp_sg_name is "k1_hi" then
+                    _sp_fail("state records must not contain raw key material field " + sp_sg_name)
+                end
+                _sp_fail("state record has unsupported field " + sp_sg_name)
+            end
+            set sp_sg_name_index to sp_sg_name_index + 1
+        end
+        if not ("token" is in sp_sg_keys) then
+            _sp_fail("state is missing required token")
+        end
+        if not is_text(state.token) then
+            _sp_fail("state token must be text")
+        end
+        if length(state.token) > 128 then
+            _sp_fail("state token is too long")
+        end
+        give back _sp_unpack_state(state.token, internal_token)
+    end
+
+    to _sp_key_parts(key)
+        if is_record(key) then
+            set sp_kp_record_keys to keys(key)
+            if ("kind" is in sp_kp_record_keys) or ("token" is in sp_kp_record_keys) or ("v0_lo" is in sp_kp_record_keys) or ("v0_hi" is in sp_kp_record_keys) or ("v1_lo" is in sp_kp_record_keys) or ("v1_hi" is in sp_kp_record_keys) or ("v2_lo" is in sp_kp_record_keys) or ("v2_hi" is in sp_kp_record_keys) or ("v3_lo" is in sp_kp_record_keys) or ("v3_hi" is in sp_kp_record_keys) or ("buffer" is in sp_kp_record_keys) or ("length" is in sp_kp_record_keys) or ("c_rounds" is in sp_kp_record_keys) or ("d_rounds" is in sp_kp_record_keys) or ("auth_lo" is in sp_kp_record_keys) or ("auth_hi" is in sp_kp_record_keys) then
+                _sp_fail("state records cannot be used as keys")
+            end
+            set sp_kp_allowed_keys to ["k0_lo", "k0_hi", "k1_lo", "k1_hi", "key"]
+            set sp_kp_present_keys to 0
+            while sp_kp_present_keys < length(sp_kp_record_keys)
+                set sp_kp_record_key to sp_kp_record_keys[sp_kp_present_keys]
+                if not (sp_kp_record_key is in sp_kp_allowed_keys) then
+                    _sp_fail("key record has unsupported field " + sp_kp_record_key)
+                end
+                set sp_kp_present_keys to sp_kp_present_keys + 1
+            end
+            if ("k0_lo" is in sp_kp_record_keys) or ("k0_hi" is in sp_kp_record_keys) or ("k1_lo" is in sp_kp_record_keys) or ("k1_hi" is in sp_kp_record_keys) then
+                if not ("k0_lo" is in sp_kp_record_keys) or not ("k0_hi" is in sp_kp_record_keys) or not ("k1_lo" is in sp_kp_record_keys) or not ("k1_hi" is in sp_kp_record_keys) then
+                    _sp_fail("key record must contain k0_lo, k0_hi, k1_lo and k1_hi")
+                end
+                set sp_kp_k0_lo to _sp_require_u32(key.k0_lo, "key record k0_lo")
+                set sp_kp_k0_hi to _sp_require_u32(key.k0_hi, "key record k0_hi")
+                set sp_kp_k1_lo to _sp_require_u32(key.k1_lo, "key record k1_lo")
+                set sp_kp_k1_hi to _sp_require_u32(key.k1_hi, "key record k1_hi")
+                set sp_kp_k0 to [sp_kp_k0_lo, sp_kp_k0_hi]
+                set sp_kp_k1 to [sp_kp_k1_lo, sp_kp_k1_hi]
+                if "key" is in sp_kp_record_keys then
+                    set sp_kp_key_bytes to _sp_key_bytes(key.key)
+                    set sp_kp_expected_k0 to _sp_read64le(sp_kp_key_bytes, 0)
+                    set sp_kp_expected_k1 to _sp_read64le(sp_kp_key_bytes, 8)
+                    if sp_kp_k0_lo is not sp_kp_expected_k0[0] or sp_kp_k0_hi is not sp_kp_expected_k0[1] or sp_kp_k1_lo is not sp_kp_expected_k1[0] or sp_kp_k1_hi is not sp_kp_expected_k1[1] then
+                        _sp_fail("key record key field must be exactly 16 bytes matching k0 and k1")
+                    end
+                end
+                give back {k0: sp_kp_k0, k1: sp_kp_k1}
+            end
+            _sp_fail("key record must contain k0_lo, k0_hi, k1_lo and k1_hi")
+            give back {k0: [0, 0], k1: [0, 0]}
+        end
+        set sp_kp_bytes to _sp_key_bytes(key)
+        set sp_kp_k0 to _sp_read64le(sp_kp_bytes, 0)
+        set sp_kp_k1 to _sp_read64le(sp_kp_bytes, 8)
+        give back {k0: sp_kp_k0, k1: sp_kp_k1}
+    end
+
+    to _sp_absorb_bytes(v0, v1, v2, v3, buffer, c_rounds, data, start, stop)
+        if not is_list(data) then
+            _sp_fail("byte source must be a list of byte values")
+        end
+        set sp_ab_start to _sp_try_whole_number(start)
+        set sp_ab_stop to _sp_try_whole_number(stop)
+        if sp_ab_start is nothing or sp_ab_stop is nothing then
+            _sp_fail("byte range must be whole numbers")
+        end
+        if sp_ab_start < 0 or sp_ab_stop < sp_ab_start or sp_ab_stop > length(data) then
+            _sp_fail("byte range is out of bounds")
+        end
+        set sp_ab_v0 to v0
+        set sp_ab_v1 to v1
+        set sp_ab_v2 to v2
+        set sp_ab_v3 to v3
+        // Copy the caller's buffer so appending a tail never mutates a stored
+        // snapshot or a caller-owned list.
+        set sp_ab_buffer to _sp_copy_bytes(buffer)
+        set sp_ab_offset to sp_ab_start
+        if length(sp_ab_buffer) > 0 then
+            while sp_ab_offset < sp_ab_stop and length(sp_ab_buffer) < 8
+                append("sp_ab_buffer", data[sp_ab_offset])
+                set sp_ab_offset to sp_ab_offset + 1
+            end
+            if length(sp_ab_buffer) is 8 then
+                set sp_ab_next to _sp_compress_word(sp_ab_v0, sp_ab_v1, sp_ab_v2, sp_ab_v3, _sp_read64le(sp_ab_buffer, 0), c_rounds)
+                set sp_ab_v0 to sp_ab_next[0]
+                set sp_ab_v1 to sp_ab_next[1]
+                set sp_ab_v2 to sp_ab_next[2]
+                set sp_ab_v3 to sp_ab_next[3]
+                set sp_ab_buffer to []
+            end
+        end
+        while sp_ab_offset + 8 <= sp_ab_stop
+            set sp_ab_next to _sp_compress_word(sp_ab_v0, sp_ab_v1, sp_ab_v2, sp_ab_v3, _sp_read64le(data, sp_ab_offset), c_rounds)
+            set sp_ab_v0 to sp_ab_next[0]
+            set sp_ab_v1 to sp_ab_next[1]
+            set sp_ab_v2 to sp_ab_next[2]
+            set sp_ab_v3 to sp_ab_next[3]
+            set sp_ab_offset to sp_ab_offset + 8
+        end
+        while sp_ab_offset < sp_ab_stop
+            append("sp_ab_buffer", data[sp_ab_offset])
+            set sp_ab_offset to sp_ab_offset + 1
+        end
+        give back [sp_ab_v0, sp_ab_v1, sp_ab_v2, sp_ab_v3, sp_ab_buffer]
+    end
+
+    // Count UTF-8 bytes in bounded chunks, stopping as soon as the supplied
+    // limit is exceeded. This makes the text precheck byte-accurate instead of
+    // comparing characters against a byte cap.
+    to _sp_text_byte_length(value, limit)
+        set sp_tbl_total to 0
+        set sp_tbl_index to 0
+        set sp_tbl_size to length(value)
+        while sp_tbl_index < sp_tbl_size
+            set sp_tbl_take to _sp_text_chunk
+            if sp_tbl_index + sp_tbl_take > sp_tbl_size then
+                set sp_tbl_take to sp_tbl_size - sp_tbl_index
+            end
+            set sp_tbl_chunk to bytes.from_text(text.slice(value, sp_tbl_index, sp_tbl_take))
+            set sp_tbl_total to sp_tbl_total + length(sp_tbl_chunk)
+            if sp_tbl_total > limit then
+                give back sp_tbl_total
+            end
+            set sp_tbl_index to sp_tbl_index + sp_tbl_take
+        end
+        give back sp_tbl_total
+    end
+
+    to _sp_absorb_data(v0, v1, v2, v3, buffer, total, data, c_rounds, internal_token)
+        _sp_check_internal(internal_token)
+        set sp_ad_v0 to v0
+        set sp_ad_v1 to v1
+        set sp_ad_v2 to v2
+        set sp_ad_v3 to v3
+        set sp_ad_buffer to _sp_copy_bytes(buffer)
+        set sp_ad_total to total
+        if is_text(data) then
+            set sp_ad_remaining to _sp_max_input - sp_ad_total
+            if sp_ad_remaining < 0 or length(data) > sp_ad_remaining then
+                _sp_fail("message exceeds the maximum supported size of " + to_text(_sp_max_input) + " bytes")
+            end
+            // Four bytes per code point is the UTF-8 upper bound. Small
+            // chunks skip the byte-count pass entirely; only inputs that could
+            // possibly exceed the cap are counted exactly in chunks.
+            if length(data) * 4 > sp_ad_remaining then
+                if _sp_text_byte_length(data, sp_ad_remaining) > sp_ad_remaining then
+                    _sp_fail("message exceeds the maximum supported size of " + to_text(_sp_max_input) + " bytes")
+                end
+            end
+            set sp_ad_text_index to 0
+            set sp_ad_text_size to length(data)
+            while sp_ad_text_index < sp_ad_text_size
+                set sp_ad_take to _sp_text_chunk
+                if sp_ad_text_index + sp_ad_take > sp_ad_text_size then
+                    set sp_ad_take to sp_ad_text_size - sp_ad_text_index
+                end
+                set sp_ad_chunk to bytes.from_text(text.slice(data, sp_ad_text_index, sp_ad_take))
+                if sp_ad_total + length(sp_ad_chunk) > _sp_max_input then
+                    _sp_fail("message exceeds the maximum supported size of " + to_text(_sp_max_input) + " bytes")
+                end
+                set sp_ad_absorbed to _sp_absorb_bytes(sp_ad_v0, sp_ad_v1, sp_ad_v2, sp_ad_v3, sp_ad_buffer, c_rounds, sp_ad_chunk, 0, length(sp_ad_chunk))
+                set sp_ad_v0 to sp_ad_absorbed[0]
+                set sp_ad_v1 to sp_ad_absorbed[1]
+                set sp_ad_v2 to sp_ad_absorbed[2]
+                set sp_ad_v3 to sp_ad_absorbed[3]
+                set sp_ad_buffer to sp_ad_absorbed[4]
+                set sp_ad_total to sp_ad_total + length(sp_ad_chunk)
+                set sp_ad_text_index to sp_ad_text_index + sp_ad_take
+            end
+        else if is_list(data) then
+            if length(data) > _sp_max_input - sp_ad_total then
+                _sp_fail("message exceeds the maximum supported size of " + to_text(_sp_max_input) + " bytes")
+            end
+            set sp_ad_bytes to _sp_validate_byte_list(data, "data")
+            set sp_ad_absorbed to _sp_absorb_bytes(sp_ad_v0, sp_ad_v1, sp_ad_v2, sp_ad_v3, sp_ad_buffer, c_rounds, sp_ad_bytes, 0, length(sp_ad_bytes))
+            set sp_ad_v0 to sp_ad_absorbed[0]
+            set sp_ad_v1 to sp_ad_absorbed[1]
+            set sp_ad_v2 to sp_ad_absorbed[2]
+            set sp_ad_v3 to sp_ad_absorbed[3]
+            set sp_ad_buffer to sp_ad_absorbed[4]
+            set sp_ad_total to sp_ad_total + length(sp_ad_bytes)
+        else
+            _sp_fail("data must be text or a list of byte values")
+        end
+        give back [sp_ad_v0, sp_ad_v1, sp_ad_v2, sp_ad_v3, sp_ad_buffer, sp_ad_total]
+    end
+
+    to _sp_update(state, data, option, extra)
+        set sp_u_state to _sp_state_guard(state, _sp_internal_token)
+        set sp_u_c to sp_u_state.c_rounds
+        set sp_u_d to sp_u_state.d_rounds
+        if extra is not nothing then
+            _sp_fail("streaming update accepts at most one variant option; output style belongs to siphash_finish")
+        end
+        if option is not nothing then
+            if _sp_variant_name(option) is not nothing then
+                set sp_u_variant to _sp_variant(option)
+                if sp_u_state.length > 0 and (sp_u_variant[0] is not sp_u_c or sp_u_variant[1] is not sp_u_d) then
+                    _sp_fail("cannot change the SipHash variant after data has been absorbed")
+                end
+                if sp_u_state.length is 0 then
+                    set sp_u_c to sp_u_variant[0]
+                    set sp_u_d to sp_u_variant[1]
+                end
+            else if _sp_is_style(option) then
+                _sp_fail("output style is only accepted by siphash_finish, not siphash_hash")
+            else
+                _sp_fail("variant must be SipHash-1-3 or SipHash-2-4")
+            end
+        end
+        set sp_u_absorbed to _sp_absorb_data([sp_u_state.v0_lo, sp_u_state.v0_hi], [sp_u_state.v1_lo, sp_u_state.v1_hi], [sp_u_state.v2_lo, sp_u_state.v2_hi], [sp_u_state.v3_lo, sp_u_state.v3_hi], sp_u_state.buffer, sp_u_state.length, data, sp_u_c, _sp_internal_token)
+        give back _sp_make_state_record(sp_u_absorbed[0], sp_u_absorbed[1], sp_u_absorbed[2], sp_u_absorbed[3], sp_u_absorbed[4], sp_u_absorbed[5], sp_u_c, sp_u_d, sp_u_state.expiry, sp_u_state.owner, _sp_internal_token)
+    end
+
+    to _sp_finalize_words(state, c_rounds, d_rounds, internal_token)
+        _sp_check_internal(internal_token)
+        set sp_f_state to _sp_state_guard(state, internal_token)
+        give back _sp_finalize_buffer([sp_f_state.v0_lo, sp_f_state.v0_hi], [sp_f_state.v1_lo, sp_f_state.v1_hi], [sp_f_state.v2_lo, sp_f_state.v2_hi], [sp_f_state.v3_lo, sp_f_state.v3_hi], sp_f_state.buffer, sp_f_state.length, c_rounds, d_rounds)
+    end
+
+    to _sp_hex32(value)
+        set sp_h32_value to _sp_require_u32(value, "hex limb")
+        set sp_h32_digits to "0123456789abcdef"
+        set sp_h32_text to ""
+        set sp_h32_divisor to 268435456
+        while sp_h32_divisor >= 1
+            set sp_h32_nibble to math.floor(sp_h32_value / sp_h32_divisor) % 16
+            set sp_h32_text to sp_h32_text + text.slice(sp_h32_digits, sp_h32_nibble, 1)
+            set sp_h32_divisor to math.floor(sp_h32_divisor / 16)
+        end
+        give back sp_h32_text
+    end
+
+    to _sp_bytes32be(value)
+        give back [math.floor(value / 16777216) % 256, math.floor(value / 65536) % 256, math.floor(value / 256) % 256, value % 256]
+    end
+
+    to _sp_decimal64(value)
+        set sp_d64_word to _sp_require_word(value)
+        give back decimal.from_number(sp_d64_word[1]) * decimal.from_text("4294967296") + decimal.from_number(sp_d64_word[0])
+    end
+
+    to _sp_render(value, style)
+        set sp_rd_value to _sp_require_word(value)
+        set sp_rd_style to _sp_style_name(style)
+        if sp_rd_style is "decimal" then
+            give back _sp_decimal64(sp_rd_value)
+        end
+        if sp_rd_style is "pair" then
+            give back [sp_rd_value[0], sp_rd_value[1]]
+        end
+        if sp_rd_style is "bytes" then
+            set sp_rd_out to _sp_bytes32be(sp_rd_value[1])
+            set sp_rd_low to _sp_bytes32be(sp_rd_value[0])
+            set sp_rd_index to 0
+            while sp_rd_index < 4
+                append("sp_rd_out", sp_rd_low[sp_rd_index])
+                set sp_rd_index to sp_rd_index + 1
+            end
+            give back sp_rd_out
+        end
+        if sp_rd_style is "little_bytes" then
+            give back _sp_write64le(value)
+        end
+        set sp_rd_hex to _sp_hex32(sp_rd_value[1]) + _sp_hex32(sp_rd_value[0])
+        if sp_rd_style is "record" then
+            give back {
+                value: _sp_decimal64(sp_rd_value),
+                hex: sp_rd_hex,
+                bytes: _sp_render(sp_rd_value, "bytes"),
+                little_bytes: _sp_write64le(sp_rd_value),
+                lo: sp_rd_value[0],
+                hi: sp_rd_value[1]
+            }
+        end
+        give back sp_rd_hex
+    end
+
+    to _sp_one_shot(key, data, c_rounds, d_rounds, style, internal_token)
+        _sp_check_internal(internal_token)
+        set sp_os_style to _sp_require_style(style)
+        set sp_os_parts to _sp_key_parts(key)
+        // One-shot hashing stays entirely off the streaming registry: no
+        // tokens or snapshots are allocated, so repeated hash calls cannot
+        // grow module memory.
+        set sp_os_words to _sp_initial_words(sp_os_parts.k0, sp_os_parts.k1)
+        set sp_os_absorbed to _sp_absorb_data(sp_os_words[0], sp_os_words[1], sp_os_words[2], sp_os_words[3], [], 0, data, c_rounds, internal_token)
+        set sp_os_value to _sp_finalize_buffer(sp_os_absorbed[0], sp_os_absorbed[1], sp_os_absorbed[2], sp_os_absorbed[3], sp_os_absorbed[4], sp_os_absorbed[5], c_rounds, d_rounds)
+        give back _sp_render(sp_os_value, sp_os_style)
+    end
+
+    to siphash_key_from_bytes(key, variant, ttl, owner)
+        set sp_kfb_parts to _sp_key_parts(key)
+        set sp_kfb_variant to _sp_variant(variant)
+        set sp_kfb_owner to _sp_require_owner(owner)
+        give back _sp_state_from_parts(sp_kfb_parts.k0, sp_kfb_parts.k1, sp_kfb_variant[0], sp_kfb_variant[1], ttl, sp_kfb_owner)
+    end
+
+    to siphash13(key, data, style)
+        give back _sp_one_shot(key, data, 1, 3, style, _sp_internal_token)
+    end
+
+    to siphash24(key, data, style)
+        give back _sp_one_shot(key, data, 2, 4, style, _sp_internal_token)
+    end
+
+    to _sp_hash_options(option, extra)
+        if option is nothing then
+            if extra is not nothing then
+                _sp_fail("extra option is not allowed without a variant or style option")
+            end
+            give back [2, 4, nothing]
+        end
+        if _sp_variant_name(option) is not nothing then
+            set sp_ho_variant to _sp_variant(option)
+            set sp_ho_style to nothing
+            if extra is not nothing then
+                if not _sp_is_style(extra) then
+                    _sp_fail("output style must follow a variant option")
+                end
+                set sp_ho_style to _sp_style_name(extra)
+            end
+            give back [sp_ho_variant[0], sp_ho_variant[1], sp_ho_style]
+        end
+        if _sp_is_style(option) then
+            if extra is not nothing then
+                _sp_fail("cannot combine an output style with an extra option; use (key, data, variant, style)")
+            end
+            give back [2, 4, _sp_style_name(option)]
+        end
+        _sp_fail("variant must be SipHash-1-3 or SipHash-2-4, or option must be an output style")
+        give back [2, 4, nothing]
+    end
+
+    to siphash_hash(first, second, third, fourth)
+        if is_record(first) then
+            set sp_h_first_keys to keys(first)
+            if "kind" is in sp_h_first_keys then
+                if first.kind is not "siphash_state" then
+                    _sp_fail("state record kind must be \"siphash_state\"")
+                end
+                give back _sp_update(first, second, third, fourth)
+            end
+            if ("token" is in sp_h_first_keys) or ("v0_lo" is in sp_h_first_keys) or ("v0_hi" is in sp_h_first_keys) or ("v1_lo" is in sp_h_first_keys) or ("v1_hi" is in sp_h_first_keys) or ("v2_lo" is in sp_h_first_keys) or ("v2_hi" is in sp_h_first_keys) or ("v3_lo" is in sp_h_first_keys) or ("v3_hi" is in sp_h_first_keys) or ("buffer" is in sp_h_first_keys) or ("length" is in sp_h_first_keys) or ("c_rounds" is in sp_h_first_keys) or ("d_rounds" is in sp_h_first_keys) or ("auth_lo" is in sp_h_first_keys) or ("auth_hi" is in sp_h_first_keys) then
+                _sp_fail("state record must have kind \"siphash_state\"")
+            end
+            if ("k0_lo" is in sp_h_first_keys) or ("k0_hi" is in sp_h_first_keys) or ("k1_lo" is in sp_h_first_keys) or ("k1_hi" is in sp_h_first_keys) then
+                set sp_h_options to _sp_hash_options(third, fourth)
+                give back _sp_one_shot(first, second, sp_h_options[0], sp_h_options[1], sp_h_options[2], _sp_internal_token)
+            end
+        end
+        set sp_h_options to _sp_hash_options(third, fourth)
+        give back _sp_one_shot(first, second, sp_h_options[0], sp_h_options[1], sp_h_options[2], _sp_internal_token)
+    end
+
+    to siphash_finish(state, option)
+        set sp_fin_state to _sp_state_guard(state, _sp_internal_token)
+        set sp_fin_c to sp_fin_state.c_rounds
+        set sp_fin_d to sp_fin_state.d_rounds
+        set sp_fin_style to nothing
+        if option is not nothing then
+            if _sp_variant_name(option) is not nothing then
+                set sp_fin_variant to _sp_variant(option)
+                if sp_fin_state.length > 0 and (sp_fin_variant[0] is not sp_fin_c or sp_fin_variant[1] is not sp_fin_d) then
+                    _sp_fail("cannot change the SipHash variant after data has been absorbed")
+                end
+                if sp_fin_state.length is 0 then
+                    set sp_fin_c to sp_fin_variant[0]
+                    set sp_fin_d to sp_fin_variant[1]
+                end
+                set sp_fin_style to nothing
+            else if _sp_is_style(option) then
+                set sp_fin_style to _sp_style_name(option)
+            else
+                _sp_fail("option must be a SipHash variant or output style")
+            end
+        end
+        set sp_fin_value to _sp_finalize_words(state, sp_fin_c, sp_fin_d, _sp_internal_token)
+        give back _sp_render(sp_fin_value, sp_fin_style)
+    end
+
+    to siphash_max_input()
+        give back _sp_max_input
+    end
+
+    to siphash_state_count()
+        give back length(_sp_states)
+    end
+
+    to siphash_state_limit()
+        give back _sp_max_states
+    end
+
+    to siphash_owner_state_limit()
+        give back _sp_max_owner_states
+    end
+
+    to siphash_state_count_for(owner)
+        give back _sp_owner_state_count(_sp_require_owner(owner))
+    end
+
+    to siphash_serial_span()
+        give back _sp_serial_span
+    end
+
+    to siphash_serial_next()
+        give back _sp_next_serial
+    end
+
+    // Pure preview of the serial that will be minted after `steps` more
+    // registrations, using the same wraparound the registry uses.
+    to siphash_serial_after(steps)
+        set sp_sa_steps to _sp_try_whole_number(steps)
+        if sp_sa_steps is nothing or sp_sa_steps < 0 or sp_sa_steps > _sp_serial_span then
+            _sp_fail("serial step must be a whole number from 0 to " + to_text(_sp_serial_span))
+        end
+        give back (_sp_next_serial + sp_sa_steps) % _sp_serial_span
+    end
+
+    // Pure preview of the monotonic clock transition, used by boundary tests
+    // for rollback and forward-jump handling.
+    to siphash_clock_step(logical, wall_last, pending, wall)
+        give back _sp_clock_advance(logical, wall_last, pending, wall)
+    end
+
+    to siphash_prune_states()
+        give back _sp_states_prune(_sp_internal_token)
+    end
+
+    to siphash_state_close(state)
+        set sp_sc_state to _sp_state_guard(state, _sp_internal_token)
+        give back _sp_remove_state(sp_sc_state.token, _sp_internal_token)
+    end
+
+    to siphash13_hex(key, data)
+        give back siphash13(key, data, "hex")
+    end
+
+    to siphash24_hex(key, data)
+        give back siphash24(key, data, "hex")
+    end
+
+    to siphash13_decimal(key, data)
+        give back siphash13(key, data, "decimal")
+    end
+
+    to siphash24_decimal(key, data)
+        give back siphash24(key, data, "decimal")
+    end
+
+    to siphash13_bytes(key, data)
+        give back siphash13(key, data, "bytes")
+    end
+
+    to siphash24_bytes(key, data)
+        give back siphash24(key, data, "bytes")
+    end
+
+    to siphash_finish_hex(state)
+        give back siphash_finish(state, "hex")
+    end
+
+    to siphash_finish_decimal(state)
+        give back siphash_finish(state, "decimal")
+    end
+
+    to siphash_finish_bytes(state)
+        give back siphash_finish(state, "bytes")
+    end
+
+    export siphash_key_from_bytes, siphash13, siphash24, siphash_hash, siphash_finish, siphash_max_input, siphash_state_count, siphash_state_limit, siphash_owner_state_limit, siphash_state_count_for, siphash_serial_span, siphash_serial_next, siphash_serial_after, siphash_clock_step, siphash_prune_states, siphash_state_close, siphash13_hex, siphash24_hex, siphash13_decimal, siphash24_decimal, siphash13_bytes, siphash24_bytes, siphash_finish_hex, siphash_finish_decimal, siphash_finish_bytes
+end
