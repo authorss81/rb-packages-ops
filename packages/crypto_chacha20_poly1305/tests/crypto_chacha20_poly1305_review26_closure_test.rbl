@@ -1,0 +1,278 @@
+// Review slice 26 closure tests:
+// - lazy secret bootstrap failure state retries and established secret is kept
+// - result auth binds canonical shape, rejects extras, never mutates/aliases
+// - ledger planner fails closed at global, per-contract, and contract-count caps
+// - production boundary remains honestly non-production/fail-closed
+
+test "secret bootstrap transitions retry after failure and preserve established state"
+    import crypto_chacha20_poly1305 to C
+    set u1 to "550e8400-e29b-41d4-a716-446655440000"
+    set u2 to "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+    set u3 to "6ba7b811-9dad-41d1-80b4-00c04fd430c8"
+    set digest to C._cp_runtime_secret_digest_guard(u1, u2, u3)
+    expect C._cp_is_canonical_hex(digest, 64) to be yes
+    // Failed bootstrap returns ok=no with initialized=no and empty hex so the
+    // lazy ensure path cannot permanently poison the process.
+    set initial to {ok: no, initialized: no, hex: "", failures: 4}
+    set failed to C._cp_runtime_secret_ensure_transition(initial, u1, u2, u3, "0000000000000000000000000000000000000000000000000000000000000000")
+    expect failed.ok to be no
+    expect failed.initialized to be no
+    expect failed.state.ok to be no
+    expect failed.state.initialized to be no
+    expect failed.state.hex to be ""
+    expect failed.state.failures to be 5
+    // Next call retries and accepts the valid UUID-bound digest.
+    set recovered to C._cp_runtime_secret_ensure_transition(failed.state, u1, u2, u3, digest)
+    expect recovered.ok to be yes
+    expect recovered.initialized to be yes
+    expect recovered.state.ok to be yes
+    expect recovered.state.initialized to be yes
+    expect recovered.state.hex to be digest
+    expect recovered.state.failures to be 5
+    // An already established usable secret is preserved even if later
+    // bootstrap arguments are malformed.
+    set established to {ok: yes, initialized: yes, hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", failures: 3}
+    set preserved to C._cp_runtime_secret_ensure_transition(established, "bad", "bad", "bad", "bad")
+    expect preserved.ok to be yes
+    expect preserved.initialized to be yes
+    expect preserved.state.hex to be established.hex
+    expect preserved.state.failures to be 3
+end
+
+test "result auth canonical shape rejects extras and never mutates caller records"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce1 to hex.decode("0102030405060708090a0b0c")
+    set tracker0 to C.chacha20_poly1305_nonce_tracker()
+    set raw to C.chacha20_poly1305_tracked_encrypt_result(tracker0, key, nonce1, "raw", [], ack)
+    expect raw.ok to be yes
+    expect C._cp_is_canonical_hex(raw.result_mac, 64) to be yes
+    // Attaching a MAC to an unsigned error result returns a fresh record and
+    // leaves the caller-supplied record without a result_mac key.
+    set input to {ok: no, ciphertext: [], tag: [], tracker: raw.tracker, error_code: "invalid_data", error: "bad input"}
+    set input_keys to keys(input)
+    set attached to C._cp_tracked_result_attach_mac(input)
+    expect attached.ok to be no
+    expect C._cp_is_canonical_hex(attached.result_mac, 64) to be yes
+    expect contains(keys(input), "result_mac") to be no
+    expect keys(input) to be input_keys
+    // A caller-provided sentinel result_mac is not overwritten in place.
+    set sentinel_input to {ok: no, ciphertext: [], tag: [], tracker: raw.tracker, error_code: "invalid_data", error: "bad input", result_mac: "00"}
+    set sentinel_copy to sentinel_input.result_mac
+    set attached2 to C._cp_tracked_result_attach_mac(sentinel_input)
+    expect sentinel_input.result_mac to be sentinel_copy
+    expect C._cp_is_canonical_hex(attached2.result_mac, 64) to be yes
+    expect attached2.result_mac is not "00" to be yes
+    // Unknown/extra fields are dropped before signing by attach_mac and
+    // rejected outright by the explicit-key canonical MAC helper and the
+    // trusted-store recording seam.
+    set with_extra to {
+        ok: yes,
+        ciphertext: raw.ciphertext,
+        tag: raw.tag,
+        tracker: raw.tracker,
+        error_code: "",
+        error: "",
+        extra_poison: "must not survive"
+    }
+    set attached_extra to C._cp_tracked_result_attach_mac(with_extra)
+    expect contains(keys(with_extra), "result_mac") to be no
+    expect contains(keys(with_extra), "extra_poison") to be yes
+    expect is_record(attached_extra) to be yes
+    expect contains(keys(attached_extra), "extra_poison") to be no
+    expect contains(keys(attached_extra), "result_mac") to be yes
+    expect C._cp_tracked_result_mac_with_key("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", with_extra) to be ""
+    set legacy_contract to C.chacha20_poly1305_trusted_store_contract()
+    set store_state to {version: 0, entries: []}
+    set adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-review26",
+        capabilities: legacy_contract.capabilities,
+        identity: to ()
+            give back "test-store-review26:v1"
+        end,
+        read: to ()
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end,
+        cas: to (request)
+            if request.expected_version is not store_state.version then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            if request.expected_entries is not store_state.entries then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            set store_state to {version: store_state.version + 1, entries: push(store_state.entries, request.pair)}
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end
+    }
+    set contract to C.chacha20_poly1305_trusted_store_contract_with_adapter(adapter)
+    set with_extra_mac to {
+        ok: yes,
+        ciphertext: raw.ciphertext,
+        tag: raw.tag,
+        tracker: raw.tracker,
+        error_code: "",
+        error: "",
+        result_mac: raw.result_mac,
+        extra_poison: "must not survive"
+    }
+    set rejected_extra to C._cp_trusted_store_record_result(with_extra_mac, contract)
+    expect rejected_extra.ok to be no
+    expect rejected_extra.error_code to be "invalid_result"
+    // The authentic canonical record records once and is returned as a fresh
+    // canonical record with no extra fields; replaying the same consumable
+    // identity fails closed rather than being recorded twice.
+    set recorded to C._cp_trusted_store_record_result(raw, contract)
+    expect recorded.ok to be yes
+    expect recorded.result_mac to be raw.result_mac
+    expect recorded.ciphertext to be raw.ciphertext
+    expect length(recorded.tracker.entries) to be 1
+    set recorded_keys to keys(recorded)
+    expect length(recorded_keys) to be 7
+    expect contains(recorded_keys, "result_mac") to be yes
+    expect contains(keys(raw), "extra_poison") to be no
+    set duplicate to C._cp_trusted_store_record_result(raw, contract)
+    expect duplicate.ok to be no
+    expect duplicate.error_code to be "nonce_reuse"
+    // Caller record is unchanged by both accepted and rejected recording.
+    expect length(keys(raw)) to be 7
+    expect raw.ok to be yes
+    expect C._cp_is_canonical_hex(raw.result_mac, 64) to be yes
+end
+
+test "ledger planner fails closed at per-contract, global, and contract-count caps"
+    import crypto_chacha20_poly1305 to C
+    set hexchars to ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    // Per-contract cap: 4096 entries for one contract rejects the new pair
+    // instead of evicting old consumed identities.
+    set per_cid to "00000000-0000-4000-8000-426614174000"
+    set per_entries to []
+    set i to 0
+    while i < 4096
+        set per_entries to push(per_entries, {pair: "per-" + to_text(i), contract_id: per_cid})
+        set i to i + 1
+    end
+    set per_ledger to {initialized: yes, entries: per_entries, contracts: [{id: per_cid, count: 4096}], rotations: 0, evicted: 0}
+    expect C._cp_trusted_store_ledger_state_valid(per_ledger) to be yes
+    set per_plan to C._cp_trusted_store_ledger_insert_plan(per_ledger, "per-new", per_cid, yes)
+    expect per_plan.ok to be no
+    expect per_plan.error_code to be "tracker_limit"
+    expect length(per_plan.ledger.entries) to be 4096
+    expect per_plan.ledger.rotations to be 0
+    expect per_plan.ledger.evicted to be 0
+    expect C._cp_trusted_store_ledger_entry_contains(per_plan.ledger.entries, "per-0") to be yes
+    expect C._cp_trusted_store_ledger_entry_contains(per_plan.ledger.entries, "per-new") to be no
+    // Global cap: 4096 entries across four contracts rejects the new pair
+    // without evicting the oldest 1024 entries.
+    set global_entries to []
+    set global_contracts to []
+    set ci to 0
+    while ci < 4
+        set gcid to "00000000-0000-4000-8000-4266141740" + hexchars[math.floor(ci / 16)] + hexchars[ci % 16]
+        set global_contracts to push(global_contracts, {id: gcid, count: 1024})
+        set i to 0
+        while i < 1024
+            set global_entries to push(global_entries, {pair: "global-" + to_text(ci) + "-" + to_text(i), contract_id: gcid})
+            set i to i + 1
+        end
+        set ci to ci + 1
+    end
+    set global_ledger to {initialized: yes, entries: global_entries, contracts: global_contracts, rotations: 0, evicted: 0}
+    expect C._cp_trusted_store_ledger_state_valid(global_ledger) to be yes
+    set first_cid to global_contracts[0].id
+    set global_plan to C._cp_trusted_store_ledger_insert_plan(global_ledger, "global-new", first_cid, yes)
+    expect global_plan.ok to be no
+    expect global_plan.error_code to be "tracker_limit"
+    expect length(global_plan.ledger.entries) to be 4096
+    expect global_plan.ledger.rotations to be 0
+    expect global_plan.ledger.evicted to be 0
+    expect C._cp_trusted_store_ledger_entry_contains(global_plan.ledger.entries, "global-0-0") to be yes
+    expect C._cp_trusted_store_ledger_entry_contains(global_plan.ledger.entries, "global-3-1023") to be yes
+    expect C._cp_trusted_store_ledger_entry_contains(global_plan.ledger.entries, "global-new") to be no
+    // Duplicate pair is nonce_reuse even at capacity (replay wins over limit).
+    set dup_plan to C._cp_trusted_store_ledger_insert_plan(global_ledger, "global-0-0", first_cid, yes)
+    expect dup_plan.ok to be no
+    expect dup_plan.error_code to be "nonce_reuse"
+    // Contract-count cap: with 64 contracts, a 65th contract fails closed and
+    // does not evict the oldest contract or its entries.
+    set contract_entries to []
+    set contract_records to []
+    set ci to 0
+    while ci < 64
+        set ccid to "00000000-0000-4000-8000-4266141740" + hexchars[math.floor(ci / 16)] + hexchars[ci % 16]
+        set contract_records to push(contract_records, {id: ccid, count: 1})
+        set contract_entries to push(contract_entries, {pair: "contract-" + to_text(ci), contract_id: ccid})
+        set ci to ci + 1
+    end
+    set contracts_ledger to {initialized: yes, entries: contract_entries, contracts: contract_records, rotations: 0, evicted: 0}
+    expect C._cp_trusted_store_ledger_state_valid(contracts_ledger) to be yes
+    set new_cid to "00000000-0000-4000-8000-426614174040"
+    set contracts_plan to C._cp_trusted_store_ledger_insert_plan(contracts_ledger, "contract-new", new_cid, yes)
+    expect contracts_plan.ok to be no
+    expect contracts_plan.error_code to be "tracker_limit"
+    expect length(contracts_plan.ledger.entries) to be 64
+    expect length(contracts_plan.ledger.contracts) to be 64
+    expect contracts_plan.ledger.rotations to be 0
+    expect contracts_plan.ledger.evicted to be 0
+    expect C._cp_trusted_store_ledger_entry_contains(contracts_plan.ledger.entries, "contract-0") to be yes
+    expect C._cp_trusted_store_ledger_entry_contains(contracts_plan.ledger.entries, "contract-new") to be no
+    expect C._cp_trusted_store_contract_count_in(contracts_plan.ledger.contracts, contract_records[0].id) to be 1
+    expect C._cp_trusted_store_contract_count_in(contracts_plan.ledger.contracts, new_cid) to be -1
+end
+
+test "production boundary remains non-production and fail closed"
+    import crypto_chacha20_poly1305 to C
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.production_ready to be no
+    expect profile.constant_time_guarantee to be no
+    expect profile.memory_zeroization_guarantee to be no
+    expect profile.production_entry_points_fail_closed to be yes
+    expect C.chacha20_poly1305_hardened_backend_available() to be no
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set caught to no
+    try
+        C.chacha20_poly1305_production_encrypt(key, nonce, "x", [])
+    catch problem
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "canonical result MAC binds every field and rejects tampered fields"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set base to C.chacha20_poly1305_tracked_encrypt_result(C.chacha20_poly1305_nonce_tracker(), key, nonce, "bound", [], ack)
+    expect base.ok to be yes
+    set secret_hex to "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    set base_mac to C._cp_tracked_result_mac_with_key(secret_hex, base)
+    expect base_mac is not "" to be yes
+    expect C._cp_tracked_result_mac_with_key(secret_hex, {ok: base.ok, ciphertext: base.ciphertext, tag: base.tag, tracker: base.tracker, error_code: base.error_code, error: base.error, result_mac: base.result_mac}) to be base_mac
+    // Flipping any single bound field or tracker entry field changes the MAC.
+    set tampered_ok to {ok: no, ciphertext: base.ciphertext, tag: base.tag, tracker: base.tracker, error_code: base.error_code, error: base.error, result_mac: base.result_mac}
+    expect C._cp_tracked_result_mac_with_key(secret_hex, tampered_ok) is not base_mac to be yes
+    set tampered_ct to chain([(base.ciphertext[0] + 1) % 256], C._cp_slice(base.ciphertext, 1, length(base.ciphertext) - 1))
+    set flipped_ct to {ok: base.ok, ciphertext: tampered_ct, tag: base.tag, tracker: base.tracker, error_code: base.error_code, error: base.error, result_mac: base.result_mac}
+    expect C._cp_tracked_result_mac_with_key(secret_hex, flipped_ct) is not base_mac to be yes
+    set tampered_error to {ok: base.ok, ciphertext: base.ciphertext, tag: base.tag, tracker: base.tracker, error_code: base.error_code, error: "tampered", result_mac: base.result_mac}
+    expect C._cp_tracked_result_mac_with_key(secret_hex, tampered_error) is not base_mac to be yes
+    set tampered_entry to {key_id: base.tracker.entries[0].key_id, nonce: base.tracker.entries[0].nonce, mac: "0000000000000000000000000000000000000000000000000000000000000000"}
+    set tampered_tracker to {kind: base.tracker.kind, version: base.tracker.version, secret: base.tracker.secret, entries: [tampered_entry], mac: base.tracker.mac}
+    set flipped_tracker to {ok: base.ok, ciphertext: base.ciphertext, tag: base.tag, tracker: tampered_tracker, error_code: base.error_code, error: base.error, result_mac: base.result_mac}
+    expect C._cp_tracked_result_mac_with_key(secret_hex, flipped_tracker) is not base_mac to be yes
+    // Shape domain separation and sealed-byte binding prevent MAC transplant.
+    set seal_result to C.chacha20_poly1305_tracked_seal_result(C.chacha20_poly1305_nonce_tracker(), key, nonce, "bound", [], ack)
+    expect seal_result.ok to be yes
+    set seal_mac to C._cp_tracked_result_mac_with_key(secret_hex, seal_result)
+    expect seal_mac is not base_mac to be yes
+    set tampered_sealed to chain([(seal_result.sealed[0] + 1) % 256], C._cp_slice(seal_result.sealed, 1, length(seal_result.sealed) - 1))
+    set flipped_sealed to {ok: seal_result.ok, sealed: tampered_sealed, ciphertext: seal_result.ciphertext, tag: seal_result.tag, tracker: seal_result.tracker, error_code: seal_result.error_code, error: seal_result.error, result_mac: seal_result.result_mac}
+    expect C._cp_tracked_result_mac_with_key(secret_hex, flipped_sealed) is not seal_mac to be yes
+    // Empty and malformed extra fields are never accepted by the MAC helper.
+    expect C._cp_tracked_result_mac_with_key(secret_hex, {ok: base.ok, ciphertext: base.ciphertext, tag: base.tag, tracker: base.tracker, error_code: base.error_code, error: base.error, result_mac: base.result_mac, extra: ""}) to be ""
+    expect C._cp_tracked_result_mac_with_key("bad", base) to be ""
+end
