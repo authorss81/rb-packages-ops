@@ -1,0 +1,1 @@
+../packages/data_json_pointer/src/data_json_pointer.rb
