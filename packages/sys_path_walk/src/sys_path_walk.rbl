@@ -1,0 +1,1848 @@
+// sys_path_walk - deterministic POSIX path traversal and glob matching.
+//
+// The implementation works entirely on path text; it never touches the host
+// file system. A caller supplies the directory entries (for example from a
+// build manifest or a captured listing) and the package orders, normalizes,
+// filters and matches them deterministically.
+//
+// The glob engine is a pure Redblue port of the semantics used by the MIT
+// licensed sys_glob package in this repository, which in turn follows the
+// shell globbing rules documented by POSIX. Path normalization and relative
+// path calculation follow the well-tested conventions of Python os.path,
+// Go path/filepath and Rust pathdiff. See rb.toml for attribution.
+module sys_path_walk
+    constant SPW_REGEX_SPECIAL to "\\.^$|?*+()[]{}"
+    constant SPW_NUL to bytes.text([0])
+    constant SPW_MAX_PATTERN_BYTES to 8192
+    constant SPW_MAX_BRACE_ALTERNATIVES to 10000
+    constant SPW_MAX_EXPANDED_BYTES to 262144
+    constant SPW_MAX_EXPANSION_WORK to 2097152
+    constant SPW_MAX_REGEX_BYTES to 524288
+    constant SPW_MAX_WALK_PATTERNS to 1024
+    constant SPW_MAX_WALK_PATTERN_BYTES to 65536
+    constant SPW_MAX_WALK_ALTERNATIVES to 20000
+    constant SPW_MAX_WALK_EXPANDED_BYTES to 524288
+    constant SPW_MAX_WALK_TOKENS to 262144
+    constant SPW_MAX_WALK_COMPILE_WORK to 4194304
+    constant SPW_MAX_SUBJECT_BYTES to 65536
+    constant SPW_MAX_PATH_BYTES to 65536
+    constant SPW_MAX_MATCH_WORK to 1000000
+    constant SPW_MAX_WALK_WORK to 1000000
+    constant SPW_MAX_PATH_SCOPE_WORK to 1000000
+    constant SPW_MAX_EXTENSION_WORK to 4194304
+    constant SPW_ZERO_TOKEN_INVOCATION_WORK to 1024
+    constant SPW_MAX_EXTENSION_BYTES to 1024
+    constant SPW_MAX_EXTENSIONS to 1024
+    constant SPW_MAX_EXTENSION_INPUT_BYTES to 65536
+    constant SPW_MAX_WALK_ENTRIES to 4096
+    constant SPW_MAX_WALK_TOTAL_BYTES to 1048576
+    to spw_fail(reason)
+        assert(no, "sys_path_walk: " + reason)
+        give back nothing
+    end
+    to spw_require_text(value, label)
+        if not is_text(value) then
+            spw_fail(label + " must be text")
+        end
+        if text.contains(value, SPW_NUL) then
+            spw_fail(label + " must not contain a NUL character")
+        end
+        give back value
+    end
+    to spw_require_subject_text(value, label)
+        spw_require_text(value, label)
+        if length(value) > SPW_MAX_SUBJECT_BYTES then
+            spw_fail(label + " exceeds the " + to_text(SPW_MAX_SUBJECT_BYTES) + " byte limit")
+        end
+        if length(bytes.from_text(value)) > SPW_MAX_SUBJECT_BYTES then
+            spw_fail(label + " exceeds the " + to_text(SPW_MAX_SUBJECT_BYTES) + " byte limit")
+        end
+        give back value
+    end
+    to spw_require_pattern_text(value, label)
+        spw_require_text(value, label)
+        if length(value) > SPW_MAX_PATTERN_BYTES then
+            spw_fail(label + " exceeds the " + to_text(SPW_MAX_PATTERN_BYTES) + " byte limit")
+        end
+        if length(bytes.from_text(value)) > SPW_MAX_PATTERN_BYTES then
+            spw_fail(label + " exceeds the " + to_text(SPW_MAX_PATTERN_BYTES) + " byte limit")
+        end
+        give back value
+    end
+    to spw_require_path_text(value, label)
+        spw_require_text(value, label)
+        if length(value) > SPW_MAX_PATH_BYTES then
+            spw_fail(label + " exceeds the " + to_text(SPW_MAX_PATH_BYTES) + " byte limit")
+        end
+        if length(bytes.from_text(value)) > SPW_MAX_PATH_BYTES then
+            spw_fail(label + " exceeds the " + to_text(SPW_MAX_PATH_BYTES) + " byte limit")
+        end
+        give back value
+    end
+    to spw_require_list(value, label)
+        if not is_list(value) then
+            spw_fail(label + " must be a list")
+        end
+        give back value
+    end
+    to spw_require_bool(value, label)
+        if value is yes then
+            give back yes
+        end
+        if value is no then
+            give back no
+        end
+        spw_fail(label + " must be yes or no")
+        give back no
+    end
+    to spw_list_repeat(token, count)
+        set spw_lr_result to []
+        set spw_lr_index to 0
+        while spw_lr_index < count
+            set spw_lr_result to push(spw_lr_result, token)
+            set spw_lr_index to spw_lr_index + 1
+        end
+        give back spw_lr_result
+    end
+    to spw_list_tail(items, start)
+        set spw_lt_result to []
+        set spw_lt_index to start
+        while spw_lt_index < length(items)
+            set spw_lt_result to push(spw_lt_result, items[spw_lt_index])
+            set spw_lt_index to spw_lt_index + 1
+        end
+        give back spw_lt_result
+    end
+    to spw_list_concat(first_list, second_list)
+        set spw_lc_result to []
+        for each spw_lc_item in first_list
+            set spw_lc_result to push(spw_lc_result, spw_lc_item)
+        end
+        for each spw_lc_item in second_list
+            set spw_lc_result to push(spw_lc_result, spw_lc_item)
+        end
+        give back spw_lc_result
+    end
+    to spw_leading_dotdots(items)
+        set spw_ld_position to 0
+        while spw_ld_position < length(items)
+            if items[spw_ld_position] is not ".." then
+                break
+            end
+            set spw_ld_position to spw_ld_position + 1
+        end
+        give back spw_ld_position
+    end
+    to spw_list_drop_first(items)
+        set spw_ldf_result to []
+        set spw_ldf_position to 0
+        for each spw_ldf_item in items
+            if spw_ldf_position > 0 then
+                set spw_ldf_result to push(spw_ldf_result, spw_ldf_item)
+            end
+            set spw_ldf_position to spw_ldf_position + 1
+        end
+        give back spw_ldf_result
+    end
+    to spw_list_drop_last(items)
+        set spw_ldl_result to []
+        set spw_ldl_position to 0
+        set spw_ldl_limit to length(items) - 1
+        while spw_ldl_position < spw_ldl_limit
+            set spw_ldl_result to push(spw_ldl_result, items[spw_ldl_position])
+            set spw_ldl_position to spw_ldl_position + 1
+        end
+        give back spw_ldl_result
+    end
+    to spw_list_dedupe_sorted(items)
+        set spw_lds_result to []
+        for each spw_lds_item in items
+            if length(spw_lds_result) is 0 then
+                set spw_lds_result to push(spw_lds_result, spw_lds_item)
+            else if spw_lds_result[length(spw_lds_result) - 1] is not spw_lds_item then
+                set spw_lds_result to push(spw_lds_result, spw_lds_item)
+            end
+        end
+        give back spw_lds_result
+    end
+    to spw_option(options, key, fallback)
+        if is_record(options) then
+            if key is in keys(options) then
+                give back collections.field(options, key)
+            end
+        end
+        give back fallback
+    end
+    // ---------------------------------------------------------------------
+    // Glob engine
+    // ---------------------------------------------------------------------
+    to spw_glob_char_at(pattern, index, total)
+        if index >= 0 and index < total then
+            give back text.slice(pattern, index, 1)
+        end
+        give back ""
+    end
+    to spw_glob_regex_escape(character)
+        if text.contains(SPW_REGEX_SPECIAL, character) then
+            give back "\\" + character
+        end
+        give back character
+    end
+    to spw_glob_class_member(character)
+        if character is "\\" then
+            give back "\\\\"
+        end
+        if character is "]" then
+            give back "\\]"
+        end
+        if character is "[" then
+            give back "\\["
+        end
+        if character is "^" then
+            give back "\\^"
+        end
+        if character is "&" then
+            give back "\\&"
+        end
+        if character is "~" then
+            give back "\\~"
+        end
+        give back character
+    end
+    to spw_glob_class_escape(character)
+        if character is "-" then
+            give back "\\-"
+        end
+        give back spw_glob_class_member(character)
+    end
+    to spw_glob_class_is_endpoint(token)
+        if token.character is "-" then
+            give back no
+        end
+        give back yes
+    end
+    to spw_glob_class_ascending(first, second)
+        set spw_ca_sorted to sort([first.character, second.character])
+        if spw_ca_sorted[0] is first.character then
+            give back yes
+        end
+        give back no
+    end
+    to spw_glob_parse_class(pattern, start, path_mode)
+        set spw_pc_total to length(pattern)
+        set spw_pc_position to start + 1
+        if spw_pc_position >= spw_pc_total then
+            give back nothing
+        end
+        set spw_pc_negated to no
+        set spw_pc_first to text.slice(pattern, spw_pc_position, 1)
+        if spw_pc_first is "!" or spw_pc_first is "^" then
+            set spw_pc_negated to yes
+            set spw_pc_position to spw_pc_position + 1
+        end
+        set spw_pc_tokens to []
+        set spw_pc_closed to no
+        while spw_pc_position < spw_pc_total
+            set spw_pc_character to text.slice(pattern, spw_pc_position, 1)
+            if spw_pc_character is "]" and length(spw_pc_tokens) > 0 then
+                set spw_pc_closed to yes
+                set spw_pc_position to spw_pc_position + 1
+                break
+            end
+            if spw_pc_character is "\\" then
+                if spw_pc_position + 1 < spw_pc_total then
+                    set spw_pc_tokens to push(spw_pc_tokens, {character: text.slice(pattern, spw_pc_position + 1, 1), escaped: yes})
+                    set spw_pc_position to spw_pc_position + 2
+                else
+                    set spw_pc_tokens to push(spw_pc_tokens, {character: "\\", escaped: no})
+                    set spw_pc_position to spw_pc_position + 1
+                end
+            else
+                set spw_pc_tokens to push(spw_pc_tokens, {character: spw_pc_character, escaped: no})
+                set spw_pc_position to spw_pc_position + 1
+            end
+        end
+        if not spw_pc_closed then
+            give back nothing
+        end
+        if length(spw_pc_tokens) is 0 then
+            give back nothing
+        end
+        set spw_pc_pieces to []
+        set spw_pc_literals to []
+        set spw_pc_ranges to []
+        set spw_pc_has_non_slash to no
+        set spw_pc_index to 0
+        set spw_pc_count to length(spw_pc_tokens)
+        while spw_pc_index < spw_pc_count
+            set spw_pc_token to spw_pc_tokens[spw_pc_index]
+            set spw_pc_is_range to no
+            if spw_pc_token.character is "-" and spw_pc_token.escaped is no then
+                if spw_pc_index > 0 and spw_pc_index + 1 < spw_pc_count then
+                    set spw_pc_previous to spw_pc_tokens[spw_pc_index - 1]
+                    set spw_pc_next to spw_pc_tokens[spw_pc_index + 1]
+                    if spw_glob_class_is_endpoint(spw_pc_previous) is yes and spw_glob_class_is_endpoint(spw_pc_next) is yes then
+                        if spw_glob_class_ascending(spw_pc_previous, spw_pc_next) is yes then
+                            set spw_pc_is_range to yes
+                        end
+                    end
+                end
+            end
+            if spw_pc_is_range is yes then
+                set spw_pc_pieces to push(spw_pc_pieces, "-")
+                set spw_pc_ranges to push(spw_pc_ranges, {first: spw_pc_previous.character, second: spw_pc_next.character})
+                if spw_pc_previous.character is not "/" or spw_pc_next.character is not "/" then
+                    set spw_pc_has_non_slash to yes
+                end
+            else if spw_pc_token.character is "-" and spw_pc_token.escaped is no then
+                set spw_pc_pieces to push(spw_pc_pieces, "\\-")
+                set spw_pc_literals to push(spw_pc_literals, "-")
+                set spw_pc_has_non_slash to yes
+            else if spw_pc_token.escaped is yes then
+                set spw_pc_pieces to push(spw_pc_pieces, spw_glob_class_escape(spw_pc_token.character))
+                set spw_pc_literals to push(spw_pc_literals, spw_pc_token.character)
+                if spw_pc_token.character is not "/" then
+                    set spw_pc_has_non_slash to yes
+                end
+            else
+                set spw_pc_pieces to push(spw_pc_pieces, spw_glob_class_member(spw_pc_token.character))
+                set spw_pc_literals to push(spw_pc_literals, spw_pc_token.character)
+                if spw_pc_token.character is not "/" then
+                    set spw_pc_has_non_slash to yes
+                end
+            end
+            set spw_pc_index to spw_pc_index + 1
+        end
+        set spw_pc_body to join(spw_pc_pieces, "")
+        set spw_pc_prefix to ""
+        set spw_pc_regex to "[" + spw_pc_body + "]"
+        if spw_pc_negated then
+            set spw_pc_prefix to "^"
+            if path_mode then
+                set spw_pc_prefix to "^/"
+            end
+            set spw_pc_regex to "[" + spw_pc_prefix + spw_pc_body + "]"
+        else if path_mode then
+            // Path-aware positive classes use regex set subtraction so that
+            // literal slashes and ranges spanning "/" can never cross segments.
+            // A class whose entire membership is "/" is the empty set and is
+            // emitted as an explicit never-matching class instead of an
+            // empty-after-subtraction expression.
+            if spw_pc_has_non_slash is no then
+                set spw_pc_regex to "[^\\s\\S]"
+            else
+                set spw_pc_regex to "[" + spw_pc_body + "--/]"
+            end
+        end
+        give back {regex: spw_pc_regex, next_index: spw_pc_position, negated: spw_pc_negated, path_mode: path_mode, literals: spw_pc_literals, ranges: spw_pc_ranges}
+    end
+    to spw_brace_text_node(value)
+        give back {options: [value], count: 1, bytes: length(bytes.from_text(value))}
+    end
+    to spw_brace_flush_frame(frame)
+        if length(frame.chunks) is 0 then
+            give back frame
+        end
+        set frame.nodes to push(frame.nodes, spw_brace_text_node(join(frame.chunks, "")))
+        set frame.chunks to []
+        give back frame
+    end
+    to spw_brace_finish_nodes(nodes, budget)
+        set spw_bf_options to [""]
+        set spw_bf_count to 1
+        set spw_bf_bytes to 0
+        for each spw_bf_node in nodes
+            set spw_bf_new_count to spw_bf_count * spw_bf_node.count
+            if spw_bf_new_count > SPW_MAX_BRACE_ALTERNATIVES then
+                spw_fail("brace expansion exceeds " + to_text(SPW_MAX_BRACE_ALTERNATIVES) + " alternatives")
+            end
+            set spw_bf_new_bytes to spw_bf_node.bytes * spw_bf_count + spw_bf_bytes * spw_bf_node.count
+            if spw_bf_new_bytes > SPW_MAX_EXPANDED_BYTES then
+                spw_fail("brace expansion exceeds the " + to_text(SPW_MAX_EXPANDED_BYTES) + " byte budget")
+            end
+            set spw_bf_work to budget.work + spw_bf_new_bytes
+            if spw_bf_work > SPW_MAX_EXPANSION_WORK then
+                spw_fail("brace expansion exceeds the work budget")
+            end
+            set spw_bf_next to []
+            for each spw_bf_prefix in spw_bf_options
+                for each spw_bf_option in spw_bf_node.options
+                    set spw_bf_next to push(spw_bf_next, spw_bf_prefix + spw_bf_option)
+                end
+            end
+            set spw_bf_options to spw_bf_next
+            set spw_bf_count to spw_bf_new_count
+            set spw_bf_bytes to spw_bf_new_bytes
+            set budget to {work: spw_bf_work}
+        end
+        give back {node: {options: spw_bf_options, count: spw_bf_count, bytes: spw_bf_bytes}, budget: budget}
+    end
+    to spw_brace_concat_parts(parts, budget)
+        set spw_bc_count to 0
+        set spw_bc_bytes to 0
+        for each spw_bc_part in parts
+            set spw_bc_count to spw_bc_count + spw_bc_part.count
+            if spw_bc_count > SPW_MAX_BRACE_ALTERNATIVES then
+                spw_fail("brace expansion exceeds " + to_text(SPW_MAX_BRACE_ALTERNATIVES) + " alternatives")
+            end
+            set spw_bc_bytes to spw_bc_bytes + spw_bc_part.bytes
+            if spw_bc_bytes > SPW_MAX_EXPANDED_BYTES then
+                spw_fail("brace expansion exceeds the " + to_text(SPW_MAX_EXPANDED_BYTES) + " byte budget")
+            end
+        end
+        set spw_bc_work to budget.work + spw_bc_count
+        if spw_bc_work > SPW_MAX_EXPANSION_WORK then
+            spw_fail("brace expansion exceeds the work budget")
+        end
+        set spw_bc_options to []
+        for each spw_bc_part in parts
+            for each spw_bc_option in spw_bc_part.options
+                set spw_bc_options to push(spw_bc_options, spw_bc_option)
+            end
+        end
+        give back {node: {options: spw_bc_options, count: spw_bc_count, bytes: spw_bc_bytes}, budget: {work: spw_bc_work}}
+    end
+    to spw_brace_wrap_literal(part, budget)
+        set spw_bw_finished to spw_brace_finish_nodes([spw_brace_text_node("{"), part, spw_brace_text_node("}")], budget)
+        give back {node: spw_bw_finished.node, budget: spw_bw_finished.budget}
+    end
+    to spw_brace_unclosed_from_parts(parts, budget)
+        set spw_bu_nodes to [spw_brace_text_node("{")]
+        set spw_bu_index to 0
+        for each spw_bu_part in parts
+            if spw_bu_index > 0 then
+                set spw_bu_nodes to push(spw_bu_nodes, spw_brace_text_node(","))
+            end
+            set spw_bu_nodes to push(spw_bu_nodes, spw_bu_part)
+            set spw_bu_index to spw_bu_index + 1
+        end
+        set spw_bu_finished to spw_brace_finish_nodes(spw_bu_nodes, budget)
+        give back {node: spw_bu_finished.node, budget: spw_bu_finished.budget}
+    end
+    to spw_glob_expand_braces_measured(pattern)
+        spw_require_pattern_text(pattern, "glob pattern")
+        set spw_eb_budget to {work: 0}
+        set spw_eb_stack to collections.deque([])
+        set spw_eb_frame to {nodes: [], chunks: [], parts: []}
+        set spw_eb_total to length(pattern)
+        set spw_eb_index to 0
+        while spw_eb_index < spw_eb_total
+            set spw_eb_character to text.slice(pattern, spw_eb_index, 1)
+            if spw_eb_character is "\\" then
+                if spw_eb_index + 1 < spw_eb_total then
+                    set spw_eb_frame.chunks to push(spw_eb_frame.chunks, text.slice(pattern, spw_eb_index, 2))
+                    set spw_eb_index to spw_eb_index + 2
+                else
+                    set spw_eb_frame.chunks to push(spw_eb_frame.chunks, "\\")
+                    set spw_eb_index to spw_eb_index + 1
+                end
+            else if spw_eb_character is "{" then
+                set spw_eb_frame to spw_brace_flush_frame(spw_eb_frame)
+                set spw_eb_stack to collections.push_right(spw_eb_stack, spw_eb_frame)
+                set spw_eb_frame to {nodes: [], chunks: [], parts: []}
+                set spw_eb_index to spw_eb_index + 1
+            else if spw_eb_character is "," and length(spw_eb_stack) > 0 then
+                set spw_eb_frame to spw_brace_flush_frame(spw_eb_frame)
+                set spw_eb_finished to spw_brace_finish_nodes(spw_eb_frame.nodes, spw_eb_budget)
+                set spw_eb_budget to spw_eb_finished.budget
+                set spw_eb_frame.parts to push(spw_eb_frame.parts, spw_eb_finished.node)
+                set spw_eb_frame.nodes to []
+                set spw_eb_frame.chunks to []
+                set spw_eb_index to spw_eb_index + 1
+            else if spw_eb_character is "}" and length(spw_eb_stack) > 0 then
+                set spw_eb_frame to spw_brace_flush_frame(spw_eb_frame)
+                set spw_eb_finished to spw_brace_finish_nodes(spw_eb_frame.nodes, spw_eb_budget)
+                set spw_eb_budget to spw_eb_finished.budget
+                set spw_eb_frame.parts to push(spw_eb_frame.parts, spw_eb_finished.node)
+                set spw_eb_group_parts to spw_eb_frame.parts
+                set spw_eb_popped to collections.pop_right(spw_eb_stack)
+                set spw_eb_stack to spw_eb_popped.deque
+                set spw_eb_frame to spw_eb_popped.value
+                if length(spw_eb_group_parts) >= 2 then
+                    set spw_eb_group to spw_brace_concat_parts(spw_eb_group_parts, spw_eb_budget)
+                else
+                    set spw_eb_group to spw_brace_wrap_literal(spw_eb_group_parts[0], spw_eb_budget)
+                end
+                set spw_eb_budget to spw_eb_group.budget
+                set spw_eb_frame.nodes to push(spw_eb_frame.nodes, spw_eb_group.node)
+                set spw_eb_index to spw_eb_index + 1
+            else
+                set spw_eb_frame.chunks to push(spw_eb_frame.chunks, spw_eb_character)
+                set spw_eb_index to spw_eb_index + 1
+            end
+        end
+        while length(spw_eb_stack) > 0
+            set spw_eb_frame to spw_brace_flush_frame(spw_eb_frame)
+            set spw_eb_finished to spw_brace_finish_nodes(spw_eb_frame.nodes, spw_eb_budget)
+            set spw_eb_budget to spw_eb_finished.budget
+            set spw_eb_frame.parts to push(spw_eb_frame.parts, spw_eb_finished.node)
+            set spw_eb_group_parts to spw_eb_frame.parts
+            set spw_eb_popped to collections.pop_right(spw_eb_stack)
+            set spw_eb_stack to spw_eb_popped.deque
+            set spw_eb_frame to spw_eb_popped.value
+            set spw_eb_group to spw_brace_unclosed_from_parts(spw_eb_group_parts, spw_eb_budget)
+            set spw_eb_budget to spw_eb_group.budget
+            set spw_eb_frame.nodes to push(spw_eb_frame.nodes, spw_eb_group.node)
+        end
+        set spw_eb_frame to spw_brace_flush_frame(spw_eb_frame)
+        set spw_eb_finished to spw_brace_finish_nodes(spw_eb_frame.nodes, spw_eb_budget)
+        give back {options: spw_eb_finished.node.options, work: spw_eb_finished.budget.work}
+    end
+    to spw_glob_expand_braces(pattern)
+        give back spw_glob_expand_braces_measured(pattern).options
+    end
+    to spw_glob_body(pattern, path_mode)
+        set spw_gb_total to length(pattern)
+        set spw_gb_pieces to []
+        set spw_gb_index to 0
+        set spw_gb_no_class to no
+        while spw_gb_index < spw_gb_total
+            set spw_gb_character to text.slice(pattern, spw_gb_index, 1)
+            if spw_gb_character is "\\" then
+                if spw_gb_index + 1 < spw_gb_total then
+                    set spw_gb_pieces to push(spw_gb_pieces, spw_glob_regex_escape(text.slice(pattern, spw_gb_index + 1, 1)))
+                    set spw_gb_index to spw_gb_index + 2
+                else
+                    set spw_gb_pieces to push(spw_gb_pieces, "\\\\")
+                    set spw_gb_index to spw_gb_index + 1
+                end
+            else
+                if spw_gb_character is "*" then
+                    set spw_gb_stars to 0
+                    while spw_gb_index < spw_gb_total and spw_glob_char_at(pattern, spw_gb_index, spw_gb_total) is "*"
+                        set spw_gb_stars to spw_gb_stars + 1
+                        set spw_gb_index to spw_gb_index + 1
+                    end
+                    if spw_gb_stars >= 2 then
+                        if spw_glob_char_at(pattern, spw_gb_index, spw_gb_total) is "/" then
+                            set spw_gb_pieces to push(spw_gb_pieces, "(?:[\\s\\S]*/)?")
+                            set spw_gb_index to spw_gb_index + 1
+                        else
+                            // Consecutive stars are one wildcard; collapsing them
+                            // prevents compiled patterns from growing quadratic
+                            // backtracking chains in the regex engine. In path
+                            // mode an embedded globstar (not a whole "**" segment)
+                            // cannot cross "/"; a trailing "**" stays recursive.
+                            if path_mode is yes and spw_gb_index < spw_gb_total then
+                                set spw_gb_pieces to push(spw_gb_pieces, "[^/]*")
+                            else
+                                set spw_gb_pieces to push(spw_gb_pieces, "[\\s\\S]*")
+                            end
+                        end
+                    else
+                        if path_mode then
+                            set spw_gb_pieces to push(spw_gb_pieces, "[^/]*")
+                        else
+                            set spw_gb_pieces to push(spw_gb_pieces, "[\\s\\S]*")
+                        end
+                    end
+                else
+                    if spw_gb_character is "?" then
+                        if path_mode then
+                            set spw_gb_pieces to push(spw_gb_pieces, "[^/]")
+                        else
+                            set spw_gb_pieces to push(spw_gb_pieces, "[\\s\\S]")
+                        end
+                        set spw_gb_index to spw_gb_index + 1
+                    else
+                        if spw_gb_character is "[" and spw_gb_no_class is no then
+                            set spw_gb_parsed to spw_glob_parse_class(pattern, spw_gb_index, path_mode)
+                            if spw_gb_parsed is nothing then
+                                set spw_gb_pieces to push(spw_gb_pieces, "\\[")
+                                set spw_gb_no_class to yes
+                                set spw_gb_index to spw_gb_index + 1
+                            else
+                                set spw_gb_pieces to push(spw_gb_pieces, spw_gb_parsed.regex)
+                                set spw_gb_index to spw_gb_parsed.next_index
+                            end
+                        else if spw_gb_character is "[" then
+                            set spw_gb_pieces to push(spw_gb_pieces, "\\[")
+                            set spw_gb_index to spw_gb_index + 1
+                        else
+                            set spw_gb_pieces to push(spw_gb_pieces, spw_glob_regex_escape(spw_gb_character))
+                            set spw_gb_index to spw_gb_index + 1
+                        end
+                    end
+                end
+            end
+        end
+        give back join(spw_gb_pieces, "")
+    end
+    to glob_to_regex(pattern)
+        spw_require_pattern_text(pattern, "glob pattern")
+        set spw_gtr_expanded to spw_glob_expand_braces(pattern)
+        set spw_gtr_path_mode to text.contains(pattern, "/")
+        set spw_gtr_parts to []
+        for each spw_gtr_item in spw_gtr_expanded
+            set spw_gtr_parts to push(spw_gtr_parts, spw_glob_body(spw_gtr_item, spw_gtr_path_mode))
+        end
+        if length(spw_gtr_parts) is 1 then
+            set spw_gtr_result to "^" + spw_gtr_parts[0] + "$"
+        else
+            set spw_gtr_result to "^(?:" + join(spw_gtr_parts, "|") + ")$"
+        end
+        if length(bytes.from_text(spw_gtr_result)) > SPW_MAX_REGEX_BYTES then
+            spw_fail("compiled glob regex exceeds the " + to_text(SPW_MAX_REGEX_BYTES) + " byte limit")
+        end
+        give back spw_gtr_result
+    end
+    to is_glob_pattern(pattern)
+        spw_require_pattern_text(pattern, "glob pattern")
+        set spw_igp_total to length(pattern)
+        set spw_igp_index to 0
+        set spw_igp_stack to collections.deque([])
+        while spw_igp_index < spw_igp_total
+            set spw_igp_character to text.slice(pattern, spw_igp_index, 1)
+            if spw_igp_character is "\\" then
+                set spw_igp_index to spw_igp_index + 2
+            else
+                if spw_igp_character is "*" or spw_igp_character is "?" or spw_igp_character is "[" then
+                    give back yes
+                end
+                if spw_igp_character is "{" then
+                    set spw_igp_stack to collections.push_right(spw_igp_stack, {comma: no})
+                else if spw_igp_character is "," and length(spw_igp_stack) > 0 then
+                    set spw_igp_popped to collections.pop_right(spw_igp_stack)
+                    set spw_igp_stack to spw_igp_popped.deque
+                    set spw_igp_frame to spw_igp_popped.value
+                    set spw_igp_frame.comma to yes
+                    set spw_igp_stack to collections.push_right(spw_igp_stack, spw_igp_frame)
+                else if spw_igp_character is "}" and length(spw_igp_stack) > 0 then
+                    set spw_igp_popped to collections.pop_right(spw_igp_stack)
+                    set spw_igp_stack to spw_igp_popped.deque
+                    if spw_igp_popped.value.comma is yes then
+                        give back yes
+                    end
+                end
+                set spw_igp_index to spw_igp_index + 1
+            end
+        end
+        give back no
+    end
+    // Positional roots may be as long as SPW_MAX_PATH_BYTES, so this scanner
+    // must not impose the shorter glob-pattern input cap. It also treats any
+    // backslash as metacharacter-ambiguous rather than allowing escapes.
+    to spw_glob_looks_like_pattern(value)
+        set spw_lp_total to length(value)
+        set spw_lp_index to 0
+        set spw_lp_stack to collections.deque([])
+        while spw_lp_index < spw_lp_total
+            set spw_lp_character to text.slice(value, spw_lp_index, 1)
+            if spw_lp_character is "\\" then
+                give back yes
+            else if spw_lp_character is "*" or spw_lp_character is "?" or spw_lp_character is "[" then
+                give back yes
+            else if spw_lp_character is "{" then
+                set spw_lp_stack to collections.push_right(spw_lp_stack, {comma: no})
+            else if spw_lp_character is "," and length(spw_lp_stack) > 0 then
+                set spw_lp_popped to collections.pop_right(spw_lp_stack)
+                set spw_lp_stack to spw_lp_popped.deque
+                set spw_lp_frame to spw_lp_popped.value
+                set spw_lp_frame.comma to yes
+                set spw_lp_stack to collections.push_right(spw_lp_stack, spw_lp_frame)
+            else if spw_lp_character is "}" and length(spw_lp_stack) > 0 then
+                set spw_lp_popped to collections.pop_right(spw_lp_stack)
+                set spw_lp_stack to spw_lp_popped.deque
+                if spw_lp_popped.value.comma is yes then
+                    give back yes
+                end
+            end
+            set spw_lp_index to spw_lp_index + 1
+        end
+        give back no
+    end
+    to spw_glob_char_in_range(character, first, second)
+        if character is first or character is second then
+            give back yes
+        end
+        set spw_gcir_low to sort([first, character])
+        set spw_gcir_high to sort([character, second])
+        if spw_gcir_low[0] is first and spw_gcir_high[0] is character then
+            give back yes
+        end
+        give back no
+    end
+    to spw_glob_class_matches(parsed, character, work)
+        set spw_gcm_work to work
+        set spw_gcm_base to spw_gcm_work + 1
+        if spw_gcm_base > SPW_MAX_MATCH_WORK then
+            spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+        end
+        set spw_gcm_work to spw_gcm_base
+        if parsed.path_mode is yes and character is "/" then
+            give back {matched: no, work: spw_gcm_work}
+        end
+        set spw_gcm_matched to no
+        for each spw_gcm_literal in parsed.literals
+            set spw_gcm_work to spw_gcm_work + 1
+            if spw_gcm_work > SPW_MAX_MATCH_WORK then
+                spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+            end
+            if spw_gcm_literal is character then
+                set spw_gcm_matched to yes
+                break
+            end
+        end
+        if spw_gcm_matched is no then
+            for each spw_gcm_range in parsed.ranges
+                set spw_gcm_work to spw_gcm_work + 2
+                if spw_gcm_work > SPW_MAX_MATCH_WORK then
+                    spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+                end
+                if spw_glob_char_in_range(character, spw_gcm_range.first, spw_gcm_range.second) is yes then
+                    set spw_gcm_matched to yes
+                    break
+                end
+            end
+        end
+        if parsed.negated is yes then
+            if spw_gcm_matched is yes then
+                give back {matched: no, work: spw_gcm_work}
+            end
+            give back {matched: yes, work: spw_gcm_work}
+        end
+        if spw_gcm_matched is yes then
+            give back {matched: yes, work: spw_gcm_work}
+        end
+        give back {matched: no, work: spw_gcm_work}
+    end
+    to spw_glob_tokenize(pattern, path_mode)
+        set spw_gt_total to length(pattern)
+        set spw_gt_tokens to []
+        set spw_gt_index to 0
+        set spw_gt_no_class to no
+        while spw_gt_index < spw_gt_total
+            set spw_gt_character to text.slice(pattern, spw_gt_index, 1)
+            if spw_gt_character is "\\" then
+                if spw_gt_index + 1 < spw_gt_total then
+                    set spw_gt_tokens to push(spw_gt_tokens, {kind: "lit", character: text.slice(pattern, spw_gt_index + 1, 1)})
+                    set spw_gt_index to spw_gt_index + 2
+                else
+                    set spw_gt_tokens to push(spw_gt_tokens, {kind: "lit", character: "\\"})
+                    set spw_gt_index to spw_gt_index + 1
+                end
+            else if spw_gt_character is "*" then
+                set spw_gt_stars to 0
+                while spw_gt_index < spw_gt_total and spw_glob_char_at(pattern, spw_gt_index, spw_gt_total) is "*"
+                    set spw_gt_stars to spw_gt_stars + 1
+                    set spw_gt_index to spw_gt_index + 1
+                end
+                if spw_gt_stars >= 2 then
+                    if spw_glob_char_at(pattern, spw_gt_index, spw_gt_total) is "/" then
+                        // A globstar directory token is an optional group that
+                        // consumes a slash-terminated prefix. The start token
+                        // only requests that optional expansion; the pending
+                        // token is the non-skippable consuming state.
+                        set spw_gt_tokens to push(spw_gt_tokens, {kind: "globstar_dir"})
+                        set spw_gt_tokens to push(spw_gt_tokens, {kind: "globstar_pending"})
+                        set spw_gt_index to spw_gt_index + 1
+                    else if path_mode is yes and spw_gt_index < spw_gt_total then
+                        set spw_gt_tokens to push(spw_gt_tokens, {kind: "star_path"})
+                    else
+                        set spw_gt_tokens to push(spw_gt_tokens, {kind: "star"})
+                    end
+                else if path_mode is yes then
+                    set spw_gt_tokens to push(spw_gt_tokens, {kind: "star_path"})
+                else
+                    set spw_gt_tokens to push(spw_gt_tokens, {kind: "star"})
+                end
+            else if spw_gt_character is "?" then
+                if path_mode is yes then
+                    set spw_gt_tokens to push(spw_gt_tokens, {kind: "qmark_path"})
+                else
+                    set spw_gt_tokens to push(spw_gt_tokens, {kind: "qmark"})
+                end
+                set spw_gt_index to spw_gt_index + 1
+            else if spw_gt_character is "[" and spw_gt_no_class is no then
+                set spw_gt_parsed to spw_glob_parse_class(pattern, spw_gt_index, path_mode)
+                if spw_gt_parsed is nothing then
+                    set spw_gt_tokens to push(spw_gt_tokens, {kind: "lit", character: "["})
+                    set spw_gt_no_class to yes
+                    set spw_gt_index to spw_gt_index + 1
+                else
+                    set spw_gt_tokens to push(spw_gt_tokens, {kind: "class", class_value: spw_gt_parsed})
+                    set spw_gt_index to spw_gt_parsed.next_index
+                end
+            else
+                set spw_gt_tokens to push(spw_gt_tokens, {kind: "lit", character: spw_gt_character})
+                set spw_gt_index to spw_gt_index + 1
+            end
+        end
+        give back spw_gt_tokens
+    end
+    to spw_glob_compile_matcher_measured(pattern)
+        spw_require_pattern_text(pattern, "glob pattern")
+        set spw_gcm_expanded_result to spw_glob_expand_braces_measured(pattern)
+        set spw_gcm_expanded to spw_gcm_expanded_result.options
+        set spw_gcm_path_mode to text.contains(pattern, "/")
+        set spw_gcm_alternatives to []
+        set spw_gcm_expanded_bytes to 0
+        set spw_gcm_tokens to 0
+        for each spw_gcm_item in spw_gcm_expanded
+            set spw_gcm_expanded_bytes to spw_gcm_expanded_bytes + length(bytes.from_text(spw_gcm_item))
+            set spw_gcm_item_tokens to spw_glob_tokenize(spw_gcm_item, spw_gcm_path_mode)
+            set spw_gcm_tokens to spw_gcm_tokens + length(spw_gcm_item_tokens)
+            set spw_gcm_alternatives to push(spw_gcm_alternatives, spw_gcm_item_tokens)
+        end
+        give back {matcher: {alternatives: spw_gcm_alternatives, path_mode: spw_gcm_path_mode}, expanded_bytes: spw_gcm_expanded_bytes, tokens: spw_gcm_tokens, work: spw_gcm_expanded_result.work + spw_gcm_tokens}
+    end
+    to spw_glob_compile_matcher(pattern)
+        give back spw_glob_compile_matcher_measured(pattern).matcher
+    end
+    to spw_glob_is_any_star(kind)
+        if kind is "star" then
+            give back yes
+        end
+        give back no
+    end
+    to spw_glob_is_skippable(kind)
+        if kind is "star" or kind is "star_path" then
+            give back yes
+        end
+        give back no
+    end
+    to spw_glob_token_matches(token, character, work)
+        set spw_gtm_work to work + 1
+        if spw_gtm_work > SPW_MAX_MATCH_WORK then
+            spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+        end
+        if token.kind is "qmark" then
+            give back {matched: yes, work: spw_gtm_work}
+        end
+        if token.kind is "qmark_path" then
+            if character is not "/" then
+                give back {matched: yes, work: spw_gtm_work}
+            end
+            give back {matched: no, work: spw_gtm_work}
+        end
+        if token.kind is "lit" then
+            if character is token.character then
+                give back {matched: yes, work: spw_gtm_work}
+            end
+            give back {matched: no, work: spw_gtm_work}
+        end
+        if token.kind is "class" then
+            set spw_gtm_class to spw_glob_class_matches(token.class_value, character, spw_gtm_work)
+            give back {matched: spw_gtm_class.matched, work: spw_gtm_class.work}
+        end
+        give back {matched: no, work: spw_gtm_work}
+    end
+    to spw_glob_push_sorted_unique(items, value)
+        if length(items) is 0 then
+            give back push(items, value)
+        end
+        if items[length(items) - 1] is not value then
+            give back push(items, value)
+        end
+        give back items
+    end
+    // Closure under zero-width wildcards only moves forward. Positions are
+    // sorted and unique, so the union can be built in one linear scan.
+    // A globstar_dir start token expands to its non-skippable pending state
+    // and to the continuation after the optional directory group; this keeps
+    // "**/" slash-terminated instead of letting it consume arbitrary text.
+    to spw_glob_closure(tokens, positions, work)
+        set spw_gc_count to length(tokens)
+        set spw_gc_result to []
+        set spw_gc_work to work
+        set spw_gc_last to -1
+        for each spw_gc_position in positions
+            set spw_gc_work to spw_gc_work + 1
+            if spw_gc_work > SPW_MAX_MATCH_WORK then
+                spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+            end
+            if spw_gc_position > spw_gc_last then
+                set spw_gc_scan to spw_gc_position
+                set spw_gc_is_start to no
+                if spw_gc_scan < spw_gc_count then
+                    if tokens[spw_gc_scan].kind is "globstar_dir" then
+                        set spw_gc_is_start to yes
+                    end
+                end
+                if spw_gc_is_start is yes then
+                    set spw_gc_result to spw_glob_push_sorted_unique(spw_gc_result, spw_gc_scan + 1)
+                    set spw_gc_result to spw_glob_push_sorted_unique(spw_gc_result, spw_gc_scan + 2)
+                    set spw_gc_last to spw_gc_scan + 2
+                    set spw_gc_scan to spw_gc_scan + 2
+                else
+                    set spw_gc_result to spw_glob_push_sorted_unique(spw_gc_result, spw_gc_position)
+                    set spw_gc_last to spw_gc_position
+                end
+                while spw_gc_scan < spw_gc_count
+                    set spw_gc_work to spw_gc_work + 1
+                    if spw_gc_work > SPW_MAX_MATCH_WORK then
+                        spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+                    end
+                    set spw_gc_kind to tokens[spw_gc_scan].kind
+                    if spw_gc_kind is "star" or spw_gc_kind is "star_path" then
+                        set spw_gc_scan to spw_gc_scan + 1
+                        set spw_gc_result to spw_glob_push_sorted_unique(spw_gc_result, spw_gc_scan)
+                        set spw_gc_last to spw_gc_scan
+                    else if spw_gc_kind is "globstar_dir" then
+                        set spw_gc_result to spw_glob_push_sorted_unique(spw_gc_result, spw_gc_scan + 1)
+                        set spw_gc_result to spw_glob_push_sorted_unique(spw_gc_result, spw_gc_scan + 2)
+                        set spw_gc_last to spw_gc_scan + 2
+                        set spw_gc_scan to spw_gc_scan + 2
+                    else
+                        break
+                    end
+                end
+            end
+        end
+        give back {positions: spw_gc_result, work: spw_gc_work}
+    end
+    to spw_glob_greedy_any_star(tokens, subject, work)
+        set spw_gg_count to length(tokens)
+        set spw_gg_total to length(subject)
+        set spw_gg_work to work
+        set spw_gg_token to 0
+        set spw_gg_subject to 0
+        set spw_gg_star_token to -1
+        set spw_gg_star_subject to 0
+        while spw_gg_subject < spw_gg_total
+            set spw_gg_work to spw_gg_work + 1
+            if spw_gg_work > SPW_MAX_MATCH_WORK then
+                spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+            end
+            set spw_gg_matched to no
+            if spw_gg_token < spw_gg_count then
+                if spw_glob_is_any_star(tokens[spw_gg_token].kind) is no then
+                    set spw_gg_token_result to spw_glob_token_matches(tokens[spw_gg_token], text.slice(subject, spw_gg_subject, 1), spw_gg_work)
+                    set spw_gg_work to spw_gg_token_result.work
+                    if spw_gg_token_result.matched is yes then
+                        set spw_gg_token to spw_gg_token + 1
+                        set spw_gg_subject to spw_gg_subject + 1
+                        set spw_gg_matched to yes
+                    end
+                else
+                    set spw_gg_star_token to spw_gg_token
+                    set spw_gg_star_subject to spw_gg_subject
+                    set spw_gg_token to spw_gg_token + 1
+                    set spw_gg_matched to yes
+                end
+            end
+            if spw_gg_matched is no then
+                if spw_gg_star_token >= 0 then
+                    if spw_gg_star_subject >= spw_gg_total then
+                        give back {matched: no, work: spw_gg_work}
+                    end
+                    set spw_gg_star_subject to spw_gg_star_subject + 1
+                    set spw_gg_subject to spw_gg_star_subject
+                    set spw_gg_token to spw_gg_star_token + 1
+                else
+                    give back {matched: no, work: spw_gg_work}
+                end
+            end
+        end
+        while spw_gg_token < spw_gg_count
+            if spw_glob_is_any_star(tokens[spw_gg_token].kind) is no then
+                break
+            end
+            set spw_gg_token to spw_gg_token + 1
+        end
+        if spw_gg_token is spw_gg_count then
+            give back {matched: yes, work: spw_gg_work}
+        end
+        give back {matched: no, work: spw_gg_work}
+    end
+    to spw_glob_greedy_path_star(tokens, subject, work)
+        set spw_gp_count to length(tokens)
+        set spw_gp_total to length(subject)
+        set spw_gp_work to work
+        set spw_gp_token to 0
+        set spw_gp_subject to 0
+        set spw_gp_star_token to -1
+        set spw_gp_star_subject to 0
+        while spw_gp_subject < spw_gp_total
+            set spw_gp_work to spw_gp_work + 1
+            if spw_gp_work > SPW_MAX_MATCH_WORK then
+                spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+            end
+            set spw_gp_matched to no
+            if spw_gp_token < spw_gp_count then
+                if tokens[spw_gp_token].kind is not "star_path" then
+                    set spw_gp_token_result to spw_glob_token_matches(tokens[spw_gp_token], text.slice(subject, spw_gp_subject, 1), spw_gp_work)
+                    set spw_gp_work to spw_gp_token_result.work
+                    if spw_gp_token_result.matched is yes then
+                        set spw_gp_token to spw_gp_token + 1
+                        set spw_gp_subject to spw_gp_subject + 1
+                        set spw_gp_matched to yes
+                    end
+                else
+                    set spw_gp_star_token to spw_gp_token
+                    set spw_gp_star_subject to spw_gp_subject
+                    set spw_gp_token to spw_gp_token + 1
+                    set spw_gp_matched to yes
+                end
+            end
+            if spw_gp_matched is no then
+                if spw_gp_star_token >= 0 then
+                    if spw_gp_star_subject >= spw_gp_total then
+                        give back {matched: no, work: spw_gp_work}
+                    end
+                    if text.slice(subject, spw_gp_star_subject, 1) is "/" then
+                        give back {matched: no, work: spw_gp_work}
+                    end
+                    set spw_gp_star_subject to spw_gp_star_subject + 1
+                    set spw_gp_subject to spw_gp_star_subject
+                    set spw_gp_token to spw_gp_star_token + 1
+                else
+                    give back {matched: no, work: spw_gp_work}
+                end
+            end
+        end
+        while spw_gp_token < spw_gp_count
+            if tokens[spw_gp_token].kind is not "star_path" then
+                break
+            end
+            set spw_gp_token to spw_gp_token + 1
+        end
+        if spw_gp_token is spw_gp_count then
+            give back {matched: yes, work: spw_gp_work}
+        end
+        give back {matched: no, work: spw_gp_work}
+    end
+    to spw_glob_match_tokens_sim(tokens, subject, work)
+        set spw_gmt_count to length(tokens)
+        set spw_gmt_work to work
+        set spw_gmt_start to spw_glob_closure(tokens, [0], spw_gmt_work)
+        set spw_gmt_active to spw_gmt_start.positions
+        set spw_gmt_work to spw_gmt_start.work
+        set spw_gmt_total to length(subject)
+        set spw_gmt_position to 0
+        while spw_gmt_position < spw_gmt_total
+            set spw_gmt_work to spw_gmt_work + length(spw_gmt_active) + 1
+            if spw_gmt_work > SPW_MAX_MATCH_WORK then
+                spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+            end
+            set spw_gmt_character to text.slice(subject, spw_gmt_position, 1)
+            set spw_gmt_next to []
+            for each spw_gmt_index in spw_gmt_active
+                if spw_gmt_index < spw_gmt_count then
+                    set spw_gmt_token to tokens[spw_gmt_index]
+                    if spw_gmt_token.kind is "star" or spw_gmt_token.kind is "globstar_pending" then
+                        set spw_gmt_next to spw_glob_push_sorted_unique(spw_gmt_next, spw_gmt_index)
+                        if spw_gmt_token.kind is "globstar_pending" and spw_gmt_character is "/" then
+                            set spw_gmt_next to spw_glob_push_sorted_unique(spw_gmt_next, spw_gmt_index + 1)
+                        end
+                    else if spw_gmt_token.kind is "star_path" then
+                        if spw_gmt_character is not "/" then
+                            set spw_gmt_next to spw_glob_push_sorted_unique(spw_gmt_next, spw_gmt_index)
+                        end
+                    else
+                        set spw_gmt_token_result to spw_glob_token_matches(spw_gmt_token, spw_gmt_character, spw_gmt_work)
+                        set spw_gmt_work to spw_gmt_token_result.work
+                        if spw_gmt_token_result.matched is yes then
+                            set spw_gmt_next to spw_glob_push_sorted_unique(spw_gmt_next, spw_gmt_index + 1)
+                        end
+                    end
+                end
+            end
+            if length(spw_gmt_next) is 0 then
+                give back {matched: no, work: spw_gmt_work}
+            end
+            set spw_gmt_next_closure to spw_glob_closure(tokens, spw_gmt_next, spw_gmt_work)
+            set spw_gmt_active to spw_gmt_next_closure.positions
+            set spw_gmt_work to spw_gmt_next_closure.work
+            set spw_gmt_position to spw_gmt_position + 1
+        end
+        if length(spw_gmt_active) > 0 then
+            if spw_gmt_active[length(spw_gmt_active) - 1] is spw_gmt_count then
+                give back {matched: yes, work: spw_gmt_work}
+            end
+        end
+        give back {matched: no, work: spw_gmt_work}
+    end
+    to spw_glob_match_tokens(tokens, subject, work)
+        set spw_gmt_base to work + length(tokens) + 1
+        if length(tokens) is 0 then
+            set spw_gmt_base to spw_gmt_base + SPW_ZERO_TOKEN_INVOCATION_WORK + length(subject) + 8192
+        end
+        if spw_gmt_base > SPW_MAX_MATCH_WORK then
+            spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+        end
+        set spw_gmt_any_star to no
+        set spw_gmt_path_star to no
+        set spw_gmt_globstar_dir to no
+        for each spw_gmt_item in tokens
+            if spw_glob_is_any_star(spw_gmt_item.kind) is yes then
+                set spw_gmt_any_star to yes
+            else if spw_gmt_item.kind is "star_path" then
+                set spw_gmt_path_star to yes
+            else if spw_gmt_item.kind is "globstar_dir" then
+                set spw_gmt_globstar_dir to yes
+            end
+        end
+        if spw_gmt_globstar_dir is no and spw_gmt_any_star is yes and spw_gmt_path_star is no then
+            give back spw_glob_greedy_any_star(tokens, subject, spw_gmt_base)
+        end
+        if spw_gmt_globstar_dir is no and spw_gmt_path_star is yes and spw_gmt_any_star is no then
+            give back spw_glob_greedy_path_star(tokens, subject, spw_gmt_base)
+        end
+        if spw_gmt_globstar_dir is no and spw_gmt_any_star is no and spw_gmt_path_star is no then
+            if length(tokens) is not length(subject) then
+                give back {matched: no, work: spw_gmt_base}
+            end
+            set spw_gmt_direct_work to spw_gmt_base
+            if spw_gmt_direct_work > SPW_MAX_MATCH_WORK then
+                spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+            end
+            set spw_gmt_direct to 0
+            while spw_gmt_direct < length(tokens)
+                set spw_gmt_direct_result to spw_glob_token_matches(tokens[spw_gmt_direct], text.slice(subject, spw_gmt_direct, 1), spw_gmt_direct_work)
+                set spw_gmt_direct_work to spw_gmt_direct_result.work
+                if spw_gmt_direct_result.matched is no then
+                    give back {matched: no, work: spw_gmt_direct_work}
+                end
+                set spw_gmt_direct to spw_gmt_direct + 1
+            end
+            give back {matched: yes, work: spw_gmt_direct_work}
+        end
+        give back spw_glob_match_tokens_sim(tokens, subject, spw_gmt_base)
+    end
+    to spw_glob_match_compiled(compiled, subject, work)
+        set spw_gmc_work to work + 1
+        if spw_gmc_work > SPW_MAX_MATCH_WORK then
+            spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+        end
+        for each spw_gmc_alternative in compiled.alternatives
+            set spw_gmc_work to spw_gmc_work + 1
+            if length(spw_gmc_alternative) is 0 then
+                set spw_gmc_work to spw_gmc_work + SPW_ZERO_TOKEN_INVOCATION_WORK + length(subject) + 8192
+            end
+            if spw_gmc_work > SPW_MAX_MATCH_WORK then
+                spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+            end
+            set spw_gmc_result to spw_glob_match_tokens(spw_gmc_alternative, subject, spw_gmc_work)
+            set spw_gmc_work to spw_gmc_result.work
+            if spw_gmc_work > SPW_MAX_MATCH_WORK then
+                spw_fail("glob matching exceeds the " + to_text(SPW_MAX_MATCH_WORK) + " work budget")
+            end
+            if spw_gmc_result.matched is yes then
+                give back {matched: yes, work: spw_gmc_work}
+            end
+        end
+        give back {matched: no, work: spw_gmc_work}
+    end
+    to spw_glob_matches(pattern, subject)
+        set spw_gm_matcher to spw_glob_compile_matcher(pattern)
+        set spw_gm_result to spw_glob_match_compiled(spw_gm_matcher, subject, 0)
+        if spw_gm_result.matched is yes then
+            give back yes
+        end
+        give back no
+    end
+    to glob_match(first, second)
+        spw_require_pattern_text(first, "glob_match first argument")
+        spw_require_subject_text(second, "glob_match second argument")
+        give back spw_glob_matches(first, second)
+    end
+    // ---------------------------------------------------------------------
+    // Path normalization, basename and relative calculation
+    // ---------------------------------------------------------------------
+    to spw_normalize_path_detail(path)
+        spw_require_path_text(path, "path")
+        if path is "" then
+            give back {normalized: ".", parts: [], absolute: no}
+        end
+        set spw_np_absolute to starts_with(path, "/")
+        set spw_np_parts to text.split(path, "/")
+        set spw_np_stack to collections.deque([])
+        for each spw_np_part in spw_np_parts
+            if spw_np_part is ".." then
+                if length(spw_np_stack) > 0 then
+                    set spw_np_popped to collections.pop_right(spw_np_stack)
+                    set spw_np_stack to spw_np_popped.deque
+                    if spw_np_popped.value is ".." then
+                        set spw_np_stack to collections.push_right(spw_np_stack, spw_np_popped.value)
+                        if spw_np_absolute is no then
+                            set spw_np_stack to collections.push_right(spw_np_stack, "..")
+                        end
+                    end
+                else if spw_np_absolute is no then
+                    set spw_np_stack to collections.push_right(spw_np_stack, "..")
+                end
+            else if spw_np_part is not "" and spw_np_part is not "." then
+                set spw_np_stack to collections.push_right(spw_np_stack, spw_np_part)
+            end
+        end
+        set spw_np_list to []
+        while length(spw_np_stack) > 0
+            set spw_np_popped to collections.pop_left(spw_np_stack)
+            set spw_np_stack to spw_np_popped.deque
+            set spw_np_list to push(spw_np_list, spw_np_popped.value)
+        end
+        set spw_np_joined to join(spw_np_list, "/")
+        set spw_np_normalized to spw_np_joined
+        if spw_np_absolute is yes then
+            if spw_np_joined is "" then
+                set spw_np_normalized to "/"
+            else
+                set spw_np_normalized to "/" + spw_np_joined
+            end
+        else if spw_np_joined is "" then
+            set spw_np_normalized to "."
+        end
+        give back {normalized: spw_np_normalized, parts: spw_np_list, absolute: spw_np_absolute}
+    end
+    to normalize_path(path)
+        give back spw_normalize_path_detail(path).normalized
+    end
+    to spw_path_segments(path)
+        set spw_ps_result to []
+        for each spw_ps_part in text.split(path, "/")
+            if spw_ps_part is not "" and spw_ps_part is not "." then
+                set spw_ps_result to push(spw_ps_result, spw_ps_part)
+            end
+        end
+        give back spw_ps_result
+    end
+    to basename(path)
+        spw_require_path_text(path, "path")
+        if path is "" then
+            give back ""
+        end
+        set spw_bn_end to length(path)
+        while spw_bn_end > 1 and text.slice(path, spw_bn_end - 1, 1) is "/"
+            set spw_bn_end to spw_bn_end - 1
+        end
+        if spw_bn_end is 1 and text.slice(path, 0, 1) is "/" then
+            give back "/"
+        end
+        set spw_bn_trimmed to text.slice(path, 0, spw_bn_end)
+        set spw_bn_slash to text.last_index_of(spw_bn_trimmed, "/")
+        if spw_bn_slash is nothing then
+            give back spw_bn_trimmed
+        end
+        give back text.slice(spw_bn_trimmed, spw_bn_slash + 1, length(spw_bn_trimmed) - spw_bn_slash - 1)
+    end
+    to dirname(path)
+        spw_require_path_text(path, "path")
+        set spw_dn_normalized to normalize_path(path)
+        if spw_dn_normalized is "/" or spw_dn_normalized is "." then
+            give back spw_dn_normalized
+        end
+        set spw_dn_slash to text.last_index_of(spw_dn_normalized, "/")
+        if spw_dn_slash is nothing then
+            give back "."
+        end
+        if spw_dn_slash is 0 then
+            give back "/"
+        end
+        give back text.slice(spw_dn_normalized, 0, spw_dn_slash)
+    end
+    to spw_path_scope_entry(entry, entry_parts, root, root_parts, root_prefix, root_prefix_bytes, entry_bytes, work)
+        // Root parts and prefix byte length are precomputed once per walk and
+        // entry parts/byte length come from the single normalization pass.
+        // Byte-length/prefix checks happen before segment comparisons and are
+        // charged to the global work budget so UTF-8 text cannot undercharge.
+        set spw_pse_work to work + 1
+        if spw_pse_work > SPW_MAX_PATH_SCOPE_WORK then
+            spw_fail("path scoping exceeds the " + to_text(SPW_MAX_PATH_SCOPE_WORK) + " work budget")
+        end
+        // Special roots "/" and "." inspect the whole entry, so charge that
+        // scan to the global containment budget before touching the text.
+        if root is "/" or root is "." then
+            set spw_pse_work to spw_pse_work + entry_bytes + 1
+            if spw_pse_work > SPW_MAX_PATH_SCOPE_WORK then
+                spw_fail("path scoping exceeds the " + to_text(SPW_MAX_PATH_SCOPE_WORK) + " work budget")
+            end
+        end
+        if root is "/" then
+            if starts_with(entry, "/") is no or entry is "/" then
+                give back {include: no, subject: entry, work: spw_pse_work}
+            end
+            give back {include: yes, subject: text.slice(entry, 1, length(entry) - 1), work: spw_pse_work}
+        end
+        if root is "." then
+            if starts_with(entry, "/") or entry is "." or entry is ".." or starts_with(entry, "../") then
+                give back {include: no, subject: entry, work: spw_pse_work}
+            end
+            give back {include: yes, subject: entry, work: spw_pse_work}
+        end
+        // Reject by byte length before any equality/prefix scan so hostile
+        // entries of root size or shorter are rejected at constant cost.
+        if entry_bytes <= root_prefix_bytes then
+            give back {include: no, subject: entry, work: spw_pse_work}
+        end
+        set spw_pse_work to spw_pse_work + entry_bytes + 1
+        if spw_pse_work > SPW_MAX_PATH_SCOPE_WORK then
+            spw_fail("path scoping exceeds the " + to_text(SPW_MAX_PATH_SCOPE_WORK) + " work budget")
+        end
+        set spw_pse_work to spw_pse_work + root_prefix_bytes + 1
+        if spw_pse_work > SPW_MAX_PATH_SCOPE_WORK then
+            spw_fail("path scoping exceeds the " + to_text(SPW_MAX_PATH_SCOPE_WORK) + " work budget")
+        end
+        if starts_with(entry, root_prefix) is no then
+            give back {include: no, subject: entry, work: spw_pse_work}
+        end
+        set spw_pse_work to spw_pse_work + entry_bytes + length(entry_parts) + length(root_parts)
+        if spw_pse_work > SPW_MAX_PATH_SCOPE_WORK then
+            spw_fail("path scoping exceeds the " + to_text(SPW_MAX_PATH_SCOPE_WORK) + " work budget")
+        end
+        set spw_pse_entry_parts to entry_parts
+        set spw_pse_root_count to length(root_parts)
+        if length(spw_pse_entry_parts) < spw_pse_root_count then
+            give back {include: no, subject: entry, work: spw_pse_work}
+        end
+        set spw_pse_index to 0
+        while spw_pse_index < spw_pse_root_count
+            set spw_pse_work to spw_pse_work + 1
+            if spw_pse_work > SPW_MAX_PATH_SCOPE_WORK then
+                spw_fail("path scoping exceeds the " + to_text(SPW_MAX_PATH_SCOPE_WORK) + " work budget")
+            end
+            if spw_pse_entry_parts[spw_pse_index] is not root_parts[spw_pse_index] then
+                give back {include: no, subject: entry, work: spw_pse_work}
+            end
+            set spw_pse_index to spw_pse_index + 1
+        end
+        if length(spw_pse_entry_parts) is spw_pse_root_count then
+            give back {include: no, subject: entry, work: spw_pse_work}
+        end
+        // A descendant may not consume leading parent segments past the root.
+        if spw_pse_entry_parts[spw_pse_root_count] is ".." then
+            give back {include: no, subject: entry, work: spw_pse_work}
+        end
+        set spw_pse_result to []
+        set spw_pse_index to spw_pse_root_count
+        while spw_pse_index < length(spw_pse_entry_parts)
+            set spw_pse_work to spw_pse_work + 1
+            if spw_pse_work > SPW_MAX_PATH_SCOPE_WORK then
+                spw_fail("path scoping exceeds the " + to_text(SPW_MAX_PATH_SCOPE_WORK) + " work budget")
+            end
+            set spw_pse_result to push(spw_pse_result, spw_pse_entry_parts[spw_pse_index])
+            set spw_pse_index to spw_pse_index + 1
+        end
+        give back {include: yes, subject: join(spw_pse_result, "/"), work: spw_pse_work}
+    end
+    to relative_to(path, base)
+        spw_require_path_text(path, "path")
+        spw_require_path_text(base, "base path")
+        set spw_rt_path to normalize_path(path)
+        set spw_rt_base to normalize_path(base)
+        set spw_rt_path_absolute to starts_with(spw_rt_path, "/")
+        set spw_rt_base_absolute to starts_with(spw_rt_base, "/")
+        if spw_rt_path_absolute is not spw_rt_base_absolute then
+            give back spw_rt_path
+        end
+        if spw_rt_path is spw_rt_base then
+            give back "."
+        end
+        set spw_rt_path_parts to spw_path_segments(spw_rt_path)
+        set spw_rt_base_parts to spw_path_segments(spw_rt_base)
+        if spw_rt_path_absolute is no then
+            set spw_rt_path_ups to spw_leading_dotdots(spw_rt_path_parts)
+            set spw_rt_base_ups to spw_leading_dotdots(spw_rt_base_parts)
+            if spw_rt_base_ups > spw_rt_path_ups then
+                spw_fail("cannot compute a relative path from a base above the path's leading parent segments")
+            end
+        end
+        set spw_rt_common to 0
+        while spw_rt_common < length(spw_rt_path_parts)
+            if spw_rt_common >= length(spw_rt_base_parts) then
+                break
+            end
+            if spw_rt_path_parts[spw_rt_common] is not spw_rt_base_parts[spw_rt_common] then
+                break
+            end
+            set spw_rt_common to spw_rt_common + 1
+        end
+        set spw_rt_result to []
+        set spw_rt_index to spw_rt_common
+        while spw_rt_index < length(spw_rt_base_parts)
+            set spw_rt_result to push(spw_rt_result, "..")
+            set spw_rt_index to spw_rt_index + 1
+        end
+        set spw_rt_index to spw_rt_common
+        while spw_rt_index < length(spw_rt_path_parts)
+            set spw_rt_result to push(spw_rt_result, spw_rt_path_parts[spw_rt_index])
+            set spw_rt_index to spw_rt_index + 1
+        end
+        if length(spw_rt_result) is 0 then
+            give back "."
+        end
+        give back join(spw_rt_result, "/")
+    end
+    // ---------------------------------------------------------------------
+    // Extension filtering
+    // ---------------------------------------------------------------------
+    to spw_extension_parts(value)
+        if is_text(value) then
+            if length(value) > SPW_MAX_EXTENSION_INPUT_BYTES then
+                spw_fail("extensions exceed the " + to_text(SPW_MAX_EXTENSION_INPUT_BYTES) + " byte limit")
+            end
+            if length(bytes.from_text(value)) > SPW_MAX_EXTENSION_INPUT_BYTES then
+                spw_fail("extensions exceed the " + to_text(SPW_MAX_EXTENSION_INPUT_BYTES) + " byte limit")
+            end
+            if text.contains(value, ",") then
+                give back text.split(value, ",")
+            end
+            give back [value]
+        end
+        if is_list(value) then
+            if length(value) > SPW_MAX_EXTENSIONS then
+                spw_fail("extensions exceed the " + to_text(SPW_MAX_EXTENSIONS) + " entry limit")
+            end
+            set spw_ep_list_bytes to 0
+            for each spw_ep_list_item in value
+                if is_text(spw_ep_list_item) then
+                    set spw_ep_list_bytes to spw_ep_list_bytes + length(bytes.from_text(spw_ep_list_item))
+                    if spw_ep_list_bytes > SPW_MAX_EXTENSION_INPUT_BYTES then
+                        spw_fail("extensions exceed the " + to_text(SPW_MAX_EXTENSION_INPUT_BYTES) + " byte limit")
+                    end
+                end
+            end
+            give back value
+        end
+        spw_fail("extensions must be text or a list")
+        give back []
+    end
+    to spw_extension_skip_dots(value)
+        set spw_esd_index to 0
+        set spw_esd_total to length(value)
+        while spw_esd_index < spw_esd_total
+            if text.slice(value, spw_esd_index, 1) is not "." then
+                break
+            end
+            set spw_esd_index to spw_esd_index + 1
+        end
+        give back text.slice(value, spw_esd_index, spw_esd_total - spw_esd_index)
+    end
+    to spw_extension_list(value)
+        set spw_el_parts to spw_extension_parts(value)
+        if length(spw_el_parts) > SPW_MAX_EXTENSIONS then
+            spw_fail("extensions exceed the " + to_text(SPW_MAX_EXTENSIONS) + " entry limit")
+        end
+        set spw_el_result to []
+        for each spw_el_part in spw_el_parts
+            spw_require_text(spw_el_part, "extension")
+            if length(spw_el_part) > SPW_MAX_EXTENSION_BYTES then
+                spw_fail("extension exceeds the " + to_text(SPW_MAX_EXTENSION_BYTES) + " byte limit")
+            end
+            set spw_el_normalized to text.trim(spw_el_part)
+            set spw_el_normalized to spw_extension_skip_dots(spw_el_normalized)
+            if spw_el_normalized is "" then
+                spw_fail("extension must not be empty")
+            end
+            if length(bytes.from_text(spw_el_normalized)) > SPW_MAX_EXTENSION_BYTES then
+                spw_fail("extension exceeds the " + to_text(SPW_MAX_EXTENSION_BYTES) + " byte limit")
+            end
+            set spw_el_lower to lowercase(spw_el_normalized)
+            if spw_el_lower is "*" then
+                set spw_el_result to push(spw_el_result, {kind: "any", value: spw_el_lower, suffix: "", cost: 2})
+            else if text.contains(spw_el_lower, ".") then
+                set spw_el_suffix to "." + spw_el_lower
+                set spw_el_result to push(spw_el_result, {kind: "suffix", value: spw_el_lower, suffix: spw_el_suffix, cost: length(spw_el_suffix) + 1})
+            else
+                set spw_el_result to push(spw_el_result, {kind: "exact", value: spw_el_lower, suffix: "", cost: length(spw_el_lower) + 1})
+            end
+        end
+        if length(spw_el_result) is 0 then
+            spw_fail("extensions must not be empty")
+        end
+        give back spw_el_result
+    end
+    to spw_extension_of_lower_name(name)
+        if name is "" then
+            give back ""
+        end
+        set spw_eol_dot to text.last_index_of(name, ".")
+        if spw_eol_dot is nothing then
+            give back ""
+        end
+        if spw_eol_dot is 0 then
+            give back ""
+        end
+        if spw_eol_dot is length(name) - 1 then
+            give back ""
+        end
+        give back text.slice(name, spw_eol_dot + 1, length(name) - spw_eol_dot - 1)
+    end
+    to spw_extension_of_name(name)
+        give back lowercase(spw_extension_of_lower_name(name))
+    end
+    to spw_extension_of(path)
+        give back spw_extension_of_name(basename(path))
+    end
+    to spw_extension_match_measured(path, extensions, work, path_bytes)
+        // Charge the UTF-8 byte length once per entry so multibyte basename,
+        // lowercase and extension extraction cannot undercharge scan work.
+        set spw_emm_work to work + path_bytes + 1
+        if spw_emm_work > SPW_MAX_EXTENSION_WORK then
+            spw_fail("extension matching exceeds the " + to_text(SPW_MAX_EXTENSION_WORK) + " work budget")
+        end
+        if ends_with(path, "/") then
+            give back {matched: no, work: spw_emm_work}
+        end
+        set spw_emm_name to basename(path)
+        set spw_emm_lower to lowercase(spw_emm_name)
+        set spw_emm_ext to spw_extension_of_lower_name(spw_emm_lower)
+        set spw_emm_work to spw_emm_work + length(spw_emm_name) + 1
+        if spw_emm_work > SPW_MAX_EXTENSION_WORK then
+            spw_fail("extension matching exceeds the " + to_text(SPW_MAX_EXTENSION_WORK) + " work budget")
+        end
+        for each spw_em_extension in extensions
+            set spw_emm_work to spw_emm_work + spw_em_extension.cost
+            if spw_emm_work > SPW_MAX_EXTENSION_WORK then
+                spw_fail("extension matching exceeds the " + to_text(SPW_MAX_EXTENSION_WORK) + " work budget")
+            end
+            if spw_em_extension.kind is "any" then
+                if spw_emm_ext is not "" then
+                    give back {matched: yes, work: spw_emm_work}
+                end
+            else if spw_em_extension.kind is "suffix" then
+                if ends_with(spw_emm_lower, spw_em_extension.suffix) and length(spw_emm_lower) > length(spw_em_extension.suffix) then
+                    give back {matched: yes, work: spw_emm_work}
+                end
+            else
+                if spw_emm_ext is spw_em_extension.value then
+                    give back {matched: yes, work: spw_emm_work}
+                end
+            end
+        end
+        give back {matched: no, work: spw_emm_work}
+    end
+    to spw_extension_match(path, extensions)
+        give back spw_extension_match_measured(path, extensions, 0, length(bytes.from_text(path))).matched
+    end
+    to filter_ext(entries, extensions)
+        spw_require_list(entries, "entries")
+        if length(entries) > SPW_MAX_WALK_ENTRIES then
+            spw_fail("entries exceed the " + to_text(SPW_MAX_WALK_ENTRIES) + " entry limit")
+        end
+        set spw_fe_extensions to spw_extension_list(extensions)
+        set spw_fe_result to []
+        set spw_fe_total_bytes to 0
+        set spw_fe_work to 0
+        for each spw_fe_entry in entries
+            spw_require_path_text(spw_fe_entry, "entry path")
+            set spw_fe_bytes to length(bytes.from_text(spw_fe_entry))
+            set spw_fe_total_bytes to spw_fe_total_bytes + spw_fe_bytes
+            if spw_fe_total_bytes > SPW_MAX_WALK_TOTAL_BYTES then
+                spw_fail("entries exceed the " + to_text(SPW_MAX_WALK_TOTAL_BYTES) + " cumulative byte limit")
+            end
+            set spw_fe_match to spw_extension_match_measured(spw_fe_entry, spw_fe_extensions, spw_fe_work, spw_fe_bytes)
+            set spw_fe_work to spw_fe_match.work
+            if spw_fe_match.matched is yes then
+                set spw_fe_result to push(spw_fe_result, spw_fe_entry)
+            end
+        end
+        give back spw_fe_result
+    end
+    // ---------------------------------------------------------------------
+    // Deterministic directory traversal
+    // ---------------------------------------------------------------------
+    to spw_has_hidden_segment_parts(parts)
+        for each spw_hhp_part in parts
+            if starts_with(spw_hhp_part, ".") and spw_hhp_part is not "." and spw_hhp_part is not ".." then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to spw_has_hidden_segment(path)
+        give back spw_has_hidden_segment_parts(spw_path_segments(path))
+    end
+    to spw_walk_compile_patterns_budget(pattern, budget)
+        if pattern is nothing then
+            give back {compiled: nothing, budget: budget}
+        end
+        set spw_wcp_items to []
+        if is_list(pattern) then
+            if length(pattern) is 0 then
+                spw_fail("walk patterns must not be empty")
+            end
+            if length(pattern) > SPW_MAX_WALK_PATTERNS then
+                spw_fail("walk patterns exceed the " + to_text(SPW_MAX_WALK_PATTERNS) + " pattern limit")
+            end
+            set spw_wcp_items to pattern
+        else
+            set spw_wcp_items to [pattern]
+        end
+        set spw_wcp_result to []
+        set spw_wcp_bytes to 0
+        set spw_wcp_alternatives to 0
+        set spw_wcp_budget to budget
+        for each spw_wcp_item in spw_wcp_items
+            spw_require_pattern_text(spw_wcp_item, "glob pattern")
+            set spw_wcp_bytes to spw_wcp_bytes + length(bytes.from_text(spw_wcp_item))
+            if spw_wcp_bytes > SPW_MAX_WALK_PATTERN_BYTES then
+                spw_fail("walk patterns exceed the " + to_text(SPW_MAX_WALK_PATTERN_BYTES) + " byte limit")
+            end
+            set spw_wcp_measured to spw_glob_compile_matcher_measured(spw_wcp_item)
+            set spw_wcp_matcher to spw_wcp_measured.matcher
+            set spw_wcp_alternatives to spw_wcp_alternatives + length(spw_wcp_matcher.alternatives)
+            if spw_wcp_alternatives > SPW_MAX_WALK_ALTERNATIVES then
+                spw_fail("walk patterns exceed the " + to_text(SPW_MAX_WALK_ALTERNATIVES) + " alternative limit")
+            end
+            set spw_wcp_new_expanded to spw_wcp_budget.expanded_bytes + spw_wcp_measured.expanded_bytes
+            if spw_wcp_new_expanded > SPW_MAX_WALK_EXPANDED_BYTES then
+                spw_fail("walk patterns exceed the " + to_text(SPW_MAX_WALK_EXPANDED_BYTES) + " expanded byte limit")
+            end
+            set spw_wcp_new_tokens to spw_wcp_budget.tokens + spw_wcp_measured.tokens
+            if spw_wcp_new_tokens > SPW_MAX_WALK_TOKENS then
+                spw_fail("walk patterns exceed the " + to_text(SPW_MAX_WALK_TOKENS) + " token limit")
+            end
+            set spw_wcp_new_work to spw_wcp_budget.work + spw_wcp_measured.work
+            if spw_wcp_new_work > SPW_MAX_WALK_COMPILE_WORK then
+                spw_fail("walk patterns exceed the " + to_text(SPW_MAX_WALK_COMPILE_WORK) + " compile work budget")
+            end
+            set spw_wcp_budget to {expanded_bytes: spw_wcp_new_expanded, tokens: spw_wcp_new_tokens, work: spw_wcp_new_work}
+            set spw_wcp_result to push(spw_wcp_result, spw_wcp_matcher)
+        end
+        give back {compiled: spw_wcp_result, budget: spw_wcp_budget}
+    end
+    to spw_walk_compile_patterns(pattern)
+        set spw_wcp_out to spw_walk_compile_patterns_budget(pattern, {expanded_bytes: 0, tokens: 0, work: 0})
+        give back spw_wcp_out.compiled
+    end
+    to spw_walk_pattern_matches(compiled_patterns, subject, work)
+        set spw_wpm_work to work
+        for each spw_wpm_matcher in compiled_patterns
+            set spw_wpm_work to spw_wpm_work + 1
+            if spw_wpm_work > SPW_MAX_WALK_WORK then
+                spw_fail("walk matching exceeds the " + to_text(SPW_MAX_WALK_WORK) + " work budget")
+            end
+            set spw_wpm_result to spw_glob_match_compiled(spw_wpm_matcher, subject, spw_wpm_work)
+            set spw_wpm_work to spw_wpm_result.work
+            if spw_wpm_result.matched is yes then
+                give back {matched: yes, work: spw_wpm_work}
+            end
+        end
+        give back {matched: no, work: spw_wpm_work}
+    end
+    to walk_entries(entries, root, pattern)
+        spw_require_list(entries, "entries")
+        set spw_we_options to nothing
+        set spw_we_root to root
+        set spw_we_pattern to pattern
+        set spw_we_positional_root to nothing
+        set spw_we_pattern_source to "none"
+        if pattern is not nothing and is_record(pattern) is no then
+            set spw_we_pattern_source to "positional"
+        end
+        if is_record(root) is no then
+            set spw_we_positional_root to root
+        end
+        if is_record(root) then
+            set spw_we_options to root
+            set spw_we_root to spw_option(spw_we_options, "root", "")
+            if spw_we_pattern is nothing then
+                set spw_we_candidate to spw_option(spw_we_options, "pattern", nothing)
+                set spw_we_pattern to spw_we_candidate
+                if spw_we_candidate is not nothing then
+                    set spw_we_pattern_source to "pattern_option"
+                end
+                if spw_we_pattern is nothing then
+                    set spw_we_candidate to spw_option(spw_we_options, "glob", nothing)
+                    set spw_we_pattern to spw_we_candidate
+                    if spw_we_candidate is not nothing then
+                        set spw_we_pattern_source to "glob_option"
+                    end
+                end
+            end
+        else if is_record(pattern) then
+            set spw_we_options to pattern
+            if spw_we_root is nothing or spw_we_root is "" then
+                set spw_we_root to spw_option(spw_we_options, "root", "")
+            end
+            if spw_we_pattern is nothing or is_record(spw_we_pattern) then
+                set spw_we_candidate to spw_option(spw_we_options, "pattern", nothing)
+                set spw_we_pattern to spw_we_candidate
+                if spw_we_candidate is not nothing then
+                    set spw_we_pattern_source to "pattern_option"
+                end
+                if spw_we_pattern is nothing then
+                    set spw_we_candidate to spw_option(spw_we_options, "glob", nothing)
+                    set spw_we_pattern to spw_we_candidate
+                    if spw_we_candidate is not nothing then
+                        set spw_we_pattern_source to "glob_option"
+                    end
+                end
+            end
+        end
+        set spw_we_compile_budget to {expanded_bytes: 0, tokens: 0, work: 0}
+        set spw_we_option_pattern_compiled to nothing
+        set spw_we_option_glob_compiled to nothing
+        if spw_we_options is not nothing then
+            set spw_we_allowed to ["root", "pattern", "glob", "extensions", "recursive", "include_hidden", "relative"]
+            for each spw_we_key in keys(spw_we_options)
+                if not (spw_we_key is in spw_we_allowed) then
+                    spw_fail("unknown walk option '" + spw_we_key + "'")
+                end
+            end
+            if ("root" is in keys(spw_we_options)) then
+                if spw_option(spw_we_options, "root", nothing) is nothing then
+                    spw_fail("walk root must be text")
+                end
+                spw_require_path_text(spw_option(spw_we_options, "root", nothing), "walk root")
+            end
+            if ("pattern" is in keys(spw_we_options)) then
+                set spw_we_pattern_value to spw_option(spw_we_options, "pattern", nothing)
+                if spw_we_pattern_value is nothing then
+                    spw_fail("glob pattern must be text")
+                end
+                set spw_we_pattern_compile to spw_walk_compile_patterns_budget(spw_we_pattern_value, spw_we_compile_budget)
+                set spw_we_compile_budget to spw_we_pattern_compile.budget
+                set spw_we_option_pattern_compiled to spw_we_pattern_compile.compiled
+            end
+            if ("glob" is in keys(spw_we_options)) then
+                set spw_we_glob_value to spw_option(spw_we_options, "glob", nothing)
+                if spw_we_glob_value is nothing then
+                    spw_fail("glob pattern must be text")
+                end
+                set spw_we_glob_compile to spw_walk_compile_patterns_budget(spw_we_glob_value, spw_we_compile_budget)
+                set spw_we_compile_budget to spw_we_glob_compile.budget
+                set spw_we_option_glob_compiled to spw_we_glob_compile.compiled
+            end
+            if ("extensions" is in keys(spw_we_options)) then
+                set spw_we_ext_value to spw_option(spw_we_options, "extensions", nothing)
+                if spw_we_ext_value is nothing then
+                    spw_fail("extensions must be text or a list")
+                end
+                if is_text(spw_we_ext_value) is no and is_list(spw_we_ext_value) is no then
+                    spw_fail("extensions must be text or a list")
+                end
+            end
+        end
+        if spw_we_root is nothing then
+            set spw_we_root to ""
+        end
+        spw_require_path_text(spw_we_root, "walk root")
+        if spw_we_positional_root is not nothing then
+            spw_require_path_text(spw_we_positional_root, "walk root")
+            if spw_we_positional_root is not "" and spw_glob_looks_like_pattern(spw_we_positional_root) is yes then
+                spw_fail("positional walk root must not contain glob metacharacters; pass a literal root via the root option")
+            end
+        end
+        set spw_we_recursive to yes
+        set spw_we_include_hidden to yes
+        set spw_we_relative to yes
+        set spw_we_extensions to nothing
+        if spw_we_options is not nothing then
+            set spw_we_recursive to spw_require_bool(spw_option(spw_we_options, "recursive", yes), "option 'recursive'")
+            set spw_we_include_hidden to spw_require_bool(spw_option(spw_we_options, "include_hidden", yes), "option 'include_hidden'")
+            set spw_we_relative to spw_require_bool(spw_option(spw_we_options, "relative", yes), "option 'relative'")
+            set spw_we_extensions to spw_option(spw_we_options, "extensions", nothing)
+        end
+        if spw_we_extensions is not nothing then
+            set spw_we_extensions to spw_extension_list(spw_we_extensions)
+        end
+        set spw_we_compiled_patterns to nothing
+        if spw_we_pattern_source is "pattern_option" then
+            set spw_we_compiled_patterns to spw_we_option_pattern_compiled
+        else if spw_we_pattern_source is "glob_option" then
+            set spw_we_compiled_patterns to spw_we_option_glob_compiled
+        else if spw_we_pattern_source is "positional" then
+            set spw_we_positional_compile to spw_walk_compile_patterns_budget(spw_we_pattern, spw_we_compile_budget)
+            set spw_we_compile_budget to spw_we_positional_compile.budget
+            set spw_we_compiled_patterns to spw_we_positional_compile.compiled
+        end
+        set spw_we_root_detail to spw_normalize_path_detail(spw_we_root)
+        set spw_we_root_normalized to spw_we_root_detail.normalized
+        set spw_we_has_root to no
+        set spw_we_root_parts to []
+        set spw_we_root_prefix to ""
+        set spw_we_root_prefix_bytes to 0
+        set spw_we_path_work to 1
+        if spw_we_root is not "" then
+            set spw_we_has_root to yes
+            if spw_we_root_normalized is not "/" and spw_we_root_normalized is not "." then
+                set spw_we_root_parts to spw_we_root_detail.parts
+                set spw_we_root_prefix to spw_we_root_normalized + "/"
+                set spw_we_root_prefix_bytes to length(bytes.from_text(spw_we_root_prefix))
+                set spw_we_path_work to spw_we_path_work + 1 + length(spw_we_root_parts) + spw_we_root_prefix_bytes
+                if spw_we_path_work > SPW_MAX_PATH_SCOPE_WORK then
+                    spw_fail("path scoping exceeds the " + to_text(SPW_MAX_PATH_SCOPE_WORK) + " work budget")
+                end
+            end
+        end
+        if length(entries) > SPW_MAX_WALK_ENTRIES then
+            spw_fail("walk entries exceed the " + to_text(SPW_MAX_WALK_ENTRIES) + " entry limit")
+        end
+        set spw_we_result to []
+        set spw_we_match_work to 0
+        set spw_we_extension_work to 0
+        set spw_we_total_bytes to 0
+        for each spw_we_entry in entries
+            spw_require_subject_text(spw_we_entry, "entry path")
+            set spw_we_entry_bytes to length(bytes.from_text(spw_we_entry))
+            set spw_we_total_bytes to spw_we_total_bytes + spw_we_entry_bytes
+            if spw_we_total_bytes > SPW_MAX_WALK_TOTAL_BYTES then
+                spw_fail("walk entries exceed the " + to_text(SPW_MAX_WALK_TOTAL_BYTES) + " cumulative byte limit")
+            end
+            if spw_we_entry is not "" then
+                set spw_we_entry_is_dir to no
+                if ends_with(spw_we_entry, "/") then
+                    set spw_we_entry_is_dir to yes
+                end
+                set spw_we_entry_detail to spw_normalize_path_detail(spw_we_entry)
+                set spw_we_entry_normalized to spw_we_entry_detail.normalized
+                set spw_we_entry_parts to spw_we_entry_detail.parts
+                if spw_we_entry_normalized is not "." then
+                    set spw_we_include to yes
+                    set spw_we_subject to spw_we_entry_normalized
+                    if spw_we_has_root is yes then
+                        set spw_we_scope to spw_path_scope_entry(spw_we_entry_normalized, spw_we_entry_parts, spw_we_root_normalized, spw_we_root_parts, spw_we_root_prefix, spw_we_root_prefix_bytes, spw_we_entry_bytes, spw_we_path_work)
+                        set spw_we_path_work to spw_we_scope.work
+                        if spw_we_scope.include is no then
+                            set spw_we_include to no
+                        else
+                            set spw_we_subject to spw_we_scope.subject
+                        end
+                    else if starts_with(spw_we_entry_normalized, "/") or spw_we_entry_normalized is ".." or starts_with(spw_we_entry_normalized, "../") then
+                        // Without an explicit root, traversal results must stay
+                        // confined to relative descendant paths.
+                        set spw_we_include to no
+                    end
+                    if spw_we_include is yes and spw_we_recursive is no then
+                        if text.contains(spw_we_subject, "/") then
+                            set spw_we_include to no
+                        end
+                    end
+                    if spw_we_include is yes and spw_we_include_hidden is no then
+                        if spw_has_hidden_segment_parts(spw_we_entry_parts) then
+                            set spw_we_include to no
+                        end
+                    end
+                    if spw_we_include is yes and spw_we_extensions is not nothing then
+                        if spw_we_entry_is_dir is yes then
+                            set spw_we_include to no
+                        else
+                            set spw_we_subject_bytes to length(bytes.from_text(spw_we_subject))
+                            set spw_we_ext_match to spw_extension_match_measured(spw_we_subject, spw_we_extensions, spw_we_extension_work, spw_we_subject_bytes)
+                            set spw_we_extension_work to spw_we_ext_match.work
+                            if spw_we_ext_match.matched is no then
+                                set spw_we_include to no
+                            end
+                        end
+                    end
+                    if spw_we_include is yes then
+                        set spw_we_pattern_ok to yes
+                        if spw_we_compiled_patterns is not nothing then
+                            set spw_we_walk_match to spw_walk_pattern_matches(spw_we_compiled_patterns, spw_we_subject, spw_we_match_work)
+                            set spw_we_match_work to spw_we_walk_match.work
+                            if spw_we_match_work > SPW_MAX_WALK_WORK then
+                                spw_fail("walk matching exceeds the " + to_text(SPW_MAX_WALK_WORK) + " work budget")
+                            end
+                            if spw_we_walk_match.matched is no then
+                                set spw_we_pattern_ok to no
+                            end
+                        end
+                        if spw_we_pattern_ok is yes then
+                            if spw_we_has_root is yes and spw_we_relative is yes then
+                                set spw_we_result to push(spw_we_result, spw_we_subject)
+                            else
+                                set spw_we_result to push(spw_we_result, spw_we_entry_normalized)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        give back spw_list_dedupe_sorted(sort(spw_we_result))
+    end
+    export glob_match, glob_to_regex, is_glob_pattern
+    export normalize_path, basename, dirname, relative_to
+    export filter_ext, walk_entries
+end
