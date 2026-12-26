@@ -1,0 +1,322 @@
+// Slice 20 final review-fixes coverage:
+// 1. New public keyed-empty tracker constructor
+//    aes_gcm_nonce_tracker_for_key(ack, key) validates acknowledgment first,
+//    creates a key-bound empty tracker, accepts first use only under that key,
+//    and rejects cross-key use explicitly on both empty and populated state.
+// 2. Forged/legacy unkeyed empty sentinel and already-consumed bootstrap
+//    snapshot replays fail closed, while a failed first tracked operation
+//    leaves the fresh one-argument tracker reusable.
+// 3. Security boundary and status metadata truthfully separate educational
+//    production_ready: no from platform real-FFI readiness evidence, document
+//    trusted-system-libc statx resolution, single-key tracker scope, and the
+//    Redblue heap secret-lifetime/zeroization boundary.
+// 4. Production gates fail closed unless the complete consistent real-FFI
+//    evidence set is present and never trust simulator-only metadata.
+
+test "slice20: nonce_tracker_for_key validates acknowledgment then key and binds empty state to one key"
+    import crypto_aes_gcm to A
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set key1 to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set key2 to hex.decode("101112131415161718191a1b1c1d1e1f")
+    set nonce1 to hex.decode("202122232425262728292a2b")
+    set nonce2 to hex.decode("202122232425262728292a2c")
+    set plaintext to bytes.from_text("keyed empty tracker boundary")
+
+    // Acknowledgment is checked before key validation on the new export.
+    set rejected to 0
+    try
+        A.aes_gcm_nonce_tracker_for_key({acknowledged: yes}, "not-a-key")
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "educational acknowledgment") to be yes
+        expect contains(problem.message, "key must be") to be no
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+
+    // Malformed, undersized, and oversized keys fail closed.
+    set bad_keys to ["short", [], bytes.from_text("0123456789abcdef0123456789abcdefX")]
+    set bi to 0
+    while bi < length(bad_keys)
+        set rejected to 0
+        try
+            A.aes_gcm_nonce_tracker_for_key(ack, bad_keys[bi])
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_aes_gcm:") to be yes
+            expect contains(problem.message, "key") to be yes
+            set rejected to rejected + 1
+        end
+        expect rejected to be 1
+        set bi to bi + 1
+    end
+
+    // Extended acknowledgment records are accepted, and the returned tracker
+    // is an indexed empty state whose MAC is key-bound, not the legacy sentinel.
+    set extended_ack to {acknowledged: yes, classification: "educational-non-production", production_ready: no, side_channel_resistant: no, extra: "ignored"}
+    set keyed to A.aes_gcm_nonce_tracker_for_key(extended_ack, key1)
+    expect keyed.entries to be []
+    expect keyed.count to be 0
+    expect keyed.indexed to be yes
+    expect keyed.key_bound to be yes
+    expect keyed.key_macs to be []
+    expect is_text(keyed.state_mac) to be yes
+    expect keyed.state_mac is not "b2815722d512074cb89ba969f686aebe4228895634c4eeb7e4b9a624d86a90ea" to be yes
+
+    // Advancing with the bound key succeeds and records one entry.
+    set step1 to A.aes_gcm_tracked_encrypt(keyed, key1, nonce1, plaintext, nothing)
+    expect step1.tracker.count to be 1
+    expect length(step1.tracker.entries) to be 1
+    expect length(step1.tracker.key_macs) to be 1
+
+    // Same key with a fresh nonce continues normally.
+    set step2 to A.aes_gcm_tracked_encrypt(step1.tracker, key1, nonce2, plaintext, nothing)
+    expect step2.tracker.count to be 2
+
+    // A populated single-key tracker rejects a different caller key explicitly.
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(step2.tracker, key2, nonce1, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "single-key") to be yes
+        expect contains(problem.message, "cross-key tracker use is rejected") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+
+    // Fresh keyed empty state also rejects a different key before any entry
+    // exists (not bound to the caller key), and remains usable under key1.
+    set keyed_fresh to A.aes_gcm_nonce_tracker_for_key(ack, key1)
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(keyed_fresh, key2, nonce1, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "not bound to the caller key") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    set keyed_step to A.aes_gcm_tracked_encrypt(keyed_fresh, key1, nonce1, plaintext, nothing)
+    expect keyed_step.tracker.count to be 1
+end
+
+test "slice20: forged legacy empty sentinel and consumed bootstrap replay fail closed; failed call leaves tracker reusable"
+    import crypto_aes_gcm to A
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set nonce to hex.decode("303132333435363738393a3b")
+    set nonce2 to hex.decode("303132333435363738393a3c")
+    set plaintext to bytes.from_text("forged empty sentinel rejection")
+    set keyed to A.aes_gcm_nonce_tracker_for_key(ack, key)
+    set legacy_sentinel to "b2815722d512074cb89ba969f686aebe4228895634c4eeb7e4b9a624d86a90ea"
+
+    // A forged empty snapshot carrying the legacy public unkeyed sentinel is
+    // rejected even with valid digest/count/seen shapes.
+    set forged_empty to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: [],
+        digest: keyed.digest,
+        count: 0,
+        indexed: yes,
+        seen: keyed.seen,
+        state_mac: legacy_sentinel,
+        key_macs: []
+    }
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(forged_empty, key, nonce, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "forged, unkeyed, truncated, already consumed, or not bound to the caller key") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+
+    // A failed first call on a fresh one-argument tracker must not consume its
+    // bootstrap token; the same tracker remains reusable for the real call.
+    set base to A.aes_gcm_nonce_tracker(ack)
+    expect base.entries to be []
+    expect base.state_mac is not legacy_sentinel to be yes
+    set failed to 0
+    try
+        A.aes_gcm_tracked_encrypt(base, key, nonce, {not_bytes: yes}, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "plaintext") to be yes
+        set failed to failed + 1
+    end
+    expect failed to be 1
+    expect base.count to be 0
+    set first to A.aes_gcm_tracked_encrypt(base, key, nonce, plaintext, nothing)
+    expect first.tracker.count to be 1
+
+    // Replaying the original empty snapshot after first successful use finds
+    // its token already consumed and fails closed.
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(base, key, nonce2, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "forged, unkeyed, truncated, already consumed, or not bound to the caller key") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+end
+
+test "slice20: boundary and status metadata document secret lifetime, statx trust, and dual readiness contract"
+    import crypto_aes_gcm to A
+    set boundary to A.aes_gcm_security_boundary()
+    set status to A.aes_gcm_platform_backend_status()
+    set backend to boundary.production_backend
+
+    // The educational backend remains explicitly non-production while platform
+    // readiness is a separately gated evidence claim.
+    expect boundary.classification to be "educational-non-production"
+    expect boundary.production_ready to be no
+    expect boundary.side_channel_resistant to be no
+    expect contains(lowercase(backend.production_ready_scope), "educational pure-redblue backend only") to be yes
+    expect contains(lowercase(backend.platform_backend_production_ready_policy), "simulator selftests never satisfy the gate") to be yes
+    expect contains(lowercase(status.production_ready_scope), "platform/ffi constant-time backend evidence only") to be yes
+    expect contains(lowercase(status.platform_backend_production_ready_policy), "simulator probes never qualify") to be yes
+
+    // statx is resolved from trusted system libc, never untrusted libcrypto.
+    expect backend.statx_provider to be "trusted-system-libc"
+    expect status.statx_provider to be "trusted-system-libc"
+    expect contains(backend.system_required_symbols, "statx") to be yes
+    expect contains(backend.required_symbols, "statx") to be no
+    expect contains(status.system_required_symbols, "statx") to be yes
+    expect contains(status.required_symbols, "statx") to be no
+    expect length(backend.system_library_candidates) > 0 to be yes
+    expect length(status.system_library_candidates) > 0 to be yes
+
+    // Secret-lifetime boundary is explicit: only native FFI buffers are
+    // cleaned; immutable Redblue heap/hex copies cannot be wiped or zeroized.
+    expect backend.redblue_heap_zeroization_supported to be no
+    expect status.redblue_heap_zeroization_supported to be no
+    expect boundary.limits.zeroization_supported to be no
+    expect contains(lowercase(backend.redblue_secret_lifetime_boundary), "cannot be wiped or zeroized") to be yes
+    expect contains(lowercase(backend.redblue_secret_lifetime_boundary), "process isolation") to be yes
+    expect contains(lowercase(backend.native_cleanup_scope), "native ffi buffers only") to be yes
+    expect contains(lowercase(status.redblue_secret_lifetime_boundary), "cannot be wiped") to be yes
+    expect contains(lowercase(status.native_cleanup_scope), "not zeroized") to be yes
+
+    // Single-key tracker and keyed-empty metadata are exposed consistently.
+    expect backend.tracker_key_scope to be "single-key"
+    expect status.tracker_key_scope to be "single-key"
+    expect boundary.nonce_policy.tracker_key_scope to be "single-key"
+    expect boundary.nonce_policy.tracker_multi_key_supported to be no
+    expect boundary.nonce_policy.tracker_cross_key_rejected to be yes
+    expect boundary.nonce_policy.tracker_empty_state_key_bound to be yes
+    expect boundary.nonce_policy.tracker_unkeyed_empty_sentinel_rejected to be yes
+    expect boundary.nonce_policy.tracker_keyed_empty_state_creation_export to be "aes_gcm_nonce_tracker_for_key"
+    expect contains(lowercase(boundary.nonce_policy.tracker_one_arg_fresh_tracker_bootstrap), "failed calls leave the tracker reusable") to be yes
+
+    // Production readiness claim consistency: either complete real-FFI evidence
+    // agrees on yes, or the claim is no.
+    if status.available is yes and status.conformance_mode is "real-ffi" and status.real_ffi_conformance_executed is yes and status.real_ffi_conformance_passed is yes then
+        expect status.constant_time to be yes
+        expect status.native_invocation to be yes
+        expect status.native_supported_by_host to be yes
+        expect status.roundtrip_probe_passed to be yes
+        expect status.nist_known_answer_probe_passed to be yes
+        expect status.pinned_handle_reused to be yes
+        expect status.production_ready_claim to be yes
+        expect A.aes_gcm_require_production_safe() to be yes
+        set evidence to A.aes_gcm_require_real_ffi_conformance()
+        expect evidence.ok to be yes
+        expect evidence.production_ready_claim to be yes
+    else
+        expect status.production_ready_claim to be no
+        set rejected to 0
+        try
+            A.aes_gcm_require_production_safe()
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_aes_gcm:") to be yes
+            expect contains(problem.message, "quarantined as educational/non-production") to be yes
+            set rejected to rejected + 1
+        end
+        expect rejected to be 1
+        set rejected to 0
+        try
+            A.aes_gcm_require_real_ffi_conformance()
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_aes_gcm:") to be yes
+            expect contains(problem.message, "simulator selftests are not production evidence") to be yes
+            set rejected to rejected + 1
+        end
+        expect rejected to be 1
+    end
+end
+
+test "slice20: public failure paths remain module-prefixed and fail closed without side effects"
+    import crypto_aes_gcm to A
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set nonce to hex.decode("404142434445464748494a4b")
+    set plaintext to bytes.from_text("slice20 failure atomicity")
+
+    // Tracker update failures must not mutate the supplied tracker value.
+    set keyed to A.aes_gcm_nonce_tracker_for_key(ack, key)
+    set snapshot_mac to keyed.state_mac
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_seal(keyed, key, nonce, plaintext, nothing, 11)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "tag length") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    expect keyed.entries to be []
+    expect keyed.state_mac to be snapshot_mac
+
+    // Same-key reuse through tracked_seal_unique rejected after one success,
+    // and generated nonces remain valid 12-byte canonical byte lists.
+    set unique to A.aes_gcm_tracked_seal_unique(keyed, key, plaintext, nothing, 12)
+    expect length(unique.nonce) to be 12
+    expect unique.tracker.count to be 1
+    set reuse_nonce to unique.nonce
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(unique.tracker, key, reuse_nonce, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "nonce reuse rejected") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+
+    // Numeric probes expose edge behavior without constructor failure.
+    expect A.aes_gcm_is_finite(0) to be yes
+    expect A.aes_gcm_is_finite("not-number") to be no
+    expect A.aes_gcm_is_valid_byte(255.0) to be yes
+    expect A.aes_gcm_is_valid_byte(-1) to be no
+
+    // Every production export fails closed before argument validation when the
+    // native backend lacks complete real-FFI evidence, and educational raw
+    // stubs stay disabled fail-closed.
+    set status to A.aes_gcm_platform_backend_status()
+    if status.production_ready_claim is not yes then
+        set rejected to 0
+        try
+            A.aes_gcm_production_open({bad: yes}, 1, [999], {bad: yes}, 99)
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_aes_gcm:") to be yes
+            expect contains(problem.message, "quarantined as educational/non-production") to be yes
+            set rejected to rejected + 1
+        end
+        expect rejected to be 1
+    end
+    set rejected to 0
+    try
+        A.aes_gcm_open(key, nonce, [1, 2, 3], nothing, 16)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "disabled fail-closed") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+end
