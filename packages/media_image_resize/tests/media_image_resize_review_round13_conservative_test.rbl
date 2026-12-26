@@ -1,0 +1,479 @@
+// Review round 13 hardening for media_image_resize.
+//
+// Pins:
+//   1. Free-rotation and bilinear work billing conservatively covers
+//      per-channel interpolation math, optional rounding, magnitude clamps,
+//      and output append/copy costs across public and direct-helper paths.
+//   2. Width-one row-form ambiguity stays deterministic across every public
+//      entry point and direct normalizer/helper.
+//   3. Extent ceiling preserves every representable fraction above an integer
+//      without downward snapping.
+//   4. Private helpers fail closed with package-prefixed errors for malformed
+//      images, limits, coordinates, angles, and flags.
+
+test "review round13: free rotation billing covers per-channel math and edge paths"
+    import media_image_resize to R
+    set cases to [
+        [{width: 2, height: 2, pixels: [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]}, 45, yes, [0, 0, 0]],
+        [{width: 2, height: 2, pixels: [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16]]}, 30, no, [0, 0, 0, 0]],
+        [{width: 1, height: 2, pixels: [[1, 2, 3], [4, 5, 6]]}, 60, yes, [0, 0, 0]],
+        [{width: 2, height: 2, pixels: [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]}, 123.5, no, [0, 0]]
+    ]
+    for each item in cases
+        set source to item[0]
+        set angle to item[1]
+        set expand to item[2]
+        set background to item[3]
+        set normalized to R._mir_normalize(source, nothing)
+        set baseline to R.rotate_image(source, angle, expand, background)
+        set output_pixels to baseline.width * baseline.height
+        set exact_work to normalized.validation_work + output_pixels * (10 + normalized.channels * 12)
+        set exact to R.rotate_image(source, angle, expand, background, {max_work: exact_work})
+        expect exact.width to be baseline.width
+        expect exact.height to be baseline.height
+        expect exact.pixels to be baseline.pixels
+        set old_rate_work to normalized.validation_work + output_pixels * (10 + normalized.channels * 2)
+        if exact_work > old_rate_work then
+            set message to ""
+            try
+                R.rotate_image(source, angle, expand, background, {max_work: old_rate_work})
+            catch error of Runtime
+                set message to to_text(error)
+            end
+            expect text.contains(message, "media_image_resize:") to be yes
+            expect text.contains(message, "configured work limit") to be yes
+        end
+        set message to ""
+        set caught to no
+        try
+            R.rotate_image(source, angle, expand, background, {max_work: exact_work - 1})
+        catch error of Runtime
+            set caught to yes
+            set message to to_text(error)
+        end
+        expect caught to be yes
+        expect text.contains(message, "media_image_resize:") to be yes
+        expect text.contains(message, "configured work limit") to be yes
+    end
+end
+
+test "review round13: bilinear billing covers channel math, clamps, and copy"
+    import media_image_resize to R
+    set cases to [
+        [{width: 2, height: 2, pixels: [1, 2, 3, 4]}, 1, 1],
+        [{width: 2, height: 2, pixels: [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]}, 3, 2],
+        [{width: 1, height: 2, pixels: [[5], [6]]}, 2, 1],
+        [{width: 2, height: 2, pixels: [[1, 2], [3, 4], [5, 6], [7, 8]]}, 2, 3]
+    ]
+    for each item in cases
+        set source to item[0]
+        set target_width to item[1]
+        set target_height to item[2]
+        set normalized to R._mir_normalize(source, nothing)
+        set output_pixels to target_width * target_height
+        set exact_work to normalized.validation_work + output_pixels * 4 + normalized.channels * output_pixels * 12
+        set exact to R.resize_bilinear(source, target_width, target_height, {max_work: exact_work})
+        expect exact.width to be target_width
+        expect exact.height to be target_height
+        expect length(exact.pixels) to be output_pixels
+        set message to ""
+        set caught to no
+        try
+            R.resize_bilinear(source, target_width, target_height, {max_work: exact_work - 1})
+        catch error of Runtime
+            set caught to yes
+            set message to to_text(error)
+        end
+        expect caught to be yes
+        expect text.contains(message, "media_image_resize:") to be yes
+        expect text.contains(message, "configured work limit") to be yes
+
+        set direct_work to normalized.validation_work + 4 + normalized.channels * 12
+        set direct_pixel to R._mir_bilinear_pixel(source, 0, 0, yes, {max_work: direct_work})
+        expect R._mir_pixel_is_valid(direct_pixel) to be yes
+        set message to ""
+        set caught to no
+        try
+            R._mir_bilinear_pixel(source, 0, 0, yes, {max_work: direct_work - 1})
+        catch error of Runtime
+            set caught to yes
+            set message to to_text(error)
+        end
+        expect caught to be yes
+        expect text.contains(message, "media_image_resize:") to be yes
+        expect text.contains(message, "configured work limit") to be yes
+    end
+end
+
+test "review round13: width-one record ambiguity stays flat-list deterministic everywhere"
+    import media_image_resize to R
+    set flat_records to [
+        {width: 1, height: 2, pixels: [[5], [6]]},
+        {width: 1, height: 2, data: [[5], [6]]}
+    ]
+    for each source in flat_records
+        set normalized to R._mir_normalize(source, nothing)
+        expect normalized.pixels to be [[5], [6]]
+        expect normalized.channels to be 1
+        expect R._mir_helper_validate_image(source, nothing).pixels to be [[5], [6]]
+        expect R.resize_nearest(source, 1, 2).pixels to be [[5], [6]]
+        expect R.resize_bilinear(source, 1, 2).pixels to be [[5], [6]]
+        expect R.crop_image(source, 0, 0, 1, 2).pixels to be [[5], [6]]
+        expect R.rotate_image(source, 0, yes, nothing).pixels to be [[5], [6]]
+        set quarter to R.rotate_image(source, 90, yes, nothing)
+        expect quarter.width to be 2
+        expect quarter.height to be 1
+        expect length(quarter.pixels) to be 2
+        for each pixel in quarter.pixels
+            expect is_list(pixel) to be yes
+            expect length(pixel) to be 1
+        end
+        set free to R.rotate_image(source, 45, yes, 0)
+        for each pixel in free.pixels
+            expect is_list(pixel) to be yes
+            expect length(pixel) to be 1
+        end
+    end
+    // Explicit scalar pixels and top-level row lists produce scalar output.
+    set scalar_rows to [[5], [6]]
+    for each source in [scalar_rows, {width: 1, height: 2, pixels: [5, 6]}]
+        set normalized to R._mir_normalize(source, nothing)
+        expect normalized.pixels to be [5, 6]
+        expect normalized.channels to be 1
+        expect R.resize_nearest(source, 1, 2).pixels to be [5, 6]
+        expect R.resize_bilinear(source, 1, 2).pixels to be [5, 6]
+        expect R.crop_image(source, 0, 0, 1, 2).pixels to be [5, 6]
+        expect R.rotate_image(source, 0, yes, nothing).pixels to be [5, 6]
+    end
+    // Width-one list-pixel rows remain available through top-level rows.
+    set list_rows to [[[1, 2]], [[3, 4]]]
+    for each source in [list_rows, {width: 1, height: 2, pixels: [[1, 2], [3, 4]]}]
+        set normalized to R._mir_normalize(source, nothing)
+        expect normalized.pixels to be [[1, 2], [3, 4]]
+        expect normalized.channels to be 2
+        expect R.resize_nearest(source, 1, 2).pixels to be [[1, 2], [3, 4]]
+        expect R.resize_bilinear(source, 1, 2).pixels to be [[1, 2], [3, 4]]
+        expect R.crop_image(source, 0, 0, 1, 2).pixels to be [[1, 2], [3, 4]]
+        expect R.rotate_image(source, 0, yes, nothing).pixels to be [[1, 2], [3, 4]]
+    end
+    // Deeply nested ambiguous width-one row shapes fail closed everywhere.
+    for each bad in [
+        {width: 1, height: 1, pixels: [[[1, 2]]]},
+        {width: 1, height: 2, pixels: [[[1, 2]], [[3, 4]]]},
+        {width: 1, height: 2, data: [[[1, 2]], [[3, 4]]]}
+    ]
+        set ops to 0
+        for each name in ["nearest", "bilinear", "crop", "rotate0", "rotate45", "normalize"]
+            set caught to no
+            set message to ""
+            try
+                if name is "nearest" then
+                    R.resize_nearest(bad, 1, 1)
+                else if name is "bilinear" then
+                    R.resize_bilinear(bad, 1, 1)
+                else if name is "crop" then
+                    R.crop_image(bad, 0, 0, 1, 1)
+                else if name is "rotate0" then
+                    R.rotate_image(bad, 0, yes, nothing)
+                else if name is "rotate45" then
+                    R.rotate_image(bad, 45, yes, nothing)
+                else
+                    R._mir_normalize(bad, nothing)
+                end
+            catch error of Runtime
+                if text.contains(to_text(error), "media_image_resize:") then
+                    set caught to yes
+                end
+            end
+            expect caught to be yes
+            set ops to ops + 1
+        end
+        expect ops to be 6
+    end
+end
+
+test "review round13: extent ceiling is exact at large magnitudes"
+    import media_image_resize to R
+    expect R._mir_ceil_extent(1000000.0000000005) to be 1000001
+    expect R._mir_ceil_extent(1000000 + 2 * 1.1641532182693481e-10) to be 1000001
+    expect R._mir_ceil_extent(999999.9999999995) to be 1000000
+    expect R._mir_ceil_extent(100000.0000000001) to be 100001
+    expect R._mir_ceil_extent(2.000000000000001) to be 3
+    expect R._mir_ceil_extent(5.000000000000001) to be 6
+    expect R._mir_ceil_extent(4.000000000000001) to be 5
+    expect R._mir_ceil_extent(3) to be 3
+end
+
+test "review round13: direct private helpers reject malformed inputs fail-closed"
+    import media_image_resize to R
+    set bad_images to [
+        nothing, 0, "x", yes, no, [],
+        {},
+        {width: 0, height: 1, pixels: []},
+        {width: 1, height: 1},
+        {width: 1, height: 1, pixels: []},
+        {width: 1, height: 1, pixels: [nothing]},
+        {width: 1, height: 1, pixels: [[1, 2], 3]},
+        {width: 1, height: 1, pixels: [[[1]]]},
+        {width: 2, height: 1, pixels: [1, 2, 3]}
+    ]
+    set checks to 0
+    for each bad in bad_images
+        for each name in ["normalize", "validate", "bilinear", "free", "exact"]
+            set caught to no
+            set message to ""
+            try
+                if name is "normalize" then
+                    R._mir_normalize(bad, nothing)
+                else if name is "validate" then
+                    R._mir_helper_validate_image(bad, nothing)
+                else if name is "bilinear" then
+                    R._mir_bilinear_pixel(bad, 0.5, 0, yes)
+                else if name is "free" then
+                    R._mir_rotate_free_validated(bad, 45, yes, nothing)
+                else
+                    R._mir_rotate_exact_validated(bad, 1)
+                end
+            catch error of Runtime
+                set message to to_text(error)
+                if text.contains(message, "media_image_resize:") then
+                    set caught to yes
+                end
+            end
+            expect caught to be yes
+            set checks to checks + 1
+        end
+    end
+    expect checks to be length(bad_images) * 5
+
+    set good to {width: 2, height: 1, pixels: [[1, 2], [3, 4]]}
+    set bad_limits to [
+        0, "x", yes, no, [],
+        {max_pixels: 0},
+        {max_pixels: 0 - 1},
+        {max_pixels: 1.5},
+        {max_pixels: 4000001},
+        {max_samples: 16000001},
+        {max_work: 0},
+        {max_work: 0 - 1},
+        {max_work: 1.5},
+        {max_work: 268000001},
+        {unknown: 1},
+        {max_pixels: 1, extra: 1}
+    ]
+    for each limits in bad_limits
+        for each name in ["nearest", "bilinear", "crop", "rotate", "free", "bilinear_helper"]
+            set caught to no
+            set message to ""
+            try
+                if name is "nearest" then
+                    R.resize_nearest(good, 1, 1, limits)
+                else if name is "bilinear" then
+                    R.resize_bilinear(good, 1, 1, limits)
+                else if name is "crop" then
+                    R.crop_image(good, 0, 0, 1, 1, limits)
+                else if name is "rotate" then
+                    R.rotate_image(good, 45, yes, nothing, limits)
+                else if name is "free" then
+                    R._mir_rotate_free_validated(good, 45, yes, nothing, limits)
+                else
+                    R._mir_bilinear_pixel(good, 0.5, 0, yes, limits)
+                end
+            catch error of Runtime
+                set message to to_text(error)
+                if text.contains(message, "media_image_resize:") then
+                    set caught to yes
+                end
+            end
+            expect caught to be yes
+        end
+    end
+
+    // Malformed coordinates, flags, angles, turns, and backgrounds.
+    set bad_calls to 0
+    for each item in [
+        ["bilinear", "x", 0, yes],
+        ["bilinear", 0, nothing, yes],
+        ["bilinear", 0.5, 0, "yes"],
+        ["free", "x", yes, nothing],
+        ["free", 45, "yes", nothing],
+        ["free", 45, yes, [1]],
+        ["exact", 4, yes, nothing],
+        ["exact", 0 - 1, yes, nothing],
+        ["exact", 1.5, yes, nothing]
+    ]
+        set name to item[0]
+        set caught to no
+        set message to ""
+        try
+            if name is "bilinear" then
+                R._mir_bilinear_pixel(good, item[1], item[2], item[3])
+            else if name is "free" then
+                R._mir_rotate_free_validated(good, item[1], item[2], item[3])
+            else
+                R._mir_rotate_exact_validated(good, item[1], nothing, item[2], item[3])
+            end
+        catch error of Runtime
+            set message to to_text(error)
+            if text.contains(message, "media_image_resize:") then
+                set caught to yes
+            end
+        end
+        expect caught to be yes
+        set bad_calls to bad_calls + 1
+    end
+    expect bad_calls to be 9
+end
+
+test "review round13: trusted normalized helpers charge configured work budgets"
+    import media_image_resize to R
+    // 2x1 two-channel normalized image: validation/copy work is 2*2*1*2 = 8.
+    set good to {width: 2, height: 1, pixels: [[1, 2], [3, 4]], channels: 2, all_whole: yes}
+    set guarded to R._mir_guard_normalized_image(good, {max_work: 8})
+    expect guarded.validation_work to be 8
+    expect guarded.channels to be 2
+    for each name in ["guard", "background", "blank"]
+        set caught to no
+        set message to ""
+        try
+            if name is "guard" then
+                R._mir_guard_normalized_image(good, {max_work: 7})
+            else if name is "background" then
+                R._mir_background_for_trusted(good, nothing, {max_work: 7})
+            else
+                R._mir_blank_for_trusted(good, nothing, {max_work: 7})
+            end
+        catch error of Runtime
+            set caught to yes
+            set message to to_text(error)
+        end
+        expect caught to be yes
+        expect text.contains(message, "media_image_resize:") to be yes
+        expect text.contains(message, "configured work limit") to be yes
+    end
+    // Exact budget succeeds on every trusted entry point with a valid background.
+    expect R._mir_background_for_trusted(good, [9, 8], {max_work: 8}) to be [9, 8]
+    expect R._mir_blank_for_trusted(good, [9, 8], {max_work: 8}) to be [9, 8]
+    // Row-form normalized records charge the external row pre-scan, the
+    // internal row scan, and pixel validation/copy cumulatively:
+    // 4 + 4 + channels(2) * pixels(4) * 2 = 4 + 4 + 16 = 24.
+    set row_good to {width: 2, height: 2, pixels: [[[1, 2], [3, 4]], [[5, 6], [7, 8]]], channels: 2, all_whole: yes}
+    expect R._mir_guard_normalized_image(row_good, {max_work: 24}).validation_work to be 24
+    for each name in ["guard", "background", "blank"]
+        set caught to no
+        set message to ""
+        try
+            if name is "guard" then
+                R._mir_guard_normalized_image(row_good, {max_work: 23})
+            else if name is "background" then
+                R._mir_background_for_trusted(row_good, nothing, {max_work: 23})
+            else
+                R._mir_blank_for_trusted(row_good, nothing, {max_work: 23})
+            end
+        catch error of Runtime
+            set caught to yes
+            set message to to_text(error)
+        end
+        expect caught to be yes
+        expect text.contains(message, "media_image_resize:") to be yes
+        expect text.contains(message, "configured work limit") to be yes
+    end
+    // Malformed limits fail closed on all trusted helpers.
+    for each bad in [0, {max_work: 0}, {max_work: 268000001}, {extra: 1}]
+        for each name in ["guard", "background", "blank"]
+            set caught to no
+            set message to ""
+            try
+                if name is "guard" then
+                    R._mir_guard_normalized_image(good, bad)
+                else if name is "background" then
+                    R._mir_background_for_trusted(good, nothing, bad)
+                else
+                    R._mir_blank_for_trusted(good, nothing, bad)
+                end
+            catch error of Runtime
+                set caught to yes
+                set message to to_text(error)
+            end
+            expect caught to be yes
+            expect text.contains(message, "media_image_resize:") to be yes
+        end
+    end
+end
+
+test "review round13: one-ULP extent boundary ceils upward"
+    import media_image_resize to R
+    // At 1,000,000 the IEEE-754 spacing is 2^-33 (~1.164e-10). One ULP above
+    // the integer must retain its ceiling instead of snapping down, while one
+    // ULP below the integer still ceils to that integer.
+    set one_ulp to 1.1641532182693481e-10
+    expect R._mir_ceil_extent(1000000 + one_ulp) to be 1000001
+    expect R._mir_ceil_extent(1000000 + 2 * one_ulp) to be 1000001
+    expect R._mir_ceil_extent(1000000 - one_ulp) to be 1000000
+    // At 5 the spacing is 8.88e-16; any representable fraction above the
+    // integer ceils upward so no output row or column can be clipped.
+    set small_ulp to 8.881784197001252e-16
+    expect R._mir_ceil_extent(5 + small_ulp) to be 6
+    expect R._mir_ceil_extent(5 + 2 * small_ulp) to be 6
+    expect R._mir_ceil_extent(5 + 5e-15) to be 6
+end
+
+test "review round13: free rotation retains boundary rows and columns above integer extent"
+    import media_image_resize to R
+    // At 22.61986494804043 degrees the 3x11 rotated width computes to
+    // 7.000000000000001. Old downward snapping chose width 7 and clipped the
+    // last column; exact ceiling must choose width 8 with every boundary
+    // row/column covered by source pixels.
+    set source to {width: 3, height: 11, pixels: [
+        7, 7, 7,
+        7, 7, 7,
+        7, 7, 7,
+        7, 7, 7,
+        7, 7, 7,
+        7, 7, 7,
+        7, 7, 7,
+        7, 7, 7,
+        7, 7, 7,
+        7, 7, 7,
+        7, 7, 7
+    ]}
+    set rotated to R.rotate_image(source, 22.61986494804043, yes, 9)
+    expect rotated.width to be 8
+    expect rotated.height to be 12
+    // Every boundary edge retains source pixels instead of clipping.
+    set top_has_source to no
+    set bottom_has_source to no
+    set left_has_source to no
+    set right_has_source to no
+    set x to 0
+    while x < rotated.width
+        if rotated.pixels[x] is 7 then
+            set top_has_source to yes
+        end
+        if rotated.pixels[(rotated.height - 1) * rotated.width + x] is 7 then
+            set bottom_has_source to yes
+        end
+        set x to x + 1
+    end
+    set y to 0
+    while y < rotated.height
+        if rotated.pixels[y * rotated.width] is 7 then
+            set left_has_source to yes
+        end
+        if rotated.pixels[y * rotated.width + rotated.width - 1] is 7 then
+            set right_has_source to yes
+        end
+        set y to y + 1
+    end
+    expect top_has_source to be yes
+    expect bottom_has_source to be yes
+    expect left_has_source to be yes
+    expect right_has_source to be yes
+    set covered to 0
+    for each pixel in rotated.pixels
+        if pixel is 7 then
+            set covered to covered + 1
+        end
+    end
+    expect covered to be 52
+end

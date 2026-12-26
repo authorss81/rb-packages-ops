@@ -1,0 +1,491 @@
+// Security regression coverage for the review findings: private vault state is
+// unaddressable, read-only state data cannot forge seals, one owner cannot
+// deny other callers, nothing is rejected where a state is required, keyed
+// verification rejects tampered tags, and tiny incremental updates stay cheap.
+
+test "regression: exported limits and states never expose secret material"
+    import crypto_blake3 to B
+    set limits to B.blake3_limits()
+    set forbidden_limit_fields to ["seal_key", "key_registry", "vault", "key", "words"]
+    set index to 0
+    while index < length(forbidden_limit_fields)
+        expect forbidden_limit_fields[index] is in keys(limits) to be no
+        set index to index + 1
+    end
+    set state to B.blake3_update(B.blake3_init(), "abc")
+    expect "key" is in keys(state) to be no
+    expect "key_words" is in keys(state) to be no
+    expect is_text(state.key_token) to be yes
+    expect length(state.seal) to be 8
+    expect hex.encode(B.blake3_finalize(state)) to be B.blake3_hex("abc")
+    // Keyed records carry only an opaque text handle and the public seal.
+    set keyed to B.blake3_keyed_init("whats the Elvish word for friend")
+    expect "key" is in keys(keyed) to be no
+    expect is_text(keyed.key_token) to be yes
+    expect keyed.key_token is not "whats the Elvish word for friend" to be yes
+    expect hex.encode(B.blake3_finalize(B.blake3_update(keyed, "abc"))) to be B.blake3_keyed_hex("whats the Elvish word for friend", "abc")
+end
+
+test "regression: read capability and recomputed seals cannot forge tampered state"
+    import crypto_blake3 to B
+    set state to B.blake3_update(B.blake3_init(), "abc")
+    set zero_seal to [0, 0, 0, 0, 0, 0, 0, 0]
+    // Even reading every seal word leaves the secret-keyed MAC unverifiable:
+    // copied, zeroed, or shifted seals cannot authenticate tampered fields.
+    set forged_states to [
+        {kind: state.kind, key_token: state.key_token, chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: state.cv_stack, buffer: [97, 98, 100], seal: state.seal},
+        {kind: state.kind, key_token: state.key_token, chunk_counter_low: 1, chunk_counter_high: 0, cv_stack: state.cv_stack, buffer: state.buffer, seal: state.seal},
+        {kind: state.kind, key_token: state.key_token, chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [], buffer: [1], seal: state.seal},
+        {kind: state.kind, key_token: state.key_token, chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: state.cv_stack, buffer: state.buffer, seal: zero_seal},
+        {kind: state.kind, key_token: state.key_token, chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: state.cv_stack, buffer: state.buffer, seal: [state.seal[1], state.seal[2], state.seal[3], state.seal[4], state.seal[5], state.seal[6], state.seal[7], state.seal[0]]}
+    ]
+    set index to 0
+    while index < length(forged_states)
+        set result to B.blake3_xof_result(forged_states[index], 1)
+        expect result.ok to be no
+        expect result.kind to be "invalid_state"
+        expect result.bytes to be []
+        set caught to no
+        try
+            B.blake3_update(forged_states[index], "x")
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+        set index to index + 1
+    end
+    // A hand-built state record with arbitrary fields and a copied seal is
+    // rejected by every exported consumer; there is no factory that mints an
+    // attacker-chosen state accepted by the real vault.
+    set fake_state to {kind: "blake3_state", key_token: "iv", chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [], buffer: [], seal: state.seal}
+    expect B.blake3_xof_result(fake_state, 1).kind to be "invalid_state"
+    expect B.blake3_xof_result(fake_state, 1).ok to be no
+    expect B.blake3_finalize(state) to be B.blake3_hash("abc")
+end
+
+test "regression: keyed verify accepts exact tags and rejects malformed or altered tags"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set expected_hex to "157f8b4b104070014ab0b3b7aff364f794e010e92b1c976318e892f380b53406"
+    set expected_bytes to hex.decode(expected_hex)
+    expect B.blake3_keyed_verify(key, "abc", expected_bytes) to be yes
+    expect B.blake3_keyed_verify(key, "abc", expected_hex) to be yes
+    expect B.blake3_keyed_verify(key, "abc", hex.decode(expected_hex)) to be yes
+    expect B.blake3_keyed_verify_hex(key, "abc", expected_hex) to be yes
+    expect B.blake3_keyed_verify(key, [97, 98, 99], expected_hex) to be yes
+    // Flipping first or last byte, changing data, or using the wrong key all
+    // reject; the comparison still touches all 32 digest bytes.
+    set first_flip to [0]
+    set index to 1
+    while index < length(expected_bytes)
+        set first_flip to push(first_flip, expected_bytes[index])
+        set index to index + 1
+    end
+    set last_flip to []
+    set index to 0
+    while index < length(expected_bytes) - 1
+        set last_flip to push(last_flip, expected_bytes[index])
+        set index to index + 1
+    end
+    set last_flip to push(last_flip, 0)
+    expect B.blake3_keyed_verify(key, "abc", first_flip) to be no
+    expect B.blake3_keyed_verify(key, "abc", last_flip) to be no
+    expect B.blake3_keyed_verify(key, "abd", expected_hex) to be no
+    expect B.blake3_keyed_verify("abcdefghijklmnopqrstuvwxyz012345", "abc", expected_hex) to be no
+    set bad_tags to ["", "157f", [1, 2, 3], [256], 42, nothing, {tag: expected_hex}, "zz" + text.slice(expected_hex, 2, 62)]
+    set index to 0
+    while index < length(bad_tags)
+        expect B.blake3_keyed_verify(key, "abc", bad_tags[index]) to be no
+        set index to index + 1
+    end
+    // Verification predicate is non-throwing for every failure shape.
+    expect B.blake3_keyed_verify("short", "abc", expected_hex) to be no
+    expect B.blake3_keyed_verify(key, 42, expected_hex) to be no
+    expect B.blake3_keyed_verify(nothing, nothing, expected_hex) to be no
+    expect B.blake3_keyed_verify(key, "abc", nothing) to be no
+end
+
+test "regression: nothing is never downgraded to a keyed or unkeyed state"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set caught to no
+    try
+        B.blake3_update(nothing, "abc")
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        B.blake3_finalize(nothing)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        B.blake3_reset(nothing)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        B.blake3_invalidate(nothing)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        B.blake3_xof(nothing, 16)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set xof_nil to B.blake3_xof_result(nothing, 16)
+    expect xof_nil.ok to be no
+    expect xof_nil.kind is "invalid_data" or xof_nil.kind is "invalid_state" to be yes
+    expect xof_nil.bytes to be []
+    // Keyed entry points also reject nothing rather than treating it as an
+    // empty key or empty unkeyed message.
+    set caught to no
+    try
+        B.blake3_keyed_init(nothing)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        B.blake3_keyed_hash(key, nothing)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    expect B.blake3_keyed_xof_result(key, nothing, 16, 0).kind to be "invalid_data"
+    set caught to no
+    try
+        B.blake3_derive_key("ctx", nothing)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        B.blake3_hash(nothing)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "regression: key-registry DoS is attributed to the offending owner"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set victim_key to "abcdefghijklmnopqrstuvwxyz012345"
+    set max_owner to B.blake3_limits().key_principal_quota
+    set handles to []
+    set index to 0
+    while index < max_owner
+        set handles to push(handles, B.blake3_keyed_init_owned(key, "attacker"))
+        set index to index + 1
+    end
+    // Victim keeps its own allowance and one-shot ephemeral handles still work.
+    set victim to B.blake3_keyed_init_owned(victim_key, "victim")
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    expect B.blake3_keyed_verify(key, "abc", "157f8b4b104070014ab0b3b7aff364f794e010e92b1c976318e892f380b53406") to be yes
+    // No bulk cleanup: each test file owns its VM, and the victim check above
+    // is the assertion. Avoiding 257 extra full-MAC verifications keeps this
+    // regression inside the runner step budget.
+    B.blake3_invalidate(victim)
+end
+
+test "regression: incremental updates are amortized and match the official vector"
+    import crypto_blake3 to B
+    // Build the official 1024-byte patterned input once.
+    set data to []
+    set index to 0
+    while index < 1024
+        set data to push(data, index % 251)
+        set index to index + 1
+    end
+    // One-byte updates remain covered on a bounded prefix; every update is
+    // strictly MAC-verified, so deliberately avoid 1024 nested full-MAC passes
+    // that would only re-prove the same incremental contract.
+    set tiny to B.blake3_init()
+    set prefix to []
+    set index to 0
+    while index < 64
+        set byte to data[index]
+        set prefix to push(prefix, byte)
+        set tiny to B.blake3_update(tiny, [byte])
+        set index to index + 1
+    end
+    expect hex.encode(B.blake3_finalize(tiny)) to be B.blake3_hex(prefix)
+    // The remaining bytes are fed in 64-byte chunks; this still exercises the
+    // rolling chunk/buffer path and pins the complete 1024-byte official vector.
+    set state to B.blake3_init()
+    set offset to 0
+    while offset < 1024
+        set chunk to []
+        set j to 0
+        while j < 64
+            set chunk to push(chunk, data[offset + j])
+            set j to j + 1
+        end
+        set state to B.blake3_update(state, chunk)
+        set offset to offset + 64
+    end
+    expect length(state.buffer) to be 1024
+    expect state.chunk_counter_low to be 0
+    expect length(state.seal) to be 8
+    expect hex.encode(B.blake3_finalize(state)) to be "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
+    // Advancing one more byte completes the chunk and must still agree with
+    // one-shot hashing under the amortized rolling seal.
+    set next to B.blake3_update(state, [7])
+    expect next.chunk_counter_low to be 1
+    expect length(next.buffer) to be 1
+    expect next.buffer[0] to be 7
+    expect hex.encode(B.blake3_finalize(next)) to be B.blake3_hex(chain(data, [7]))
+end
+
+test "regression: owned derive-key policy surfaces enforce owner and TTL"
+    import crypto_blake3 to B
+    set context to "BLAKE3 2019-12-27 16:29:52 test vectors context"
+    set state to B.blake3_derive_key_init_owned(context, "derive-owner")
+    expect state.kind to be "blake3_derive"
+    set state to B.blake3_update(state, "material")
+    expect B.blake3_finalize(state) to be B.blake3_derive_key(context, "material")
+    B.blake3_invalidate(state)
+    set caught to no
+    try
+        B.blake3_derive_key_init_with_policy(context, "derive-ttl", 0)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set policy_state to B.blake3_derive_key_init_with_policy(context, "derive-ttl", 300)
+    set loaded to B.blake3_update(policy_state, "material")
+    expect B.blake3_finalize(loaded) to be B.blake3_derive_key(context, "material")
+    B.blake3_invalidate(policy_state)
+    // Long contexts derive cleanly instead of tripping the owner-label length
+    // policy; the derived owner label is bounded internally.
+    set long_context to ""
+    set index to 0
+    while index < 12
+        set long_context to long_context + "BLAKE3 long context label segment "
+        set index to index + 1
+    end
+    set long_state to B.blake3_derive_key_init(long_context)
+    expect B.blake3_finalize(B.blake3_update(long_state, "material")) to be B.blake3_derive_key(long_context, "material")
+    B.blake3_invalidate(long_state)
+end
+
+test "regression: structural validation precedes seal verification and key resolution"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set base to B.blake3_update(B.blake3_keyed_init(key), "abc")
+    // Deep cv_stack with an unknown token: the structural depth cap must be
+    // reported before the seal or any secret-registry lookup is attempted.
+    set deep_stack to []
+    set index to 0
+    while index < 65
+        set deep_stack to push(deep_stack, [0, 0, 0, 0, 0, 0, 0, 0])
+        set index to index + 1
+    end
+    set deep_state to {kind: base.kind, key_token: "k:unknown:0", chunk_counter_low: base.chunk_counter_low, chunk_counter_high: base.chunk_counter_high, cv_stack: deep_stack, buffer: base.buffer, seal: base.seal}
+    set deep_result to B.blake3_xof_result(deep_state, 1)
+    expect deep_result.ok to be no
+    expect deep_result.kind to be "invalid_state"
+    expect deep_result.detail to be "state chaining-value stack exceeds the maximum depth"
+    // Malformed seal shape with an unknown token is rejected structurally.
+    set shape_state to {kind: base.kind, key_token: "k:unknown:0", chunk_counter_low: base.chunk_counter_low, chunk_counter_high: base.chunk_counter_high, cv_stack: base.cv_stack, buffer: base.buffer, seal: [0]}
+    set shape_result to B.blake3_xof_result(shape_state, 1)
+    expect shape_result.kind to be "invalid_state"
+    expect shape_result.detail to be "state seal must contain eight words"
+    // Structurally valid but tampered record: seal verification must fail
+    // before the unknown key token is ever resolved against the registry.
+    set tampered_state to {kind: base.kind, key_token: "k:unknown:0", chunk_counter_low: base.chunk_counter_low, chunk_counter_high: base.chunk_counter_high, cv_stack: base.cv_stack, buffer: base.buffer, seal: base.seal}
+    set tampered_result to B.blake3_xof_result(tampered_state, 1)
+    expect tampered_result.kind to be "invalid_state"
+    expect tampered_result.detail to be "state authentication tag does not match state contents"
+    expect B.blake3_finalize(base) to be B.blake3_keyed_hash(key, "abc")
+end
+
+test "regression: all invalid key-handle paths share one uniform error contract"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set context to "BLAKE3 2019-12-27 16:29:52 test vectors context"
+    set handle_detail to "state key handle is unknown, expired, or bound to a different mode"
+    set live_keyed to B.blake3_update(B.blake3_keyed_init(key), "abc")
+    B.blake3_invalidate(live_keyed)
+    // Expired/rejected policy states never exist; revoked handles carry the
+    // same uniform invalid_state contract as invalidated ones.
+    set caught_ttl to no
+    try
+        B.blake3_keyed_init_with_policy(key, "uniform-ttl", 0)
+    catch error of Runtime failure
+        set caught_ttl to yes
+    end
+    expect caught_ttl to be yes
+    set caught_reset to no
+    try
+        B.blake3_reset(live_keyed)
+    catch error of Runtime failure
+        set caught_reset to yes
+    end
+    expect caught_reset to be yes
+    set live_derive to B.blake3_derive_key_init(context)
+    B.blake3_invalidate(live_derive)
+    set probes to [live_keyed, live_derive]
+    set index to 0
+    while index < length(probes)
+        set result to B.blake3_xof_result(probes[index], 16)
+        expect result.ok to be no
+        expect result.kind to be "invalid_state"
+        expect result.detail to be handle_detail
+        expect result.bytes to be []
+        set index to index + 1
+    end
+end
+
+test "regression: victim-first saturation fails closed and keeps all live handles"
+    import crypto_blake3 to B
+    to local_attacker_key(index)
+        set key_bytes to [math.floor(index / 256) % 256, index % 256]
+        set pad to 0
+        while pad < 30
+            set key_bytes to push(key_bytes, (index + pad) % 251)
+            set pad to pad + 1
+        end
+        give back key_bytes
+    end
+    set key to "whats the Elvish word for friend"
+    set victim_key to "abcdefghijklmnopqrstuvwxyz012345"
+    set context to "BLAKE3 2019-12-27 16:29:52 test vectors context"
+    set limits to B.blake3_limits()
+    set max_owner to limits.key_owner_max
+    set max_registry to limits.key_registry_max
+    // Register a small victim FIRST, before an attacker spreads live handles
+    // across distinct key principals to fill remaining registry capacity.
+    set victim to B.blake3_update(B.blake3_keyed_init_owned(victim_key, "victim"), "victim-data")
+    set victim_seal to victim.seal
+    // Attacker fills the remaining global capacity (max_registry - 1 handles).
+    set oldest_attacker to nothing
+    set attacker_handles to []
+    set index to 0
+    while index < max_registry - 1
+        set state to B.blake3_keyed_init_owned(local_attacker_key(index), "attacker")
+        if oldest_attacker is nothing then
+            set oldest_attacker to state
+        end
+        set attacker_handles to push(attacker_handles, state)
+        set index to index + 1
+    end
+    expect length(attacker_handles) to be max_registry - 1
+    // Global saturation never evicts the victim or the attacker's own oldest
+    // live handles.
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    expect victim.seal to be victim_seal
+    expect hex.encode(B.blake3_finalize(victim)) to be B.blake3_keyed_hex(victim_key, "victim-data")
+    expect B.blake3_xof_result(oldest_attacker, 1).ok to be yes
+    expect B.blake3_xof_result(attacker_handles[max_owner], 1).ok to be yes
+    // One-shot keyed hashing/XOF and derive-key are stateless: they work
+    // regardless of registry saturation.
+    expect B.blake3_keyed_hex(key, "abc") to be "157f8b4b104070014ab0b3b7aff364f794e010e92b1c976318e892f380b53406"
+    expect length(B.blake3_keyed_xof(key, "abc", 16)) to be 16
+    expect B.blake3_keyed_xof_result(key, "abc", 16, 0).ok to be yes
+    expect length(B.blake3_keyed_xof_seek(key, "abc", 16, 63)) to be 16
+    expect B.blake3_derive_key_hex(context, "material") to be "1854b9a3dbc489f03f72977bf6335f4b90d6b629bc1005c86f09d624f92ee926"
+    expect length(B.blake3_derive_key_len(context, "material", 16)) to be 16
+    expect B.blake3_derive_key_len(context, "material", 32) to be B.blake3_derive_key(context, "material")
+    // A brand-new small caller at global pressure fails closed without
+    // touching the earlier victim or any other tenant.
+    set caught_victim2 to no
+    try
+        B.blake3_keyed_init_owned(victim_key, "victim-new")
+    catch error of Runtime failure
+        set caught_victim2 to yes
+    end
+    expect caught_victim2 to be yes
+    // The earlier victim remains live and independent of the attacker's fate,
+    // while another attacker handle is sampled to prove the registry stays
+    // populated and serviceable. Explicit invalidation frees capacity.
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    expect B.blake3_xof_result(attacker_handles[1], 1).ok to be yes
+    B.blake3_invalidate(attacker_handles[0])
+    set replacement to B.blake3_keyed_init_owned(local_attacker_key(0), "attacker-0")
+    expect B.blake3_xof_result(attacker_handles[0], 1).ok to be no
+    expect B.blake3_xof_result(replacement, 1).ok to be yes
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    B.blake3_invalidate(victim)
+    B.blake3_invalidate(replacement)
+end
+
+test "regression: 64-bit message/output offsets are not capped at 32 bits"
+    import crypto_blake3 to B
+    // BLAKE3 defines 64-bit counters. The numeric range supported by the
+    // runtime extends past the 32-bit boundary, and output seeks above 4 GiB
+    // must work instead of failing with an internal 32-bit range check.
+    set limits to B.blake3_limits()
+    expect limits.max_seek > 4294967295 to be yes
+    set key to "whats the Elvish word for friend"
+    // 4 GiB class seek (output block counter high word still 0), pinned to an
+    // independent reference vector rather than a self-consistency check.
+    set beyond_u32 to 4294967296 + 63
+    set first to B.blake3_keyed_xof_seek(key, "abc", 16, beyond_u32)
+    expect hex.encode(first) to be "d5b7462d458d757fee0c6dd1fa3a1642"
+    // First seek whose output block counter high 32-bit word is 1 (2^38).
+    set beyond_u38 to 4294967296 * 64
+    expect hex.encode(B.blake3_keyed_xof_seek(key, "abc", 16, beyond_u38)) to be "16c374d4689a417fca8b26b3366c6aae"
+    expect B.blake3_xof_hex("abc", 16, beyond_u38) to be "27db0cdf9952a2ccff10e83701421d48"
+    expect B.blake3_keyed_xof_result(key, "abc", 16, beyond_u38).ok to be yes
+    set derived to B.blake3_derive_key_len("BLAKE3 2019-12-27 16:29:52 test vectors context", "material", 16)
+    expect length(derived) to be 16
+    // The keyed/derive XOF payload path validates offsets as non-negative
+    // whole numbers rather than 32-bit words, so final blocks past 4 GiB are
+    // hashed rather than rejected as internal_state.
+    set state to B.blake3_keyed_init(key)
+    expect B.blake3_xof_result(state, 16).ok to be yes
+    B.blake3_invalidate(state)
+end
+
+test "regression: malformed surrogate key_token returns typed invalid_state"
+    import crypto_blake3 to B
+    // Redblue text is scalar-based on lexer/decoder boundaries; if a host
+    // boundary ever supplies a text value containing an unpaired surrogate,
+    // state validation must return a typed invalid_state result instead of
+    // letting the canonical seal converter throw Runtime failure.
+    set surrogate_token to might fail bytes.text([237, 160, 128])
+    if surrogate_token is not nothing then
+        set state to B.blake3_update(B.blake3_init(), "abc")
+        set forged to {kind: state.kind, key_token: surrogate_token, chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [], buffer: state.buffer, seal: state.seal}
+        set result to B.blake3_xof_result(forged, 1)
+        expect result.ok to be no
+        expect result.kind to be "invalid_state"
+        expect result.bytes to be []
+        set caught to no
+        try
+            B.blake3_update(forged, "x")
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+    else
+        // The runtime refuses to construct lone-surrogate text from UTF-8
+        // bytes, keeping the boundary closed on this host as well.
+        expect surrogate_token is nothing to be yes
+        set state to B.blake3_update(B.blake3_init(), "abc")
+        set malformed to ["", "wrong", 42, nothing, {token: state.key_token}]
+        set index to 0
+        while index < length(malformed)
+            set forged to {kind: state.kind, key_token: malformed[index], chunk_counter_low: 0, chunk_counter_high: 0, cv_stack: [], buffer: state.buffer, seal: state.seal}
+            set result to B.blake3_xof_result(forged, 1)
+            expect result.ok to be no
+            expect result.kind to be "invalid_state"
+            expect result.bytes to be []
+            set index to index + 1
+        end
+    end
+end

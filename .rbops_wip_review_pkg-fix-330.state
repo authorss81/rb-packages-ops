@@ -1,0 +1,61 @@
+ROUND=1
+> reviewer · deepseek-v4.1-flash-free
+**Findings**
+
+- **[BLOCKER] Top-level fast path accepts multiple TOML expressions on one line (grammar/smuggling violation).**
+  `packages/data_toml_parse/src/data_toml_parse.rb:6396-6404` accepts a plain space/tab as the post-value delimiter, and the caller at `packages/data_toml_parse/src/data_toml_parse.rb:8197-8214` never calls `_dtp_finish_line()`. Inputs such as `a = 1 b = 2` or `a = 1 [t]` are accepted as if newline-separated, while the general parser rejects them. This is a parser differential/injection primitive.
+  Fix: fast path must require a real line terminator or comment-then-line-terminator (`_dtp_finish_line` semantics), not accept `space`/`tab` as expression separators.
+
+- **[MAJOR] Budget mismatch makes valid parsed documents fail later queries/serialization (availability/inconsistency).**
+  `DTP_MAX_PARSE_NODES = 32768` at `src/data_toml_parse.rb:20` and fast-flat allows up to 32767 entries at `src/data_toml_parse.rb:6583-6585`, but traversal/validation uses `DTP_MAX_MIRROR_NODES = 24576` at `src/data_toml_parse.rb:14` and `_dtp_tree_weight_mirror()` rejects above it at `src/data_toml_parse.rb:2488-2518`. `_dtp_validate_wrapper_tree()` always invokes it at `src/data_toml_parse.rb:7302-7303`. A valid 25k–32k-key document parses, then `toml_table_keys()` / root `toml_get()` / stringify can throw. A hostile valid document can weaponize this post-parse DoS.
+  Fix: align node ceilings across parse, validation, mirror, untag, and finalize, or validate/query without constructing a full mirror.
+
+- **[MAJOR] `_dtp_exact_integer()` accepts invalid based digits and treats arbitrary hex-like text as base-16.**
+  `src/data_toml_parse.rb:2881-2916` sets base 16 by default and only checks `text.index_of(DTP_HEX_CHARS, ...)` at `2910-2914`; it never checks `digit < base` and never requires a recognized `0x`/`0o`/`0b` prefix on the non-decimal branch. Examples: `_dtp_exact_integer("0b2")` returns `2`, `_dtp_exact_integer("0o9")` returns `9`, `_dtp_exact_integer("abc")` returns `2748`. Internal module functions are directly addressable in Redblue, so this bypasses the validated parser path and can produce semantically wrong/forged integer metadata.
+  Fix: validate each digit against the selected base, require an explicit recognized prefix for based integers, or route all raw validation through `_dtp_valid_integer_raw()`.
+
+- **[MAJOR] Arbitrary non-Typed host objects pass wrapper-tree validation and are returned by public lookup.**
+  `_dtp_validate_wrapper_tree()` treats `type_of(vw_value) is "object"` as valid only for `_dtp_is_public_typed_value`, then for untyped objects simply counts them as opaque leaves without rejecting or descending (`src/data_toml_parse.rb:7329-7333`, `7372-7384`, `7431-7443`). `_dtp_untag()` then passes those objects through at `src/data_toml_parse.rb:7195-7196`. A caller-supplied table containing a native/deque/object value can therefore pass validation and be returned/possibly reach formatting outside TOML's value domain, breaking type confinement and creating potential unbounded `to_text` hazards in downstream formatting.
+  Fix: reject every non-Typed `object` value (and unknown scalar types) in validation and untagging rather than treating it as a valid leaf.
+
+- **[MAJOR] Based-integer tokens bypass `DTP_MAX_NUMBER_TOKEN_LENGTH`.**
+  `DTP_MAX_NUMBER_TOKEN_LENGTH = 1024` at `src/data_toml_parse.rb:10`, but `_dtp_parse_scalar_token()` exempts `0x`/`0o`/`0b` tokens from the over-length rejection at `src/data_toml_parse.rb:5719-5730`. A 65,536-byte based-integer token reaches `_dtp_valid_underscores()` (`5013-5049`) and `_dtp_parse_based_integer()` (`5142-5149`, including `bytes.from_text(digits)`), including accepted giant all-zero based integers after leading-zero stripping. This defeats the per-number memory/work cap (only the global source cap bounds it).
+  Fix: enforce a hard token-length cap before based-integer parsing/conversion, e.g. reject any number token over `DTP_MAX_NUMBER_TOKEN_LENGTH` regardless of prefix.
+
+- **[MAJOR] Integer text safety check assumes decimal text is plain digits and can accept exponent notation / lose precision.**
+  `_dtp_integer_text_safe()` (`src/data_toml_parse.rb:2952-2957`) only strips `-` and delegates to `_dtp_decimal_digits_exceed()` (`src/data_toml_parse.rb:2920-2941`), which compares lengths before validating that every character is a digit. The code elsewhere explicitly acknowledges `decimal.to_text()` may emit exponent notation (`src/data_toml_parse.rb:7624-7626`). If an integral decimal formats as exponent text, e.g. `1E+20`, the short length passes and `_dtp_safe_integer()` (`2969-2980`) converts via `to_number()` to an inexact floating value, violating exact-int/safe-int preservation. Same helper is used by `_dtp_format_integer()` (`6892`) and public conversion (`7845`).
+  Fix: expand/normalize decimal text with `_dtp_format_decimal_expanded()` or strictly validate all digits and range before the length comparison, never treating exponent text as a safe integer string.
+
+- **[MAJOR] Tests rely on private internals and brittle wall-clock thresholds and do not cover the above public-boundary gaps.**
+  `packages/data_toml_parse/tests/data_toml_parse_slice26_fix330_adversarial_test.rbl:33,125` asserts host elapsed time (`<60`, `<10` seconds), which is inherently flaky across machines. It also asserts private helpers directly at lines `43,56,66,90,155,165,178`, including `_dtp_exact_integer`, `_dtp_integer_exact_text`, `_dtp_ensure_secret`, `_dtp_derive_hash_salts`, `_dtp_wrapper_digest`. No visible test in this file checks same-line rejection (`a = 1 b = 2`), valid 25k–32k-node document queryability, invalid based digits, or untyped object rejection.
+  Fix: add public-API regression tests for each issue above and replace host timing assertions with deterministic work-budget/error-path assertions or generous environment-independent timeout wrappers.
+
+NEEDS_MORE_SLICES: Harden parser fast paths against same-line expression smuggling, unify all traversal/validation node budgets with parse limits, validate based-integer/raw number inputs strictly at every helper entry point, reject non-Typed host objects in wrapper validation, and add deterministic public-API regression tests for each boundary.
+timestamp=2026-12-26T05:38:18.698Z level=INFO run=f0bb4d69 message="Sent HTTP response" http.span=338777 role=server http.method=GET http.url=/api/event http.status=200
+timestamp=2026-12-26T05:38:18.712Z level=INFO run=f0bb4d69 message="shutdown started" signal=SIGTERM role=cli
+timestamp=2026-12-26T05:38:18.713Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/work/rb-packages-ops/rb-packages-ops/target-repo/.git/HEAD type=file http.span=338927 role=server
+timestamp=2026-12-26T05:38:18.716Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/.config/opencode/skill type=file role=server
+timestamp=2026-12-26T05:38:18.717Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/.config/opencode/skills type=file role=server
+timestamp=2026-12-26T05:38:18.717Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/.opencode/skill type=file role=server
+timestamp=2026-12-26T05:38:18.717Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/.opencode/skills type=file role=server
+timestamp=2026-12-26T05:38:18.719Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/CLAUDE.md type=file role=server
+timestamp=2026-12-26T05:38:18.719Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/AGENTS.md type=file role=server
+timestamp=2026-12-26T05:38:18.719Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/work/CLAUDE.md type=file role=server
+timestamp=2026-12-26T05:38:18.719Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/work/AGENTS.md type=file role=server
+timestamp=2026-12-26T05:38:18.719Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/work/rb-packages-ops/CLAUDE.md type=file role=server
+timestamp=2026-12-26T05:38:18.719Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/work/rb-packages-ops/AGENTS.md type=file role=server
+timestamp=2026-12-26T05:38:18.719Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/work/rb-packages-ops/rb-packages-ops/CLAUDE.md type=file role=server
+timestamp=2026-12-26T05:38:18.720Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/work/rb-packages-ops/rb-packages-ops/AGENTS.md type=file role=server
+timestamp=2026-12-26T05:38:18.720Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/work/rb-packages-ops/rb-packages-ops/target-repo/CLAUDE.md type=file role=server
+timestamp=2026-12-26T05:38:18.720Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/work/rb-packages-ops/rb-packages-ops/target-repo/AGENTS.md type=file role=server
+timestamp=2026-12-26T05:38:18.720Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/.config/opencode/AGENTS.md type=file role=server
+timestamp=2026-12-26T05:38:18.730Z level=INFO run=f0bb4d69 message="watcher stopped" path=/etc type=entries http.span=338944 role=server
+timestamp=2026-12-26T05:38:18.730Z level=INFO run=f0bb4d69 message="watcher stopped" path=/ type=entries http.span=338944 role=server
+timestamp=2026-12-26T05:38:18.730Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home type=entries http.span=338944 role=server
+timestamp=2026-12-26T05:38:18.730Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner type=entries http.span=338944 role=server
+timestamp=2026-12-26T05:38:18.730Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/work type=entries http.span=338944 role=server
+timestamp=2026-12-26T05:38:18.730Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/work/rb-packages-ops type=entries http.span=338944 role=server
+timestamp=2026-12-26T05:38:18.730Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/work/rb-packages-ops/rb-packages-ops type=entries http.span=338944 role=server
+timestamp=2026-12-26T05:38:18.730Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/work/rb-packages-ops/rb-packages-ops/target-repo type=entries http.span=338944 role=server
+timestamp=2026-12-26T05:38:18.730Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/.config/opencode type=directory http.span=338944 role=server
+timestamp=2026-12-26T05:38:18.733Z level=INFO run=f0bb4d69 message="watcher stopped" path=/home/runner/.opencode type=directory http.span=338947 role=server
