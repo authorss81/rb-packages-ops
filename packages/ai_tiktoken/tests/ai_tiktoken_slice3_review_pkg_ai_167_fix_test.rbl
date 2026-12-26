@@ -1,0 +1,238 @@
+// Review hardening coverage for pkg-ai-167: sentinel fallback without
+// per-candidate probing, ambiguous numeric vocabulary rejection, reserved /
+// prototype-shadowing record keys, bounded non-terminal quantifiers on full
+// inputs, capture-group-aware split capping, and named failure prefixes.
+
+test "sentinel fallback handles hostile text containing probes and dense PUA runs"
+    import ai_tiktoken to T
+    to tk_pua_ch(code)
+        give back bytes.text([224 + floor(code / 4096), 128 + floor(code / 64) % 64, 128 + code % 64])
+    end
+    set hostile to ""
+    for each probe in ["\uFDD0", "\uFDD1", "\uFDD2", "\uFDE0", "\uE000", "\uE001", "\uF8FF", "\uFFFD"]
+        set hostile to hostile + probe
+    end
+    set code to 57344
+    while code < 61000
+        set hostile to hostile + tk_pua_ch(code)
+        set code to code + 1
+    end
+    set hostile to hostile + "aXbXc"
+    expect T.split_pattern(hostile, "X", {mode: "match"}) to be ["X", "X"]
+    set parts to T.split_pattern(hostile, "X", {mode: "split"})
+    expect length(parts) to be 3
+    expect parts[1] to be "b"
+    expect parts[2] to be "c"
+    expect text.slice(parts[0], length(parts[0]) - 1, 1) to be "a"
+end
+
+test "ambiguous numeric-text vocabularies are rejected instead of inverted"
+    import ai_tiktoken to T
+    set ambiguous to collections.namedtuple(["0", "1"], ["1", "0"])
+    set encode_message to ""
+    try
+        T.encode_bpe("0", ambiguous, [], {byte_level: no})
+    catch error of Runtime failure
+        set encode_message to failure.message
+    end
+    expect contains(encode_message, "ai_tiktoken:") to be yes
+    expect contains(encode_message, "ambiguous between ids and tokens") to be yes
+    set decode_message to ""
+    try
+        T.decode_bpe([0], ambiguous, {byte_level: no})
+    catch error of Runtime failure
+        set decode_message to failure.message
+    end
+    expect contains(decode_message, "ai_tiktoken:") to be yes
+    expect contains(decode_message, "ambiguous between ids and tokens") to be yes
+    set count_message to ""
+    try
+        T.count_tokens("0", ambiguous, [], {byte_level: no})
+    catch error of Runtime failure
+        set count_message to failure.message
+    end
+    expect contains(count_message, "ai_tiktoken:") to be yes
+    // Non-ambiguous numeric id->token maps and token->id maps still work.
+    set id_to_token to collections.namedtuple(["0", "1"], ["1", "b"])
+    expect T.encode_bpe("1b", id_to_token, [], {byte_level: no}) to be [0, 1]
+    set token_to_id to collections.namedtuple(["a", "b"], ["0", "1"])
+    expect T.encode_bpe("ab", token_to_id, [], {byte_level: no}) to be [0, 1]
+end
+
+test "reserved token strings are valid vocabulary entries while dangerous option keys stay rejected"
+    import ai_tiktoken to T
+    for each token_key in ["__proto__", "constructor", "prototype", "toString", "hasOwnProperty", "_fields", "__defineGetter__", "then", "catch"]
+        set vocab to collections.namedtuple([token_key, "x"], [7, 0])
+        expect T.encode_bpe("x", vocab, [], {byte_level: no, split: no}) to be [0]
+        set decode_vocab to collections.namedtuple(["0", "1"], [token_key, "x"])
+        expect T.decode_bpe([0], decode_vocab, {byte_level: no}) to be token_key
+        set list_vocab to collections.namedtuple([token_key, "x"], [7, 0])
+        expect T.count_tokens("x", list_vocab, [], {byte_level: no, split: no}) to be 1
+        set options to collections.namedtuple([token_key], [yes])
+        set option_message to ""
+        try
+            T.split_pattern("abc", "b", options)
+        catch error of Runtime failure
+            set option_message to failure.message
+        end
+        expect contains(option_message, "ai_tiktoken:") to be yes
+        expect contains(option_message, "reserved or dangerous name") to be yes
+    end
+    // List-form vocabularies accept the same arbitrary token strings.
+    expect T.encode_bpe("x", ["constructor", "x"], [], {split: no, byte_level: no}) to be [1]
+    expect T.encode_bpe("x", ["__proto__", "x"], [], {split: no, byte_level: no}) to be [1]
+end
+
+test "bounded non-terminal quantifiers work on full-size inputs"
+    import ai_tiktoken to T
+    to tk_repeat_fix_unit(ch, count)
+        set out to ""
+        set chunk to ch
+        set n to count
+        while n > 0
+            if n % 2 is 1 then
+                set out to out + chunk
+            end
+            set n to floor(n / 2)
+            if n > 0 then
+                set chunk to chunk + chunk
+            end
+        end
+        give back out
+    end
+    set long_text to tk_repeat_fix_unit("c", 300) + "aaab"
+    expect length(long_text) to be 304
+    expect T.split_pattern(long_text, "a{1,4}b", {mode: "match"}) to be ["aaab"]
+    expect T.split_pattern(long_text, "a{1,4}b", {mode: "split"}) to be [tk_repeat_fix_unit("c", 300)]
+    expect T.encode_bpe(long_text, nothing, [], {pattern: "a{1,4}b"}) to be [97, 97, 97, 98]
+    expect T.count_tokens(long_text, nothing, [], {pattern: "a{1,4}b"}) to be 4
+    set digits to tk_repeat_fix_unit("c", 300) + "123,"
+    expect T.split_pattern(digits, "[0-9]{1,3},", {mode: "match"}) to be ["123,"]
+    // Overlapping bounded suffix remains guarded on full-size inputs.
+    set overlap_message to ""
+    try
+        T.split_pattern(tk_repeat_fix_unit("a", 300), "a{1,4}a", {mode: "match"})
+    catch error of Runtime failure
+        set overlap_message to failure.message
+    end
+    expect contains(overlap_message, "ai_tiktoken:") to be yes
+end
+
+test "split-mode token capping does not charge un-emitted capture groups"
+    import ai_tiktoken to T
+    to tk_repeat_fix_cap(ch, count)
+        set out to ""
+        set chunk to ch
+        set n to count
+        while n > 0
+            if n % 2 is 1 then
+                set out to out + chunk
+            end
+            set n to floor(n / 2)
+            if n > 0 then
+                set chunk to chunk + chunk
+            end
+        end
+        give back out
+    end
+    set dense to tk_repeat_fix_cap("a", 130000)
+    expect length(dense) to be 130000
+    // The split output never emits capture groups, so a capturing pattern
+    // with 130000 matches stays within the 250000-token split budget.
+    expect T.split_pattern(dense, "(a)", {mode: "split"}) to be []
+    expect T.split_pattern("a1b2c", "([0-9])", {mode: "split"}) to be ["a", "b", "c"]
+    expect T.split_pattern("a1b2c", "(?:[0-9])", {mode: "split"}) to be ["a", "b", "c"]
+end
+
+test "validation failures across entry points assert exact deterministic errors"
+    import ai_tiktoken to T
+    set messages to []
+    set split_state to "unchanged"
+    try
+        set split_state to T.split_pattern(5)
+    catch error of Runtime failure
+        append("messages", failure.message)
+    end
+    expect split_state to be "unchanged"
+    set options_state to "unchanged"
+    try
+        set options_state to T.split_pattern("abc", "b", 5)
+    catch error of Runtime failure
+        append("messages", failure.message)
+    end
+    expect options_state to be "unchanged"
+    set mode_state to "unchanged"
+    try
+        set mode_state to T.split_pattern("abc", "b", {mode: "SECRET_MODE"})
+    catch error of Runtime failure
+        append("messages", failure.message)
+    end
+    expect mode_state to be "unchanged"
+    set pattern_state to "unchanged"
+    try
+        set pattern_state to T.split_pattern("abc", "(")
+    catch error of Runtime failure
+        append("messages", failure.message)
+    end
+    expect pattern_state to be "unchanged"
+    set vocab_state to "unchanged"
+    try
+        set vocab_state to T.encode_bpe("a", [5], [])
+    catch error of Runtime failure
+        append("messages", failure.message)
+    end
+    expect vocab_state to be "unchanged"
+    set merge_state to "unchanged"
+    try
+        set merge_state to T.encode_bpe("a", nothing, [5])
+    catch error of Runtime failure
+        append("messages", failure.message)
+    end
+    expect merge_state to be "unchanged"
+    set decode_state to "unchanged"
+    try
+        set decode_state to T.decode_bpe([999], nothing, {byte_level: no})
+    catch error of Runtime failure
+        append("messages", failure.message)
+    end
+    expect decode_state to be "unchanged"
+    set bytes_state to "unchanged"
+    try
+        set bytes_state to T.decode_bpe([97], nothing, {bytes: "no"})
+    catch error of Runtime failure
+        append("messages", failure.message)
+    end
+    expect bytes_state to be "unchanged"
+    set count_state to "unchanged"
+    try
+        set count_state to T.count_tokens(5)
+    catch error of Runtime failure
+        append("messages", failure.message)
+    end
+    expect count_state to be "unchanged"
+    set count_list_state to "unchanged"
+    try
+        set count_list_state to T.count_tokens([999], nothing, [])
+    catch error of Runtime failure
+        append("messages", failure.message)
+    end
+    expect count_list_state to be "unchanged"
+    set expected_messages to [
+        "ai_tiktoken: split_pattern text must be text",
+        "ai_tiktoken: split_pattern options must be a record of options or nothing",
+        "ai_tiktoken: unknown split mode",
+        "ai_tiktoken: invalid split pattern",
+        "ai_tiktoken: vocabulary entry must be text, a pair, or a record",
+        "ai_tiktoken: merge entry must be a pair, record, or text",
+        "ai_tiktoken: unknown token id: 999",
+        "ai_tiktoken: bytes must be yes or no",
+        "ai_tiktoken: encode_bpe text must be text",
+        "ai_tiktoken: unknown token id: 999"
+    ]
+    expect length(messages) to be 10
+    set i to 0
+    while i < length(expected_messages)
+        expect contains(messages[i], expected_messages[i]) to be yes
+        set i to i + 1
+    end
+end
