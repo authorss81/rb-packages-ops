@@ -1,0 +1,141 @@
+// Review round 20 hardening for sys_os_release (pkg-sys-249):
+// linear whitespace trimming without regex backtracking, strict trusted-root
+// cwd containment, throttled stream metadata verification near MAX_ENTRIES,
+// exact bounded provenance digests, and Unicode bidi/Cf control rejection.
+test "round20: linear whitespace trimming handles 1 MiB hostile suffix/prefix"
+    import sys_os_release as O
+    to osr_r20_repeat(character, count)
+        set osr_r20_piece to character
+        while length(osr_r20_piece) < count
+            set osr_r20_piece to osr_r20_piece + osr_r20_piece
+        end
+        give back text.slice(osr_r20_piece, 0, count)
+    end
+    set osr_spaces to osr_r20_repeat(" ", 500000)
+    set osr_prefixed to O.parse_line("ID=" + osr_spaces + "a ", 1)
+    expect osr_prefixed to be {key: "ID", value: "a"}
+    set osr_trailing to O.parse_line("ID=a" + osr_spaces + "b\t", 2)
+    expect osr_trailing to be {key: "ID", value: "a" + osr_spaces + "b"}
+    set osr_escaped to O.parse_line("ID=a\\" + osr_spaces, 3)
+    expect osr_escaped.value to be "a "
+    set osr_mixed to O.parse_line("ID=\"a\"" + osr_spaces + "b" + osr_spaces, 4)
+    expect osr_mixed.value to be "a" + osr_spaces + "b"
+end
+
+test "round20: trusted-root predicate requires explicit cwd containment"
+    import sys_os_release as O
+    expect O._osr_is_allowed_private_tmp_root("/home", "/home/work") to be no
+    expect O._osr_is_allowed_private_tmp_root("/home/attacker", "/home/work") to be no
+    expect O._osr_is_allowed_private_tmp_root("/home/work", "/home/work") to be yes
+    expect O._osr_is_allowed_private_tmp_root("/home/work/tests/fixtures", "/home/work") to be yes
+    expect O._osr_is_allowed_private_tmp_root("/tmp/attacker", "/home/work") to be no
+    expect O._osr_is_allowed_private_tmp_root("/etc", "/etc") to be no
+    expect O._osr_is_allowed_private_tmp_root("/run/private", "/run/private") to be no
+    expect O._osr_is_allowed_private_tmp_root("/tmp/private", "/tmp") to be no
+    expect O._osr_is_allowed_private_tmp_root("/var/tmp/private", "/var/tmp") to be no
+    expect O._osr_is_allowed_private_tmp_root("/var/tmp/private", "/var/tmp/private") to be yes
+end
+
+test "round20: near-MAX_ENTRIES stream uses throttled metadata checks"
+    import sys_os_release as O
+    import path
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_path to osr_root + "/sys_os_release_r20_many_" + to_text(random_number()) + ".txt"
+    to osr_r20_repeat(character, count)
+        set osr_r20_piece to character
+        while length(osr_r20_piece) < count
+            set osr_r20_piece to osr_r20_piece + osr_r20_piece
+        end
+        give back text.slice(osr_r20_piece, 0, count)
+    end
+    set osr_content to osr_r20_repeat("#\n", 200000)
+    try
+        files_write(osr_path, osr_content)
+        set osr_parsed to O.parse_file_trusted(osr_path, osr_root)
+        expect is_record(osr_parsed) to be yes
+        expect O.ordered_keys(osr_parsed) to be []
+        set osr_abs to to_text(path.realpath(osr_path))
+        set osr_pin to O._osr_open_pinned_file(osr_abs)
+        set osr_streamed to O._osr_stream_fd_lines_bounded(osr_pin.fd_name, length(osr_content))
+        O._osr_close_handle_quietly(osr_pin.handle)
+        expect is_record(osr_streamed) to be yes
+        expect osr_streamed.line_count to be 200000
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+end
+
+test "round20: exact bounded provenance rejects forged records and saturates safely"
+    import sys_os_release as O
+    import collections
+    set osr_first to O.parse_os_release("ID=first\nNAME=keep\n")
+    expect O.ordered_keys(osr_first) to be ["ID", "NAME"]
+    set osr_i to 0
+    while osr_i < 1500
+        set osr_rec to O.parse_os_release("K" + to_text(osr_i) + "=v\n")
+        expect O.ordered_keys(osr_rec) to be ["K" + to_text(osr_i)]
+        set osr_i to osr_i + 1
+    end
+    expect O._osr_provenance_cache_size() <= 512 to be yes
+    expect O._osr_provenance_total_fields() <= 8192 to be yes
+    expect O._osr_provenance_digest_count() <= 4096 to be yes
+    // Earlier issued record remains valid through the exact digest window.
+    expect O.ordered_keys(osr_first) to be ["ID", "NAME"]
+    // Forged records with unissued values/order are refused.
+    set osr_forged1 to collections.namedtuple(["ID", "NAME"], ["first", "forged"])
+    set osr_forged2 to collections.namedtuple(["NAME", "ID"], ["keep", "first"])
+    set osr_forged3 to {ID: "first", NAME: "keep"}
+    for each osr_forged in [osr_forged1, osr_forged2, osr_forged3]
+        set osr_msg to ""
+        try
+            O.ordered_keys(osr_forged)
+        catch error of Runtime failure
+            set osr_msg to failure.message
+        end
+        expect contains(osr_msg, "sys_os_release:") to be yes
+        expect contains(osr_msg, "requires a record returned by this package") to be yes
+    end
+    // Drive the exact digest history past its cap; it must stay bounded while
+    // keeping recent records valid.
+    set osr_i to 0
+    while osr_i < 3000
+        set osr_rec2 to O.parse_os_release("R" + to_text(osr_i) + "=v\n")
+        expect O.ordered_keys(osr_rec2) to be ["R" + to_text(osr_i)]
+        set osr_i to osr_i + 1
+    end
+    expect O._osr_provenance_digest_count() <= 4096 to be yes
+    set osr_recent to O.parse_os_release("RECENT=yes\n")
+    expect O.ordered_keys(osr_recent) to be ["RECENT"]
+end
+
+test "round20: Unicode bidi and Cf format controls are rejected"
+    import sys_os_release as O
+    to osr_r20_error(thunk)
+        try
+            thunk()
+        catch error of Runtime failure
+            give back failure.message
+        end
+        give back ""
+    end
+    set osr_rlo to bytes.text([226, 128, 174])
+    set osr_lrm to bytes.text([226, 128, 142])
+    set osr_lri to bytes.text([226, 129, 166])
+    set osr_alm to bytes.text([216, 156])
+    set osr_zwsp to bytes.text([226, 128, 139])
+    for each osr_cf in [osr_rlo, osr_lrm, osr_lri, osr_alm, osr_zwsp]
+        expect O._osr_has_control_byte("a" + osr_cf + "b") to be yes
+        set osr_msg1 to osr_r20_error(to() O.parse_line("ID=a" + osr_cf + "b", 2) end)
+        expect contains(osr_msg1, "control characters") to be yes
+        set osr_msg2 to osr_r20_error(to() O.unquote_value("a" + osr_cf + "b", 3) end)
+        expect contains(osr_msg2, "control characters") to be yes
+        set osr_msg3 to osr_r20_error(to() O.parse_os_release("ID=a" + osr_cf + "b\n") end)
+        expect contains(osr_msg3, "control characters") to be yes
+    end
+    expect O.parse_line("ID=plain", 1) to be {key: "ID", value: "plain"}
+end
