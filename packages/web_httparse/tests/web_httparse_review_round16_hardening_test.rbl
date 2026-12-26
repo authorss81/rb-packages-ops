@@ -1,0 +1,178 @@
+// web_httparse - round-16 review hardening: fixed aggregate budget caps,
+// fail-closed invalid UTF-8 targets (unless explicit legacy compatibility),
+// result-container flag consistency, and bounded ASCII-only lookup entries.
+
+test "aggregate graph node and weight budgets stay fixed for 65536-record lists"
+    import web_httparse to H
+    // Rich scalar record: root record + 18 key values = 19 graph nodes.
+    // 65536 * 19 exceeds MAX_TOTAL_GRAPH_NODES (1048576), while the old
+    // header-count-scaled allowance would have accepted it.
+    set rich to [{
+        name: "X",
+        value: "v",
+        k0: 0, k1: 1, k2: 2, k3: 3,
+        k4: 4, k5: 5, k6: 6, k7: 7,
+        k8: 8, k9: 9, k10: 10, k11: 11,
+        k12: 12, k13: 13, k14: 14, k15: 15
+    }]
+    while length(rich) < 65536
+        set rich to chain(rich, rich)
+    end
+    expect length(rich) to be 65536
+    expect H.lookup_header(rich, "x").error_code to be "header_budget_exceeded"
+    expect H.header_values_detailed(rich, "x").error_code to be "header_budget_exceeded"
+    expect H.find_header(rich, "x") to be nothing
+
+    // Simple records stay under the node cap but their text weight
+    // 65536 * ~440 exceeds MAX_TOTAL_GRAPH_WEIGHT (16777216) while the old
+    // scaled allowance would have accepted it.
+    set hundred to "a"
+    while length(hundred) < 100
+        set hundred to hundred + hundred
+    end
+    set hundred to text.slice(hundred, 0, 100)
+    set wide to [{name: "X", value: hundred}]
+    while length(wide) < 65536
+        set wide to chain(wide, wide)
+    end
+    expect length(wide) to be 65536
+    expect H.lookup_header(wide, "x").error_code to be "header_budget_exceeded"
+    expect H.header_values_detailed(wide, "x").error_code to be "header_budget_exceeded"
+    expect H.find_header(wide, "x") to be nothing
+end
+
+test "invalid raw and percent-encoded request targets fail closed unless compatible"
+    import web_httparse to H
+    set raw_ff to [71, 69, 84, 32, 47, 255, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10]
+    expect H.parse_request_line(raw_ff).error_code to be "invalid_target"
+    expect H.parse_request_line(raw_ff, {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    expect H.parse_request_line(raw_ff, {strict: yes}).error_code to be "invalid_target"
+    set compat to H.parse_request_line(raw_ff, {permissive: yes})
+    expect compat.status to be "complete"
+    expect compat.target to be ""
+    expect compat.path to be ""
+    expect compat.uri to be ""
+    expect compat.target_utf8_valid to be no
+    expect compat.path_utf8_valid to be no
+    expect compat.target_bytes to be [47, 255]
+    expect compat.path_bytes to be [47, 255]
+
+    for each target in [
+        "/%FF",
+        "/%80",
+        "/%BF",
+        "/a%FFb",
+        "/%C2",
+        "/%E2%82",
+        "/%F0%9F%92",
+        "/%C0%AF",
+        "/%E0%80%AF",
+        "/%ED%A0%80",
+        "/%F0%80%80%AF",
+        "/%F4%90%80%80",
+        "/%80%80"
+    ]
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n").error_code to be "invalid_target"
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n", {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n", {strict_target_canonical: yes}).error_code to be "invalid_target"
+    end
+    // Legacy compatibility accepts isolated percent-encoded high bytes while
+    // preserving the raw ASCII target text and bytes without lossy decoding.
+    set compat_pct to H.parse_request_line("GET /a%80b HTTP/1.1\r\n", {compat: yes})
+    expect compat_pct.status to be "complete"
+    expect compat_pct.target to be "/a%80b"
+    expect compat_pct.target_utf8_valid to be yes
+    expect compat_pct.target_bytes to be bytes.from_text("/a%80b")
+    // Valid UTF-8 targets still work under the non-ASCII opt-in.
+    set valid_utf8 to H.parse_request_line("GET /%C2%A1 HTTP/1.1\r\n", {allow_non_ascii_target: yes})
+    expect valid_utf8.status to be "complete"
+    expect valid_utf8.target_utf8_valid to be yes
+    expect valid_utf8.target_bytes to be bytes.from_text("/%C2%A1")
+end
+
+test "result-shaped header containers require complete flag consistency"
+    import web_httparse to H
+    set records to [{name: "X", value: "v"}]
+    set bad_containers to [
+        {complete: no, headers: records},
+        {complete: "yes", headers: records},
+        {status: "complete", complete: no, ok: yes, partial: no, headers: records},
+        {status: "complete", ok: yes, partial: no, headers: records},
+        {status: "complete", complete: yes, partial: no, headers: records},
+        {status: "complete", complete: yes, ok: no, partial: no, headers: records},
+        {status: "complete", complete: yes, ok: yes, partial: yes, headers: records},
+        {partial: "no", headers: records},
+        {ok: 1, headers: records}
+    ]
+    for each container in bad_containers
+        expect H.lookup_header(container, "x").error_code to be "malformed_headers"
+        expect H.header_values_detailed(container, "x").error_code to be "malformed_headers"
+        expect H.find_header(container, "x") to be nothing
+        expect H.header_values(container, "x") to be []
+    end
+    set good to {status: "complete", complete: yes, ok: yes, partial: no, headers: records}
+    expect H.lookup_header(good, "x").value to be "v"
+    expect H.header_values_detailed(good, "x").values to be ["v"]
+    expect H.find_header(good, "x").value to be "v"
+    // Plain wrapper without status flags remains supported.
+    set plain to {headers: records}
+    expect H.lookup_header(plain, "x").value to be "v"
+    expect H.find_header(plain, "x").value to be "v"
+end
+
+test "lookup entries and queries enforce ASCII tokens and aggregate byte caps first"
+    import web_httparse to H
+    set high_entry to [{name: "X-\u00E9", value: "v"}]
+    expect H.lookup_header(high_entry, "x").error_code to be "malformed_headers"
+    expect H.header_values_detailed(high_entry, "x").error_code to be "malformed_headers"
+    expect H.find_header(high_entry, "x") to be nothing
+    expect H.header_values(high_entry, "x") to be []
+    // Oversized single lookup entry is malformed.
+    set long_name to "a"
+    while length(long_name) <= 16384
+        set long_name to long_name + long_name
+    end
+    set long_name to text.slice(long_name, 0, 16385)
+    set long_entry to [{name: long_name, value: "v"}]
+    expect H.lookup_header(long_entry, "x").error_code to be "malformed_headers"
+    expect H.find_header(long_entry, "x") to be nothing
+    // Non-ASCII lookup query names are rejected consistently.
+    expect H.lookup_header([{name: "X", value: "v"}], "x-\u00E9").error_code to be "invalid_header_name"
+    expect H.find_header([{name: "X", value: "v"}], "x-\u00E9") to be nothing
+
+    // Aggregate name cap is checked before per-entry validation. Each entry
+    // is individually valid (8192-byte ASCII token), but 257 entries exceed
+    // MAX_TOTAL_NAME_BYTES (8388608 weighted bytes).
+    set name8k to "a"
+    while length(name8k) < 8192
+        set name8k to name8k + name8k
+    end
+    set name8k to text.slice(name8k, 0, 8192)
+    set name_rec to {name: name8k, value: "v"}
+    set many_names to [name_rec]
+    while length(many_names) < 256
+        set many_names to chain(many_names, many_names)
+    end
+    set many_names to push(many_names, name_rec)
+    set many_names to push(many_names, name_rec)
+    set many_names to push(many_names, name_rec)
+    expect length(many_names) > 256 to be yes
+    expect H.lookup_header(many_names, "x").error_code to be "header_budget_exceeded"
+    expect H.header_values_detailed(many_names, "x").error_code to be "header_budget_exceeded"
+    expect H.find_header(many_names, "x") to be nothing
+
+    // Aggregate value cap is also enforced up front.
+    set value256k to "b"
+    while length(value256k) < 262144
+        set value256k to value256k + value256k
+    end
+    set value256k to text.slice(value256k, 0, 262144)
+    set value_rec to {name: "X", value: value256k}
+    set many_values to [value_rec]
+    while length(many_values) < 8
+        set many_values to chain(many_values, many_values)
+    end
+    expect H.lookup_header(many_values, "x").error_code to be "header_budget_exceeded"
+    expect H.header_values_detailed(many_values, "x").error_code to be "header_budget_exceeded"
+    expect H.find_header(many_values, "x") to be nothing
+end

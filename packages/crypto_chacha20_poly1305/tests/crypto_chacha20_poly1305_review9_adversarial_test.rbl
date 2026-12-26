@@ -1,0 +1,278 @@
+// Review slice 9 adversarial hardening tests:
+// 1. No mutable module-global nonce state or mutating finalize seam; explicit
+//    caller-threaded generator state is isolated across interleaved calls and
+//    bounded history fails closed on non-adjacent repeats.
+// 2. Tracker-level header MAC rejects forged foreign entries and entry-set
+//    flooding; attacker-supplied tracker DoS is explicitly documented.
+// 3. Tracker key fingerprints and entry MACs use independent domain-separated
+//    KDF subkeys, never the AEAD key directly as an HMAC key.
+// 4. Post-registration error paths across all tracked result wrappers preserve
+//    consumed-nonce tracker state.
+
+test "nonce generator has no global state and bounded history is caller-threaded"
+    import crypto_chacha20_poly1305 to C
+    set base to C._cp_nonce_raw_from_os_random()
+    set gen_a to C.chacha20_poly1305_nonce_generator()
+    set gen_b to C.chacha20_poly1305_nonce_generator()
+    // Interleaved stateful calls maintain independent histories and counters.
+    set seen_a to []
+    set seen_b to []
+    set index to 0
+    while index < 8
+        set result_a to C.chacha20_poly1305_generate_nonce_with_state(gen_a)
+        set result_b to C.chacha20_poly1305_generate_nonce_with_state(gen_b)
+        expect result_a.ok to be yes
+        expect result_b.ok to be yes
+        expect length(result_a.nonce) to be 12
+        expect length(result_b.nonce) to be 12
+        expect hex.encode(result_a.nonce) is not hex.encode(result_b.nonce) to be yes
+        expect result_a.generator.counter to be index + 1
+        expect result_b.generator.counter to be index + 1
+        expect length(result_a.generator.history) to be index + 1
+        expect length(result_b.generator.history) to be index + 1
+        expect contains(seen_a, hex.encode(result_a.nonce)) to be no
+        expect contains(seen_b, hex.encode(result_b.nonce)) to be no
+        expect contains(result_a.generator.history, hex.encode(result_b.nonce)) to be no
+        expect contains(result_b.generator.history, hex.encode(result_a.nonce)) to be no
+        set seen_a to push(seen_a, hex.encode(result_a.nonce))
+        set seen_b to push(seen_b, hex.encode(result_b.nonce))
+        set gen_a to result_a.generator
+        set gen_b to result_b.generator
+        set index to index + 1
+    end
+    // Pure state-helper on a forged rollback state (counter/history edited,
+    // stale MAC) fails closed and cannot poison any generator/global state.
+    set crafted_repeat_state to {kind: gen_a.kind, version: gen_a.version, counter: gen_a.counter - 1, history: gen_a.history, mac: gen_a.mac}
+    set failed_step to C._cp_nonce_generator_step(crafted_repeat_state, base, "reentrant-poison-attempt")
+    expect failed_step.ok to be no
+    expect failed_step.error_code to be "invalid_generator_state"
+    expect contains(keys(failed_step), "nonce") to be no
+    // Forged unauthenticated state also fails closed with a typed error.
+    set unauth_state to {kind: gen_a.kind, version: gen_a.version, counter: 0, history: []}
+    expect C.chacha20_poly1305_generate_nonce_with_state(unauth_state).error_code to be "invalid_generator_state"
+    expect gen_a.counter to be 8
+    expect length(gen_a.history) to be 8
+    set next_a to C.chacha20_poly1305_generate_nonce_with_state(gen_a)
+    expect next_a.ok to be yes
+    expect next_a.generator.counter to be 9
+    expect length(next_a.generator.history) to be 9
+    expect contains(seen_a, hex.encode(next_a.nonce)) to be no
+    // Reentrant legacy stateless generation remains independent of stateful calls.
+    set legacy_nonce to C.chacha20_poly1305_generate_nonce()
+    expect length(legacy_nonce) to be 12
+    expect contains(next_a.generator.history, hex.encode(legacy_nonce)) to be no
+    // Bounded history: build a valid authenticated 256-entry state through
+    // the public generator, then one more step at the cap evicts only the
+    // oldest entry while preserving the 256-entry bound.
+    set cap_gen to C.chacha20_poly1305_nonce_generator()
+    set index to 0
+    while index < 256
+        set cap_step to C.chacha20_poly1305_generate_nonce_with_state(cap_gen)
+        expect cap_step.ok to be yes
+        set cap_gen to cap_step.generator
+        set index to index + 1
+    end
+    expect length(cap_gen.history) to be 256
+    set oldest_history_entry to cap_gen.history[0]
+    set step_at_cap to C._cp_nonce_generator_step(cap_gen, base, "cap-step-context")
+    expect step_at_cap.ok to be yes
+    expect length(step_at_cap.generator.history) to be 256
+    expect contains(step_at_cap.generator.history, oldest_history_entry) to be no
+    expect contains(step_at_cap.generator.history, hex.encode(step_at_cap.nonce)) to be yes
+    // Over-cap, duplicate-history, and unauthenticated crafted states are all
+    // rejected by validation before any nonce can be emitted.
+    set full_history to []
+    set index to 0
+    while index < 256
+        set full_history to push(full_history, hex.encode([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, math.floor(index / 256), index % 256]))
+        set index to index + 1
+    end
+    set over_history to push(full_history, hex.encode([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]))
+    set over_cap_state to {kind: gen_a.kind, version: gen_a.version, counter: 0, history: over_history, mac: gen_a.mac}
+    set over_cap_result to C.chacha20_poly1305_generate_nonce_with_state(over_cap_state)
+    expect over_cap_result.ok to be no
+    expect over_cap_result.error_code to be "invalid_generator_state"
+    expect over_cap_result.nonce to be []
+    expect over_cap_result.generator to be over_cap_state
+    // Duplicate entries inside a caller-supplied history are rejected.
+    set duplicate_history to [full_history[0], full_history[0]]
+    set duplicate_state to {kind: gen_a.kind, version: gen_a.version, counter: 0, history: duplicate_history, mac: gen_a.mac}
+    expect C.chacha20_poly1305_generate_nonce_with_state(duplicate_state).error_code to be "invalid_generator_state"
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.nonce_policy.generator_global_mutable_state to be no
+    expect profile.nonce_policy.generator_mutable_finalize_seam_exported to be no
+    expect profile.nonce_policy.generator_concurrent_calls_require_serialized_or_distinct_state to be yes
+    expect contains(profile.nonce_policy.generator_repeat_history_scope, "caller-threaded") to be yes
+end
+
+test "tracker header MAC rejects forged foreign entries and entry-set flooding"
+    import crypto_chacha20_poly1305 to C
+    set victim_key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set other_key to hex.decode("1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100")
+    set victim_nonce to hex.decode("0102030405060708090a0b0c")
+    set fresh_nonce to hex.decode("1112131415161718191a1b1c")
+    set seeded to C.chacha20_poly1305_tracked_seal(C.chacha20_poly1305_nonce_tracker(), victim_key, victim_nonce, "seed", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect seeded.ok to be yes
+    set victim_tracker to seeded.tracker
+    set victim_entry to victim_tracker.entries[0]
+    expect length(keys(victim_tracker)) to be 5
+    expect contains(keys(victim_tracker), "secret") to be yes
+    expect contains(keys(victim_tracker), "mac") to be yes
+    // An attacker who copies the victim's public key_id and appends a forged
+    // foreign entry without a valid tracker header MAC is rejected before any
+    // per-entry scan or key derivation.
+    set zero_mac to "0000000000000000000000000000000000000000000000000000000000000000"
+    set forged_entry to {key_id: victim_entry.key_id, nonce: hex.encode(fresh_nonce), mac: zero_mac}
+    set forged_entries to [victim_entry, forged_entry]
+    set forged_tracker to {kind: victim_tracker.kind, version: victim_tracker.version, secret: victim_tracker.secret, entries: forged_entries, mac: victim_tracker.mac}
+    set poisoned to C.chacha20_poly1305_tracked_encrypt_result(forged_tracker, victim_key, fresh_nonce, "blocked", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect poisoned.ok to be no
+    expect poisoned.error_code to be "invalid_tracker"
+    expect contains(poisoned.error, "header authentication failed") to be yes
+    expect poisoned.ciphertext to be []
+    expect poisoned.tracker to be forged_tracker
+    // Well-formed foreign-entry flooding without header re-authentication also
+    // fails header authentication, never reaching tracker_limit.
+    set flooded_entries to [victim_entry]
+    set index to 0
+    while index < 1023
+        set flood_nonce to hex.encode([2, 2, 2, 2, 2, 2, 2, 2, 2, 2, math.floor(index / 256), index % 256])
+        set flooded_entries to push(flooded_entries, {key_id: victim_entry.key_id, nonce: flood_nonce, mac: zero_mac})
+        set index to index + 1
+    end
+    set flooded_tracker to {kind: victim_tracker.kind, version: victim_tracker.version, secret: victim_tracker.secret, entries: flooded_entries, mac: victim_tracker.mac}
+    set flood_result to C.chacha20_poly1305_tracked_encrypt_result(flooded_tracker, victim_key, fresh_nonce, "blocked", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect flood_result.ok to be no
+    expect flood_result.error_code to be "invalid_tracker"
+    expect contains(flood_result.error, "header authentication failed") to be yes
+    expect contains(flood_result.error, "exceeds its maximum") to be no
+    // Tampering with the header MAC or secret fails closed.
+    set bad_header_mac_tracker to {kind: victim_tracker.kind, version: victim_tracker.version, secret: victim_tracker.secret, entries: victim_tracker.entries, mac: zero_mac}
+    expect C.chacha20_poly1305_tracked_encrypt(bad_header_mac_tracker, victim_key, fresh_nonce, "x", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tracker"
+    set bad_secret_tracker to {kind: victim_tracker.kind, version: victim_tracker.version, secret: zero_mac, entries: victim_tracker.entries, mac: victim_tracker.mac}
+    expect C.chacha20_poly1305_tracked_encrypt(bad_secret_tracker, victim_key, fresh_nonce, "x", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tracker"
+    // A syntactically valid attacker-created tracker header with a forged
+    // victim entry is still rejected when the victim key is supplied because
+    // the per-entry authenticator does not verify. Attacker-supplied trackers
+    // remain an explicitly documented fail-closed DoS/trust boundary.
+    set attacker_template to C.chacha20_poly1305_nonce_tracker()
+    set attacker_tracker to {kind: attacker_template.kind, version: attacker_template.version, secret: attacker_template.secret, entries: [forged_entry], mac: attacker_template.mac}
+    set attacker_result to C.chacha20_poly1305_tracked_encrypt_result(attacker_tracker, victim_key, fresh_nonce, "blocked", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect attacker_result.ok to be no
+    expect attacker_result.error_code to be "invalid_tracker"
+    expect contains(attacker_result.error, "header authentication failed") to be yes
+    expect attacker_result.tracker to be attacker_tracker
+    // Actual bypass attempt: delete the consumed entry from a copied tracker
+    // while keeping the old header MAC, then reuse the consumed nonce. The
+    // header MAC binding rejects the tampered tracker as invalid_tracker.
+    set deleted_entries_tracker to {kind: victim_tracker.kind, version: victim_tracker.version, secret: victim_tracker.secret, entries: [], mac: victim_tracker.mac}
+    set deleted_result to C.chacha20_poly1305_tracked_encrypt_result(deleted_entries_tracker, victim_key, victim_nonce, "replay", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect deleted_result.ok to be no
+    expect deleted_result.error_code to be "invalid_tracker"
+    expect contains(deleted_result.error, "header authentication failed") to be yes
+    expect deleted_result.ciphertext to be []
+    // Forged re-authenticated header using the CURRENT v3 domain and the
+    // public per-tracker secret handle as a guessed HMAC key. Production
+    // derives the header key from the unreadable process-local module secret,
+    // so this current-domain forgery over the canonical empty-entries digest
+    // must fail header authentication exactly like any other tamper.
+    set empty_digest to hash_sha256("crypto_chacha20_poly1305:nonce_tracker:entries_digest:v3:0:")
+    set fake_header_key to C._cp_hmac_sha256_hex(hex.decode(victim_tracker.secret), bytes.from_text("crypto_chacha20_poly1305:nonce_tracker:header_key:v3:" + victim_tracker.secret), C.chacha20_poly1305_non_production_acknowledgment())
+    set fake_header_mac to C._cp_hmac_sha256_hex(hex.decode(fake_header_key), bytes.from_text("crypto_chacha20_poly1305:nonce_tracker:header_mac:hmac_sha256:v3:" + empty_digest), C.chacha20_poly1305_non_production_acknowledgment())
+    set forged_reauth_tracker to {kind: victim_tracker.kind, version: victim_tracker.version, secret: victim_tracker.secret, entries: [], mac: fake_header_mac}
+    set reauth_result to C.chacha20_poly1305_tracked_encrypt_result(forged_reauth_tracker, victim_key, victim_nonce, "replay", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect reauth_result.ok to be no
+    expect reauth_result.error_code to be "invalid_tracker"
+    expect contains(reauth_result.error, "header authentication failed") to be yes
+    // Same current-domain forgery over a non-empty victim entry set is also
+    // rejected, preventing entry-set re-authentication/replay.
+    set victim_digest to hash_sha256("crypto_chacha20_poly1305:nonce_tracker:entries_digest:v3:1:" + victim_entry.key_id + victim_entry.nonce + victim_entry.mac)
+    set fake_header_mac_nonempty to C._cp_hmac_sha256_hex(hex.decode(fake_header_key), bytes.from_text("crypto_chacha20_poly1305:nonce_tracker:header_mac:hmac_sha256:v3:" + victim_digest), C.chacha20_poly1305_non_production_acknowledgment())
+    set forged_reauth_nonempty to {kind: victim_tracker.kind, version: victim_tracker.version, secret: victim_tracker.secret, entries: [victim_entry], mac: fake_header_mac_nonempty}
+    set reauth_nonempty_result to C.chacha20_poly1305_tracked_encrypt_result(forged_reauth_nonempty, victim_key, victim_nonce, "replay", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect reauth_nonempty_result.ok to be no
+    expect reauth_nonempty_result.error_code to be "invalid_tracker"
+    expect contains(reauth_nonempty_result.error, "header authentication failed") to be yes
+    // The untouched victim tracker remains fully functional.
+    set victim_ok to C.chacha20_poly1305_tracked_seal(victim_tracker, victim_key, fresh_nonce, "ok", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect victim_ok.ok to be yes
+    expect length(victim_ok.tracker.entries) to be 2
+    expect C.chacha20_poly1305_tracked_seal(victim_ok.tracker, other_key, victim_nonce, "other", [], C.chacha20_poly1305_non_production_acknowledgment()).ok to be yes
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.nonce_policy.tracker_header_authenticated to be yes
+    expect profile.nonce_policy.tracker_foreign_entry_flooding_rejected_by_header_mac to be yes
+    expect profile.nonce_policy.tracker_attacker_supplied_tracker_dos_out_of_scope to be yes
+    expect profile.nonce_policy.tracker_version to be 3
+    expect profile.nonce_policy.tracker_header_mac_key_bound_to_process_secret to be yes
+    expect profile.nonce_policy.tracker_header_mac_key_stored_in_tracker to be no
+    expect profile.nonce_policy.tracker_state_reauthentication_forgery_rejected to be yes
+    expect profile.nonce_policy.tracker_reauth_helper_exported to be no
+    expect profile.nonce_policy.tracker_reauth_helper_prefix_guarded to be no
+    expect profile.nonce_policy.tracker_reauth_helper_deletion_rejected to be no
+    expect profile.nonce_policy.tracker_raw_entry_mint_helper_exported to be no
+    expect profile.nonce_policy.tracker_batch_registration_helper_exported to be yes
+    expect profile.nonce_policy.tracker_batch_registration_requires_owning_key to be yes
+    expect profile.nonce_policy.tracker_batch_registration_verifies_existing_header to be yes
+end
+
+test "tracker keys are domain-separated and tracked results preserve state on all failures"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set nonce_id to hex.encode(nonce)
+    set seeded_entry to C.chacha20_poly1305_tracked_seal(C.chacha20_poly1305_nonce_tracker(), key, nonce, "seed", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect seeded_entry.ok to be yes
+    set entry to seeded_entry.tracker.entries[0]
+    set key_id_subkey to C._cp_tracker_subkey_hex(key, "key_id", C.chacha20_poly1305_non_production_acknowledgment())
+    set entry_subkey to C._cp_tracker_subkey_hex(key, "entry_mac", C.chacha20_poly1305_non_production_acknowledgment())
+    expect key_id_subkey is not entry_subkey to be yes
+    expect key_id_subkey is not hex.encode(key) to be yes
+    expect entry_subkey is not hex.encode(key) to be yes
+    expect entry.key_id to be key_id_subkey
+    expect entry.key_id is not hash_sha256("crypto_chacha20_poly1305:nonce_tracker:key_id:v2:" + hex.encode(key)) to be yes
+    set raw_key_mac to C._cp_hmac_sha256_hex(key, bytes.from_text("crypto_chacha20_poly1305:nonce_tracker:entry_mac:hmac_sha256:v3:" + nonce_id), C.chacha20_poly1305_non_production_acknowledgment())
+    set derived_mac to C._cp_hmac_sha256_hex(hex.decode(entry_subkey), bytes.from_text("crypto_chacha20_poly1305:nonce_tracker:entry_mac:hmac_sha256:v3:" + nonce_id), C.chacha20_poly1305_non_production_acknowledgment())
+    expect entry.mac to be derived_mac
+    expect entry.mac is not raw_key_mac to be yes
+    // Post-registration core failures preserve the consumed nonce in every
+    // tracked result wrapper (work_limit and invalid_data paths).
+    set tracker0 to C.chacha20_poly1305_nonce_tracker()
+    set oversized_plaintext to []
+    set index to 0
+    while index < 5000
+        set oversized_plaintext to push(oversized_plaintext, 0)
+        set index to index + 1
+    end
+    set enc_failed to C.chacha20_poly1305_tracked_encrypt_result(tracker0, key, nonce, oversized_plaintext, [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect enc_failed.ok to be no
+    expect enc_failed.error_code to be "work_limit"
+    expect enc_failed.ciphertext to be []
+    expect enc_failed.tag to be []
+    expect length(enc_failed.tracker.entries) to be 1
+    expect enc_failed.tracker.entries[0].nonce to be nonce_id
+    expect C.chacha20_poly1305_tracked_encrypt(enc_failed.tracker, key, nonce, "x", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+    set seal_failed to C.chacha20_poly1305_tracked_seal_result(tracker0, key, nonce, oversized_plaintext, [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect seal_failed.ok to be no
+    expect seal_failed.error_code to be "work_limit"
+    expect seal_failed.sealed to be []
+    expect length(seal_failed.tracker.entries) to be 1
+    expect C.chacha20_poly1305_tracked_seal(seal_failed.tracker, key, nonce, "x", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+    set unique_failed to C.chacha20_poly1305_tracked_seal_unique(tracker0, key, oversized_plaintext, [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect unique_failed.ok to be no
+    expect unique_failed.error_code to be "work_limit"
+    expect unique_failed.nonce to be []
+    expect unique_failed.sealed to be []
+    expect length(unique_failed.tracker.entries) to be 1
+    set unique_nonce to unique_failed.tracker.entries[0].nonce
+    expect C.chacha20_poly1305_tracked_seal(unique_failed.tracker, key, hex.decode(unique_nonce), "x", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+    // Preserved tracker states can still be threaded into a later success.
+    set next_nonce to hex.decode("1112131415161718191a1b1c")
+    set recovered to C.chacha20_poly1305_tracked_seal(enc_failed.tracker, key, next_nonce, "recovered", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect recovered.ok to be yes
+    expect length(recovered.tracker.entries) to be 2
+    set profile to C.chacha20_poly1305_security_profile()
+    expect contains(profile.nonce_policy.tracker_key_derivation, "KDF") to be yes
+    expect contains(profile.nonce_policy.tracker_key_id, "128") to be yes
+    expect contains(profile.nonce_policy.tracker_entry_authentication, "KDF") to be yes
+    expect profile.nonce_policy.tracker_post_registration_exception_preserves_tracker_state to be yes
+end
