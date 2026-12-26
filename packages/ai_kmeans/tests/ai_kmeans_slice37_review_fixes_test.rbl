@@ -1,0 +1,197 @@
+// Slice 37: final review fixes for ai_kmeans (pkg-ai-158).
+// Covers persistent empty-cluster fit stabilization, value-free option key
+// probing under deep adversarial values and tight caller limits, upfront
+// predict alias-shape rejection, and empty sanitized text handling.
+
+test "slice37 fit retains previous centroids for persistent empty clusters"
+    import ai_kmeans to K
+    set points to [[0], [2], [10], [12], [20], [22]]
+    set initial to [[0], [10], [100]]
+    set options to {centroids: initial, max_iterations: 20, tolerance: 0.0001}
+    set model to K.kmeans_fit(points, 3, options)
+    expect model.k to be 3
+    expect model.converged to be yes
+    expect model.centroids to be [[1], [16], [100]]
+    expect model.cluster_centers to be model.centroids
+    expect model.assignments to be [0, 0, 1, 1, 1, 1]
+    expect model.labels to be model.assignments
+    expect model.inertia to be 106
+    expect model.inertia to be K.inertia(points, model.centroids, model.assignments)
+    expect K.assign_clusters(points, model.centroids) to be model.assignments
+    // The empty third cluster keeps its previous centroid both in the fit
+    // loop and in reconciliation, so a previous-supplied recomputation is a
+    // fixed point and the supplied initial list is never mutated.
+    expect K.compute_centroids(points, model.assignments, 3, model.centroids) to be model.centroids
+    expect K.compute_centroids(points, model.assignments, 3, initial) to be model.centroids
+    expect initial to be [[0], [10], [100]]
+    set index to 0
+    while index < length(points)
+        expect K.predict(points[index], model) to be model.assignments[index]
+        set index to index + 1
+    end
+end
+
+test "slice37 option probing avoids untrusted value equality and caps tight aliases"
+    import ai_kmeans to K
+    // Deeply nested values under allowlisted keys are inspected only by the
+    // fixed field-name probe; key scans must not compare or walk their cells.
+    set deep to [1]
+    set depth to 0
+    while depth < 2500
+        set deep to [deep]
+        set depth to depth + 1
+    end
+    set scan to K._akm_key_scan({centroids: deep, initial_centroids: deep})
+    expect scan.status to be "ok"
+    expect scan.names to be ["centroids", "initial_centroids"]
+    set extra to K._akm_key_scan({tolerance: deep, unexpected_secret: deep})
+    expect extra.status to be "too-many"
+    expect extra.names to be []
+    expect contains(to_text(extra), "unexpected_secret") to be no
+
+    // An unknown field next to a deep allowlisted value still fails closed
+    // with the generic redacted diagnostic and never echoes the field name.
+    set names to ["tolerance", "unexpected_secret"]
+    set values to [deep, deep]
+    set record to collections.namedtuple(names, values)
+    set fit_caught to no
+    set fit_message to ""
+    try
+        K.kmeans_fit([[0]], 1, record)
+    catch error of Runtime failure
+        set fit_caught to yes
+        set fit_message to failure.message
+    end
+    expect fit_caught to be yes
+    expect contains(fit_message, "unsupported key '<redacted>'") to be yes
+    expect contains(fit_message, "unexpected_secret") to be no
+    expect length(fit_message) < 220 to be yes
+
+    // Tight caller limits must cap duplicate deep alias validation before it
+    // walks the nested values: zero remaining value allowance at limit 652
+    // fails on the alias comparison budget, and a small init allowance at
+    // limit 950 still fails as an alias-budget error rather than recursing.
+    set low_caught to no
+    set low_message to ""
+    try
+        K._akm_kmeans_fit_budgeted([[0]], 1, {centroids: deep, initial_centroids: deep}, 652)
+    catch error of Runtime failure
+        set low_caught to yes
+        set low_message to failure.message
+    end
+    expect low_caught to be yes
+    expect contains(low_message, "exceeds the maximum work budget") to be yes
+    expect contains(low_message, "record rejected") to be no
+    expect contains(low_message, "conflict") to be no
+    expect contains(low_message, "unexpected_secret") to be no
+    expect length(low_message) < 220 to be yes
+
+    set capped_caught to no
+    set capped_message to ""
+    try
+        K._akm_kmeans_fit_budgeted([[0]], 1, {centroids: deep, initial_centroids: deep}, 950)
+    catch error of Runtime failure
+        set capped_caught to yes
+        set capped_message to failure.message
+    end
+    expect capped_caught to be yes
+    expect contains(capped_message, "exceeds the maximum work budget") to be yes
+    expect contains(capped_message, "record rejected") to be no
+    expect contains(capped_message, "conflict") to be no
+    expect contains(capped_message, "must be a non-empty list") to be no
+    expect contains(capped_message, "unexpected_secret") to be no
+    expect length(capped_message) < 220 to be yes
+
+    // A normal tight limit still fits small valid fits after the budget checks.
+    set small to K._akm_kmeans_fit_budgeted([[0]], 1, {centroids: [[0]]}, 1000)
+    expect small.centroids to be [[0]]
+    expect small.assignments to be [0]
+end
+
+test "slice37 predict preflights alias shape and rejects nested alias cells"
+    import ai_kmeans to K
+    set deep to [0]
+    set depth to 0
+    while depth < 300
+        set deep to [deep]
+        set depth to depth + 1
+    end
+    set caught to no
+    set message to ""
+    try
+        K.predict([0], {centroids: [deep], cluster_centers: [deep]})
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "centroid fields conflict") to be yes
+    expect contains(message, "exceeds the maximum work budget") to be no
+    expect K.predict([9], {centroids: [[0], [10]], cluster_centers: [[0], [10]]}) to be 1
+end
+
+test "slice37 centroid aliases reject malformed candidate cells at every position"
+    import ai_kmeans to K
+    // Valid base cells must not hide non-finite or nested candidate cells.
+    for each candidate in [[[[0]], [10]], [["bad"], [10]], [[nothing], [10]]]
+        set caught to no
+        set message to ""
+        try
+            K.predict([0], {centroids: [[0], [10]], cluster_centers: candidate})
+        catch error of Runtime failure
+            set caught to yes
+            set message to failure.message
+        end
+        expect caught to be yes
+        expect contains(message, "centroid fields conflict") to be yes
+    end
+    // Equal finite aliases still work in both scalar and nested forms.
+    expect K.predict([10], {centroids: [[0], [10]], cluster_centers: [[0], [10]]}) to be 1
+end
+
+test "slice37 compute_centroids and inertia charge before probing and copying"
+    import ai_kmeans to K
+    // Public behavior remains correct after charging the probes first.
+    expect K.compute_centroids([[0], [2], [10]], [0, 0, 1], 2, [[0], [9]]) to be [[1], [10]]
+    expect K.inertia([[0], [2], [10]], [[1], [10]], [0, 0, 1]) to be 2
+    expect K.inertia([[0], [2], [10]], [0, 0, 1], [[1], [10]]) to be 2
+    // Malformed previous centroids are still validated after points succeed.
+    set caught to no
+    try
+        K.compute_centroids([[0], [2]], [0, 1], 2, [[0]])
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "slice37 empty init text and empty label sanitize as empty"
+    import ai_kmeans to K
+    set init_caught to no
+    set init_message to ""
+    try
+        K.kmeans_fit([[0], [10]], 2, {init: ""})
+    catch error of Runtime failure
+        set init_caught to yes
+        set init_message to failure.message
+    end
+    expect init_caught to be yes
+    expect contains(init_message, "ai_kmeans: unknown init mode: ") to be yes
+    expect contains(init_message, "ai_kmeans: unknown init mode: [invalid-text]") to be no
+    expect contains(init_message, "ai_kmeans: unknown init mode: [non-text]") to be no
+    expect contains(init_message, "[invalid-text]") to be no
+    expect contains(init_message, "[non-text]") to be no
+
+    set label_caught to no
+    set label_message to ""
+    try
+        K._akm_int("bad", "")
+    catch error of Runtime failure
+        set label_caught to yes
+        set label_message to failure.message
+    end
+    expect label_caught to be yes
+    expect contains(label_message, "ai_kmeans:  must be a whole number") to be yes
+    expect contains(label_message, "[invalid-text]") to be no
+    expect contains(label_message, "[non-text]") to be no
+end
