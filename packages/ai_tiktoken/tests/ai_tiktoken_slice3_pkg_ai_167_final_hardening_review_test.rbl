@@ -1,0 +1,169 @@
+// Final review hardening for pkg-ai-167:
+// 1. Text tokens in decode/count list mode require vocabulary membership in
+//    both byte-level and non-byte-level modes unless explicitly opted out.
+// 2. Sentinel pre-scan/replacement remains exact for literal "$0" patterns,
+//    replacement metacharacters, and sentinel-like pattern characters.
+// 3. Large BPE-sized vocabularies/merge tables work with bounded validation.
+// 4. _tk_fail preserves deterministic package-prefixed reasons.
+
+test "unknown text tokens are rejected in decode and count in both byte modes"
+    import ai_tiktoken to T
+    set vocab to collections.namedtuple(["a", "ab", "Ġ"], [0, 1, 2])
+    set cases to [
+        {mode: "plain", decode_options: {byte_level: no}, count_options: {byte_level: no}},
+        {mode: "byte", decode_options: {byte_level: yes}, count_options: {byte_level: yes}}
+    ]
+    for each item in cases
+        set decode_message to ""
+        set decode_state to "unchanged"
+        try
+            set decode_state to T.decode_bpe(["ghost"], vocab, item.decode_options)
+        catch error of Runtime failure
+            set decode_message to failure.message
+        end
+        expect decode_state to be "unchanged"
+        expect contains(decode_message, "ai_tiktoken: token text is not in vocabulary") to be yes
+        set count_message to ""
+        set count_state to "unchanged"
+        try
+            set count_state to T.count_tokens(["ghost"], vocab, [], item.count_options)
+        catch error of Runtime failure
+            set count_message to failure.message
+        end
+        expect count_state to be "unchanged"
+        expect contains(count_message, "ai_tiktoken: token text is not in vocabulary") to be yes
+        // Known vocabulary text tokens continue to work in the same mode.
+        set known_options to item.decode_options
+        expect T.decode_bpe(["a", "ab"], vocab, known_options) to be "aab"
+        expect T.count_tokens(["a", "ab"], vocab, [], item.count_options) to be 2
+    end
+    // Default byte vocabulary also rejects multi-character strings that are not
+    // single byte-alphabet tokens, and empty token text stays a no-op.
+    set default_message to ""
+    try
+        T.decode_bpe(["not-a-token"], nothing, {byte_level: yes})
+    catch error of Runtime failure
+        set default_message to failure.message
+    end
+    expect contains(default_message, "ai_tiktoken: token text is not in vocabulary") to be yes
+    set count_default_message to ""
+    try
+        T.count_tokens(["not-a-token"], nothing, [], {byte_level: no})
+    catch error of Runtime failure
+        set count_default_message to failure.message
+    end
+    expect contains(count_default_message, "ai_tiktoken: token text is not in vocabulary") to be yes
+    expect T.decode_bpe(["", "a"], nothing, {byte_level: yes}) to be "a"
+    expect T.count_tokens(["", "a"], nothing, [], {byte_level: yes}) to be 2
+    // Invalid byte-level text still reports the byte-alphabet error first.
+    set byte_message to ""
+    try
+        T.decode_bpe(["中"], {中: 0, a: 1}, {byte_level: yes})
+    catch error of Runtime failure
+        set byte_message to failure.message
+    end
+    expect contains(byte_message, "ai_tiktoken: token text is not byte-level encoded") to be yes
+end
+
+test "allow_unknown_tokens is an explicit documented passthrough opt-in"
+    import ai_tiktoken to T
+    set vocab to {a: 0, b: 1}
+    expect T.decode_bpe(["raw", "text"], vocab, {byte_level: no, allow_unknown_tokens: yes}) to be "rawtext"
+    expect T.decode_bpe(["ĠĠ"], nothing, {byte_level: yes, allow_unknown_tokens: yes}) to be "  "
+    expect T.count_tokens(["raw", "a", "text"], vocab, [], {byte_level: no, allow_unknown_tokens: yes}) to be 3
+    expect T.count_tokens(["ĠĠ"], nothing, [], {byte_level: yes, allow_unknown_tokens: yes}) to be 1
+    for each bad in [1, "yes", nothing, [], {}]
+        set rejected to no
+        try
+            T.decode_bpe(["a"], vocab, {byte_level: no, allow_unknown_tokens: bad})
+        catch error of Runtime failure
+            set rejected to yes
+        end
+        expect rejected to be yes
+        set count_rejected to no
+        try
+            T.count_tokens(["a"], vocab, [], {byte_level: no, allow_unknown_tokens: bad})
+        catch error of Runtime failure
+            set count_rejected to yes
+        end
+        expect count_rejected to be yes
+    end
+end
+
+test "sentinel replacement preserves literal dollar-zero patterns and matched text"
+    import ai_tiktoken to T
+    to tk_probe_chars()
+        give back ["\uFDD0", "\uFDD1", "\uFDD2", "\uFDE0", "\uE000", "\uE001", "\uF8FF", "\uFFFD", "\u0080", "\u0081", "\u0082", "\u0083", "\u0084", "\u0086", "\u0087", "\u0088", "\u0089", "\u008A", "\u008B", "\u008C", "\u008D", "\u008E", "\u008F", "\u0090", "\u0091", "\u0092", "\u0093", "\u0094", "\u0095", "\u0096", "\u0097", "\u0098", "\u0099", "\u009A", "\u009B", "\u009C", "\u009D", "\u009E", "\u009F", "\u00AD", "\u034F", "\u061C", "\u0700", "\u180E", "\u200B", "\u2060", "\uFEFF", "\uFFF9", "\uFFFA", "\uFFFB"]
+    end
+    set hostile to join(tk_probe_chars(), "")
+    set code to 0
+    while code <= 64
+        set hostile to hostile + bytes.text([code])
+        set code to code + 1
+    end
+    set hostile to hostile + "a$0b$&c$1d$$e\\f"
+    // Pattern matches the literal "$0" text itself; replacement must not
+    // recursively expand "$0" inside the matched text.
+    expect T.split_pattern(hostile, "\\$0", {mode: "match"}) to be ["$0"]
+    set split to T.split_pattern(hostile, "\\$0", {mode: "split"})
+    expect length(split) to be 2
+    expect split[1] to be "b$&c$1d$$e\\f"
+    // Capturing group around a "$0" literal still returns only the match.
+    expect T.split_pattern(hostile, "(\\$0)", {mode: "match"}) to be ["$0"]
+    // A pattern containing the preferred sentinel-like characters matches
+    // exactly even when the input forces sentinel fallback.
+    set marked to hostile + "\uFDD0\uE000\uF8FF"
+    expect T.split_pattern(marked, "\uFDD0|\uE000|\uF8FF", {mode: "match"}) to be ["\uFDD0", "\uE000", "\uF8FF", "\uFDD0", "\uE000", "\uF8FF"]
+    set marked_split to T.split_pattern(marked, "\uFDD0|\uE000|\uF8FF", {mode: "split"})
+    // Edge trimming removes the leading/trailing empty pieces created by the
+    // first/last matches; interior adjacency remains represented by trimming.
+    expect length(marked_split) to be 3
+    expect marked_split[0] to be "\uFDD1\uFDD2\uFDE0"
+    expect marked_split[1] to be "\uE001"
+    expect length(marked_split[2]) to be 123
+    // Literal replacement metacharacters inside matched text survive intact.
+    expect T.split_pattern("x$&$1$$\\y", "\\$&|\\$1|\\$\\$", {mode: "match"}) to be ["$&", "$1", "$$"]
+    // Encode/count with custom patterns share the same marked-scan semantics.
+    set vocab to collections.namedtuple(["$", "0", "&", "1", "$0", "$&", "$1"], [0, 1, 2, 3, 4, 5, 6])
+    set merges to [["$", "0"], ["$", "&"], ["$", "1"]]
+    expect T.encode_bpe("a$0b$&c$1d", vocab, merges, {pattern: "\\$0|\\$&|\\$1", split: yes, byte_level: no}) to be [4, 5, 6]
+    expect T.count_tokens("a$0b$&c$1d", vocab, merges, {pattern: "\\$0|\\$&|\\$1", split: yes, byte_level: no}) to be 3
+end
+
+test "_tk_fail preserves package-prefixed reasons for every entry point"
+    import ai_tiktoken to T
+    set vocab to {a: 0}
+    set checks to [
+        {message: "unknown split mode", run: "split"},
+        {message: "encode_bpe text must be text", run: "encode"},
+        {message: "decode_bpe options must be a record of options or nothing", run: "decode"},
+        {message: "encode_bpe text must be text", run: "count"}
+    ]
+    for each check in checks
+        set got to ""
+        try
+            if check.run is "split" then
+                T.split_pattern("abc", "b", {mode: "bad"})
+            else if check.run is "encode" then
+                T.encode_bpe(5, vocab, [], {split: no, byte_level: no})
+            else if check.run is "decode" then
+                T.decode_bpe(["a"], vocab, 5)
+            else
+                T.count_tokens(nothing, vocab, [], {byte_level: no})
+            end
+        catch error of Runtime failure
+            set got to failure.message
+        end
+        expect contains(got, "ai_tiktoken: " + check.message) to be yes
+    end
+    // Error reasons with control characters are sanitized without losing the
+    // package prefix or the stable diagnostic tail.
+    set sanitized to ""
+    try
+        T.split_pattern("abc", "b", {mode: "bad\nmode\\spoof"})
+    catch error of Runtime failure
+        set sanitized to failure.message
+    end
+    expect contains(sanitized, "ai_tiktoken: unknown split mode") to be yes
+    expect contains(sanitized, "spoof") to be no
+end

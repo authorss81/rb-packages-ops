@@ -1,0 +1,205 @@
+// Review-fix hardening: exact regex-engine whitespace classification,
+// duplicate vocabulary/rank rejection, backreference/subroutine allowlist,
+// and code-point offset correctness for multibyte custom patterns.
+
+test "whitespace classification matches the regex engine for control separators"
+    import ai_tiktoken to T
+    expect T.split_pattern("!\u001c!", nothing) to be ["!", "\u001c", "!"]
+    expect T.split_pattern("!\u001d!", nothing) to be ["!", "\u001d", "!"]
+    expect T.split_pattern("!\u001e!", nothing) to be ["!", "\u001e", "!"]
+    expect T.split_pattern("!\u001f!", nothing) to be ["!", "\u001f", "!"]
+    expect T.split_pattern("!\u001c!", nothing, {mode: "match"}) to be ["!", "\u001c", "!"]
+    expect T.split_pattern("é!\u001c!é") to be ["é", "!", "\u001c", "!", "é"]
+    for each ws in ["\u001c", "\u001d", "\u001e", "\u001f"]
+        expect T.split_pattern("a" + ws + "b", "[" + ws + "]", {mode: "match"}) to be [ws]
+        expect T.split_pattern("a" + ws + ws + "b", "[" + ws + "]+") to be ["a", "b"]
+        expect T.split_pattern("a!" + ws + "!b") to be ["a", "!", ws, "!", "b"]
+    end
+    expect T.split_pattern("a b", "\\s+", {mode: "match"}) to be [" "]
+end
+
+test "duplicate merge ranks in record merge tables are rejected"
+    import ai_tiktoken to T
+    set vocab to {a: 0, b: 1, c: 2, ab: 3, bc: 4}
+    set duplicate_ranks to collections.namedtuple(["a b", "b c"], [0, 0])
+    set encode_rejected to no
+    try
+        T.encode_bpe("abc", vocab, duplicate_ranks, {split: no, byte_level: no})
+    catch problem
+        set encode_rejected to yes
+    end
+    set count_rejected to no
+    try
+        T.count_tokens("abc", vocab, duplicate_ranks, {split: no, byte_level: no})
+    catch problem
+        set count_rejected to yes
+    end
+    expect encode_rejected to be yes
+    expect count_rejected to be yes
+    set unique_ranks to collections.namedtuple(["a b", "b c"], [0, 1])
+    expect T.encode_bpe("abc", vocab, unique_ranks, {split: no, byte_level: no}) to be [3, 2]
+    set duplicate_string_rank to collections.namedtuple(["a b", "b c"], ["0", "0"])
+    set string_rejected to no
+    try
+        T.encode_bpe("abc", vocab, duplicate_string_rank, {split: no, byte_level: no})
+    catch problem
+        set string_rejected to yes
+    end
+    expect string_rejected to be yes
+end
+
+test "backreference subroutine and exotic group escapes are rejected"
+    import ai_tiktoken to T
+    set bad_patterns to [
+        "\\1",
+        "\\9",
+        "\\0",
+        "\\g<1>",
+        "\\g<name>",
+        "\\g1",
+        "\\g-1",
+        "\\g'name'",
+        "\\k<name>",
+        "\\k'name'",
+        "\\G",
+        "\\K",
+        "(?P<name>a)",
+        "(?P=name)",
+        "(?R)",
+        "(?1)",
+        "(?&name)",
+        "(?(1)a|b)",
+        "(?>a)",
+        "(?#comment)",
+        "(?i)a",
+        "(?im:a)"
+    ]
+    for each bad in bad_patterns
+        set split_rejected to no
+        try
+            T.split_pattern("aaaaab", bad, {mode: "match"})
+        catch problem
+            set split_rejected to yes
+        end
+        expect split_rejected to be yes
+        set encode_rejected to no
+        try
+            T.encode_bpe("aaaaab", nothing, [], {pattern: bad})
+        catch problem
+            set encode_rejected to yes
+        end
+        expect encode_rejected to be yes
+    end
+    // Plain escapes continue to work through the allowlist.
+    expect T.split_pattern("AB", "\\x41\\x42", {mode: "match"}) to be ["AB"]
+    expect T.split_pattern("AB", "\\u0041\\u0042", {mode: "match"}) to be ["AB"]
+    expect T.split_pattern("a1", "\\p" + "{" + "L}\\p" + "{" + "N}", {mode: "match"}) to be ["a1"]
+    expect T.split_pattern("a b", "\\b", {mode: "match"}) to be []
+end
+
+test "multibyte custom pattern matches use code point offsets"
+    import ai_tiktoken to T
+    expect T.split_pattern("ééab", "[a-z]", {mode: "match"}) to be ["a", "b"]
+    expect T.split_pattern("ééab", "a|b", {mode: "match"}) to be ["a", "b"]
+    expect T.split_pattern("😀a😀b", "a|b", {mode: "match"}) to be ["a", "b"]
+    expect T.split_pattern("é1é2", "[0-9]", {mode: "match"}) to be ["1", "2"]
+    expect T.split_pattern("éaé", "é", {mode: "match"}) to be ["é", "é"]
+    expect T.split_pattern("éaé", "a", {mode: "match"}) to be ["a"]
+    expect T.split_pattern("xééy", "é+", {mode: "match"}) to be ["éé"]
+    expect T.split_pattern("éaé", "a", {mode: "split"}) to be ["é", "é"]
+    expect T.split_pattern("😀1😀2", "[0-9]", {mode: "split"}) to be ["😀", "😀"]
+    expect T.split_pattern("éaé", "\\b", {mode: "match"}) to be []
+    expect T.split_pattern("ééab", "[a-z]", {mode: "match"}) to be ["a", "b"]
+end
+
+test "bounded and grouped quantifiers cannot bypass regex backtracking guards"
+    import ai_tiktoken to T
+    to tk_review_repeat(ch, count)
+        set out to ""
+        set chunk to ch
+        set n to count
+        while n > 0
+            if n % 2 is 1 then
+                set out to out + chunk
+            end
+            set n to floor(n / 2)
+            if n > 0 then
+                set chunk to chunk + chunk
+            end
+        end
+        give back out
+    end
+    // Overlapping suffix after a bounded or grouped quantifier is rejected
+    // at pattern validation even on short inputs.
+    for each bad in ["a" + "{" + "10000}" + "[^a]", "(?:a+)[^a]", "a+[^a]", "a*a"]
+        set rejected to no
+        try
+            T.split_pattern("aaaa", bad, {mode: "match"})
+        catch problem
+            set rejected to yes
+        end
+        expect rejected to be yes
+        set encode_rejected to no
+        try
+            T.encode_bpe("aaaa", nothing, [], {pattern: bad})
+        catch problem
+            set encode_rejected to yes
+        end
+        expect encode_rejected to be yes
+    end
+    // Bounded and grouped quantifiers followed by a consuming suffix are
+    // rejected by the long-input guard.
+    set long_a to tk_review_repeat("a", 10000) + "b"
+    for each bad in ["a" + "{" + "10000}" + "b", "a" + "{" + "5000}" + "a", "(?:a+)b", "(?:a" + "{" + "2,}" + ")b", "a+b"]
+        set guarded to no
+        try
+            T.split_pattern(long_a, bad, {mode: "match"})
+        catch problem
+            set guarded to yes
+        end
+        expect guarded to be yes
+    end
+    // Safe bounded/grouped patterns keep working on short and terminator
+    // patterns keep working on long inputs.
+    expect T.split_pattern("aaaa", "(?:a+)", {mode: "match"}) to be ["aaaa"]
+    expect T.split_pattern("a1b2", "(?:[a-z]+)", {mode: "match"}) to be ["a", "b"]
+    expect T.split_pattern("abab", "a+b+", {mode: "match"}) to be ["ab", "ab"]
+    expect T.split_pattern("price $5 and $10", "\\$[0-9]+", {mode: "match"}) to be ["$5", "$10"]
+    set gap to tk_review_repeat(" ", 4097)
+    expect T.split_pattern("a" + gap + "b", "\\s" + "{" + "4096,}") to be ["a", "b"]
+    set long_match to tk_review_repeat("a", 10000)
+    expect T.split_pattern(long_match, "a+", {mode: "match"}) to be [long_match]
+end
+
+test "zero-width global match budget covers the final boundary match"
+    import ai_tiktoken to T
+    to tk_review_repeat_zw(ch, count)
+        set out to ""
+        set chunk to ch
+        set n to count
+        while n > 0
+            if n % 2 is 1 then
+                set out to out + chunk
+            end
+            set n to floor(n / 2)
+            if n > 0 then
+                set chunk to chunk + chunk
+            end
+        end
+        give back out
+    end
+    // Length 1,000,000 with a pattern matching empty at every position yields
+    // 1,000,001 zero-width matches (N + 1), which must be accepted.
+    set max_input to tk_review_repeat_zw("a", 1000000)
+    expect length(max_input) to be 1000000
+    expect T.split_pattern(max_input, "x?", {mode: "match"}) to be []
+    // Inputs beyond the length ceiling are still rejected.
+    set too_long to max_input + "a"
+    set length_rejected to no
+    try
+        T.split_pattern(too_long, "x?", {mode: "match"})
+    catch problem
+        set length_rejected to yes
+    end
+    expect length_rejected to be yes
+end

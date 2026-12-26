@@ -1,0 +1,287 @@
+// Slice 12 review hardening: collision-safe term_freq field names, combined
+// DF/TF work and character accounting, early query token caps for text
+// queries, expanded Unicode normalization, and reason-specific negative tests.
+test "slice12: term_freq field names are collision-safe for special tokens"
+    import ai_bm25_rank to B
+    // Ordinary non-reserved names stay direct fields, including digits, spaces,
+    // punctuation, and non-ASCII letters accepted by the record runtime.
+    set tokens to ["123", "456", "123", "a b", "snake_case", "a-b", "dot.case", "世界", "café", "😀", "@@"]
+    set counts to B.term_freq(tokens)
+    expect is_record(counts) to be yes
+    set expected_keys to ["123", "456", "a b", "snake_case", "a-b", "dot.case", "世界", "café"]
+    expect keys(counts) to be expected_keys
+    // Punctuation/symbol-only list entries follow the same content policy as
+    // text tokenization, so they cannot create representation-only keys.
+    expect "😀" is in keys(counts) to be no
+    expect "@@" is in keys(counts) to be no
+    for each token in expected_keys
+        if token is "123" then
+            expect collections.field(counts, token) to be 2
+        else
+            expect collections.field(counts, token) to be 1
+        end
+    end
+    // Method/prototype-collision names never become direct record identities;
+    // the injective ASCII escaped path keeps each value readable exactly once.
+    set reserved to [
+        "__proto__", "constructor", "prototype", "keys", "get", "set",
+        "length", "tostring", "hasownproperty", "valueof", "_fields",
+        "_replace", "class", "if", "to", "yes", "no"
+    ]
+    set reserved_counts to B.term_freq(reserved)
+    set reserved_keys to keys(reserved_counts)
+    expect length(reserved_keys) to be length(reserved)
+    set reserved_index to 0
+    while reserved_index < length(reserved)
+        set reserved_key to reserved_keys[reserved_index]
+        expect reserved_key is not reserved[reserved_index] to be yes
+        expect text.slice(reserved_key, 0, 1) to be "x"
+        expect collections.field(reserved_counts, reserved_key) to be 1
+        set reserved_index to reserved_index + 1
+    end
+    // Adversarial quote/newline/tab/semicolon/brace names must never corrupt
+    // record identity: either the runtime accepts the exact name or the whole
+    // record takes the injective escaped path with the value still exact.
+    set adversarial to ["a\"b", "a\nb", "a\tb", "a}b", "a;b", "a\u0000b"]
+    for each name in adversarial
+        set adversarial_counts to B.term_freq([name], {lowercase: no})
+        set adversarial_keys to keys(adversarial_counts)
+        expect length(adversarial_keys) to be 1
+        expect collections.field(adversarial_counts, adversarial_keys[0]) to be 1
+        if adversarial_keys[0] is not name then
+            expect text.slice(adversarial_keys[0], 0, 1) to be "x"
+            expect length(adversarial_keys[0]) to be length(bytes.from_text(name)) * 2 + 1
+        end
+    end
+    // Normalized duplicates collapse before the record is constructed, so a
+    // repeated spelling can never become a duplicate namedtuple field name.
+    set collapsed to B.term_freq(["Cat", "cat", "CAT", "cafe" + "\u0301", "café"])
+    expect keys(collapsed) to be ["cat", "café"]
+    expect collections.field(collapsed, "cat") to be 3
+    expect collections.field(collapsed, "café") to be 2
+    // A list token containing NUL cannot be a portable field name; the
+    // escaped fallback still yields a valid, uniquely keyed record.
+    set nul_token to "a" + "\u0000" + "b"
+    set nul_counts to B.term_freq([nul_token, nul_token])
+    expect is_record(nul_counts) to be yes
+    expect length(keys(nul_counts)) to be 1
+    set nul_key to keys(nul_counts)[0]
+    expect nul_key is not nul_token to be yes
+    expect is_text(nul_key) to be yes
+    expect collections.field(nul_counts, nul_key) to be 2
+    // Case-preserving field names with punctuation and digits stay usable.
+    set raw to B.term_freq(["A B", "9", "snake_case", "Cat"], {lowercase: no})
+    expect keys(raw) to be ["A B", "9", "snake_case", "Cat"]
+    expect collections.field(raw, "A B") to be 1
+    expect collections.field(raw, "9") to be 1
+    expect collections.field(raw, "snake_case") to be 1
+    expect collections.field(raw, "Cat") to be 1
+end
+test "slice12: stopword ordering uses UTF-8 byte order for astral and BMP terms"
+    import ai_bm25_rank to B
+    // U+F900 (BMP CJK letter) sorts before U+10428 in UTF-8 byte order but
+    // after it in UTF-16 code-unit order. Host collation must not decide
+    // whether these stopwords are found by the binary search.
+    set bmp to "\uF900"
+    set astral to "𐐨"
+    set stops to [astral, bmp]
+    expect B.tokenize(bmp + " " + astral + " cat", {stopwords: stops}) to be ["cat"]
+    expect B.tokenize(astral, {stopwords: [astral]}) to be []
+    expect B.tokenize(bmp, {stopwords: [bmp]}) to be []
+    // Stopwords supplied in reverse order produce the same sorted table.
+    expect B.tokenize(bmp + " " + astral, {stopwords: [bmp, astral]}) to be []
+end
+test "slice12: rank_corpus charges both DF and TF corpus scans"
+    import ai_bm25_rank to B
+    set query to []
+    set index to 0
+    while index < 1024
+        append("query", "q" + to_text(index))
+        set index to index + 1
+    end
+    set corpus to []
+    set index to 0
+    while index < 1000
+        append("corpus", ["a", "b"])
+        set index to index + 1
+    end
+    // 1024 query terms * (2,000 corpus tokens + 1,000 document scans) is
+    // 3,072,000 cells for one pass; rank_corpus pays both the DF and TF scan
+    // passes, so 6,144,000 cells must be rejected.
+    set caught to 0
+    set message to ""
+    try
+        B.rank_corpus(query, corpus)
+    catch error of Runtime problem
+        set caught to caught + 1
+        set message to to_text(problem.message)
+    end
+    expect caught to be 1
+    expect contains(message, "term comparisons") to be yes
+    // score_doc scans the corpus once for DF and the extra document once for
+    // TF, so the same query/corpus pair still fits inside the cell budget.
+    expect B.score_doc(query, "zzz", corpus) to be 0
+    // A one-document corpus stays well under both scan budgets.
+    set small to B.rank_corpus(query, [["a", "b"]])
+    expect length(small) to be 1
+end
+test "slice12: text query token caps fail before stopword filtering"
+    import ai_bm25_rank to B
+    set the_tokens to []
+    set index to 0
+    while index < 1024
+        append("the_tokens", "the")
+        set index to index + 1
+    end
+    // Exactly 1024 raw text tokens remains accepted even when every token is
+    // filtered as a stopword.
+    expect length(B.rank_corpus(text.join(the_tokens, " "), ["cat"], {stopwords: ["the"]})) to be 1
+    append("the_tokens", "the")
+    set over_cap to text.join(the_tokens, " ")
+    set caught to 0
+    set message to ""
+    try
+        B.rank_corpus(over_cap, ["cat"], {stopwords: ["the"]})
+    catch error of Runtime problem
+        set caught to caught + 1
+        set message to to_text(problem.message)
+    end
+    expect caught to be 1
+    expect contains(message, "query must contain at most 1024 tokens") to be yes
+    set doc_caught to 0
+    try
+        B.score_doc(over_cap, "cat", ["cat"], {stopwords: ["the"]})
+    catch problem
+        set doc_caught to doc_caught + 1
+    end
+    expect doc_caught to be 1
+    set idf_caught to 0
+    try
+        B.idf(over_cap, ["cat"], {stopwords: ["the"]})
+    catch problem
+        set idf_caught to idf_caught + 1
+    end
+    expect idf_caught to be 1
+end
+test "slice12: expanded Unicode normalization folds documented equivalents"
+    import ai_bm25_rank to B
+    // Compatibility folds apply even when lowercase is disabled.
+    expect B.tokenize("\u212A", {lowercase: no}) to be ["K"]
+    expect B.tokenize("\u212A") to be ["k"]
+    expect B.tokenize("\u212B", {lowercase: no}) to be ["Å"]
+    expect B.tokenize("A\u030A", {lowercase: no}) to be ["Å"]
+    expect B.tokenize("\u212B") to be ["å"]
+    expect B.tokenize("\u2126", {lowercase: no}) to be ["Ω"]
+    expect B.tokenize("\u00B5", {lowercase: no}) to be ["μ"]
+    expect B.tokenize("ς") to be ["σ"]
+    expect B.tokenize("Σ") to be ["σ"]
+    expect B.tokenize("Straße") to be ["straße"]
+    // Canonical ordering of marks in different combining classes and greedy
+    // multi-mark composition normalize equivalent decomposed spellings.
+    set acute to "\u0301"
+    set cedilla to "\u0327"
+    set dot_below to "\u0323"
+    expect B.tokenize("a" + acute + cedilla, {lowercase: no}) to be B.tokenize("a" + cedilla + acute, {lowercase: no})
+    // Canonical composition composes a with the unblocked acute (ccc 230)
+    // even though the lower-class cedilla (ccc 202) does not compose.
+    expect B.tokenize("a" + acute + cedilla, {lowercase: no}) to be ["\u00E1" + cedilla]
+    expect B.tokenize("o" + acute + dot_below, {lowercase: no}) to be B.tokenize("o" + dot_below + acute, {lowercase: no})
+    expect B.tokenize("o" + "\u0302" + acute, {lowercase: no}) to be ["ố"]
+    expect B.tokenize("a" + "\u0302" + acute, {lowercase: no}) to be ["ấ"]
+    expect B.tokenize("e" + "\u0302" + "\u0323", {lowercase: no}) to be ["ệ"]
+    expect B.tokenize("o" + "\u0302" + acute) to be ["ố"]
+    set counts to B.term_freq(["o" + "\u0302" + acute, "ố"])
+    expect keys(counts) to be ["ố"]
+    expect collections.field(counts, "ố") to be 2
+end
+test "slice12: negative paths report reason-specific errors"
+    import ai_bm25_rank to B
+    set caught to 0
+    set message to ""
+    try
+        B.tokenize("cat", {min_length: -1})
+    catch error of Runtime problem
+        set caught to caught + 1
+        set message to to_text(problem.message)
+    end
+    expect caught to be 1
+    expect contains(message, "ai_bm25_rank: min_length must not be negative") to be yes
+    try
+        B.tokenize("cat", {min_length: 1.5})
+    catch error of Runtime problem
+        set caught to caught + 1
+        set message to to_text(problem.message)
+    end
+    expect caught to be 2
+    expect contains(message, "ai_bm25_rank: min_length must be a whole number") to be yes
+    try
+        B.tokenize("cat", {lowercase: "no"})
+    catch error of Runtime problem
+        set caught to caught + 1
+        set message to to_text(problem.message)
+    end
+    expect caught to be 3
+    expect contains(message, "ai_bm25_rank: lowercase must be yes or no") to be yes
+    try
+        B.tokenize("cat", {stopwords: {x: 1}})
+    catch error of Runtime problem
+        set caught to caught + 1
+        set message to to_text(problem.message)
+    end
+    expect caught to be 4
+    expect contains(message, "ai_bm25_rank: stopwords must be text or a list of text") to be yes
+    try
+        B.score_doc("cat", "cat", "not a corpus")
+    catch error of Runtime problem
+        set caught to caught + 1
+        set message to to_text(problem.message)
+    end
+    expect caught to be 5
+    expect contains(message, "ai_bm25_rank: corpus must be a list of documents") to be yes
+    try
+        B.idf_from_counts(5, 3)
+    catch error of Runtime problem
+        set caught to caught + 1
+        set message to to_text(problem.message)
+    end
+    expect caught to be 6
+    expect contains(message, "ai_bm25_rank: document_frequency must not exceed document_count") to be yes
+    try
+        B.rank_corpus("cat", ["cat"], {limit: -1})
+    catch error of Runtime problem
+        set caught to caught + 1
+        set message to to_text(problem.message)
+    end
+    expect caught to be 7
+    expect contains(message, "ai_bm25_rank: limit must not be negative") to be yes
+    try
+        B.rank_corpus("cat", ["cat"], {k1: 1000001})
+    catch error of Runtime problem
+        set caught to caught + 1
+        set message to to_text(problem.message)
+    end
+    expect caught to be 8
+    expect contains(message, "ai_bm25_rank: k1 must be at most 1000000") to be yes
+    try
+        B.rank_corpus("cat", ["cat"], {b: 1.5})
+    catch error of Runtime problem
+        set caught to caught + 1
+        set message to to_text(problem.message)
+    end
+    expect caught to be 9
+    expect contains(message, "ai_bm25_rank: b must be between 0 and 1") to be yes
+    set long_token to ""
+    set chunk to "xy"
+    while length(chunk) < 4097
+        set chunk to chunk + chunk
+    end
+    set long_token to text.slice(chunk, 0, 4097)
+    try
+        B.tokenize(long_token)
+    catch error of Runtime problem
+        set caught to caught + 1
+        set message to to_text(problem.message)
+    end
+    expect caught to be 10
+    expect contains(message, "ai_bm25_rank: text token must contain at most 4096 characters") to be yes
+end
