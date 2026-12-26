@@ -15,6 +15,7 @@ Your job is to find what is WRONG, subtly broken, or exploitable—not to praise
 3. **BOUNDARY & MALFORMED INPUTS**: Empty strings/lists, `nil`, zero, negative counts, trailing/leading whitespace, UTF-8 BOM / multi-byte / invalid UTF-8, truncated/corrupt frames, duplicate keys, max-depth nesting, division by zero, unbounded recursion/loops.
 4. **STATE & CONCURRENCY**: Unclosed resources/handles, dirty shared state, non-deterministic map/set ordering in outputs, partial-failure corruption.
 5. **SPEC & MANIFEST DRIFT**: `README.md`, `package.json`/`rb.toml` mismatching actual exported functions or failing nominal/error paths.
+6. **LEGACY `.rb` EXTENSION**: Any newly created Redblue source, module, or test file using `.rb` instead of `.rbl` is a `[BLOCKER]` — require renaming to `.rbl`.
 
 ## Output Format
 List each concrete finding with `file:line` and fix:

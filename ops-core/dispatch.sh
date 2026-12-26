@@ -760,7 +760,7 @@ if sim_cands:
 if track == "pkg":
     print(f'''Implement pure-Redblue package '{target}' ({pid}): {title}.
 Goal: {goal}
-{sim_block}Layout in current repo (use canonical `.rbl` for new files; `.rb` remains supported for existing packages):
+{sim_block}Layout in current repo (STRICTLY use `.rbl` for ALL new Redblue files; NEVER create new `.rb` files):
 - packages/{target}/package.json (name, version, description, author, license, main)
 - packages/{target}/rb.toml ([package] name, version, description, license, concept_id = '{phase.get("concept_id", "")}')
 - packages/{target}/README.md
@@ -777,7 +777,7 @@ Rules:
 elif track == "app":
     print(f'''Implement Redblue application '{target}' ({pid}): {title}.
 Goal: {goal}
-Layout in current repo (use canonical `.rbl` for new files; `.rb` remains supported for existing apps):
+Layout in current repo (STRICTLY use `.rbl` for ALL new Redblue files; NEVER create new `.rb` files):
 - apps/{target}/package.json or rb.toml
 - apps/{target}/README.md
 - apps/{target}/src/{target}.rbl (plus helper modules)
@@ -815,8 +815,9 @@ Tier Guidelines:
 - Tier 1 phases live in `sim/src/` and `sim/tests/` written in pure Redblue and executed via `rb test` / `rb run`.
 - Tier 2 phases implement Layer {layer} in `kernel/`, `fs/`, `userland/`, `desktop/`, `Makefile`, and `tests/headless_qemu/` with headless QEMU serial assertions (`qemu-system-x86_64 -cdrom rbos.iso -serial stdio -display none -no-reboot`).
 Rules:
-1. No stubs, placeholders, or fake assertions.
-2. If blocked by missing compiler/runtime capability needed for Tier 2, document `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md with a minimal reproduction.''')
+1. STRICTLY use `.rbl` for ALL newly created Redblue source, module, and test files (`sim/src/*.rbl`, `sim/modules/*.rbl`, `sim/tests/*.rbl`). NEVER create new `.rb` files.
+2. No stubs, placeholders, or fake assertions.
+3. If blocked by missing compiler/runtime capability needed for Tier 2, document `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md with a minimal reproduction.''')
 else:
     print(f'''Implement verified Lean 4 + Redblue component '{target}' ({pid}): {title}.
 Goal: {goal}
