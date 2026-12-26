@@ -1,0 +1,318 @@
+// Slice 43 review hardening: adversarial coverage for sensitive env_file
+// profile tokens, oversized caller-supplied CSI budgets, pinned reader handle
+// validation, and descriptor-diff ambiguity rejection.
+
+test "slice43 sensitive env_file profile tokens fail closed in every grammar branch"
+    import cli_ansi_color as A
+    import files as F
+    set fixture_dir to "tests/fixtures"
+    if not F.exists(fixture_dir) then
+        set fixture_dir to "packages/cli_ansi_color/tests/fixtures"
+    end
+    for each bad in [
+        ".env.secret", ".env.secrets", ".env.secure",
+        ".env.secret.local", ".env.local.secret", ".env.SeCrEt",
+        "env.secret", "env.secrets", "env.secure",
+        "env.secret.local", "env.local.secret", "ENV.SECURE",
+        "env_snapshot_secret", "env_snapshot_secrets", "env_snapshot_secure",
+        "env_snapshot_secret.snapshot", "env_secret.snapshot",
+        "env_foo_secret.snapshot", "env_snapshot_secret_123",
+        "env-123-secret.snapshot", "env.secure.snapshot",
+        "app_secret.env", "secret.env", "SECRETS.ENV", "secure.env",
+        "app_secure.env", "something_env_secret",
+        "something_env_secret.snapshot", "x-env-secret.snapshot",
+        "x-env-secure.snapshot", "a.env.secret", "a_env_secret.snapshot",
+        "app_secret_env_local.snapshot", "secret-env-prod.snapshot",
+        "app_secure-env-local.snapshot", "app_secrets.env.local",
+        "x.env.secure.snapshot"
+    ]
+        expect A._ac_is_env_basename(bad) to be no
+    end
+    for each good in [
+        ".env", ".env.local", ".env.production", "env",
+        "env.snapshot", "env_local.snapshot", "app.env", "snapshot.env",
+        "app_env_snapshot.snapshot", "environ", "environment"
+    ]
+        expect A._ac_is_env_basename(good) to be yes
+    end
+    set suffix to to_text(random_number()) + "_" + to_text(random_number())
+    set bad_paths to [
+        fixture_dir + "/.env.secret",
+        fixture_dir + "/.env.local.secret",
+        fixture_dir + "/env.secure.snapshot",
+        fixture_dir + "/env_snapshot_secret.snapshot",
+        fixture_dir + "/SECRETS.ENV",
+        fixture_dir + "/x-env-secure.snapshot",
+        fixture_dir + "/app_secret_env_local.snapshot",
+        fixture_dir + "/secret-env-prod.snapshot",
+        fixture_dir + "/app_secure-env-local.snapshot",
+        fixture_dir + "/app_secrets.env.local",
+        fixture_dir + "/x.env.secure.snapshot"
+    ]
+    set good_path to fixture_dir + "/cli_ansi_color_slice43_env_" + suffix + ".snapshot"
+    try
+        for each path in bad_paths
+            F.write(path, "FORCE_COLOR=1\u0000TERM=xterm-256color\u0000")
+            expect A.supports_color({env_file: path, is_tty: yes}) to be no
+            expect A.supports_color({env_file: path, is_tty: no}) to be no
+            expect A.supports_color({env_file: path, is_tty: yes, allow_tmp_env_file: yes}) to be no
+        end
+        F.write(good_path, "FORCE_COLOR=1\u0000TERM=xterm-256color\u0000")
+        expect A.supports_color({env_file: good_path, is_tty: no}) to be yes
+        expect A.supports_color({env_file: good_path, is_tty: yes}) to be yes
+    finally
+        for each path in bad_paths
+            if F.exists(path) then
+                F.delete(path)
+            end
+        end
+        if F.exists(good_path) then
+            F.delete(good_path)
+        end
+    end
+end
+
+test "slice43 oversized CSI is bounded for all styling entry points and raw C1 forms"
+    import cli_ansi_color as A
+    set esc to "\u001b"
+    set csi to esc + "["
+    set raw_c1_csi to "\u009b"
+    // Build a CSI with 257 parameters (256 separators) followed by final m.
+    set many to csi
+    set raw_many to raw_c1_csi
+    set i to 0
+    while i < 256
+        set many to many + "1;"
+        set raw_many to raw_many + "1;"
+        set i to i + 1
+    end
+    set many to many + "31m"
+    set raw_many to raw_many + "31m"
+    // Oversized sequence must be dropped whole without leaking its tail into
+    // the visible output for every public caller-text composer.
+    expect A.colorize("a" + many + "b", "red") to be esc + "[31mab" + esc + "[0m"
+    expect A.colorize("a" + raw_many + "b", "red") to be esc + "[31mab" + esc + "[0m"
+    expect A.bold("a" + many + "b") to be esc + "[1mab" + esc + "[0m"
+    expect A.style_bold("a" + raw_many + "b") to be esc + "[1mab" + esc + "[0m"
+    expect A.dim("a" + many + "b") to be esc + "[2mab" + esc + "[0m"
+    expect A.fg_rgb("a" + raw_many + "b", 1, 2, 3) to be esc + "[38;2;1;2;3mab" + esc + "[0m"
+    // A bounded SGR sequence adjacent to an oversized one survives; only the
+    // oversized sequence is consumed and dropped.
+    expect A.colorize("a" + esc + "[33m" + many + esc + "[34mb", "red") to be esc + "[31ma" + esc + "[33m" + esc + "[34mb" + esc + "[0m"
+    // Colon-separated parameter lists share the same parameter budget.
+    set colon_many to csi + text.pad("", 512, "1:") + "31m"
+    expect A.style_bold("a" + colon_many + "b") to be esc + "[1mab" + esc + "[0m"
+    // Oversized CSI with an open OSC opt-in still leaves following text and
+    // closes the hyperlink cleanly.
+    set st to esc + "\\"
+    set link to esc + "]8;;https://example.com" + st
+    set close to esc + "]8;;" + st
+    expect A.bold("a" + link + many + "b", {allow_osc: yes}) to be esc + "[1ma" + link + "b" + close + esc + "[0m"
+end
+
+test "slice43 huge CSI and parameter-dense fast-path stripping stay exact"
+    import cli_ansi_color as A
+    set esc to "\u001b"
+    set csi to esc + "["
+    set huge_params to csi
+    set i to 0
+    while i < 3000
+        set huge_params to huge_params + "1;"
+        set i to i + 1
+    end
+    set huge_params to huge_params + "31m"
+    set huge_bytes to csi + text.pad("", 5000, "0") + "m"
+    expect A.strip_ansi("x" + huge_params + "y") to be "xy"
+    expect A.strip_ansi("x" + huge_bytes + "y") to be "xy"
+    set pad to ""
+    set i to 0
+    while i < 600
+        set pad to pad + "p"
+        set i to i + 1
+    end
+    // >= FAST_PATH_MIN forces the regex fast path; oversized CSI must bypass
+    // it and match the bounded reference scanner exactly.
+    expect A.strip_ansi(pad + huge_params + "y") to be pad + "y"
+    expect A.strip_ansi(pad + huge_bytes + "y") to be pad + "y"
+    expect A.strip_ansi(pad + "\u009b" + text.slice(huge_params, 2, length(huge_params) - 2) + "z") to be pad + "z"
+    expect A.visible_len(pad + huge_params + "y") to be 601
+    expect A.codepoint_len(pad + huge_bytes + "y") to be 601
+end
+
+test "slice43 pinned reader handle and descriptor diff fail closed on ambiguity"
+    import cli_ansi_color as A
+    import files as F
+    set fixture_dir to "tests/fixtures"
+    if not F.exists(fixture_dir) then
+        set fixture_dir to "packages/cli_ansi_color/tests/fixtures"
+    end
+    import path as P
+    // Reader handle validation rejects malformed or non-matching records.
+    expect A._ac_reader_handle_ok(nothing, "/x") to be no
+    expect A._ac_reader_handle_ok("handle", "/x") to be no
+    expect A._ac_reader_handle_ok({kind: "file_reader", id: 1, token: "t"}, "/x") to be no
+    expect A._ac_reader_handle_ok({kind: "other", id: 1, token: "t", path: "/x"}, "/x") to be no
+    expect A._ac_reader_handle_ok({kind: "file_reader", id: "1", token: "t", path: "/x"}, "/x") to be no
+    expect A._ac_reader_handle_ok({kind: "file_reader", id: 1, token: "", path: "/x"}, "/x") to be no
+    expect A._ac_reader_handle_ok({kind: "file_reader", id: 1, token: "t", path: "/y"}, "/x") to be no
+    expect A._ac_reader_handle_ok({kind: "file_reader", id: 1, token: "t", path: "/x"}, "/x") to be yes
+    // Descriptor diff rejects unreadable changed entries and removals.
+    expect A._ac_fd_find_opened([], [{name: "99999", target: "<unreadable>"}], fixture_dir, no) to be nothing
+    expect A._ac_fd_find_opened([{name: "99998", target: "/x"}], [{name: "99999", target: "<unreadable>"}], fixture_dir, no) to be nothing
+    expect A._ac_fd_find_opened([{name: 123, target: "/x"}], [], fixture_dir, no) to be nothing
+    // Real open: exact one new descriptor binds; extra/removed entries reject.
+    set suffix to to_text(random_number()) + "_" + to_text(random_number())
+    set rel to fixture_dir + "/cli_ansi_color_slice43_fd_" + suffix + ".snapshot"
+    set absf to to_text(P.resolve(rel))
+    set handle to nothing
+    try
+        F.write(rel, "FORCE_COLOR=1\u0000TERM=xterm-256color\u0000")
+        set before to A._ac_fd_snapshot()
+        set handle to F.open_lines(absf)
+        set after to A._ac_fd_snapshot()
+        expect A._ac_reader_handle_ok(handle, absf) to be yes
+        expect A._ac_reader_handle_ok(handle, rel) to be no
+        set found to A._ac_fd_find_opened(before, after, absf, no)
+        expect is_text(found) to be yes
+        expect found is not "" to be yes
+        // A second ambiguous changed descriptor masks nothing; fail closed.
+        set ambiguous to push(after, {name: "99998", target: "<unreadable>"})
+        expect A._ac_fd_find_opened(before, ambiguous, absf, no) to be nothing
+        // A descriptor that existed before but vanished after open is rejected.
+        set before_extra to push(before, {name: "99998", target: "/x"})
+        expect A._ac_fd_find_opened(before_extra, after, absf, no) to be nothing
+    finally
+        if handle is not nothing then
+            F.close(handle)
+        end
+        if F.exists(rel) then
+            F.delete(rel)
+        end
+    end
+end
+
+test "slice43 raw UTF-8 validation rejects malformed vectors on strip fast paths"
+    import cli_ansi_color as A
+    // Malformed, overlong, surrogate, truncated, out-of-range, continuation
+    // and raw C1 byte vectors must never be accepted by the validator used by
+    // strip_ansi early/fast returns.
+    for each bad_bytes in [
+        [192, 175],
+        [224, 128, 175],
+        [240, 128, 128, 175],
+        [237, 160, 128],
+        [195],
+        [226, 130],
+        [240, 159, 152],
+        [128],
+        [191],
+        [244, 144, 128, 128],
+        [245, 128, 128, 128],
+        [255],
+        [133],
+        [155],
+        [194, 133],
+        [194, 155]
+    ]
+        expect A._ac_bytes_high_bytes_valid(bad_bytes) to be no
+    end
+    // Complete non-C1 scalars remain valid, including 2/3/4-byte forms.
+    for each good_bytes in [
+        [],
+        [97, 98, 99],
+        [194, 160],
+        [226, 130, 172],
+        [240, 159, 152, 128],
+        [244, 143, 191, 191]
+    ]
+        expect A._ac_bytes_high_bytes_valid(good_bytes) to be yes
+    end
+    expect A._ac_bytes_high_bytes_valid("abc") to be no
+    expect A._ac_bytes_high_bytes_valid([256]) to be no
+    expect A._ac_bytes_high_bytes_valid([-1]) to be no
+    // Valid public text with non-ASCII scalars on both early and >=512 fast
+    // paths stays byte-identical and drops controls/C1 exactly.
+    set esc to "\u001b"
+    set astral to bytes.text([240, 159, 152, 128])
+    expect A.strip_ansi("caf\u00e9" + astral) to be "caf\u00e9" + astral
+    set pad to text.pad("", 600, "\u00e9")
+    expect A.strip_ansi(pad + esc + "[31m" + astral + esc + "[0m" + "\u0000") to be pad + astral
+    expect A.strip_ansi(pad + "\u009b31m" + astral + "\u009b0m") to be pad + astral
+end
+
+test "slice43 post-open regular descriptor proof rejects swaps and bad shapes"
+    import cli_ansi_color as A
+    import files as F
+    set fixture_dir to "tests/fixtures"
+    if not F.exists(fixture_dir) then
+        set fixture_dir to "packages/cli_ansi_color/tests/fixtures"
+    end
+    import path as P
+    expect A._ac_fd_opened_regular(nothing, fixture_dir, 1, no) to be no
+    expect A._ac_fd_opened_regular("", fixture_dir, 1, no) to be no
+    expect A._ac_fd_opened_regular("3", nothing, 1, no) to be no
+    expect A._ac_fd_opened_regular("999999", fixture_dir, 1, no) to be no
+    // Open a real descriptor to a non-regular device and prove the fixture
+    // exists before asserting rejection; never rely on a hardcoded fd number.
+    set null_before to A._ac_fd_snapshot()
+    set null_handle to F.open_lines("/dev/null")
+    try
+        expect null_handle is not nothing to be yes
+        set null_after to A._ac_fd_snapshot()
+        set null_fd to ""
+        set null_found to 0
+        for each null_entry in null_after
+            set null_name to A._field(null_entry, "name", "")
+            if A._ac_fd_snapshot_target(null_before, null_name) is nothing then
+                set null_fd to null_name
+                set null_found to null_found + 1
+            end
+        end
+        expect null_found to be 1
+        expect null_fd is not "" to be yes
+        // Prove the discovered descriptor exists, is bound to /dev/null, and
+        // names a non-regular target instead of relying on a guessed fd number.
+        expect F.exists("/proc/self/fd/" + null_fd) to be yes
+        set null_fd_link to to_text(P.readlink("/proc/self/fd/" + null_fd))
+        expect null_fd_link to be "/dev/null"
+        set null_dev_stat to A._ac_lstat(null_fd_link)
+        expect is_record(null_dev_stat) to be yes
+        expect A._field(null_dev_stat, "kind", "") is not "file" to be yes
+        expect A._ac_fd_opened_regular(null_fd, "/dev/null", 0, no) to be no
+        set symlink_path to fixture_dir + "/env_file_symlink"
+        set symlink_stat to A._ac_lstat(symlink_path)
+        expect is_record(symlink_stat) to be yes
+        expect A._field(symlink_stat, "kind", "") to be "symlink"
+        expect A._field(symlink_stat, "is_symlink", no) to be yes
+        set symlink_target to to_text(P.readlink(symlink_path))
+        expect symlink_target is not "" to be yes
+        expect A._ac_fd_opened_regular(null_fd, symlink_path, 1, no) to be no
+    finally
+        if null_handle is not nothing then
+            F.close(null_handle)
+        end
+    end
+    set suffix to to_text(random_number()) + "_" + to_text(random_number())
+    set rel to fixture_dir + "/cli_ansi_color_slice43_reg_" + suffix + ".snapshot"
+    set absf to to_text(P.resolve(rel))
+    set handle to nothing
+    try
+        F.write(rel, "FORCE_COLOR=1\u0000TERM=xterm-256color\u0000")
+        set size to 34
+        set before to A._ac_fd_snapshot()
+        set handle to F.open_lines(absf)
+        set after to A._ac_fd_snapshot()
+        set fdname to A._ac_fd_find_opened(before, after, absf, no)
+        expect is_text(fdname) to be yes
+        expect A._ac_fd_opened_regular(fdname, absf, size, no) to be yes
+        expect A._ac_fd_opened_regular(fdname, absf, size + 1, no) to be no
+        expect A._ac_fd_opened_regular(fdname, rel, size, no) to be no
+    finally
+        if handle is not nothing then
+            F.close(handle)
+        end
+        if F.exists(rel) then
+            F.delete(rel)
+        end
+    end
+end

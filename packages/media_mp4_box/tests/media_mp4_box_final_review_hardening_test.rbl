@@ -1,0 +1,223 @@
+// Final review-closure regression tests for media_mp4_box.
+//
+// Covers truncation-state binding in provenance proofs, explicit-offset
+// iteration bounded by authenticated child end_offset, owner-capability secret
+// redaction, cross-tenant context remint quota enforcement, private default
+// owner isolation, and unambiguous length-prefixed proof field boundaries.
+
+test "final-review: truncation flags are bound into plain, full-box, and view proofs"
+    import media_mp4_box to M
+    set max to decimal.from_text("18446744073709551615")
+    set plain_data to [0, 0, 0, 0, 102, 114, 101, 101, 1, 2, 3, 4]
+    set box to M.parse_box_header(plain_data, 0, max)
+    expect box.parent_truncated to be yes
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    set flipped to box
+    set flipped.parent_truncated to no
+    set flipped.truncated_parent to no
+    set caught to no
+    set message to ""
+    try
+        M.payload_slice(flipped, 0, 4)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect text.index_of(message, "provenance proof") is not nothing to be yes
+    set half_flipped to box
+    set half_flipped.parent_truncated to no
+    set half_caught to no
+    try
+        M.payload_slice(half_flipped, 0, 4)
+    catch error of Runtime failure
+        set half_caught to yes
+    end
+    expect half_caught to be yes
+    set view to M.payload_view(box)
+    expect view.parent_truncated to be yes
+    set view_flipped to view
+    set view_flipped.parent_truncated to no
+    set view_flipped.truncated_parent to no
+    set view_caught to no
+    try
+        M.payload_slice(view_flipped, 0, 4)
+    catch error of Runtime failure
+        set view_caught to yes
+    end
+    expect view_caught to be yes
+    set full_data to [0, 0, 0, 0, 109, 111, 111, 118, 0, 0, 0, 0, 0, 0, 0, 8, 102, 114, 101, 101]
+    set full to M.read_full_box(full_data, 0, max)
+    expect full.parent_truncated to be yes
+    set full_flipped to full
+    set full_flipped.parent_truncated to no
+    set full_flipped.truncated_parent to no
+    set full_caught to no
+    try
+        M.payload_slice(full_flipped, 4, 8)
+    catch error of Runtime failure
+        set full_caught to yes
+    end
+    expect full_caught to be yes
+end
+
+test "final-review: explicit-offset record iteration stops at authenticated end_offset"
+    import media_mp4_box to M
+    set data to [
+        0, 0, 0, 24, 109, 111, 111, 118,
+        0, 0, 0, 16, 116, 114, 97, 107,
+        0, 0, 0, 8, 102, 114, 101, 101,
+        0, 0, 0, 8, 115, 107, 105, 112
+    ]
+    set moov to M.parse_box_header(data)
+    set trak to M.parse_box_header(data, 8)
+    expect trak.type to be "trak"
+    expect trak.end_offset to be 24
+    expect trak.parent_end to be 32
+    set children to M.iter_boxes(trak, 16)
+    expect length(children) to be 1
+    expect children[0].type to be "free"
+    expect children[0].end_offset to be 24
+    set bounded to M.iter_boxes(trak, 8)
+    expect length(bounded) to be 1
+    expect bounded[0].type to be "trak"
+    expect bounded[0].end_offset to be 24
+    set clamped to M.iter_boxes(trak, 8, 32)
+    expect length(clamped) to be 1
+    expect clamped[0].type to be "trak"
+    expect clamped[0].end_offset to be 24
+    set page_context to M.create_iter_context(trak, 8, 32)
+    expect page_context.limit to be 24
+    set page to M.iter_boxes_page(page_context, nothing, nothing, nothing, 10)
+    expect page.count to be 1
+    expect page.boxes[0].end_offset to be 24
+    expect M.release_iter_context(page_context) to be yes
+    set moov_children to M.iter_boxes(moov)
+    expect length(moov_children) to be 1
+    expect moov_children[0].type to be "trak"
+end
+
+test "final-review: owner-capability secrets are redacted from public records"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set cap to M.create_owner_capability("tenant-public")
+    set box to M.parse_box_header(data, nothing, nothing, cap)
+    expect is_record(box.source_owner) to be yes
+    expect box.source_owner.kind to be "owner_capability"
+    expect box.source_owner.label to be "tenant-public"
+    expect "token" is in keys(box.source_owner) to be no
+    expect text.index_of(to_text(box.source_owner), cap.token) to be nothing
+    set full to M.read_full_box(data, nothing, nothing, cap)
+    expect text.index_of(to_text(full.source_owner), cap.token) to be nothing
+    set context to M.create_iter_context(data, 0, 12, cap)
+    expect text.index_of(to_text(context.context_owner), cap.token) to be nothing
+    expect context.context_owner.label to be "tenant-public"
+    // Round-tripping the public record still resolves its live capability
+    // handle internally and remains usable by the capability owner.
+    set again to M.parse_box_header(box)
+    expect text.index_of(to_text(again.source_owner), cap.token) to be nothing
+    expect M.payload_slice(again, 0, 4) to be [1, 2, 3, 4]
+    expect M.iter_boxes_page(context, nothing, nothing, nothing, 10).count to be 1
+    expect M.release_iter_context(context) to be yes
+    expect M.release_source_handle(box.source_handle, cap) to be yes
+    expect M.release_owner_capability(cap) to be yes
+end
+
+test "final-review: context remint is charged to tenant owner quotas"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set owner_cap to M.create_owner_capability("quota-context-tenant")
+    set other_cap to M.create_owner_capability("quota-context-other")
+    set context to M.create_iter_context(data, 0, 12, owner_cap)
+    set old_handle to context.source_handle
+    // A tenant gets 32 handles. Adding 32 normal handles evicts the context's
+    // older source handle while keeping the tenant at exactly its cap.
+    set handles to []
+    set index to 0
+    while index < 32
+        set created to M.parse_box_header(data, nothing, nothing, owner_cap)
+        set handles to push(handles, created)
+        set index to index + 1
+    end
+    set other_box to M.parse_box_header(data, nothing, nothing, other_cap)
+    expect M.payload_slice(other_box, 0, 4) to be [1, 2, 3, 4]
+    set page to M.iter_boxes_page(context, nothing, nothing, nothing, 10)
+    expect page.context_reused to be yes
+    expect page.count to be 1
+    set refreshed_handle to page.boxes[0].source_handle
+    expect refreshed_handle is not old_handle to be yes
+    expect M.payload_slice(page.boxes[0], 0, 4) to be [1, 2, 3, 4]
+    // Because remint is charged to the tenant owner, it evicts that tenant's
+    // oldest handle (handles[0]) and leaves the other tenant untouched.
+    expect M.release_source_handle(handles[0].source_handle, owner_cap) to be no
+    set evicted_caught to no
+    try
+        M.payload_slice(handles[0], 0, 4)
+    catch error of Runtime failure
+        set evicted_caught to yes
+    end
+    expect evicted_caught to be yes
+    expect M.payload_slice(handles[31], 0, 4) to be [1, 2, 3, 4]
+    // The refreshed handle cannot be released through the public API, only
+    // by releasing its context.
+    expect M.release_source_handle(refreshed_handle, owner_cap) to be no
+    expect M.release_iter_context(context) to be yes
+    expect M.release_source_handle(other_box.source_handle, other_cap) to be yes
+    set index to 1
+    while index < 32
+        expect M.release_source_handle(handles[index].source_handle, owner_cap) to be yes
+        set index to index + 1
+    end
+    expect M.release_owner_capability(other_cap) to be yes
+    expect M.release_owner_capability(owner_cap) to be yes
+end
+
+test "final-review: literal default owner cannot evict implicit anonymous handles"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set anonymous to M.parse_box_header(data)
+    set explicit to M.parse_box_header(data, nothing, nothing, "default")
+    set index to 0
+    while index < 40
+        set filler to M.parse_box_header(data, nothing, nothing, "default")
+        set index to index + 1
+    end
+    expect M.payload_slice(anonymous, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(anonymous.source_handle, "default") to be no
+    expect M.release_source_handle(anonymous.source_handle, nothing) to be yes
+    set explicit_recent to M.parse_box_header(data, nothing, nothing, "default")
+    expect M.release_source_handle(explicit_recent.source_handle, "default") to be yes
+end
+
+test "final-review: proof fields resist delimiter and unicode boundary injection"
+    import media_mp4_box to M
+    // Direct serializer boundary checks: the old "|"-joined encoding made
+    // these two field vectors serialize identically; byte lengths keep them
+    // distinct, and multi-byte text is counted in UTF-8 bytes.
+    expect M._mmb_len_prefixed_text(bytes.text([195, 169, 124, 58, 49])) to be "5:é|:1"
+    expect M._mmb_proof_message("d", ["a|b", "c"]) is not M._mmb_proof_message("d", ["a", "b|c"]) to be yes
+    expect M._mmb_proof_message(bytes.text([195, 169]), [bytes.text([124]), bytes.text([195, 169])]) is not M._mmb_proof_message(bytes.text([195, 169]), [bytes.text([124, 195, 169])]) to be yes
+    set base to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set other to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 5]
+    set first to M.parse_box_header(base, nothing, nothing, "a|b")
+    set second to M.parse_box_header(other, nothing, nothing, "a|b")
+    expect first._mmb_proof is not second._mmb_proof to be yes
+    set unicode_owner to bytes.text([195, 169, 124, 58, 49])
+    set first_unicode to M.parse_box_header(base, nothing, nothing, unicode_owner)
+    set second_unicode to M.parse_box_header(other, nothing, nothing, unicode_owner)
+    expect first_unicode._mmb_proof is not second_unicode._mmb_proof to be yes
+    expect M.payload_slice(first_unicode, 0, 4) to be [1, 2, 3, 4]
+    set tampered to first_unicode
+    set tampered._mmb_proof to first_unicode._mmb_proof + "|"
+    set caught to no
+    try
+        M.payload_slice(tampered, 0, 4)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    expect M.release_source_handle(first_unicode.source_handle, unicode_owner) to be yes
+    expect M.release_source_handle(second_unicode.source_handle, unicode_owner) to be yes
+    expect M.release_source_handle(first.source_handle, "a|b") to be yes
+    expect M.release_source_handle(second.source_handle, "a|b") to be yes
+end
