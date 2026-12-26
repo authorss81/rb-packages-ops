@@ -1,0 +1,226 @@
+// Regression coverage for the Slice 3 review findings: bounded custom-pattern
+// matching, merge/vocabulary budgets, anchor semantics, real tiktoken reference
+// vectors, explicit byte-level overrides, and fail-closed public validation.
+
+test "custom pattern validation rejects catastrophic and misplaced-anchor shapes"
+    import ai_tiktoken to T
+    set bad_patterns to ["(a|aa)+", "(a+)+", "(a*)*", "(a)\\1", "(?=a)", "(a)\\2", "a^b", "a$b", "a{" + "10001}", "(a{" + "1,10001})"]
+    for each bad_pattern in bad_patterns
+        set rejected to no
+        try
+            T.split_pattern("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", bad_pattern, {mode: "match"})
+        catch problem
+            set rejected to yes
+        end
+        expect rejected to be yes
+    end
+    set malformed to ["(", "[", "\\", "a{", "(?:"]
+    for each raw_pattern in malformed
+        set rejected to no
+        try
+            T.encode_bpe("abc", nothing, [], {pattern: raw_pattern})
+        catch problem
+            set rejected to yes
+        end
+        expect rejected to be yes
+    end
+end
+
+test "custom patterns are bounded by a per-match character budget"
+    import ai_tiktoken to T
+    set unit to ""
+    set i to 0
+    while i < 1000
+        set unit to unit + "a"
+        set i to i + 1
+    end
+    set parts to []
+    set j to 0
+    while j < 101
+        append("parts", unit)
+        set j to j + 1
+    end
+    set body to join(parts, "")
+    expect length(body) > 100000 to be yes
+    set match_rejected to no
+    try
+        T.split_pattern(body, "[a-z]+", {mode: "match"})
+    catch problem
+        set match_rejected to yes
+    end
+    expect match_rejected to be yes
+    set split_rejected to no
+    try
+        T.split_pattern(body, "[a-z]+", {mode: "split"})
+    catch problem
+        set split_rejected to yes
+    end
+    expect split_rejected to be yes
+    // The built-in GPT-2 path is a linear scan, so long default-pattern input
+    // remains valid and does not depend on the custom-regex budget.
+    expect T.split_pattern("a  b") to be ["a", " ", " b"]
+end
+
+test "vocabulary and merge tables have hard size budgets"
+    import ai_tiktoken to T
+    set huge_vocab to []
+    set i to 0
+    while i < 250001
+        append("huge_vocab", 0)
+        set i to i + 1
+    end
+    set vocab_rejected to no
+    try
+        T.encode_bpe("a", huge_vocab, [])
+    catch problem
+        set vocab_rejected to yes
+    end
+    expect vocab_rejected to be yes
+    set huge_merges to []
+    set j to 0
+    while j < 250001
+        append("huge_merges", "a b")
+        set j to j + 1
+    end
+    set merges_rejected to no
+    try
+        T.encode_bpe("a", {a: 0}, huge_merges)
+    catch problem
+        set merges_rejected to yes
+    end
+    expect merges_rejected to be yes
+end
+
+test "anchored patterns only match at absolute input start"
+    import ai_tiktoken to T
+    expect T.split_pattern("abab", "^ab", {mode: "match"}) to be ["ab"]
+    expect T.split_pattern("abab", "\\Aab", {mode: "match"}) to be ["ab"]
+    expect T.split_pattern("xabab", "\\Aab", {mode: "match"}) to be []
+    expect T.split_pattern("abab", "^ab") to be ["ab"]
+    expect T.split_pattern("abc", "^", {mode: "match"}) to be []
+    expect T.split_pattern("abc", "\\b", {mode: "match"}) to be []
+    expect T.split_pattern("baa", "a*", {mode: "match"}) to be ["aa"]
+    expect T.split_pattern("abc", "x?", {mode: "match"}) to be []
+end
+
+test "gpt2 pre-tokenization matches reference whitespace-carry vectors"
+    import ai_tiktoken to T
+    expect T.split_pattern("a\r\n\r\nb") to be ["a", "\r\n\r", "\n", "b"]
+    expect T.split_pattern("a \u00a0 b") to be ["a", " \u00a0", " b"]
+    expect T.split_pattern("we're  they'll") to be ["we", "'re", " ", " they", "'ll"]
+    expect T.split_pattern("a  \t\r\n b") to be ["a", "  \t\r\n", " b"]
+    expect T.split_pattern("a\u0085b") to be ["a", "\u0085", "b"]
+    expect T.split_pattern("a\u1680b") to be ["a", "\u1680", "b"]
+    expect T.split_pattern("a\u2000\u2001b") to be ["a", "\u2000", "\u2001", "b"]
+    expect T.split_pattern("a\u202fb") to be ["a", "\u202f", "b"]
+    expect T.split_pattern("a\u205fb") to be ["a", "\u205f", "b"]
+    expect T.split_pattern("x\u2003\u2003y") to be ["x", "\u2003", "\u2003", "y"]
+    expect T.split_pattern("  \u00a0  ") to be ["  \u00a0  "]
+    expect T.split_pattern("a\u000b\u000cb") to be ["a", "\u000b", "\u000c", "b"]
+end
+
+test "byte-level mode can be selected explicitly and ignores vocabulary heuristics"
+    import ai_tiktoken to T
+    set plain_vocab to ["a", "b", "ab"]
+    // A three-token vocabulary is not auto-detected as byte level.
+    expect T.encode_bpe("ab", plain_vocab, [["a", "b"]], {split: no, byte_level: no}) to be [2]
+    // Explicit byte-level mode maps the piece to its 256-symbol alphabet first.
+    set byte_vocab to []
+    set b to 0
+    while b < 256
+        append("byte_vocab", T.decode_bpe([b], nothing, {byte_level: no}))
+        set b to b + 1
+    end
+    append("byte_vocab", "ab")
+    set ab_id to length(byte_vocab) - 1
+    set merges to [["a", "b"]]
+    expect T.encode_bpe("ab", byte_vocab, merges, {split: no, byte_level: yes}) to be [ab_id]
+    expect T.decode_bpe([ab_id], byte_vocab, {byte_level: yes}) to be "ab"
+    expect T.decode_bpe([ab_id], byte_vocab, {byte_level: no}) to be "ab"
+end
+
+test "public validation fails closed for hostile ids and option shapes"
+    import ai_tiktoken to T
+    set hostile_vocab to [["a", 9007199254740992], ["b", -1], ["c", 1.5], ["d", "not-an-id"], ["e", yes]]
+    for each entry in hostile_vocab
+        set rejected to no
+        try
+            T.encode_bpe("a", [entry], [])
+        catch problem
+            set rejected to yes
+        end
+        expect rejected to be yes
+    end
+    set rejects to 0
+    set calls to [
+        "bad_options",
+        "bad_split",
+        "bad_mode",
+        "bad_pattern"
+    ]
+    for each call_name in calls
+        set rejected to no
+        try
+            if call_name is "bad_options" then
+                T.count_tokens([1], nothing, [], 5)
+            else if call_name is "bad_split" then
+                T.count_tokens([1], nothing, [], {split: "no"})
+            else if call_name is "bad_mode" then
+                T.split_pattern("abc", "b", {mode: "bogus"})
+            else
+                T.split_pattern("abc", "[", {mode: "match"})
+            end
+        catch problem
+            set rejected to yes
+        end
+        if rejected is yes then
+            set rejects to rejects + 1
+        end
+    end
+    expect rejects to be length(calls)
+    expect T.encode_bpe("hello") to be [104, 101, 108, 108, 111]
+end
+
+test "escaped character-class overlap is rejected as unsafe sequential quantifiers"
+    import ai_tiktoken to T
+    set unsafe to ["\\w+\\d+", "\\w?\\pL?", "\\d+\\w+", "\\s+\\w+", "\\pL+\\pN+", "\\w+\\p{" + "Lu}+"]
+    for each bad in unsafe
+        set split_rejected to no
+        set encode_rejected to no
+        try
+            T.split_pattern("abc123", bad, {mode: "match"})
+        catch problem
+            set split_rejected to yes
+        end
+        try
+            T.encode_bpe("a1", nothing, [], {pattern: bad})
+        catch problem
+            set encode_rejected to yes
+        end
+        expect split_rejected to be yes
+        expect encode_rejected to be yes
+    end
+    expect T.split_pattern("a  b", "\\s{2,}") to be ["a", "b"]
+end
+
+test "quadratic merge text work is refused by a cumulative character budget"
+    import ai_tiktoken to T
+    set vocab to ["a"]
+    set merges to []
+    set current to "a"
+    set i to 0
+    while i < 3800
+        set next to current + "b"
+        append("vocab", next)
+        append("merges", [current, "b"])
+        set current to next
+        set i to i + 1
+    end
+    set message to ""
+    try
+        T.encode_bpe(current, vocab, merges, {split: no, byte_level: no})
+    catch error of Runtime failure
+        set message to failure.message
+    end
+    expect contains(message, "ai_tiktoken: merge text exceeded the maximum cumulative character budget") to be yes
+end
