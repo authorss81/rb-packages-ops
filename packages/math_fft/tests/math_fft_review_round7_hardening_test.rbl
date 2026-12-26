@@ -1,0 +1,251 @@
+// Round 7 review hardening tests for math_fft.
+//
+// Covers capability-bound key budgets (no forged activation or stale-state
+// DoS), bounded monotonic clock validation (no future-timestamp poison),
+// self-validating internal fast paths, and single-flight claim verification.
+
+test "round7 review: key budget activation requires a live invocation token and stale budgets self-heal"
+    import math_fft to F
+    // Forged owner text (length >= 16) with no live claim must be rejected and
+    // must not install any module-global budget state.
+    set forged to "forged-forged-forged-forged"
+    set rejected to no
+    try
+        F._fft_key_budget_begin(forged)
+    catch error of Runtime failure
+        set rejected to yes
+        expect contains(failure.message, "math_fft:") to be yes
+        expect contains(failure.message, "record key inspection budget") to be yes
+    end
+    expect rejected to be yes
+    expect F._fft_key_budget_snapshot() is nothing to be yes
+    expect F.fft([1])[0].real to be 1
+    // Short and non-text owners are rejected as before.
+    set short_rejected to no
+    try
+        F._fft_key_budget_begin("short")
+    catch error of Runtime failure
+        set short_rejected to yes
+        expect contains(failure.message, "record key inspection budget") to be yes
+    end
+    expect short_rejected to be yes
+    expect F.fft_shift([1, 2]) to be [2, 1]
+    // A stale budget owned by a claim that was already released must not wedge
+    // the next public invocation: the public entry reclaims it.
+    set token_rejected to no
+    try
+        set token to F._fft_busy_claim("budget owner")
+    catch error of Runtime failure
+        set token_rejected to yes
+        expect contains(failure.message, "internal-only") to be yes
+    end
+    expect token_rejected to be yes
+    set token to nothing
+    expect F._fft_key_budget_begin(token) to be yes
+    expect is_record(F._fft_key_budget_snapshot()) to be yes
+    expect F._fft_busy_unclaim(token) to be yes
+    expect is_record(F._fft_key_budget_snapshot()) to be yes
+    expect F.fft([2])[0].real to be 2
+    expect F.ifft([3])[0].real to be 3
+    expect F.fft_shift([1, 2]) to be [2, 1]
+    expect F.magnitude_spectrum([3, 4]) to be [7, 1]
+    // A scope owner opened and never closed is also reclaimed cleanly.
+    set open_scope to F._fft_key_budget_begin_scoped()
+    expect open_scope.owned is yes to be yes
+    expect F.fft([4])[0].real to be 4
+    expect F._fft_key_budget_snapshot() is nothing to be yes
+end
+
+test "round7 review: forged future clock timestamps cannot poison the monotonic marker"
+    import math_fft to F
+    set baseline to F._fft_now_seconds()
+    expect is_number(baseline) to be yes
+    // Huge finite timestamps are rejected before the shared marker advances.
+    set poisons to [{seconds: 1e308, nanoseconds: 0}, {seconds: 1000000000000000, nanoseconds: 0}, {seconds: 1000000000000, nanoseconds: 0}]
+    for each poison in poisons
+        set failed to no
+        try
+            set ignored to F._fft_monotonic_seconds_from(poison)
+        catch error of Runtime failure
+            set failed to yes
+            expect contains(failure.message, "math_fft:") to be yes
+            expect contains(failure.message, "clock") to be yes
+        end
+        expect failed to be yes
+        // Public entries keep working after each rejected poison.
+        expect F.fft([1])[0].real to be 1
+        expect F.ifft([2])[0].real to be 2
+        expect F.fft_shift([1, 2]) to be [2, 1]
+    end
+    // The marker stayed at a sane value: a near-future timestamp still works.
+    set after to F._fft_now_seconds()
+    expect after >= baseline to be yes
+    expect after < 10000000000000 to be yes
+    // Malformed timestamps still fail explicitly.
+    set malformed_failed to no
+    try
+        set ignored to F._fft_clock_seconds_from({seconds: 1e308, nanoseconds: 0})
+    catch error of Runtime failure
+        set malformed_failed to yes
+        expect contains(failure.message, "clock") to be yes
+    end
+    expect malformed_failed to be yes
+    expect F.magnitude_spectrum([3, 4]) to be [7, 1]
+end
+
+test "round7 review: validated fast paths self-enforce length, work, arity, and element shape"
+    import math_fft to F
+    // Direct path: quadratic work budget is enforced even when called directly.
+    set oversized to []
+    set index to 0
+    while index < 600
+        set oversized to push(oversized, {real: 1, imag: 0})
+        set index to index + 1
+    end
+    set work_rejected to no
+    try
+        set ignored to F._fft_direct_validated(oversized)
+    catch error of Runtime failure
+        set work_rejected to yes
+        expect contains(failure.message, "math_fft:") to be yes
+        expect contains(failure.message, "work budget exceeded") to be yes
+    end
+    expect work_rejected to be yes
+    // Direct path: global length cap applies even with small lists? Use an
+    // oversized list of plain records; the length check must fire first.
+    set huge to []
+    set index to 0
+    while index < 4097
+        set huge to push(huge, {real: 0, imag: 0})
+        set index to index + 1
+    end
+    set length_rejected to no
+    try
+        set ignored to F._fft_direct_validated(huge)
+    catch error of Runtime failure
+        set length_rejected to yes
+        expect contains(failure.message, "exceeds maximum supported length") to be yes
+    end
+    expect length_rejected to be yes
+    // Direct path: empty list and non-list inputs fail closed.
+    set empty_rejected to no
+    try
+        set ignored to F._fft_direct_validated([])
+    catch error of Runtime failure
+        set empty_rejected to yes
+        expect contains(failure.message, "must not be empty") to be yes
+    end
+    expect empty_rejected to be yes
+    set nonlist_rejected to no
+    try
+        set ignored to F._fft_direct_validated(5)
+    catch error of Runtime failure
+        set nonlist_rejected to yes
+        expect contains(failure.message, "must be a list") to be yes
+    end
+    expect nonlist_rejected to be yes
+    // Direct path: plain numbers are not silently accepted as complex records.
+    set element_rejected to no
+    try
+        set ignored to F._fft_direct_validated([1, 2, 3])
+    catch error of Runtime failure
+        set element_rejected to yes
+        expect contains(failure.message, "math_fft:") to be yes
+        expect contains(failure.message, "complex records") to be yes
+    end
+    expect element_rejected to be yes
+    // Radix-2 path: length cap, power-of-two, non-empty, and element shape.
+    set radix_huge to []
+    set index to 0
+    while index < 8192
+        set radix_huge to push(radix_huge, {real: 0, imag: 0})
+        set index to index + 1
+    end
+    set radix_length_rejected to no
+    try
+        set ignored to F._fft_radix2_validated(radix_huge)
+    catch error of Runtime failure
+        set radix_length_rejected to yes
+        expect contains(failure.message, "exceeds maximum supported length") to be yes
+    end
+    expect radix_length_rejected to be yes
+    set radix_pow2_rejected to no
+    try
+        set ignored to F._fft_radix2_validated([{real: 1, imag: 0}, {real: 2, imag: 0}, {real: 3, imag: 0}])
+    catch error of Runtime failure
+        set radix_pow2_rejected to yes
+        expect contains(failure.message, "power of two") to be yes
+    end
+    expect radix_pow2_rejected to be yes
+    set radix_empty_rejected to no
+    try
+        set ignored to F._fft_radix2_validated([])
+    catch error of Runtime failure
+        set radix_empty_rejected to yes
+        expect contains(failure.message, "power of two") to be yes
+    end
+    expect radix_empty_rejected to be yes
+    set radix_element_rejected to no
+    try
+        set ignored to F._fft_radix2_validated([1, 2, 3, 4])
+    catch error of Runtime failure
+        set radix_element_rejected to yes
+        expect contains(failure.message, "complex records") to be yes
+    end
+    expect radix_element_rejected to be yes
+    set radix_nonrecord_rejected to no
+    try
+        set ignored to F._fft_radix2_validated([{real: 1, imag: 0}, "bad"])
+    catch error of Runtime failure
+        set radix_nonrecord_rejected to yes
+        expect contains(failure.message, "complex records") to be yes
+    end
+    expect radix_nonrecord_rejected to be yes
+    // Valid direct and radix-2 inputs still produce the expected transforms.
+    set direct_out to F._fft_direct_validated([{real: 1, imag: 0}, {real: 2, imag: 0}, {real: 3, imag: 0}])
+    expect length(direct_out) to be 3
+    expect math.abs(direct_out[0].real - 6) < 0.000000001 to be yes
+    set radix_out to F._fft_radix2_validated([{real: 1, imag: 0}, {real: 2, imag: 0}])
+    expect length(radix_out) to be 2
+    expect math.abs(radix_out[0].real - 3) < 0.000000001 to be yes
+    expect math.abs(radix_out[1].real + 1) < 0.000000001 to be yes
+    // Public entry points remain usable afterwards.
+    expect F.fft([1, 2])[0].real > 2.999 to be yes
+    expect F.ifft(F.fft([1, 2]))[0].real > 0.999 to be yes
+end
+
+test "round7 review: single-flight claim verification rejects concurrent claims and forged ownership"
+    import math_fft to F
+    set token_rejected to no
+    try
+        set token to F._fft_busy_claim("concurrent probe")
+    catch error of Runtime failure
+        set token_rejected to yes
+        expect contains(failure.message, "internal-only") to be yes
+    end
+    expect token_rejected to be yes
+    expect F._fft_guard_snapshot() is "" to be yes
+    set now to F._fft_now_seconds()
+    // Direct claim helpers are sealed and never disclose or mint a live owner
+    // capability. A forged candidate cannot confirm ownership, and an attempt
+    // to install another claim fails closed before mutating shared state.
+    expect F._fft_guard_claim_confirm("forged-token-forged-token") to be no
+    expect F._fft_guard_claim_confirm(no) to be no
+    set second_rejected to no
+    try
+        set ignored to F._fft_busy_claim_at("concurrent probe", now, "fedcba9876543210")
+    catch error of Runtime failure
+        set second_rejected to yes
+        expect contains(failure.message, "internal-only") to be yes
+    end
+    expect second_rejected to be yes
+    expect F._fft_guard_snapshot() is "" to be yes
+    // Idle tokenless release is an inert no-op, and public entry points leave
+    // the single-flight guard free again.
+    expect F._fft_busy_unclaim(nothing) to be yes
+    expect F.fft([1])[0].real to be 1
+    expect F.ifft([2])[0].real to be 2
+    expect F.fft_shift([1, 2]) to be [2, 1]
+    expect F.magnitude_spectrum([3, 4]) to be [7, 1]
+    expect F._fft_guard_snapshot() is "" to be yes
+end
