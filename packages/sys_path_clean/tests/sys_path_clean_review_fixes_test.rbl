@@ -1,0 +1,226 @@
+// New review-slice coverage for sys_path_clean (pkg-sys-253):
+// strict-by-default Windows mode, platform-correct / fail-closed Io error
+// classification (ENOTDIR), parent-cancellation accounting, pre-resolve strict
+// component caps, and handle-based atomic confinement.
+test "review fixes: Windows mode is strict by default with explicit unsafe opt-out"
+    import sys_path_clean as P
+    set hostile to [
+        "C:\\CON",
+        "C:\\base\\NUL.txt",
+        "C:\\base\\file:stream",
+        "C:\\base\\foo.",
+        "C:\\base\\foo ",
+        "C:\\base\\bad*name",
+        "\\\\.\\pipe\\name",
+        "\\\\.\\PhysicalDrive0",
+        "\\\\?\\GLOBALROOT\\Device\\x"
+    ]
+    for each candidate in hostile
+        set default_safe to P.clean_path_safe(candidate, yes)
+        expect default_safe.ok to be no
+        expect default_safe.value to be nothing
+        expect default_safe.error.code to be "unsafe_component"
+        set record_safe to P.clean_path_safe(candidate, {windows: yes})
+        expect record_safe.ok to be no
+        expect record_safe.error.code to be "unsafe_component"
+        set text_safe to P.clean_path_safe(candidate, "windows")
+        expect text_safe.ok to be no
+        expect text_safe.error.code to be "unsafe_component"
+        set win32_safe to P.clean_path_safe(candidate, "win32")
+        expect win32_safe.ok to be no
+        expect win32_safe.error.code to be "unsafe_component"
+        for each method in ["clean_path", "split_path", "path_components", "is_absolute"]
+            set rejected to no
+            try
+                if method is "clean_path" then
+                    P.clean_path(candidate, yes)
+                else if method is "split_path" then
+                    P.split_path(candidate, yes)
+                else if method is "path_components" then
+                    P.path_components(candidate, yes)
+                else
+                    P.is_absolute(candidate, yes)
+                end
+            catch error of Runtime
+                set rejected to yes
+                expect contains(to_text(error.message), "[unsafe_component]") to be yes
+            end
+            expect rejected to be yes
+        end
+    end
+    // Explicit non-strict opt-out preserves the legacy lexical behavior.
+    set nonstrict to {windows: yes, strict_windows: no}
+    expect P.clean_path("C:\\base\\CON", nonstrict) to be "C:\\base\\CON"
+    expect P.clean_path("C:\\base\\file:stream", nonstrict) to be "C:\\base\\file:stream"
+    expect P.clean_path("\\\\.\\pipe\\name", nonstrict) to be "\\\\.\\pipe\\name"
+    expect P.is_absolute("\\\\.\\pipe\\name", nonstrict) to be yes
+    // Separator-inferred Windows mode is strict too.
+    set inferred to P.clean_path_safe("\\\\.\\pipe\\name", {separator: "\\"})
+    expect inferred.ok to be no
+    expect inferred.error.code to be "unsafe_component"
+    // allow_device opts in to device namespaces without weakening components.
+    set allow to {windows: yes, allow_device: yes}
+    expect P.clean_path_safe("\\\\.\\pipe\\name", allow).ok to be yes
+    set allowed_bad to P.clean_path_safe("\\\\.\\pipe\\bad*name", allow)
+    expect allowed_bad.ok to be no
+    expect allowed_bad.error.code to be "unsafe_component"
+end
+
+test "review fixes: platform-correct ENOENT classification and fail-closed ENOTDIR"
+    import sys_path_clean as P
+    import path
+    set root to to_text(path.realpath("tests/fixtures/containment_root"))
+    set is_windows to P._spc_host_windows()
+    expect P._spc_io_missing_message("path: No such file or directory (os error 2)") to be yes
+    expect P._spc_io_missing_message("path: Missing (os error 2)") to be yes
+    expect P._spc_io_missing_message("path: No such file or directory") to be yes
+    // POSIX ENOENT=2 only; 3 is ESRCH and must fail closed. Windows 3 is
+    // ERROR_PATH_NOT_FOUND only on a Windows host.
+    if is_windows then
+        expect P._spc_io_missing_message("path: The system cannot find the path specified. (os error 3)") to be yes
+        expect P._spc_io_missing_message("path: Cannot find the file specified") to be yes
+    else
+        expect P._spc_io_missing_message("path: No such process (os error 3)") to be no
+        expect P._spc_io_missing_message("path: The system cannot find the path specified. (os error 3)") to be no
+    end
+    // ENOTDIR (POSIX 20 / Windows 267) is never a lexical missing tail.
+    expect P._spc_io_missing_message("path: Not a directory (os error 20)") to be no
+    expect P._spc_io_missing_message("path: Not a directory") to be no
+    expect P._spc_io_missing_message("path: The directory name is invalid. (os error 267)") to be no
+    expect P._spc_io_missing_message("path: Permission denied (os error 13)") to be no
+    expect P._spc_io_missing_message("path: Too many levels of symbolic links (os error 40)") to be no
+    // A child below a regular file is impossible and must fail closed.
+    expect P._spc_lstat_status(root + "/inside/file.txt/child.txt").status to be "error"
+    set enotdir to P.canonical_path_within("inside/file.txt/child.txt", root)
+    expect enotdir.ok to be no
+    expect enotdir.value to be nothing
+    expect enotdir.error.code to be "outside_root"
+    expect P.canonical_within_root("inside/file.txt/child.txt", root) to be no
+    set enotdir_deep to P.canonical_path_within("inside/file.txt/a/b/c", root)
+    expect enotdir_deep.ok to be no
+    expect enotdir_deep.error.code to be "outside_root"
+    // Missing tails under real directories remain allowed.
+    set missing_ok to P.canonical_path_within("inside/missing/deep/file.txt", root)
+    expect missing_ok.ok to be yes
+    expect missing_ok.value to be root + "/inside/missing/deep/file.txt"
+end
+
+test "review fixes: parent cancellations spend no dotdot budget"
+    import sys_path_clean as P
+    set pairs to []
+    repeat 100001 times
+        append("pairs", "a/..")
+    end
+    set cancelled to text.join(pairs, "/")
+    expect length(cancelled) <= 8388608 to be yes
+    expect P.clean_path(cancelled) to be "."
+    expect P.path_components(cancelled) to be []
+    expect P.is_absolute(cancelled) to be no
+    // A surviving relative parent still spends budget and fails at the cap.
+    set parents to []
+    repeat 100001 times
+        append("parents", "..")
+    end
+    set deep to text.join(parents, "/")
+    expect P.clean_path_safe(deep).error.code to be "dotdot_limit"
+    // Mixed cancellations followed by real surviving parents still count only
+    // the surviving parents.
+    set mixed to cancelled + "/.."
+    expect P.clean_path(mixed) to be ".."
+    set mixed_safe to P.clean_path_safe("a/.." + "/" + deep)
+    expect mixed_safe.ok to be no
+    expect mixed_safe.error.code to be "dotdot_limit"
+end
+
+test "review fixes: strict Windows component cap is enforced before resolution"
+    import sys_path_clean as P
+    set over_parts to []
+    repeat 65537 times
+        append("over_parts", "a")
+    end
+    set over_path to "C:\\" + text.join(over_parts, "\\")
+    set over_safe to P.clean_path_safe(over_path, yes)
+    expect over_safe.ok to be no
+    expect over_safe.value to be nothing
+    expect over_safe.error.code to be "component_limit"
+    expect contains(to_text(over_safe.error.message), "65536") to be yes
+    set over_split to no
+    try
+        P.split_path(over_path, yes)
+    catch error of Runtime
+        set over_split to yes
+        expect contains(to_text(error.message), "[component_limit]") to be yes
+    end
+    expect over_split to be yes
+    // Even cancelled components are rejected before parsing/resolution allocates
+    // a strict-Windows working stack.
+    set cancelled_parts to []
+    repeat 70000 times
+        append("cancelled_parts", "a/..")
+    end
+    set cancelled_path to "C:\\" + text.join(cancelled_parts, "\\")
+    set cancelled_safe to P.clean_path_safe(cancelled_path, yes)
+    expect cancelled_safe.ok to be no
+    expect cancelled_safe.error.code to be "component_limit"
+    // Explicit non-strict opt-out keeps the 1,000,000-component ceiling and
+    // resolves the same benign cancellations.
+    set nonstrict to {windows: yes, strict_windows: no}
+    expect P.clean_path(cancelled_path, nonstrict) to be "C:\\"
+end
+
+test "review fixes: open_path_within pins and verifies the opened handle"
+    import sys_path_clean as P
+    import path
+    import files as F
+    set root to to_text(path.realpath("tests/fixtures/containment_root"))
+    set opened to P.open_path_within("inside/file.txt", root)
+    expect opened.ok to be yes
+    expect opened.value to be root + "/inside/file.txt"
+    expect opened.error to be nothing
+    expect is_text(opened.fd_path) to be yes
+    expect path.same_file(opened.fd_path, opened.value) to be yes
+    expect to_text(F.next_line(opened.handle)) to be "inside"
+    F.close(opened.handle)
+    // Escape and missing/non-regular paths fail closed without leaking handles.
+    set escaped to P.open_path_within("escape_dir/secret.txt", root)
+    expect escaped.ok to be no
+    expect escaped.error.code to be "outside_root"
+    set missing to P.open_path_within("inside/missing.txt", root)
+    expect missing.ok to be no
+    expect missing.error.code to be "outside_root"
+    set directory to P.open_path_within("inside", root)
+    expect directory.ok to be no
+    expect directory.error.code to be "not_regular_file"
+    // Symlink swap after open cannot redirect the pinned handle; a fresh open
+    // through the swapped link is rejected.
+    set link_abs to root + "/swap_link"
+    set escape_abs to root + "/swap_escape"
+    set backup_abs to root + "/swap_backup"
+    set pinned to P.open_path_within("swap_link/file.txt", root)
+    expect pinned.ok to be yes
+    expect pinned.value to be root + "/inside/file.txt"
+    try
+        F.rename(link_abs, backup_abs)
+        F.rename(escape_abs, link_abs)
+        expect path.same_file(pinned.fd_path, root + "/inside/file.txt") to be yes
+        expect path.same_file(pinned.fd_path, link_abs + "/secret.txt") to be no
+        set after_swap to P.open_path_within("swap_link/file.txt", root)
+        expect after_swap.ok to be no
+        expect after_swap.error.code to be "outside_root"
+        // The pinned descriptor still reads the original inode.
+        expect to_text(F.next_line(pinned.handle)) to be "inside"
+    finally
+        try
+            F.close(pinned.handle)
+        catch close_problem
+            set close_problem to nothing
+        end
+        F.rename(link_abs, escape_abs)
+        F.rename(backup_abs, link_abs)
+    end
+    // Alias and option validation behave like other structured result APIs.
+    expect P.open_within_root("inside/file.txt", root).ok to be yes
+    set bad_option to P.open_path_within("inside/file.txt", root, {windows: 1})
+    expect bad_option.ok to be no
+    expect bad_option.error.code to be "invalid_option"
+end
