@@ -1,0 +1,199 @@
+// Focused regression coverage for the four package-130 review MAJOR findings:
+// caller-level quota independent of key material, bounded expiring unkeyed
+// revocation tombstones, authenticated/redacted registry stats, and result APIs
+// converting runtime failures into typed records.
+
+test "major fixes: caller quota caps all keys sharing a caller label"
+    import crypto_blake3 to B
+    set limits to B.blake3_limits()
+    expect limits.key_caller_quota to be 64
+    expect limits.key_caller_quota to be limits.key_principal_quota
+    set key_a to "whats the Elvish word for friend"
+    set key_b to "abcdefghijklmnopqrstuvwxyz012345"
+    set key_c to "0123456789abcdefghijklmnopqrstuv"
+    set shared_owner to "caller-quota-shared"
+    set handles to []
+    set index to 0
+    while index < 32
+        set handles to push(handles, B.blake3_keyed_init_with_policy(key_a, shared_owner, 300))
+        set handles to push(handles, B.blake3_keyed_init_with_policy(key_b, shared_owner, 300))
+        set index to index + 1
+    end
+    // Both key principals are individually below their per-principal quota,
+    // yet the shared caller bucket is full across all key material.
+    set caught to no
+    set message to ""
+    try
+        B.blake3_keyed_init_with_policy(key_c, shared_owner, 300)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "key_caller_limit") to be yes
+    expect B.blake3_xof_result(handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(handles[63], 1).ok to be yes
+    // A distinct caller label has an independent quota even for the same key.
+    set other to B.blake3_keyed_init_with_policy(key_a, "caller-quota-other", 300)
+    expect B.blake3_xof_result(other, 1).ok to be yes
+    // Invalidation frees exactly one caller slot without evicting anything.
+    B.blake3_invalidate(handles[0])
+    expect B.blake3_xof_result(handles[0], 1).kind to be "invalid_state"
+    set replacement to B.blake3_keyed_init_with_policy(key_c, shared_owner, 300)
+    expect B.blake3_xof_result(replacement, 1).ok to be yes
+    expect B.blake3_xof_result(handles[1], 1).ok to be yes
+    expect B.blake3_xof_result(handles[63], 1).ok to be yes
+    expect B.blake3_registry_stats(shared_owner, key_c).handles to be 64
+    expect B.blake3_registry_stats(shared_owner, key_c).owners to be 3
+    B.blake3_invalidate(replacement)
+    B.blake3_invalidate(other)
+end
+
+test "major fixes: registry stats are authenticated, live-principal bound, and redacted"
+    import crypto_blake3 to B
+    set key_a to "whats the Elvish word for friend"
+    set key_b to "abcdefghijklmnopqrstuvwxyz012345"
+    set key_none to "0123456789abcdefghijklmnopqrstuv"
+    set owner_a to "stats-owner-a"
+    set owner_b to "stats-owner-b"
+    set state_a to B.blake3_keyed_init_owned(key_a, owner_a)
+    set state_b to B.blake3_keyed_init_owned(key_b, owner_b)
+    // Unauthenticated diagnostics never expose live counts.
+    expect B.blake3_registry_stats().handles to be 0
+    expect B.blake3_registry_stats().owners to be 0
+    expect B.blake3_registry_stats(owner_a).handles to be 0
+    expect B.blake3_registry_stats(owner_a).owners to be 0
+    // An arbitrary key without live handles gets zero, not global counts.
+    expect B.blake3_registry_stats(nothing, key_none).handles to be 0
+    expect B.blake3_registry_stats(owner_a, key_none).handles to be 0
+    // Live key auth sees global counts and only its own owner label scope.
+    expect B.blake3_registry_stats(nothing, key_a).handles to be 2
+    expect B.blake3_registry_stats(nothing, key_a).owners to be 2
+    expect B.blake3_registry_stats(owner_a, key_a).handles to be 1
+    expect B.blake3_registry_stats(owner_a, key_a).owners to be 1
+    expect B.blake3_registry_stats(owner_b, key_a).handles to be 0
+    expect B.blake3_registry_stats(owner_b, key_a).owners to be 0
+    // Live state records also authorize, scoped to the state's principal.
+    expect B.blake3_registry_stats(owner_a, state_a).handles to be 1
+    expect B.blake3_registry_stats(owner_b, state_a).handles to be 0
+    // Derive-key state records authorize and own a distinct principal.
+    set derived to B.blake3_derive_key_init_owned("major-fixes-context", owner_a)
+    expect B.blake3_registry_stats(owner_a, derived).handles to be 2
+    expect B.blake3_registry_stats(owner_a, derived).owners to be 2
+    expect B.blake3_registry_stats(owner_a, derived).owners to be 2
+    // Invalid/malformed or non-live credentials fail closed.
+    set bad_creds to ["short", 42, [], {}]
+    set index to 0
+    while index < length(bad_creds)
+        set caught to no
+        set message to ""
+        try
+            B.blake3_registry_stats(owner_a, bad_creds[index])
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "unauthorized") to be yes
+        set index to index + 1
+    end
+    set unkeyed_auth to B.blake3_init()
+    set caught_unkeyed to no
+    try
+        B.blake3_registry_stats(owner_a, unkeyed_auth)
+    catch error of Runtime failure
+        set caught_unkeyed to yes
+    end
+    expect caught_unkeyed to be yes
+    // Malformed owner syntax still fails closed before redaction.
+    set caught_owner to no
+    set owner_msg to ""
+    try
+        B.blake3_registry_stats("ctx:forbidden")
+    catch error of Runtime failure
+        set caught_owner to yes
+        set owner_msg to to_text(failure.message)
+    end
+    expect caught_owner to be yes
+    expect contains(owner_msg, "invalid_owner") to be yes
+    B.blake3_invalidate(state_a)
+    B.blake3_invalidate(state_b)
+    B.blake3_invalidate(derived)
+    B.blake3_invalidate(unkeyed_auth)
+end
+
+test "major fixes: result APIs convert runtime failures into typed records"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set state to B.blake3_update(B.blake3_init(), "abc")
+    set seal to state.seal
+    set tampered_seal to chain([(seal[0] + 1) % 4294967296], skip(seal, 1))
+    set tampered to {kind: state.kind, key_token: state.key_token, chunk_counter_low: state.chunk_counter_low, chunk_counter_high: state.chunk_counter_high, cv_stack: state.cv_stack, buffer: state.buffer, seal: tampered_seal}
+    expect B.blake3_update_result(nothing, "data").kind to be "invalid_state"
+    set bad_records to [{kind: "blake3_state"}, tampered]
+    set index to 0
+    while index < length(bad_records)
+        set update_r to B.blake3_update_result(bad_records[index], "data")
+        expect update_r.ok to be no
+        expect update_r.kind to be "invalid_state"
+        expect update_r.detail is not "" to be yes
+        expect update_r.bytes to be []
+        set xof_r to B.blake3_xof_result(bad_records[index], 1)
+        expect xof_r.ok to be no
+        expect xof_r.kind to be "invalid_state"
+        expect xof_r.detail is not "" to be yes
+        expect xof_r.bytes to be []
+        set index to index + 1
+    end
+    // Data/key/length failures stay typed and never escape as Runtime errors.
+    expect B.blake3_xof_result(nothing, 1).kind to be "invalid_data"
+    expect B.blake3_xof_result("abc", -1).kind to be "invalid_output_length"
+    expect B.blake3_xof_result("abc", B.blake3_limits().max_output_bytes + 1).kind to be "unsupported_range"
+    expect B.blake3_keyed_xof_result("short", "abc", 8).kind to be "invalid_key"
+    expect B.blake3_keyed_xof_result(key, [256], 8).kind to be "invalid_byte"
+    expect B.blake3_keyed_xof_result(key, "abc", -1).kind to be "invalid_output_length"
+    // Valid result paths remain intact after the wrappers.
+    set ok_update to B.blake3_update_result(state, "def")
+    expect ok_update.ok to be yes
+    expect ok_update.bytes is not nothing to be yes
+    expect B.blake3_xof_result("abc", 16).ok to be yes
+    expect length(B.blake3_keyed_xof_result(key, "abc", 16).bytes) to be 16
+    // Throwing APIs still fail closed on malformed state.
+    set caught to no
+    try
+        B.blake3_update(tampered, "x")
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    B.blake3_invalidate(state)
+end
+
+test "major fixes: unkeyed token timestamp contract and bounded revocation TTL"
+    import crypto_blake3 to B
+    set limits to B.blake3_limits()
+    expect limits.unkeyed_revocation_ttl_seconds to be 300
+    expect limits.unkeyed_revoked_max to be 1024
+    set state to B.blake3_update(B.blake3_init(), "abc")
+    set parts to text.split(state.key_token, ":")
+    expect length(parts) to be 5
+    expect parts[0] to be "u"
+    set epoch to to_number(parts[1])
+    expect epoch >= 0 to be yes
+    set serial to to_number(parts[3])
+    expect serial >= 0 to be yes
+    set born_ms to to_number(parts[4])
+    expect born_ms > 0 to be yes
+    // A malformed timestamp is rejected fail-closed by result APIs.
+    set bad_token to "u:0:550e8400-e29b-41d4-a716-446655440000:0:notanumber"
+    set forged to {kind: state.kind, key_token: bad_token, chunk_counter_low: state.chunk_counter_low, chunk_counter_high: state.chunk_counter_high, cv_stack: state.cv_stack, buffer: state.buffer, seal: state.seal}
+    expect B.blake3_xof_result(forged, 1).kind to be "invalid_state"
+    // Revoking one lineage leaves fresh unkeyed states usable and distinct.
+    set fresh to B.blake3_update(B.blake3_init(), "fresh")
+    expect B.blake3_xof_result(fresh, 1).ok to be yes
+    B.blake3_invalidate(state)
+    expect B.blake3_xof_result(state, 1).kind to be "invalid_state"
+    expect B.blake3_xof_result(fresh, 1).ok to be yes
+    expect hex.encode(B.blake3_finalize(fresh)) to be B.blake3_hex("fresh")
+    B.blake3_invalidate(fresh)
+end
