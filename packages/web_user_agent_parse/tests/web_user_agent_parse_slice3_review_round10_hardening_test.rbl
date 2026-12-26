@@ -1,0 +1,122 @@
+// Review round 10 hardening: fail-closed non-text path segments and explicit
+// CSV/logfmt quoting helpers for structured-log delimiter injection payloads.
+
+test "slice3 review10: safe_path_segment fails closed for every non-text input"
+    import web_user_agent_parse as U
+    set invalid_inputs to [
+        nothing, 0, 1, 42, -7, 3.5, yes, no,
+        [], [".."], [1, "a"], {path: "CON"}, {a: {b: 1}}
+    ]
+    for each bad in invalid_inputs
+        set safe to U.safe_path_segment(bad)
+        expect safe to be "_"
+        expect length(safe) > 0 to be yes
+        expect text.contains(safe, "/") to be no
+        expect text.contains(safe, bytes.text([92])) to be no
+        expect text.contains(safe, "..") to be no
+    end
+
+    // Concatenating a directory and a non-text segment must never yield a
+    // trailing separator or an empty parent component.
+    expect "dir/" + U.safe_path_segment(nothing) to be "dir/_"
+    expect "dir/" + U.safe_path_segment({path: ".."}) to be "dir/_"
+    expect "dir/" + U.safe_path_segment([]) to be "dir/_"
+
+    // Non-finite numbers: current hosts reject construction, but if a host can
+    // materialize NaN it must still fail closed to a non-empty safe segment.
+    set nan_handled to no
+    try
+        set nan_value to to_number("NaN")
+        expect is_text(nan_value) to be no
+        expect U.safe_path_segment(nan_value) to be "_"
+        set nan_handled to yes
+    catch problem
+        set nan_handled to yes
+    end
+    expect nan_handled to be yes
+end
+
+test "slice3 review10: csv_quote neutralizes CSV delimiter and quote injection"
+    import web_user_agent_parse as U
+    set quote_char to bytes.text([34])
+    set payload to "Chrome/120,role=admin;user=root:pass=" + quote_char + "x" + quote_char
+    set quoted to U.csv_quote(payload)
+    expect starts_with(quoted, quote_char) to be yes
+    expect ends_with(quoted, quote_char) to be yes
+    // Escaped payload: every embedded quote is doubled and the whole field is
+    // wrapped once, so commas in the UA remain inside a single CSV field.
+    set expected to quote_char + "Chrome/120,role=admin;user=root:pass=" + quote_char + quote_char + "x" + quote_char + quote_char + quote_char
+    expect quoted to be expected
+
+    // Parser raw echo fields preserve readable UA delimiters by design; the
+    // dedicated helper makes them safe to serialize as one CSV field.
+    set ua to "Chrome/120.0,role=admin;user=root key=val:1"
+    set parsed to U.parse_user_agent(ua)
+    expect parsed.raw to be ua
+    set raw_quoted to U.csv_quote(parsed.raw)
+    expect raw_quoted to be quote_char + ua + quote_char
+    for each field in [parsed.user_agent, parsed.ua, parsed.raw, parsed.string]
+        set field_quoted to U.csv_quote(field)
+        expect starts_with(field_quoted, quote_char) to be yes
+        expect ends_with(field_quoted, quote_char) to be yes
+        expect length(field_quoted) to be length(field) + 2
+    end
+
+    // Controls/line breaks cannot split a CSV record even inside quotes.
+    set multiline to "a" + bytes.text([10]) + "b" + bytes.text([13]) + "c," + quote_char + "d"
+    set safe_csv to U.csv_quote(multiline)
+    expect text.contains(safe_csv, bytes.text([10])) to be no
+    expect text.contains(safe_csv, bytes.text([13])) to be no
+    expect safe_csv to be quote_char + "a b c," + quote_char + quote_char + "d" + quote_char
+    expect U.csv_quote(nothing) to be quote_char + quote_char
+    expect U.csv_quote(42) to be quote_char + quote_char
+end
+
+test "slice3 review10: logfmt_quote neutralizes quotes, backslashes, and key=value injection"
+    import web_user_agent_parse as U
+    set quote_char to bytes.text([34])
+    set backslash to bytes.text([92])
+    set payload to "Chrome/120" + quote_char + " level=info user=root,role=admin:"
+    set quoted to U.logfmt_quote(payload)
+    set expected to quote_char + "Chrome/120" + backslash + quote_char + " level=info user=root,role=admin:" + quote_char
+    expect quoted to be expected
+
+    // Backslashes are escaped before quotes so a trailing backslash cannot
+    // escape the closing delimiter and smuggle a following key=value pair.
+    set slash_payload to "a" + backslash + "b" + quote_char + "c"
+    set slash_expected to quote_char + "a" + backslash + backslash + "b" + backslash + quote_char + "c" + quote_char
+    expect U.logfmt_quote(slash_payload) to be slash_expected
+
+    set ua to "Chrome/120.0;level=info,user=root key=value"
+    set parsed to U.parse_user_agent(ua)
+    expect parsed.ua to be ua
+    set log_line to "ua=" + U.logfmt_quote(parsed.ua) + " status=200"
+    expect log_line to be "ua=" + quote_char + ua + quote_char + " status=200"
+
+    // CR/LF/HTAB and invisible Unicode are neutralized before quoting.
+    set hidden to "x" + bytes.text([9]) + "y" + bytes.text([10]) + "z" + bytes.text([13]) + bytes.text([226, 128, 174]) + " level=forged"
+    set safe_logfmt to U.logfmt_quote(hidden)
+    expect text.contains(safe_logfmt, bytes.text([9])) to be no
+    expect text.contains(safe_logfmt, bytes.text([10])) to be no
+    expect text.contains(safe_logfmt, bytes.text([13])) to be no
+    expect text.contains(safe_logfmt, bytes.text([226, 128, 174])) to be no
+    expect safe_logfmt to be quote_char + "x y z   level=forged" + quote_char
+    expect U.logfmt_quote(nothing) to be quote_char + quote_char
+    expect U.logfmt_quote(42) to be quote_char + quote_char
+
+    // Both helpers bound oversized inputs to the same 16 KiB raw cap.
+    to wua3_r10_repeat(value, count)
+        set wua3_r10_out to ""
+        set wua3_r10_i to 0
+        while wua3_r10_i < count
+            set wua3_r10_out to wua3_r10_out + value
+            set wua3_r10_i to wua3_r10_i + 1
+        end
+        give back wua3_r10_out
+    end
+    set huge to wua3_r10_repeat("a", 20000)
+    set huge_csv to U.csv_quote(huge)
+    set huge_logfmt to U.logfmt_quote(huge)
+    expect length(bytes.from_text(huge_csv)) <= 16384 to be yes
+    expect length(bytes.from_text(huge_logfmt)) <= 16384 to be yes
+end
