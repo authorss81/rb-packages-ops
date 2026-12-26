@@ -1,0 +1,250 @@
+// Slice 15 adversarial review hardening:
+// - 8-digit/16-digit decimal-vs-hex round trips and false-accept rejection;
+// - public streaming API as a token oracle (documented non-authentication
+//   boundary) with no adversarial integrity claim;
+// - very wide records validated by fixed-field reads rather than keys();
+// - hostile decimal expressions bounded before any decimal.to_text expansion;
+// - package-prefixed fail-closed errors across malformed states/expectations.
+test "slice15 review: decimal and hexadecimal expectations have unambiguous round trips"
+    import crypto_crc32_checksum to C
+    // Adler-32("abc") is decimal 38600999 and hex 0x024d0127.
+    expect C.adler32("abc") to be 38600999
+    expect C.verify_checksum("abc", "38600999", "adler32") to be yes
+    expect C.verify_checksum("abc", "0038600999", "adler32") to be yes
+    expect C.verify_checksum("abc", "0x24d0127", "adler32") to be yes
+    expect C.verify_checksum("abc", "0x38600999", "adler32") to be no
+    expect C.verify_checksum("abc", "38600999", "adler") to be yes
+
+    // 8-digit all-decimal and all-digit hex values remain distinct bases.
+    set dec_data to [120, 120, 29, 240, 161]
+    set hex_data to [120, 188, 204, 209, 167]
+    expect C.crc32_ieee(dec_data) to be 10000000
+    expect C.crc32_verify(dec_data, "10000000") to be yes
+    expect C.crc32_verify(dec_data, "00010000000") to be yes
+    expect C.crc32_verify(dec_data, "0x10000000") to be no
+    expect C.crc32_ieee(hex_data) to be 268435456
+    expect C.crc32_verify(hex_data, "10000000") to be no
+    expect C.crc32_verify(hex_data, "0x10000000") to be yes
+    expect C.crc32_verify(hex_data, "268435456") to be yes
+
+    // Digit-only CRC hex ("an" -> 97350446) is not misread as decimal.
+    expect C.crc32_hex("an") to be "97350446"
+    expect C.crc32_ieee("an") to be 2536834118
+    expect C.crc32_verify("an", "97350446") to be no
+    expect C.crc32_verify("an", "2536834118") to be yes
+    expect C.crc32_verify("an", "02536834118") to be yes
+    expect C.crc32_verify("an", "0x97350446") to be yes
+    expect C.crc32_verify("an", "0x97350447") to be no
+    expect C.crc32_verify("an", 97350446) to be no
+
+    // Digit-only 16-character FNV-1a 64 hex ("171") stays hexadecimal only
+    // when prefixed; unprefixed all-digit text is decimal.
+    expect C.fnv1a_64_hex("171") to be "4565301818197840"
+    expect C.verify_checksum("171", "4565301818197840", "fnv1a_64") to be no
+    expect C.verify_checksum("171", "04565301818197840", "fnv1a_64") to be no
+    expect C.verify_checksum("171", "0x4565301818197840", "fnv1a_64") to be yes
+    expect C.verify_checksum("171", "5000455841306474560", "fnv1a_64") to be yes
+    expect C.verify_checksum("171", "05000455841306474560", "fnv1a_64") to be yes
+    expect C.verify_checksum("171", "0x5000455841306474560", "fnv1a_64") to be no
+    expect C.verify_checksum("abc", "16654208175385433931", "fnv1a_64") to be yes
+    expect C.verify_checksum("abc", "0xe71fa2190541574b", "fnv1a_64") to be yes
+end
+
+test "slice15 review: public streaming API can mint reachable state tokens"
+    import crypto_crc32_checksum to C
+    // Any caller can choose four bytes whose CRC-32 is a desired target value
+    // (CRC-32 is affine/linear over GF(2)). With target 123, [87,164,242,220]
+    // is a valid 4-byte preimage; calling the public streaming API therefore
+    // mints a state record for arbitrary reachable (value=123, length=4).
+    set preimage to [87, 164, 242, 220]
+    expect C.crc32_ieee(preimage) to be 123
+    set minted to C.crc32_update(C.crc32_init("ieee"), preimage)
+    expect minted.value to be 123
+    expect minted.length to be 4
+    expect length(minted.token) to be 64
+    expect C.crc32_final(minted) to be 123
+    expect C.crc32_final(C.crc32_update(minted, "x")) to be C.crc32_ieee([87, 164, 242, 220, 120])
+
+    // The token is deterministic over canonical fields (no per-state nonce),
+    // so the same reachable state always has the same token in a process.
+    set reminted to C.crc32_update(C.crc32_init("ieee"), preimage)
+    expect reminted.token to be minted.token
+    // A caller can copy the oracle-minted token into an equivalent record and
+    // it validates: this is why tokens are not an adversarial integrity
+    // boundary, only a guard against naive field edits.
+    set cloned to {algorithm: "ieee", value: 123, length: 4, token: minted.token}
+    expect C.crc32_final(cloned) to be 123
+    expect C.crc32_update(cloned, "x").value to be C.crc32_ieee([87, 164, 242, 220, 120])
+
+    // Copying a token to different canonical fields still fails closed with a
+    // package-prefixed error in both state-consuming entry points.
+    set wrong_token_state to {algorithm: "ieee", value: 124, length: 4, token: minted.token}
+    set messages to []
+    try
+        C.crc32_final(wrong_token_state)
+    catch error of Runtime problem
+        append("messages", to_text(problem))
+    end
+    try
+        C.crc32_update(wrong_token_state, "x")
+    catch error of Runtime problem
+        append("messages", to_text(problem))
+    end
+    expect length(messages) to be 2
+    for each item in messages
+        expect text.contains(item, "crypto_crc32_checksum:") to be yes
+    end
+end
+
+test "slice15 review: wide records and hostile decimal values stay bounded"
+    import crypto_crc32_checksum to C
+    set issued to C.crc32_update(C.crc32_init("castagnoli"), "abc")
+    // Valid wide record with 2,048 extra fields passes fixed-field checks.
+    set names to ["algorithm", "value", "length", "token"]
+    set values to [issued.algorithm, issued.value, issued.length, issued.token]
+    set index to 0
+    while index < 2048
+        set names to push(names, "extra_field_" + to_text(index))
+        set values to push(values, index)
+        set index to index + 1
+    end
+    set wide_valid to collections.namedtuple(names, values)
+    expect C.crc32_final(wide_valid) to be C.crc32_castagnoli("abc")
+    expect C.crc32_final(C.crc32_update(wide_valid, "def")) to be C.crc32_castagnoli("abcdef")
+
+    // Malformed wide record missing token is rejected in O(required fields)
+    // without enumerating the 2,049 caller fields.
+    set bad_names to ["algorithm", "value", "length"]
+    set bad_values to ["castagnoli", issued.value, issued.length]
+    set bad_index to 0
+    while bad_index < 2048
+        set bad_names to push(bad_names, "junk_field_" + to_text(bad_index))
+        set bad_values to push(bad_values, bad_index)
+        set bad_index to bad_index + 1
+    end
+    set wide_missing_token to collections.namedtuple(bad_names, bad_values)
+    set caught to 0
+    set messages to []
+    try
+        C.crc32_final(wide_missing_token)
+    catch error of Runtime problem
+        set caught to caught + 1
+        append("messages", to_text(problem))
+    end
+    try
+        C.crc32_update(wide_missing_token, "def")
+    catch error of Runtime problem
+        set caught to caught + 1
+        append("messages", to_text(problem))
+    end
+    expect caught to be 2
+    for each item in messages
+        expect text.contains(item, "crypto_crc32_checksum:") to be yes
+    end
+
+    // Hostile decimals are rejected before decimal.to_text expansion. The
+    // runtime caps decimal coefficient/scale and rejects huge exponents; if a
+    // host ever accepts one, the package's O(1) bounds still reject it.
+    set huge_texts to [
+        "12345678901234567890123456789012345678",
+        "-12345678901234567890123456789012345678",
+        "100000000000000000000000000000000",
+        "-100000000000000000000000000000000",
+        "0.000000000000000001",
+        "4294967295.999999999999999999"
+    ]
+    for each text_value in huge_texts
+        set hostile to decimal.from_text(text_value)
+        expect C.crc32_verify("abc", hostile) to be no
+        expect C.verify_checksum("abc", hostile, "fnv1a_64") to be no
+        expect C.verify_checksum("abc", hostile, "adler32") to be no
+    end
+
+    // A decimal produced by arithmetic can exceed the 32-char/u32/u64 caps;
+    // it must still return no/no-catch instead of raising or expanding.
+    set big_base to decimal.from_text("1000000000000000000")
+    set huge_product to big_base * big_base
+    expect C.crc32_verify("abc", huge_product) to be no
+    expect C.verify_checksum("abc", huge_product, "fnv1a_64") to be no
+    expect C.verify_checksum("abc", huge_product, "adler32") to be no
+    set caught to no
+    try
+        C.crc32_final_raw(huge_product)
+    catch error of Runtime problem
+        set caught to yes
+    end
+    expect caught to be yes
+
+    // Huge positive/negative exponent spellings are rejected by the runtime
+    // parser before any package conversion; both must fail catchably.
+    set exponent_rejected to 0
+    for each exponent_text in ["1e100000000000", "1e-100000000000"]
+        try
+            set exponent_value to decimal.from_text(exponent_text)
+            expect C.verify_checksum("abc", exponent_value, "fnv1a_64") to be no
+        catch error of Runtime problem
+            set exponent_rejected to exponent_rejected + 1
+        end
+    end
+    expect exponent_rejected to be 2
+
+    // Tight valid boundaries still round-trip exactly.
+    expect C.crc32_final_raw(decimal.from_text("4294967295")) to be 4294967295
+    expect C.crc32_final_raw(decimal.from_text("4294967295.000")) to be 4294967295
+    expect C.verify_checksum("abc", decimal.from_text("38600999"), "adler32") to be yes
+    expect C.verify_checksum("abc", decimal.from_text("16654208175385433931"), "fnv1a_64") to be yes
+end
+
+test "slice15 review: all failure paths retain the package prefix and sanitize input"
+    import crypto_crc32_checksum to C
+    set messages to []
+    set state_marker to "UNTRUSTED_STATE_MARKER"
+    set bad_states to [
+        {algorithm: state_marker, value: 0, length: 0, token: "x"},
+        {algorithm: "ieee", value: -1, length: 0, token: "x"},
+        {algorithm: "ieee", value: 0, length: state_marker, token: "x"},
+        {algorithm: "ieee", value: 0, length: 0, token: state_marker}
+    ]
+    for each bad_state in bad_states
+        try
+            C.crc32_final(bad_state)
+        catch error of Runtime problem
+            append("messages", to_text(problem))
+        end
+        try
+            C.crc32_update(bad_state, "abc")
+        catch error of Runtime problem
+            append("messages", to_text(problem))
+        end
+    end
+    try
+        C.crc32_init(state_marker)
+    catch error of Runtime problem
+        append("messages", to_text(problem))
+    end
+    try
+        C.crc32_verify("abc", 0, state_marker)
+    catch error of Runtime problem
+        append("messages", to_text(problem))
+    end
+    try
+        C.verify_checksum("abc", 0, state_marker)
+    catch error of Runtime problem
+        append("messages", to_text(problem))
+    end
+    try
+        C.crc32_hex("abc", state_marker)
+    catch error of Runtime problem
+        append("messages", to_text(problem))
+    end
+    expect length(messages) to be 12
+    for each item in messages
+        expect text.contains(item, "crypto_crc32_checksum:") to be yes
+        expect text.contains(item, state_marker) to be no
+    end
+    // Public calls recover normally after all rejected inputs.
+    expect C.crc32_ieee("abc") to be 891568578
+    expect C.crc32_final(C.crc32_update(C.crc32_init("ieee"), "abc")) to be 891568578
+    expect C.crc32_verify("abc", "352441c2") to be yes
+    expect C.verify_checksum("abc", "38600999", "adler32") to be yes
+end

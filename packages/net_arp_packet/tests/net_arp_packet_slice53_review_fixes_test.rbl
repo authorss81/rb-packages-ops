@@ -1,0 +1,330 @@
+// Slice 53 review fixes for net_arp_packet (pkg-fix-331).
+// Covers byte-only validation on structural equality/zero-padding fast paths
+// and surrogate-safe diagnostic sanitization for astral/control text.
+
+test "slice53 boolean and mixed-type raw lists are rejected"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set ip_s to [10, 0, 0, 1]
+    set ip_t to [10, 0, 0, 2]
+    set canonical to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t})
+
+    // Replace a zero byte with `no` and a 1 byte with `yes` (both may compare
+    // numerically to 0/1 on some runtimes). Structural equality must not
+    // accept these as canonical bytes.
+    set bad_no to chain([no], skip(canonical, 1))
+    set bad_yes to chain([0, yes], skip(canonical, 2))
+    expect net_arp_packet._npa_list_equal(canonical, bad_no) to be no
+    expect net_arp_packet._npa_list_equal(bad_no, bad_no) to be no
+    expect net_arp_packet._npa_list_equal(canonical, bad_yes) to be no
+
+    for each bad_raw in [bad_no, bad_yes]
+        set rec to {opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t, raw: bad_raw}
+        expect net_arp_packet.checksum_valid(rec) to be no
+        expect net_arp_packet.is_gratuitous_arp(rec) to be no
+        set caught to no
+        try
+            net_arp_packet.build_arp(rec)
+        catch raw_error
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+
+    // Mixed-type lists also fail directly through the zero-range helper.
+    expect net_arp_packet._npa_all_zero_range([no, 0], 0) to be no
+    expect net_arp_packet._npa_all_zero_range([0, yes], 0) to be no
+    expect net_arp_packet._npa_all_zero_range([0, "0"], 0) to be no
+    expect net_arp_packet._npa_all_zero_range([0, 0.0, 0], 0) to be yes
+end
+
+test "slice53 boolean and mixed-type padding lists are rejected"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set ip_s to [10, 0, 0, 1]
+    set ip_t to [10, 0, 0, 2]
+    set canonical to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t})
+    set padded to chain(canonical, [0, 0])
+
+    set bad_pads to [[no, no], [0, yes], [no, 0], [0, "0"]]
+    for each bad_pad in bad_pads
+        set rec to {
+            opcode: 1,
+            sender_mac: mac_s,
+            sender_ip: ip_s,
+            target_mac: mac_t,
+            target_ip: ip_t,
+            raw: padded,
+            packet_length: 30,
+            padding_length: 2,
+            padding: bad_pad
+        }
+        expect net_arp_packet.checksum_valid(rec) to be no
+        expect net_arp_packet.is_gratuitous_arp(rec) to be no
+        set caught to no
+        try
+            net_arp_packet.build_arp(rec)
+        catch pad_error
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+
+    // The trailing alias takes the same validation path.
+    set trailing_bad to {
+        opcode: 1,
+        sender_mac: mac_s,
+        sender_ip: ip_s,
+        target_mac: mac_t,
+        target_ip: ip_t,
+        raw: padded,
+        packet_length: 30,
+        padding_length: 2,
+        trailing: [no, no]
+    }
+    expect net_arp_packet.checksum_valid(trailing_bad) to be no
+    set caught_trailing to no
+    try
+        net_arp_packet.build_arp(trailing_bad)
+    catch trailing_error
+        set caught_trailing to yes
+    end
+    expect caught_trailing to be yes
+
+    // Genuine zero padding still validates and builds as before.
+    set good_pad to {
+        opcode: 1,
+        sender_mac: mac_s,
+        sender_ip: ip_s,
+        target_mac: mac_t,
+        target_ip: ip_t,
+        raw: padded,
+        packet_length: 30,
+        padding_length: 2,
+        padding: [0, 0]
+    }
+    expect net_arp_packet.checksum_valid(good_pad) to be yes
+    expect net_arp_packet.build_arp(good_pad) is padded to be yes
+end
+
+test "slice53 error sanitizer handles astral and unsafe unicode safely"
+    import net_arp_packet
+    set astral to "😀"
+    set sanitized to net_arp_packet._npa_error_text("ok" + astral + "\n\t\r" + "end")
+    expect is_text(sanitized) to be yes
+    expect contains(sanitized, "ok") to be yes
+    expect contains(sanitized, "end") to be yes
+    expect contains(sanitized, "\n") to be no
+    expect contains(sanitized, "\t") to be no
+    expect contains(sanitized, astral) to be no
+    expect sanitized to be "ok????end"
+    expect length(sanitized) to be 9
+
+    set long_astral to astral
+    set index to 0
+    while index < 80
+        set long_astral to long_astral + astral
+        set index to index + 1
+    end
+    set long_sanitized to net_arp_packet._npa_error_text(long_astral)
+    expect is_text(long_sanitized) to be yes
+    // Exact truncation cap: 64 sanitized characters plus the "..." marker.
+    expect length(long_sanitized) to be 67
+    expect text.slice(long_sanitized, 64, 3) to be "..."
+    expect contains(long_sanitized, "...") to be yes
+    expect contains(long_sanitized, astral) to be no
+    // Exactly 64 characters is not truncated; 65 is.
+    set exact64 to ""
+    set remaining to 64
+    set piece to "a"
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set exact64 to exact64 + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    expect length(exact64) to be 64
+    expect net_arp_packet._npa_error_text(exact64) to be exact64
+    expect net_arp_packet._npa_error_text(exact64 + "b") to be exact64 + "..."
+
+    // Public failure path with astral/control characters still throws a
+    // bounded sanitized runtime diagnostic rather than crashing the sanitizer.
+    set caught to no
+    set message to ""
+    try
+        net_arp_packet._npa_fail("bad" + astral + "\nline")
+    catch error of Runtime
+        set caught to yes
+        set message to to_text(error.message)
+    end
+    expect caught to be yes
+    expect contains(message, "net_arp_packet: bad") to be yes
+    expect contains(message, "\n") to be no
+    expect contains(message, astral) to be no
+end
+
+test "slice53 exact chunk boundaries and empty-slice guards stay byte exact"
+    import net_arp_packet
+    set emoji to "😀"
+
+    // Exact 4096-character chunk seams with ASCII and multibyte/astral text.
+    set ascii4096 to ""
+    set piece to "a"
+    set remaining to 4096
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set ascii4096 to ascii4096 + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    expect length(ascii4096) to be 4096
+    set ascii_text to ascii4096 + "b"
+    set ascii_encoded to net_arp_packet._npa_text_bytes_c(ascii_text, 65535)
+    expect ascii_encoded.status to be "ok"
+    expect length(ascii_encoded.bytes) to be 4097
+    expect ascii_encoded.bytes[0] to be 97
+    expect ascii_encoded.bytes[4095] to be 97
+    expect ascii_encoded.bytes[4096] to be 98
+    expect net_arp_packet._npa_utf8_len_capped(ascii_text, 4097) to be 4097
+    expect net_arp_packet._npa_utf8_len_capped(ascii_text, 4096) to be -1
+
+    // Astral characters straddling the 4096-character boundary and at the
+    // exact 4-byte budget boundaries encode with exact byte counts.
+    set astral4096 to ""
+    set piece to emoji
+    set remaining to 4096
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set astral4096 to astral4096 + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    expect length(astral4096) to be 4096
+    set astral_text to astral4096 + emoji
+    set astral_encoded to net_arp_packet._npa_text_bytes_c(astral_text, 65535)
+    expect astral_encoded.status to be "ok"
+    expect length(astral_encoded.bytes) to be 16388
+    expect astral_encoded.bytes[0] to be 240
+    expect astral_encoded.bytes[16383] to be 128
+    expect astral_encoded.bytes[16384] to be 240
+    expect astral_encoded.bytes[16387] to be 128
+    expect net_arp_packet._npa_utf8_len_capped(astral_text, 16388) to be 16388
+    expect net_arp_packet._npa_utf8_len_capped(astral_text, 16387) to be -1
+    expect net_arp_packet._npa_utf8_len_capped(astral_text, 0) to be -1
+
+    // Exact chunk edges at 4095, 4096, and 4097 astral characters.
+    set astral4095 to text.slice(astral4096, 0, 4095)
+    expect length(astral4095) to be 4095
+    set enc4095 to net_arp_packet._npa_text_bytes_c(astral4095, 65535)
+    expect enc4095.status to be "ok"
+    expect length(enc4095.bytes) to be 16380
+    set enc4096 to net_arp_packet._npa_text_bytes_c(astral4096, 65535)
+    expect enc4096.status to be "ok"
+    expect length(enc4096.bytes) to be 16384
+    set enc4097 to net_arp_packet._npa_text_bytes_c(astral_text, 65535)
+    expect enc4097.status to be "ok"
+    expect length(enc4097.bytes) to be 16388
+    // Byte cap boundaries fail closed with exact status values.
+    set over4095 to net_arp_packet._npa_text_bytes_c(astral4095, 16379)
+    expect over4095.status to be "too_long"
+    expect over4095.bytes is nothing to be yes
+    expect net_arp_packet._npa_utf8_len_capped(astral4095, 16380) to be 16380
+    expect net_arp_packet._npa_utf8_len_capped(astral4095, 16379) to be -1
+    expect net_arp_packet._npa_utf8_len_capped(astral4096, 16383) to be -1
+    expect net_arp_packet._npa_utf8_len_capped(astral_text, 16387) to be -1
+
+    // Empty and over-cap text never silently drops bytes.
+    set empty_encoded to net_arp_packet._npa_text_bytes_c("", 65535)
+    expect empty_encoded.status to be "ok"
+    expect length(empty_encoded.bytes) to be 0
+    set empty_limit0 to net_arp_packet._npa_text_bytes_c("", 0)
+    expect empty_limit0.status to be "ok"
+    expect length(empty_limit0.bytes) to be 0
+    set one_limit0 to net_arp_packet._npa_text_bytes_c("a", 0)
+    expect one_limit0.status to be "too_long"
+    expect one_limit0.bytes is nothing to be yes
+    expect net_arp_packet._npa_utf8_len_capped("", 0) to be 0
+    expect net_arp_packet._npa_utf8_len_capped("", -1) to be -1
+    expect net_arp_packet._npa_utf8_len_capped("a", 0) to be -1
+end
+
+test "slice53 forged cache with oversized names avoids concatenation blowup"
+    import net_arp_packet
+    set record to {alpha: 1, beta: 2}
+    set huge_name to ""
+    set piece to "n"
+    set remaining to 65536
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set huge_name to huge_name + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    expect length(huge_name) to be 65536
+    // 128 huge references must be rejected by per-key length bounds before
+    // any aggregate string concatenation or live-key equality work.
+    set names to []
+    set values to []
+    set index to 0
+    while index < 128
+        set names to push(names, huge_name)
+        set values to push(values, index)
+        set index to index + 1
+    end
+    set forged to {names: names, values: values, admitted: yes}
+    expect net_arp_packet._npa_key_bytes_ok(names) to be no
+    expect net_arp_packet._npa_field_c(record, forged, "alpha", "fallback") to be "fallback"
+    expect net_arp_packet._npa_has_field_c(record, forged, "alpha") to be no
+    expect net_arp_packet._npa_field_c(record, names, "alpha", "fallback") to be "fallback"
+end
+
+test "slice53 hostile wide records fail admission closed"
+    import net_arp_packet
+    // Bounded field-admission API never enumerates hostile wide records: a
+    // million-junk-field-shaped record only pays for the tiny allowlist.
+    set names to []
+    set values to []
+    set index to 0
+    while index < 4096
+        set names to push(names, "f" + to_text(index))
+        set values to push(values, {value: index})
+        set index to index + 1
+    end
+    set wide to collections.namedtuple(names, values)
+    set bounded to net_arp_packet.admit_record(wide, ["opcode", "raw"])
+    expect is_record(bounded) to be yes
+    expect bounded.names to be []
+    expect bounded.values to be []
+    set wide_known to collections.namedtuple(chain(names, ["opcode", "raw"]), chain(values, [1, [0, 1]]))
+    set bounded_known to net_arp_packet.admit_record(wide_known, ["opcode", "raw"])
+    expect bounded_known.names to be ["opcode", "raw"]
+    expect bounded_known.values to be [1, [0, 1]]
+    // The allowlist itself is bounded exactly like record keys.
+    expect net_arp_packet.admit_record(wide, ["opcode", "opcode", "opcode"]) is not nothing to be yes
+    expect net_arp_packet.admit_record(wide, 7) is nothing to be yes
+    expect net_arp_packet._npa_capped_keys(wide) is nothing to be yes
+    expect net_arp_packet._npa_record_within_cap(wide) to be no
+    expect net_arp_packet.checksum_valid(wide) to be no
+    expect net_arp_packet.is_gratuitous_arp(wide) to be no
+    set caught to no
+    try
+        net_arp_packet.build_arp(wide)
+    catch wide_error
+        set caught to yes
+    end
+    expect caught to be yes
+end
