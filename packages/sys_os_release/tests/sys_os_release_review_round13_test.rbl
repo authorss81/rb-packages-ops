@@ -1,0 +1,176 @@
+// Review round 13 hardening for sys_os_release (pkg-sys-249):
+// delta-1 mixed terminator ambiguity fails closed, empty reconstruction cannot
+// fabricate CRLF bytes, raw-snapshot mismatch fails closed instead of falling
+// back to heuristic reconstruction, growth inside the exact disambiguation
+// window is rejected, and the lstat->open window/post-open type validation are
+// covered deterministically.
+test "round13: delta-1 mixed terminator metadata is rejected above one line"
+    import sys_os_release as O
+    // 3 lines, join length 5; expected 6 can be pure LF+trailing-LF or an
+    // internal CRLF with no trailing terminator: ambiguous, never guessed.
+    set osr_p3 to O._osr_reconstruct_stream_parts(["a", "b", "c"], 3, 6)
+    expect osr_p3.status to be "ambiguous"
+    // 4 lines with the same delta are equally ambiguous.
+    set osr_p4 to O._osr_reconstruct_stream_parts(["a", "b", "c", "d"], 4, 8)
+    expect osr_p4.status to be "ambiguous"
+    // A single line plus one trailing LF is byte-unique.
+    set osr_p1 to O._osr_reconstruct_stream_parts(["a"], 1, 2)
+    expect osr_p1.status to be "ok"
+    expect osr_p1.content to be "a\n"
+    // Zero lines must never fabricate a two-byte CRLF for a one-byte size.
+    set osr_empty_bad to O._osr_reconstruct_stream_parts([], 0, 1)
+    expect osr_empty_bad.status to be "error"
+    set osr_empty_ok to O._osr_reconstruct_stream_parts([], 0, 0)
+    expect osr_empty_ok.status to be "ok"
+    expect osr_empty_ok.content to be ""
+end
+
+test "round13: delta-1 mixed CRLF/LF stream above 1024 bytes fails closed"
+    import sys_os_release as O
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_path to osr_root + "/sys_os_release_r13_mixed1_" + to_text(random_number()) + ".txt"
+    try
+        set osr_pad to ""
+        while length(osr_pad) < 1180
+            set osr_pad to osr_pad + "abcdefghij"
+        end
+        set osr_pad to text.slice(osr_pad, 0, 1180)
+        // 3 logical lines: one internal CRLF and no trailing terminator has
+        // exactly the same size delta (1) as pure-LF with a trailing LF.
+        set osr_mixed to "ID=a\nNAME=" + osr_pad + "\r\nVERSION=c"
+        expect length(osr_mixed) > 1024 to be yes
+        set osr_parts to O._osr_reconstruct_stream_parts(["ID=a", "NAME=" + osr_pad, "VERSION=c"], 3, length(osr_mixed))
+        expect osr_parts.status to be "ambiguous"
+        files_write(osr_path, osr_mixed)
+        set osr_msg to ""
+        try
+            O.parse_file_trusted(osr_path, osr_root)
+        catch error of Runtime failure
+            set osr_msg to failure.message
+        end
+        expect contains(osr_msg, "sys_os_release:") to be yes
+        expect contains(osr_msg, "cannot read file") to be yes
+        // Pure-LF with trailing newline over the same window remains valid.
+        set osr_lf to "ID=a\nNAME=" + osr_pad + "\nVERSION=c\n"
+        files_write(osr_path, osr_lf)
+        set osr_parsed to O.parse_file_trusted(osr_path, osr_root)
+        expect O.get_value(osr_parsed, "ID") to be "a"
+        expect O.get_value(osr_parsed, "VERSION") to be "c"
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+end
+
+test "round13: raw snapshot mismatch fails closed instead of heuristic fallback"
+    import sys_os_release as O
+    import path
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_path to osr_root + "/sys_os_release_r13_mismatch_" + to_text(random_number()) + ".txt"
+    try
+        set osr_content to "ID=a\nNAME=b\n"
+        files_write(osr_path, osr_content)
+        set osr_abs to to_text(path.realpath(osr_path))
+        set osr_pin to O._osr_open_pinned_file(osr_abs)
+        expect is_record(osr_pin) to be yes
+        set osr_h1 to files_open_lines(osr_path)
+        set osr_msg to ""
+        try
+            O._osr_stream_reader_lines_with_hint(osr_h1, length(osr_content), osr_pin.fd_name, "ID=x\nNAME=b\n")
+        catch error of Runtime failure
+            set osr_msg to failure.message
+        end
+        expect contains(osr_msg, "sys_os_release:") to be yes
+        expect contains(osr_msg, "path changed during read") to be yes
+        files_close(osr_h1)
+        // Matching snapshot still succeeds through the same seam.
+        set osr_h2 to files_open_lines(osr_path)
+        expect O._osr_stream_reader_lines_with_hint(osr_h2, length(osr_content), osr_pin.fd_name, osr_content) to be osr_content
+        files_close(osr_h2)
+        O._osr_close_handle_quietly(osr_pin.handle)
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+end
+
+test "round13: growth inside exact disambiguation window is rejected"
+    import sys_os_release as O
+    import path
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_path to osr_root + "/sys_os_release_r13_growwin_" + to_text(random_number()) + ".txt"
+    try
+        // 2-line ambiguous layout forces the exact disambiguation window.
+        set osr_content to "ID=a\nNAME=b\n"
+        files_write(osr_path, osr_content)
+        set osr_abs to to_text(path.realpath(osr_path))
+        set osr_pin to O._osr_open_pinned_file(osr_abs)
+        to osr_grow_inside_window()
+            files_append(osr_path, "EXTRA=1\n")
+        end
+        expect O._osr_bounded_raw_fd_read_impl(osr_pin.fd_name, length(osr_content), osr_grow_inside_window) to be nothing
+        // Without a race the same descriptor still reconstructs exactly.
+        set osr_reset_path to osr_path
+        files_write(osr_reset_path, osr_content)
+        expect O._osr_bounded_raw_fd_read_impl(osr_pin.fd_name, length(osr_content), nothing) to be osr_content
+        O._osr_close_handle_quietly(osr_pin.handle)
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+end
+
+test "round13: lstat-to-open swap seam and post-open special-file validation"
+    import sys_os_release as O
+    import path
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_path to osr_root + "/sys_os_release_r13_swap_" + to_text(random_number()) + ".txt"
+    try
+        files_write(osr_path, "ID=swap\n")
+        set osr_abs to to_text(path.realpath(osr_path))
+        to osr_delete_before_open()
+            files_delete(osr_path)
+        end
+        set osr_msg to ""
+        try
+            O._osr_open_pinned_file_with_pre_open_hook(osr_abs, osr_delete_before_open)
+        catch error of Runtime failure
+            set osr_msg to failure.message
+        end
+        expect contains(osr_msg, "sys_os_release:") to be yes
+        expect contains(osr_msg, "cannot read file") to be yes
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+    // A descriptor that did land on /dev/zero is rejected by the post-open
+    // validator before any line read is attempted.
+    set osr_before to O._osr_fd_snapshot()
+    set osr_bad_handle to files_open_lines("/dev/zero")
+    set osr_after to O._osr_fd_snapshot()
+    set osr_post_msg to ""
+    try
+        O._osr_validate_opened_pin(osr_before, osr_after, osr_bad_handle, "/dev/zero")
+    catch error of Runtime failure
+        set osr_post_msg to failure.message
+    end
+    expect contains(osr_post_msg, "sys_os_release:") to be yes
+    expect contains(osr_post_msg, "not a regular file") to be yes
+    files_close(osr_bad_handle)
+end

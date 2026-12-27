@@ -1,0 +1,188 @@
+// pkg-crypto-130 round-2 review regressions:
+// 1) fair-share reservations: 9-10 principals filling their quotas still leave
+//    reserved capacity for a brand-new victim principal;
+// 2) unkeyed revocation uses a fixed-size probabilistic filter: bounded
+//    constant memory/work, per-lineage, never a global epoch kill, no
+//    false negatives across hundreds of later invalidations;
+// 3) keyed/derive verification requires a live registry entry and fails closed
+//    after expiry or explicit removal;
+// 4) a 16-principal Sybil coalition cannot exhaust the 512-slot registry, and
+//    blake3_keyed_verify_hex enforces hexadecimal text only.
+
+test "pkg130 round2: nine and ten principals leave reserved headroom for a new principal"
+    import crypto_blake3 to B
+    set limits to B.blake3_limits()
+    set max_registry to limits.key_registry_max
+    set per_principal to limits.key_principal_quota
+    set base to B.blake3_registry_stats()
+    set handles to []
+    set principal_index to 0
+    while principal_index < 10
+        set attacker_key to B.blake3_hash("pkg130-round2-attacker-" + to_text(principal_index))
+        set count to 0
+        set blocked to no
+        while count < per_principal and blocked is no
+            try
+                set state to B.blake3_keyed_init_with_policy(attacker_key, "pkg130-round2-attacker", 3600)
+                set handles to push(handles, state)
+                set count to count + 1
+            catch error of Runtime failure
+                set blocked to yes
+            end
+        end
+        set principal_index to principal_index + 1
+    end
+    set filled to B.blake3_registry_stats().handles - base.handles
+    expect filled < max_registry to be yes
+    expect filled > 0 to be yes
+    // Reserved headroom is strictly preserved for a brand-new principal.
+    expect filled <= max_registry - 8 to be yes
+    set victim_key to "0123456789abcdefghijklmnopqrstuv"
+    set victim to B.blake3_update(B.blake3_keyed_init_with_policy(victim_key, "pkg130-round2-victim", 300), "victim")
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    expect hex.encode(B.blake3_finalize(victim)) to be B.blake3_keyed_hex(victim_key, "victim")
+    // Existing attacker handles remain live across fair-share enforcement.
+    expect B.blake3_xof_result(handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(handles[length(handles) - 1], 1).ok to be yes
+    B.blake3_invalidate(victim)
+end
+
+test "pkg130 round2: unkeyed revocation never kills unrelated live callers"
+    import crypto_blake3 to B
+    set victim to B.blake3_update(B.blake3_init(), "victim-plaintext")
+    set attacker to B.blake3_update(B.blake3_init(), "attacker-plaintext")
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    // More invalidations than the old bounded list capacity.
+    // The fixed 32 KiB Bloom filter is configured with a fixed bit width and
+    // probe count independent of revocation count.
+    set limits to B.blake3_limits()
+    expect limits.unkeyed_revoked_bloom_bits to be 262144
+    expect limits.unkeyed_revoked_bloom_hashes to be 4
+    set index to 0
+    while index < 520
+        set filler to B.blake3_update(B.blake3_init(), "filler-" + to_text(index))
+        B.blake3_invalidate(filler)
+        set index to index + 1
+    end
+    // The victim lineage is still live and authenticates correctly.
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    expect hex.encode(B.blake3_finalize(victim)) to be B.blake3_hex("victim-plaintext")
+    // Revoking one caller affects only that caller's lineage.
+    B.blake3_invalidate(attacker)
+    expect B.blake3_xof_result(attacker, 1).ok to be no
+    expect B.blake3_xof_result(attacker, 1).kind to be "invalid_state"
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    expect hex.encode(B.blake3_finalize(victim)) to be B.blake3_hex("victim-plaintext")
+    set fresh to B.blake3_update(B.blake3_init(), "fresh-after-revocations")
+    expect hex.encode(B.blake3_finalize(fresh)) to be B.blake3_hex("fresh-after-revocations")
+    B.blake3_invalidate(victim)
+    expect B.blake3_xof_result(victim, 1).ok to be no
+end
+
+test "pkg130 round2: keyed and derive verify require live registry entries"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set short_keyed to B.blake3_update(B.blake3_keyed_init_with_policy(key, "round2-keyed-short", 0.6), "abc")
+    set short_derive to B.blake3_derive_key_init_with_policy("round2-context", "round2-derive-short", 0.6)
+    set removed_keyed to B.blake3_update(B.blake3_keyed_init_with_policy(key, "round2-keyed-remove", 300), "abc")
+    set removed_derive to B.blake3_derive_key_init_with_policy("round2-context", "round2-derive-remove", 300)
+    expect B.blake3_xof_result(short_keyed, 1).ok to be yes
+    expect B.blake3_xof_result(short_derive, 1).ok to be yes
+    expect B.blake3_xof_result(removed_keyed, 1).ok to be yes
+    expect B.blake3_xof_result(removed_derive, 1).ok to be yes
+    B.blake3_invalidate(removed_keyed)
+    B.blake3_invalidate(removed_derive)
+    // Removed handles fail every verify-dependent path immediately.
+    expect B.blake3_xof_result(removed_keyed, 1).kind to be "invalid_state"
+    expect B.blake3_update_result(removed_keyed, "x").ok to be no
+    expect B.blake3_xof_result(removed_derive, 1).kind to be "invalid_state"
+    set caught to no
+    try
+        B.blake3_finalize(removed_derive)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    // Wait for expiry; expired keyed/derive entries are swept and rejected.
+    time.sleep(0.8)
+    expect B.blake3_xof_result(short_keyed, 1).ok to be no
+    expect B.blake3_xof_result(short_keyed, 1).kind to be "invalid_state"
+    expect B.blake3_update_result(short_keyed, "x").kind to be "invalid_state"
+    expect B.blake3_xof_result(short_derive, 1).ok to be no
+    expect B.blake3_xof_result(short_derive, 1).kind to be "invalid_state"
+    set caught_reset to no
+    try
+        B.blake3_reset(short_keyed)
+    catch error of Runtime failure
+        set caught_reset to yes
+    end
+    expect caught_reset to be yes
+    // A live keyed state still verifies after neighbouring expiry/removal.
+    set live to B.blake3_update(B.blake3_keyed_init_with_policy(key, "round2-live", 300), "live")
+    expect B.blake3_xof_result(live, 1).ok to be yes
+    B.blake3_invalidate(live)
+end
+
+test "pkg130 round2: sixteen-principal Sybil coalition leaves newcomer headroom"
+    import crypto_blake3 to B
+    set limits to B.blake3_limits()
+    set max_registry to limits.key_registry_max
+    set per_principal to limits.key_principal_quota
+    set base to B.blake3_registry_stats()
+    set handles to []
+    set principal_index to 0
+    while principal_index < 16
+        set attacker_key to B.blake3_hash("pkg130-round2-sybil-" + to_text(principal_index))
+        set count to 0
+        set blocked to no
+        while count < per_principal and blocked is no
+            try
+                set state to B.blake3_keyed_init_with_policy(attacker_key, "pkg130-round2-sybil", 3600)
+                set handles to push(handles, state)
+                set count to count + 1
+            catch error of Runtime failure
+                set blocked to yes
+            end
+        end
+        set principal_index to principal_index + 1
+    end
+    set filled to B.blake3_registry_stats().handles - base.handles
+    // Quadratic fair-share decay bounds the 16-principal coalition well below
+    // registry capacity instead of releasing the reservation at 16 principals.
+    expect filled < max_registry - 16 to be yes
+    expect filled > 0 to be yes
+    set victim_key to "0123456789abcdefghijklmnopqrstuv"
+    set victim_handles to []
+    set victim_index to 0
+    while victim_index < 8
+        set victim to B.blake3_update(B.blake3_keyed_init_with_policy(victim_key, "pkg130-round2-sybil-victim", 300), "victim")
+        expect B.blake3_xof_result(victim, 1).ok to be yes
+        set victim_handles to push(victim_handles, victim)
+        set victim_index to victim_index + 1
+    end
+    // Existing attacker handles were never evicted.
+    expect B.blake3_xof_result(handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(handles[length(handles) - 1], 1).ok to be yes
+    set i to 0
+    while i < length(victim_handles)
+        B.blake3_invalidate(victim_handles[i])
+        set i to i + 1
+    end
+end
+
+test "pkg130 round2: keyed_verify_hex rejects byte-list tags"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set raw_tag to B.blake3_keyed_hash(key, "abc")
+    set hex_tag to B.blake3_keyed_hex(key, "abc")
+    expect length(raw_tag) to be 32
+    expect length(hex_tag) to be 64
+    // The byte-list verifier accepts both forms; the _hex API accepts only the
+    // 64-character hexadecimal text form.
+    expect B.blake3_keyed_verify(key, "abc", raw_tag) to be yes
+    expect B.blake3_keyed_verify(key, "abc", hex_tag) to be yes
+    expect B.blake3_keyed_verify_hex(key, "abc", hex_tag) to be yes
+    expect B.blake3_keyed_verify_hex(key, "abc", raw_tag) to be no
+    expect B.blake3_keyed_verify_hex(key, "abc", 42) to be no
+    expect B.blake3_keyed_verify_hex(key, "abc", hex_tag + "0") to be no
+end

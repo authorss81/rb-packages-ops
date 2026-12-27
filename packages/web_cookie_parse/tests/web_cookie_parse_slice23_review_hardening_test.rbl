@@ -1,0 +1,270 @@
+// Slice 23 adversarial review hardening for web_cookie_parse.
+//
+// Covers UTF-8 wire lookup round-trips, invalid/overflow structured flags,
+// fail-closed requested Path/Domain/Expires options, injective token
+// percent-encoding, and scan/byte budget accounting for reserved-looking keys.
+
+test "slice23 review: UTF-8 parsed values round-trip through every lookup shape"
+    import web_cookie_parse to W
+    set parsed to W.parse_cookie_header("sid=café; pair=100%25")
+    expect parsed.sid to be "café"
+    expect W.get_cookie_value(parsed, "sid") to be "café"
+    expect W.get_cookie_value(parsed, "pair") to be "100%25"
+    expect W.get_cookie_value({cookies: {sid: "café"}}, "sid") to be "café"
+    expect W.get_cookie_value({pairs: [["sid", "café"]]}, "sid") to be "café"
+    expect W.get_cookie_value([{name: "sid", value: "café"}], "sid") to be "café"
+    expect W.get_cookie_value([["sid", "café"]], "sid") to be "café"
+    set line_sep to bytes.text([226, 128, 168])
+    set nel to bytes.text([194, 133])
+    set bad_values to ["x" + bytes.text([0]) + "y", "x" + bytes.text([13]) + "y", "x" + bytes.text([10]) + "y", "x" + bytes.text([31]) + "y", "x" + bytes.text([127]) + "y", "x;y", "x,y", "x\"y", "x\\y", "x" + line_sep + "y", "x" + nel + "y"]
+    for each bad_value in bad_values
+        expect W.get_cookie_value({sid: bad_value}, "sid") is nothing to be yes
+        expect W.get_cookie_value({cookies: {sid: bad_value}}, "sid") is nothing to be yes
+        expect W.get_cookie_value({pairs: [["sid", bad_value]]}, "sid") is nothing to be yes
+        expect W.get_cookie_value([{name: "sid", value: bad_value}], "sid") is nothing to be yes
+        expect W.get_cookie_value([["sid", bad_value]], "sid") is nothing to be yes
+    end
+end
+
+test "slice23 review: invalid and overflowing structured flags are dropped, never coerced to false"
+    import web_cookie_parse to W
+    set big to 9007199254740992
+    set invalid_flags to ["maybe", "yes!", "1 1", "1e2", "0x1", "9007199254740992", "-9007199254740992", "yes" + bytes.text([13, 10]), text.pad("", 16385, "y")]
+    for each bad_flag in invalid_flags
+        set parsed to W.parse_set_cookie({name: "a", value: "b", secure: bad_flag, http_only: "yes"})
+        expect keys(parsed.attributes) to be ["http_only"]
+        expect parsed.http_only to be yes
+        set attrs to W.cookie_attributes({secure: bad_flag, path: "/p"})
+        expect keys(attrs) to be ["path"]
+        expect attrs.path to be "/p"
+        expect W.serialize_cookie("a", "b", {secure: bad_flag}) to be ""
+    end
+    set parsed_big to W.parse_set_cookie({name: "a", value: "b", secure: big, partitioned: -big, http_only: "yes"})
+    expect keys(parsed_big.attributes) to be ["http_only"]
+    set parsed_container to W.parse_set_cookie({name: "a", value: "b", secure: [], partitioned: {x: yes}, path: "/p"})
+    expect keys(parsed_container.attributes) to be ["path"]
+    expect W.serialize_cookie("a", "b", {secure: big}) to be ""
+    expect W.serialize_cookie("a", "b", {http_only: -big}) to be ""
+    expect W.serialize_cookie("a", "b", {partitioned: big}) to be ""
+    expect W.serialize_cookie("a", "b", {secure: []}) to be ""
+    expect W.serialize_cookie("a", "b", {http_only: {x: yes}}) to be ""
+    // The runtime refuses to materialize numeric NaN/Infinity, so exercise
+    // deterministic non-finite spellings instead of conditionally skipping.
+    set non_finite_fixtures to ["NaN", "Infinity", "-Infinity", "inf", "-inf", "nan"]
+    for each non_finite_fixture in non_finite_fixtures
+        expect keys(W.parse_set_cookie({name: "a", value: "b", secure: non_finite_fixture, path: "/p"}).attributes) to be ["path"]
+        expect keys(W.parse_set_cookie({name: "a", value: "b", same_site: non_finite_fixture, path: "/p"}).attributes) to be ["path"]
+        expect keys(W.parse_set_cookie({name: "a", value: "b", max_age: non_finite_fixture, path: "/p"}).attributes) to be ["path"]
+        expect W.serialize_cookie("a", "b", {secure: non_finite_fixture}) to be ""
+        expect W.serialize_cookie("a", "b", {same_site: non_finite_fixture}) to be ""
+        expect W.serialize_cookie("a", "b", {max_age: non_finite_fixture}) to be ""
+    end
+    // Explicit false spellings stay valid and emit nothing; truthy spellings still emit.
+    expect keys(W.parse_set_cookie({name: "a", value: "b", secure: no, http_only: "off", path: "/p"}).attributes) to be ["secure", "http_only", "path"]
+    expect W.serialize_cookie("a", "b", {secure: no, http_only: "off", partitioned: "false"}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {secure: "on"}) to be "a=b; Secure"
+    expect W.serialize_cookie("a", "b", {http_only: 1}) to be "a=b; HttpOnly"
+    expect W.serialize_cookie("a", "b", {partitioned: "true"}) to be "a=b; Secure; Partitioned"
+end
+
+test "slice23 review: requested Path, Domain, and Expires fail closed when malformed or oversized"
+    import web_cookie_parse to W
+    set big to 9007199254740992
+    expect W.serialize_cookie("a", "b", {path: big}) to be ""
+    expect W.serialize_cookie("a", "b", {domain: -big}) to be ""
+    expect W.serialize_cookie("a", "b", {expires: big}) to be ""
+    expect W.serialize_cookie("a", "b", {path: []}) to be ""
+    expect W.serialize_cookie("a", "b", {domain: {d: "x"}}) to be ""
+    expect W.serialize_cookie("a", "b", {expires: ["x"]}) to be ""
+    expect W.format_set_cookie("a", "b", {path: big}) to be ""
+    set exact_ascii to text.pad("", 16384, "x")
+    expect W.serialize_cookie("a", "b", {path: exact_ascii}) to be "a=b; Path=" + exact_ascii
+    set exact_utf8 to text.pad("", 16380, "x") + "éé"
+    expect length(bytes.from_text(exact_utf8)) to be 16384
+    set utf8_header to W.serialize_cookie("a", "b", {path: exact_utf8})
+    expect starts_with(utf8_header, "a=b; Path=") to be yes
+    expect contains(utf8_header, "%C3%A9") to be yes
+    set over_bytes to exact_utf8 + "é"
+    expect length(bytes.from_text(over_bytes)) to be 16386
+    expect W.serialize_cookie("a", "b", {path: over_bytes}) to be ""
+    expect W.serialize_cookie("a", "b", {domain: over_bytes}) to be ""
+    expect W.serialize_cookie("a", "b", {expires: over_bytes}) to be ""
+    set over_chars to text.pad("", 16385, "x")
+    expect W.serialize_cookie("a", "b", {path: over_chars}) to be ""
+    // Absent, blank, and explicitly disabled options remain omitted.
+    expect W.serialize_cookie("a", "b", {path: nothing, domain: "", expires: "   "}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {path: no, domain: no, expires: no}) to be "a=b"
+end
+
+test "slice23 review: token percent-encoding is collision free and literal percent values stay stable"
+    import web_cookie_parse to W
+    set semicolon_name to W.serialize_cookie("a;b", "1", {})
+    set literal_name to W.serialize_cookie("a%3Bb", "2", {})
+    expect semicolon_name to be "a%3Bb=1"
+    expect literal_name to be "a%253Bb=2"
+    expect semicolon_name is not literal_name to be yes
+    set parsed to W.parse_cookie_header(semicolon_name + "; " + literal_name)
+    expect keys(parsed) to be ["a%3Bb", "a%253Bb"]
+    expect collections.field(parsed, "a%3Bb") to be "1"
+    expect collections.field(parsed, "a%253Bb") to be "2"
+    expect W.serialize_cookie("a", "b", {attributes: [{name: "X;Y", value: "1"}]}) to be "a=b; X%3BY=1"
+    expect W.serialize_cookie("a", "b", {attributes: [{name: "X%3BY", value: "2"}]}) to be "a=b; X%253BY=2"
+    expect W.serialize_cookie("a", "%41", {}) to be "a=%41"
+    expect W.serialize_cookie("a", "100%", {}) to be "a=100%"
+end
+
+test "slice23 review: reserved-looking structured keys still consume scan and byte budgets"
+    import web_cookie_parse to W
+    set case_words to ["name", "Name", "nAme", "NAme", "naMe", "NaMe", "nAMe", "NAMe", "namE", "NamE", "nAmE", "NAmE", "naME", "NaME", "nAME", "NAME"]
+    set many_keys to []
+    set many_values to []
+    set pad_index to 1
+    while pad_index <= 300 and length(many_keys) < 4100
+        set spaces to text.pad("", pad_index, " ")
+        set word_index to 0
+        while word_index < 16 and length(many_keys) < 4100
+            set case_word to case_words[word_index]
+            set many_keys to push(many_keys, case_word + spaces)
+            set many_values to push(many_values, "x")
+            set word_index to word_index + 1
+        end
+        set pad_index to pad_index + 1
+    end
+    expect length(many_keys) to be 4100
+    set many_attrs to collections.namedtuple(many_keys, many_values)
+    set cookie_keys to push(push(many_keys, "name"), "value")
+    set cookie_values to push(push(many_values, "a"), "b")
+    set cookie_record to collections.namedtuple(cookie_keys, cookie_values)
+    set parsed_cookie to W.parse_set_cookie(cookie_record)
+    expect parsed_cookie.name to be ""
+    expect length(keys(parsed_cookie.attributes)) to be 0
+    set host_keys to push(push(many_keys, "name"), "value")
+    set host_values to push(push(many_values, "__Host-id"), "v")
+    set host_record to collections.namedtuple(host_keys, host_values)
+    expect W.parse_set_cookie(host_record).name to be ""
+    set attrs_record to collections.namedtuple(push(many_keys, "attributes"), push(many_values, 42))
+    expect W.parse_set_cookie(attrs_record).name to be ""
+    expect length(keys(W.parse_set_cookie(attrs_record).attributes)) to be 0
+    set top_keys to push(many_keys, "path")
+    set top_values to push(many_values, "/p")
+    set top_record to collections.namedtuple(top_keys, top_values)
+    set top_parsed to W.parse_set_cookie(top_record)
+    expect top_parsed.name to be ""
+    expect length(keys(top_parsed.attributes)) to be 0
+    expect length(keys(W.cookie_attributes(top_record))) to be 0
+    set nested to W.cookie_attributes({attributes: top_record})
+    expect length(keys(nested)) to be 0
+    // A small mixed record still keeps its valid non-reserved attribute.
+    set mixed to W.parse_set_cookie(collections.namedtuple(["Name", "VALUE", "path"], ["x", "y", "/ok"]))
+    expect mixed.name to be ""
+    expect keys(mixed.attributes) to be ["path"]
+    expect mixed.attributes.path to be "/ok"
+end
+
+test "slice23 review: option aliases share one canonical conflict namespace"
+    import web_cookie_parse to W
+    expect W.serialize_cookie("a", "b", {attributes: ["SameSite=None"], extra: ["Secure"]}) to be ""
+    expect W.serialize_cookie("a", "b", {attributes: ["Secure"], extensions: ["HttpOnly"]}) to be ""
+    expect W.serialize_cookie("a", "b", {raw: yes, unquoted: no}) to be ""
+    expect W.serialize_cookie("a", "b", {raw: yes, no_quote: no}) to be ""
+    expect W.serialize_cookie("a", "b", {unquoted: yes, noquotes: no}) to be ""
+    expect W.format_set_cookie("a", "b", {extra: ["Secure"], attributes: ["HttpOnly"]}) to be ""
+    expect W.serialize_cookie({name: "a", value: "b", raw: yes, options: {unquoted: no}}) to be ""
+    expect W.serialize_cookie({name: "a", value: "b", attributes: ["Secure"], options: {extra: ["HttpOnly"]}}) to be ""
+    // Agreeing aliases and absent aliases remain valid and preserve behavior.
+    expect W.serialize_cookie("a", "b c", {raw: yes, unquoted: yes}) to be "a=b%20c"
+    expect W.serialize_cookie("a", "b", {attributes: ["Secure"], extra: ["Secure"]}) to be "a=b; Secure"
+    expect W.serialize_cookie("a", "b", {raw: yes, unquoted: nothing}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {attributes: ["Secure"], extra: nothing}) to be "a=b; Secure"
+    expect W.serialize_cookie("a", "b", {extra: ["Secure"], attributes: ["Secure"], extensions: ["Secure"]}) to be "a=b; Secure"
+end
+
+test "slice23 review: unterminated quoted attributes fail closed across Set-Cookie and attribute inputs"
+    import web_cookie_parse to W
+    for each malformed in ["a=\"; Domain=evil; Path=/; Secure", "a=\"open; Path=/x; b=2", "a=\"escaped\\\""]
+        set parsed to W.parse_set_cookie(malformed)
+        expect parsed.name to be ""
+        expect parsed.value to be ""
+        expect length(keys(parsed.attributes)) to be 0
+    end
+    set labeled to W.parse_set_cookie("Set-Cookie: a=\"open; Domain=evil; Path=/; Secure")
+    expect labeled.name to be ""
+    expect length(keys(labeled.attributes)) to be 0
+    expect length(keys(W.cookie_attributes("a=\"open; Path=/x; Secure"))) to be 0
+    expect length(keys(W.cookie_attributes("Set-Cookie: a=\"open; Path=/x; Secure"))) to be 0
+    set nested to W.cookie_attributes({attributes: "Set-Cookie: a=\"open; Path=/x; Secure", path: "/safe"})
+    expect keys(nested) to be ["path"]
+    expect nested.path to be "/safe"
+    set parsed_list to W.parse_set_cookie(["Set-Cookie: ok=1; Secure", "Set-Cookie: bad=\"open; Path=/x; Secure"])
+    expect length(parsed_list) to be 1
+    expect parsed_list[0].name to be "ok"
+    expect parsed_list[0].secure to be yes
+end
+
+test "slice23 review: cookie_attributes merges sibling and nested attribute fields first-wins"
+    import web_cookie_parse to W
+    set sibling_first to W.cookie_attributes({path: "/outer", attributes: {path: "/inner", secure: yes}})
+    expect keys(sibling_first) to be ["path", "secure"]
+    expect sibling_first.path to be "/outer"
+    expect sibling_first.secure to be yes
+    set nested_only to W.cookie_attributes({secure: yes, attributes: {path: "/inner"}})
+    expect keys(nested_only) to be ["secure", "path"]
+    expect nested_only.secure to be yes
+    expect nested_only.path to be "/inner"
+    set both_input to {name: "a", value: "b", path: "/outer", attributes: {path: "/inner", secure: yes}}
+    set parsed to W.parse_set_cookie(both_input)
+    expect keys(parsed.attributes) to be ["path", "secure"]
+    expect parsed.attributes.path to be "/outer"
+    expect parsed.attributes.secure to be yes
+    set attrs_from_same_input to W.cookie_attributes(both_input)
+    expect keys(attrs_from_same_input) to be ["path", "secure"]
+    expect attrs_from_same_input.path to be "/outer"
+    expect attrs_from_same_input.secure to be yes
+    set merged_list to W.cookie_attributes({path: "/keep", attributes: ["Path=/nested", "Secure"]})
+    expect keys(merged_list) to be ["path", "secure"]
+    expect merged_list.path to be "/keep"
+    expect merged_list.secure to be yes
+    set attr_only to W.parse_set_cookie({path: "/outer", attributes: {path: "/inner", secure: yes}})
+    expect keys(attr_only.attributes) to be ["path", "secure"]
+    expect attr_only.attributes.path to be "/outer"
+    expect attr_only.attributes.secure to be yes
+    set attr_only_ca to W.cookie_attributes({path: "/outer", attributes: {path: "/inner", secure: yes}})
+    expect keys(attr_only_ca) to be ["path", "secure"]
+    expect attr_only_ca.path to be "/outer"
+    expect attr_only_ca.secure to be yes
+end
+
+test "slice23 review: option text predicates reject multibyte padded values over the byte cap"
+    import web_cookie_parse to W
+    set pad to text.pad("", 5500, "\u3000")
+    set padded_yes to pad + "yes" + pad
+    set padded_lax to pad + "lax" + pad
+    set padded_high to pad + "high" + pad
+    expect length(padded_yes) <= 16384 to be yes
+    expect length(bytes.from_text(padded_yes)) > 16384 to be yes
+    expect W.serialize_cookie("a", "b", {secure: padded_yes}) to be ""
+    expect W.serialize_cookie("a", "b", {http_only: padded_yes}) to be ""
+    expect W.serialize_cookie("a", "b", {partitioned: padded_yes}) to be ""
+    expect W.serialize_cookie("a", "b", {same_site: padded_lax}) to be ""
+    expect W.serialize_cookie("a", "b", {priority: padded_high}) to be ""
+    expect W.serialize_cookie("a", "  b c  ", {raw: padded_yes}) to be "a=\"  b c  \""
+    expect W.parse_cookie_header("a=b").a to be "b"
+end
+
+test "slice23 review: oversized padded known extra attributes fail closed instead of vanishing"
+    import web_cookie_parse to W
+    set pad to text.pad("", 16380, " ")
+    set padded_known_text to pad + "Path=/x"
+    expect length(padded_known_text) > 16384 to be yes
+    expect W.serialize_cookie("a", "b", {attributes: [padded_known_text]}) to be ""
+    expect W.serialize_cookie("a", "b", {attributes: padded_known_text}) to be ""
+    expect W.serialize_cookie("a", "b", {extra: [padded_known_text]}) to be ""
+    expect W.serialize_cookie("a", "b", {extensions: [padded_known_text]}) to be ""
+    set padded_record_key to text.pad("", 2000, " ") + "Path"
+    set padded_record to collections.namedtuple([padded_record_key], ["/x"])
+    expect W.serialize_cookie("a", "b", {attributes: padded_record}) to be ""
+    set padded_unknown_key to text.pad("", 2000, " ") + "X-Ext"
+    set padded_unknown_text to pad + "X-Ext=v"
+    expect W.serialize_cookie("a", "b", {attributes: [padded_unknown_text]}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {attributes: collections.namedtuple([padded_unknown_key], ["v"])}) to be "a=b"
+end

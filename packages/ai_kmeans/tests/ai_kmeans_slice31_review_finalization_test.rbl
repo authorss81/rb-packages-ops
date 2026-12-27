@@ -1,0 +1,275 @@
+// Slice 31: final review-blocker regression and per-function edge coverage
+// for ai_kmeans (pkg-ai-158). Covers million-key record rejection without key
+// enumeration, boundary-budget multi-pass and cycle reconciliation, and one
+// distinct additional failure scenario for every public function.
+
+test "million-key option records fail closed without key enumeration"
+    import ai_kmeans to K
+    set source to files.read("src/ai_kmeans.rbl")
+    // Any real `keys(...)` call would be a statement/expression line distinct
+    // from the harmless compatibility helper definition name.
+    set forbidden_key_calls to 0
+    for each source_line in text.split(source, "\n")
+        if contains(source_line, "keys(") then
+            if not contains(source_line, "to _akm_capped_keys(") then
+                set forbidden_key_calls to forbidden_key_calls + 1
+            end
+        end
+    end
+    expect forbidden_key_calls to be 0
+    expect contains(source, " keys(") to be no
+
+    // Build one million unique field names by exponential text expansion, so
+    // the test itself stays fast while the record spans 15,625 times the cap.
+    set token_text to "k0,k1,k2,k3,k4,k5,k6,k7,k8,k9"
+    set level to 0
+    while level < 5
+        set next_text to ""
+        set prefix_index to 0
+        while prefix_index < 10
+            set prefix to "p" + to_text(prefix_index) + "_"
+            set block to prefix + token_text
+            set block to text.replace(block, ",", "," + prefix)
+            if length(next_text) is 0 then
+                set next_text to block
+            else
+                set next_text to next_text + "," + block
+            end
+            set prefix_index to prefix_index + 1
+        end
+        set token_text to next_text
+        set level to level + 1
+    end
+    set names to text.split(token_text, ",")
+    expect length(names) to be 1000000
+    set wide to collections.namedtuple(names, names)
+
+    set scan to K._akm_key_scan(wide)
+    expect scan.status to be "too-many"
+    expect scan.names to be []
+    expect contains(to_text(scan), "p0_") to be no
+    expect K._akm_capped_keys(wide) to be nothing
+
+    set fit_caught to no
+    set fit_message to ""
+    try
+        K.kmeans_fit([[0], [10]], 2, wide)
+    catch error of Runtime failure
+        set fit_caught to yes
+        set fit_message to failure.message
+    end
+    expect fit_caught to be yes
+    expect contains(fit_message, "options must contain at most 64 keys") to be yes
+    expect contains(fit_message, "p0_") to be no
+    expect length(fit_message) < 160 to be yes
+
+    set init_caught to no
+    set init_message to ""
+    try
+        K._akm_initial([[0], [10]], 2, wide)
+    catch error of Runtime failure
+        set init_caught to yes
+        set init_message to failure.message
+    end
+    expect init_caught to be yes
+    expect contains(init_message, "options must contain at most 64 keys") to be yes
+    expect contains(init_message, "p0_") to be no
+    expect length(init_message) < 160 to be yes
+
+    // Small valid option records remain unaffected after adversarial probes.
+    set model to K.kmeans_fit([[0], [10]], 2, {init: "first", max_iterations: 2})
+    expect model.assignments to be [0, 1]
+    expect model.converged to be yes
+end
+
+test "multi-pass reconciliation succeeds across its exact budget boundary"
+    import ai_kmeans to K
+    set points to [[-3], [-7], [-38], [-20], [32], [24], [-13]]
+    // At 6430 the reconciliation loop preserves its relabel/inertia floor and
+    // returns a consistent loop-centroid model instead of failing.
+    set fallback to K._akm_kmeans_fit_budgeted(points, 2, {tolerance: 1000000}, 6430)
+    expect fallback.iterations to be 1
+    expect fallback.converged to be yes
+    expect fallback.assignments to be K.assign_clusters(points, fallback.centroids)
+    expect fallback.inertia to be K.inertia(points, fallback.centroids, fallback.assignments)
+    expect fallback.centroids is not K.compute_centroids(points, fallback.assignments, 2) to be yes
+
+    // One additional unit affords the final multi-pass reconciliation step;
+    // this four-pass case must fully reconcile instead of spurious budget fail.
+    set reconciled to K._akm_kmeans_fit_budgeted(points, 2, {tolerance: 1000000}, 6431)
+    expect reconciled.iterations to be 1
+    expect reconciled.converged to be yes
+    expect reconciled.centroids to be K.compute_centroids(points, reconciled.assignments, 2)
+    expect reconciled.assignments to be K.assign_clusters(points, reconciled.centroids)
+    expect reconciled.inertia to be K.inertia(points, reconciled.centroids, reconciled.assignments)
+    expect reconciled.inertia < fallback.inertia to be yes
+    set full to K.kmeans_fit(points, 2, {tolerance: 1000000})
+    expect full.centroids to be reconciled.centroids
+    expect full.assignments to be reconciled.assignments
+end
+
+test "cycle reconciliation fallback succeeds at a tight boundary budget"
+    import ai_kmeans to K
+    set points to [[99999999999999950, 100000000000000000], [99999999999999970, 99999999999999970], [99999999999999980, 100000000000000000], [99999999999999950, 99999999999999950], [100000000000000000, 100000000000000050], [100000000000000020, 99999999999999980], [99999999999999980, 100000000000000020], [100000000000000020, 100000000000000000], [100000000000000020, 99999999999999980], [99999999999999950, 99999999999999980]]
+    set caught_low to no
+    try
+        K._akm_kmeans_fit_budgeted(points, 2, {tolerance: 1000000000000}, 4231)
+    catch error of Runtime failure
+        set caught_low to yes
+    end
+    expect caught_low to be yes
+    set model to K._akm_kmeans_fit_budgeted(points, 2, {tolerance: 1000000000000}, 4232)
+    expect model.iterations to be 1
+    expect model.converged to be yes
+    expect model.assignments to be K.assign_clusters(points, model.centroids)
+    expect model.inertia to be K.inertia(points, model.centroids, model.assignments)
+    // The cycle fallback restored the loop centroids rather than publishing a
+    // half-reconciled recomputation, while labels and inertia remain coherent.
+    expect model.centroids is not K.compute_centroids(points, model.assignments, 2) to be yes
+    set full to K.kmeans_fit(points, 2, {tolerance: 1000000000000})
+    expect full.centroids to be model.centroids
+    expect full.assignments to be model.assignments
+end
+
+test "euclidean_dist preserves a subnormal residual after huge cancellation"
+    import ai_kmeans to K
+    set distance to K.euclidean_dist([1.0e308, 5.0e-324], [1.0e308, 0.0])
+    expect distance to be 5.0e-324
+    expect distance > 0 to be yes
+end
+
+test "assign_cluster rejects a bare nothing centroid entry"
+    import ai_kmeans to K
+    set caught to no
+    set message to ""
+    try
+        K.assign_cluster([0], [[0], nothing])
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "ai_kmeans: centroids must be a non-empty list of numbers") to be yes
+    expect K.assign_cluster([2], [[0], [1]]) to be 1
+end
+
+test "assign_cluster_reversed rejects a boolean point"
+    import ai_kmeans to K
+    set caught to no
+    set message to ""
+    try
+        K.assign_cluster_reversed([[0]], yes)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "ai_kmeans: point must be a non-empty list of numbers") to be yes
+    expect K.assign_cluster_reversed([[0], [4]], [4]) to be 1
+end
+
+test "assign_clusters rejects a bare nothing centroid entry"
+    import ai_kmeans to K
+    set caught to no
+    set message to ""
+    try
+        K.assign_clusters([[0]], [[0], nothing])
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "ai_kmeans: centroids must be a non-empty list of numbers") to be yes
+    expect K.assign_clusters([[0], [5]], [[0], [10]]) to be [0, 0]
+end
+
+test "compute_centroids rejects a previous centroid list with trailing nothing"
+    import ai_kmeans to K
+    set caught to no
+    set message to ""
+    try
+        K.compute_centroids([[0], [1]], [0, 1], 2, [[0], nothing])
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "ai_kmeans: previous centroids must be a non-empty list of vectors") to be yes
+    expect K.compute_centroids([[0], [2]], [0, 1], 2, [[9], [8]]) to be [[0], [2]]
+end
+
+test "inertia rejects a nothing assignment label"
+    import ai_kmeans to K
+    set caught to no
+    set message to ""
+    try
+        K.inertia([[0]], [[0]], [nothing])
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "ai_kmeans: each assignment must be a whole number") to be yes
+    expect K.inertia([[0], [4]], [[0], [4]], [0, 1]) to be 0
+end
+
+test "kmeans_fit rejects a list of options"
+    import ai_kmeans to K
+    set caught to no
+    set message to ""
+    try
+        K.kmeans_fit([[0], [10]], 2, [])
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "ai_kmeans: options must be a record when provided") to be yes
+    set model to K.kmeans_fit([[0], [10]], 2, {init: "first"})
+    expect model.assignments to be [0, 1]
+end
+
+test "predict rejects a nothing point with a valid model record"
+    import ai_kmeans to K
+    set caught to no
+    set message to ""
+    try
+        K.predict(nothing, {centroids: [[0], [10]]})
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "ai_kmeans: point must be a non-empty list of numbers") to be yes
+    expect K.predict([9], {centroids: [[0], [10]]}) to be 1
+end
+
+test "silhouette_nearest rejects a bare nothing centroid entry"
+    import ai_kmeans to K
+    set caught to no
+    set message to ""
+    try
+        K.silhouette_nearest([0], [[0], nothing])
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "ai_kmeans: centroids must be a non-empty list of numbers") to be yes
+    expect K.silhouette_nearest([0], [[0], [3]]) to be 3
+end
+
+test "silhouette_nearest_distance rejects a record point"
+    import ai_kmeans to K
+    set caught to no
+    set message to ""
+    try
+        K.silhouette_nearest_distance({}, [[0], [10]])
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "ai_kmeans: point must be a non-empty list of numbers") to be yes
+    expect K.silhouette_nearest_distance([2], [[0], [10]]) to be 8
+end

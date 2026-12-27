@@ -1,0 +1,121 @@
+// Review-round 14 regression coverage: control-character rejection on source
+// inputs and partial record outputs, literal backslash preservation when path
+// guarding is disabled, and bounded prepared-registry retention/eviction.
+test "source controls and partial records never bypass output sanitization"
+    import sys_shellexpand to S
+    set d to "$"
+    set esc to "\u001B"
+    set controls to [esc, esc + "[31mred", "\u202E", "\u200B", "\u034F", bytes.text([240, 155, 178, 160])]
+    for each poison in controls
+        set env_case to S.expand_env("x" + poison + d + "A", {A: "ok"}, {recursive: yes, on_partial: "keep"})
+        expect env_case.ok to be no
+        expect env_case.error_code to be "invalid_argument"
+        expect contains(env_case.message, "control characters") to be yes
+        expect contains(env_case.message, poison) to be no
+        set full_case to S.expand_full("x" + poison + d + "A", {A: "ok"}, {on_partial: "keep", report_partial: yes})
+        expect full_case.ok to be no
+        expect full_case.error_code to be "invalid_argument"
+        expect contains(full_case.message, "control characters") to be yes
+        expect contains(full_case.message, poison) to be no
+        set str_case to S.expand_str("x" + poison + d + "A", {A: "ok"}, {recursive: yes, on_partial: "keep", report_partial: yes})
+        expect str_case.ok to be no
+        expect str_case.error_code to be "invalid_argument"
+        expect contains(str_case.message, "control characters") to be yes
+        expect contains(str_case.message, poison) to be no
+        set tilde_case to S.expand_tilde("~/" + poison + "x", {HOME: "/home/a"}, {recursive: yes, on_partial: "keep", report_partial: yes})
+        expect tilde_case.ok to be no
+        expect tilde_case.error_code to be "invalid_argument"
+        expect contains(tilde_case.message, "control characters") to be yes
+        expect contains(tilde_case.message, poison) to be no
+    end
+    // Malformed tilde usernames keep their structured invalid_user diagnostic
+    // even when the malformed character is itself a control.
+    expect S.expand_tilde("~bad" + esc + "user", {HOME: "/home/a"}).error_code to be "invalid_user"
+    expect S.expand_tilde("~bad\u200Buser/x", {HOME: "/home/a"}, {recursive: yes, on_partial: "keep"}).error_code to be "invalid_user"
+    // Well-formed partial records still return their structured shape and
+    // contain no raw control characters by default.
+    set partial to S.expand_full(d + "LOOP", {LOOP: d + "LOOP"}, {on_partial: "keep"})
+    expect partial.ok to be yes
+    expect partial.partial to be yes
+    expect partial.value to be d + "LOOP"
+    expect partial.text to be d + "LOOP"
+    // Explicit allow_controls opt-in remains available for source inputs.
+    set allowed to S.expand_env("\u200Bok", {}, {allow_controls: yes})
+    expect allowed to be "\u200Bok"
+end
+test "unguarded tilde expansion preserves literal backslash bytes"
+    import sys_shellexpand to S
+    set d to "$"
+    set bs to "\\"
+    expect S.expand_tilde("~/a" + bs + "b" + bs + "c", {HOME: "/home/u"}, {guard_path: no}) to be "/home/u/a" + bs + "b" + bs + "c"
+    expect S.expand_tilde("~/x", {HOME: "/home/u" + bs + "dir" + bs}, {guard_path: no}) to be "/home/u" + bs + "dir" + bs + "/x"
+    expect S.expand_str("~/" + d + "A", {HOME: "/home/u" + bs + "h", A: "a" + bs + "b"}, {guard_path: no}) to be "/home/u" + bs + "h/a" + bs + "b"
+    expect S.expand_full("~/" + d + "A", {HOME: "/home/u" + bs + "h", A: "a" + bs + "b"}, {guard_path: no}) to be "/home/u" + bs + "h/a" + bs + "b"
+    expect S.expand_full("~/x", {HOME: "/home/u" + bs}, {guard_path: no, recursive: yes}) to be "/home/u" + bs + "/x"
+    // Guarded validation still normalizes separators for path checks and the
+    // legacy guarded return behavior.
+    expect S.expand_tilde("~/a" + bs + "b", {HOME: "/home/u"}) to be "/home/u/a/b"
+    expect S.expand_str("~/x", {HOME: "/home/u" + bs + "dir" + bs}) to be "/home/u/dir/x"
+    expect S.expand_tilde("~alice/.." + bs + "etc", {HOME_alice: "/home/alice"}).error_code to be "path_traversal"
+end
+test "prepared registry bounds retained state without evicting live capabilities"
+    import sys_shellexpand to S
+    set piece to "a"
+    while length(piece) < 1048576
+        set piece to piece + piece
+    end
+    set chunk to text.slice(piece, 0, 1048576)
+    set protected to S.prepare_environment({A: "protected"}, {})
+    expect S.lookup_prepared(protected, "A", {}).value to be "protected"
+    set created to []
+    set first_big to nothing
+    set last_big to nothing
+    set failure to nothing
+    set idx to 0
+    while idx < 40
+        set current to S.prepare_environment({B: chunk}, {})
+        if "error_code" is in keys(current) then
+            set failure to current
+            break
+        end
+        if idx is 0 then
+            set first_big to current
+        end
+        set last_big to current
+        append("created", current)
+        set idx to idx + 1
+    end
+    // Capacity pressure fails new minting instead of evicting a live token.
+    expect failure is not nothing to be yes
+    expect failure.ok to be no
+    expect failure.error_code to be "invalid_argument"
+    expect contains(failure.message, "no capacity") to be yes
+    expect length(created) >= 20 to be yes
+    expect length(created) < 40 to be yes
+    expect S.lookup_prepared(protected, "A", {}).value to be "protected"
+    expect S.lookup_prepared(first_big, "B", {}).value to be chunk
+    expect S.lookup_prepared(last_big, "B", {}).value to be chunk
+    // Releasing one capability restores exactly one mintable slot.
+    expect S.release_prepared(first_big).released to be yes
+    set reused to S.prepare_environment({C: "reused"}, {})
+    expect "error_code" is in keys(reused) to be no
+    expect S.lookup_prepared(reused, "C", {}).value to be "reused"
+    expect S.lookup_prepared(protected, "A", {}).value to be "protected"
+    expect S.lookup_prepared(first_big, "B", {}).error_code to be "capability_invalid"
+    expect S.release_prepared(reused).released to be yes
+    for each item in created
+        S.release_prepared(item)
+    end
+    expect S.release_prepared(protected).released to be yes
+    // A single oversized prepared scope is rejected by the per-scope
+    // accounting cap rather than consuming the global budget.
+    set control_piece to "\u0001"
+    while length(control_piece) < 1048576
+        set control_piece to control_piece + control_piece
+    end
+    set oversized to text.slice(control_piece, 0, 1048576)
+    set rejected to S.prepare_environment({A: oversized, B: oversized, C: oversized, D: oversized, E: oversized, F: oversized}, {allow_controls: yes})
+    expect rejected.ok to be no
+    expect rejected.error_code to be "invalid_argument"
+    expect contains(rejected.message, "retained registry capacity") to be yes
+end

@@ -1,0 +1,221 @@
+// Review hardening coverage for crypto_blake3: the zero-length chunk-output
+// invariant, canonical state-field rejection, block-word clamping, finalize's
+// state-only contract, maximum 64-bit counter behavior, resealed inconsistent
+// records, and XOF requests beyond the supported stream window.
+
+test "review: empty input has canonical state and public hash vector"
+    import crypto_blake3 to B
+    set state to B.blake3_init()
+    expect state.kind to be "blake3_state"
+    expect state.chunk_counter_low to be 0
+    expect state.chunk_counter_high to be 0
+    expect length(state.cv_stack) to be 0
+    expect length(state.buffer) to be 0
+    expect length(state.seal) to be 8
+    expect B.blake3_hex("") to be "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    expect hex.encode(B.blake3_finalize(state)) to be B.blake3_hex("")
+    set same to B.blake3_update(state, [])
+    expect same.kind to be state.kind
+    expect same.seal to be state.seal
+    expect B.blake3_xof_result(state, 0).bytes to be []
+    expect B.blake3_xof_result(state, 32).bytes to be B.blake3_finalize(state)
+end
+
+test "review: state guard rejects unexpected fields even with a fresh seal"
+    import crypto_blake3 to B
+    set base to B.blake3_update(B.blake3_init(), "abc")
+    set limits to B.blake3_limits()
+    expect length(keys(base)) to be length(limits.state_fields)
+    expect limits.state_fields to be ["kind", "key_token", "chunk_counter_low", "chunk_counter_high", "cv_stack", "buffer", "seal"]
+    set extra_field to {kind: base.kind, key_token: base.key_token, chunk_counter_low: base.chunk_counter_low, chunk_counter_high: base.chunk_counter_high, cv_stack: base.cv_stack, buffer: base.buffer, seal: base.seal, extra: "attacker"}
+    set unsealed to {kind: base.kind, key_token: base.key_token, chunk_counter_low: base.chunk_counter_low, chunk_counter_high: base.chunk_counter_high, cv_stack: base.cv_stack, buffer: base.buffer}
+    set raw_key_field to {kind: base.kind, key: [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225], chunk_counter_low: base.chunk_counter_low, chunk_counter_high: base.chunk_counter_high, cv_stack: base.cv_stack, buffer: base.buffer, seal: base.seal}
+    set bad_states to [extra_field, unsealed, raw_key_field]
+    set index to 0
+    while index < length(bad_states)
+        set result to B.blake3_xof_result(bad_states[index], 16)
+        expect result.ok to be no
+        expect result.kind to be "invalid_state"
+        expect result.bytes to be []
+        set caught to no
+        try
+            B.blake3_finalize(bad_states[index])
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+        set index to index + 1
+    end
+    expect hex.encode(B.blake3_finalize(base)) to be B.blake3_hex("abc")
+end
+
+test "review: chunk boundaries and padding match one-shot hashing"
+    import crypto_blake3 to B
+    set data to []
+    set index to 0
+    while index < 64
+        set data to push(data, index)
+        set index to index + 1
+    end
+    expect B.blake3_finalize(B.blake3_update(B.blake3_init(), data)) to be B.blake3_hash(data)
+    // Truncated inputs are padded independently and never read past their end.
+    set short to [1, 2, 3]
+    expect B.blake3_hash(short) to be B.blake3_finalize(B.blake3_update(B.blake3_init(), short))
+    expect B.blake3_hash(short) is not B.blake3_hash([]) to be yes
+    expect B.blake3_hash(short) is not B.blake3_hash([1, 2, 3, 0]) to be yes
+    // Chunk-length boundaries (63, 64, 65) agree across streaming updates.
+    set sizes to [63, 64, 65]
+    set index to 0
+    while index < length(sizes)
+        set size to sizes[index]
+        set prefix to []
+        set j to 0
+        while j < size
+            set prefix to push(prefix, j % 251)
+            set j to j + 1
+        end
+        set streamed to B.blake3_update(B.blake3_update(B.blake3_init(), B.blake3_hash(prefix)), [])
+        expect B.blake3_finalize(streamed) to be B.blake3_hash(B.blake3_hash(prefix))
+        expect B.blake3_hash(prefix) to be B.blake3_finalize(B.blake3_update(B.blake3_init(), prefix))
+        set index to index + 1
+    end
+    // Invalid byte values fail closed rather than being coerced into words.
+    set caught to no
+    try
+        B.blake3_hash([256])
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "review: finalize accepts only live state records and rejects nothing"
+    import crypto_blake3 to B
+    set bad_inputs to ["", "abc", [], [1, 2], 42, 1.5, yes, no, nothing, {hash: []}, {kind: "other"}]
+    set index to 0
+    while index < length(bad_inputs)
+        set caught to no
+        try
+            B.blake3_finalize(bad_inputs[index])
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+        set index to index + 1
+    end
+    expect B.blake3_finalize(B.blake3_update(B.blake3_init(), "abc")) to be B.blake3_hash("abc")
+end
+
+test "review: multi-chunk finalization and seeked XOF agree with one-shot hashing"
+    import crypto_blake3 to B
+    set data to []
+    set index to 0
+    while index < 3073
+        set data to push(data, index % 251)
+        set index to index + 1
+    end
+    set state to B.blake3_update(B.blake3_init(), data)
+    expect state.chunk_counter_low to be 3
+    expect state.chunk_counter_high to be 0
+    expect length(state.cv_stack) to be 2
+    expect hex.encode(B.blake3_finalize(state)) to be B.blake3_hex(data)
+    set whole to B.blake3_xof(state, 72)
+    expect length(whole) to be 72
+    expect whole[0] to be B.blake3_finalize(state)[0]
+    // Seeked XOF is a slice of the contiguous stream.
+    set index to 0
+    while index < 8
+        expect B.blake3_xof(state, 8, 63)[index] to be whole[63 + index]
+        set index to index + 1
+    end
+    expect hex.encode(B.blake3_finalize(B.blake3_update(state, ""))) to be hex.encode(B.blake3_finalize(state))
+    expect B.blake3_xof_result(state, 8, 4096).ok to be yes
+end
+
+test "review: tampered records with stale seals are rejected and seek limits hold"
+    import crypto_blake3 to B
+    set state to B.blake3_update(B.blake3_init(), "abc")
+    set altered_buffer to chain(state.buffer, [0])
+    // Same-length same-depth buffer tamper: the seal must bind contents, not
+    // merely shape, so a copied valid seal cannot authenticate swapped bytes.
+    set swapped_buffer to [state.buffer[0] + 1, state.buffer[1], state.buffer[2]]
+    set buffer_tamper to {kind: state.kind, key_token: state.key_token, chunk_counter_low: state.chunk_counter_low, chunk_counter_high: state.chunk_counter_high, cv_stack: state.cv_stack, buffer: swapped_buffer, seal: state.seal}
+    set counter_tamper to {kind: state.kind, key_token: state.key_token, chunk_counter_low: state.chunk_counter_low + 1, chunk_counter_high: state.chunk_counter_high, cv_stack: state.cv_stack, buffer: state.buffer, seal: state.seal}
+    set seal_tamper to {kind: state.kind, key_token: state.key_token, chunk_counter_low: state.chunk_counter_low, chunk_counter_high: state.chunk_counter_high, cv_stack: state.cv_stack, buffer: state.buffer, seal: [state.seal[0] + 1, state.seal[1], state.seal[2], state.seal[3], state.seal[4], state.seal[5], state.seal[6], state.seal[7]]}
+    set bad_states to [buffer_tamper, counter_tamper, seal_tamper]
+    set index to 0
+    while index < length(bad_states)
+        set result to B.blake3_xof_result(bad_states[index], 16)
+        expect result.ok to be no
+        expect result.kind to be "invalid_state"
+        expect result.bytes to be []
+        set index to index + 1
+    end
+    // Seeks are supported far past the old 4 KiB window; only the exact-number
+    // seek ceiling (2^53 - 1) and the output byte cap remain enforced.
+    set past_window to B.blake3_xof_result(state, 1, 4096)
+    expect past_window.ok to be yes
+    expect past_window.bytes to be [B.blake3_xof(state, 4097)[4096]]
+    set boundary_seek to B.blake3_xof_result(state, 1, 4095)
+    expect boundary_seek.ok to be yes
+    expect boundary_seek.bytes to be [B.blake3_xof(state, 4096)[4095]]
+    set over_seek to B.blake3_xof_result(state, 1, B.blake3_limits().max_seek + 1)
+    expect over_seek.ok to be no
+    expect over_seek.kind to be "unsupported_range"
+    expect over_seek.bytes to be []
+    set caught to no
+    try
+        B.blake3_xof(state, 1, B.blake3_limits().max_seek + 1)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    expect hex.encode(B.blake3_finalize(state)) to be B.blake3_hex("abc")
+end
+
+test "review: reset preserves keyed and derive modes with independent KAT"
+    import crypto_blake3 to B
+    // Resetting a keyed state must preserve its key and mode.
+    set keyed to B.blake3_keyed_init("whats the Elvish word for friend")
+    set keyed_reset to B.blake3_reset(B.blake3_update(keyed, "abc"))
+    expect keyed_reset.kind to be "blake3_keyed"
+    expect keyed_reset.key_token to be keyed.key_token
+    expect B.blake3_finalize(keyed_reset) to be B.blake3_keyed_hash("whats the Elvish word for friend", "")
+    // Resetting a derive-key state keeps the same keyed context mode.
+    set derived to B.blake3_derive_key_init("BLAKE3 2019-12-27 16:29:52 test vectors context")
+    set derived_reset to B.blake3_reset(B.blake3_update(derived, "material"))
+    expect derived_reset.kind to be "blake3_derive"
+    expect derived_reset.key_token to be derived.key_token
+    expect B.blake3_finalize(derived_reset) to be B.blake3_derive_key("BLAKE3 2019-12-27 16:29:52 test vectors context", "")
+end
+
+test "review: digest output is sensitive to single-bit input changes"
+    import crypto_blake3 to B
+    set base_input to []
+    set index to 0
+    while index < 32
+        set base_input to push(base_input, 0)
+        set index to index + 1
+    end
+    set seen to []
+    set seen to push(seen, B.blake3_hex(base_input))
+    set position to 0
+    while position < 32
+        set mutated to []
+        set index to 0
+        while index < 32
+            if index is position then
+                set mutated to push(mutated, 1)
+            else
+                set mutated to push(mutated, 0)
+            end
+            set index to index + 1
+        end
+        set digest to B.blake3_hex(mutated)
+        expect digest is in seen to be no
+        expect digest is not B.blake3_keyed_hex("whats the Elvish word for friend", mutated) to be yes
+        set seen to push(seen, digest)
+        set position to position + 1
+    end
+    expect length(B.blake3_hash(base_input)) to be 32
+end

@@ -1,0 +1,143 @@
+// web_httparse - round-15 hardening: cross-chunk framing state, UTF-8/Unicode
+// target canonicalization, and direct-record name alias reconciliation.
+
+test "cross-chunk framing state catches CL/TE and CL/CL conflicts"
+    import web_httparse to H
+    // CL is committed because a following line commits it; the trailing host
+    // line remains pending and is re-fed on resume.
+    set cl_partial to H.parse_headers("Content-Length: 5\r\nHost: x\r\n")
+    expect cl_partial.status to be "partial"
+    expect cl_partial.count to be 1
+    expect cl_partial.budget.framing_has_content_length to be yes
+    set te_later to H.parse_headers("Host: x\r\nTransfer-Encoding: chunked\r\n\r\n", {state: cl_partial.budget})
+    expect te_later.status to be "error"
+    expect te_later.error_code to be "transfer_encoding_and_content_length"
+
+    set te_partial to H.parse_headers("Transfer-Encoding: chunked\r\nHost: x\r\n")
+    expect te_partial.status to be "partial"
+    expect te_partial.count to be 1
+    expect te_partial.budget.framing_has_transfer_encoding to be yes
+    set cl_later to H.parse_headers("Host: x\r\nContent-Length: 5\r\n\r\n", {state: te_partial.budget})
+    expect cl_later.status to be "error"
+    expect cl_later.error_code to be "transfer_encoding_and_content_length"
+
+    set cl5 to H.parse_headers("Content-Length: 5\r\nHost: x\r\n")
+    set cl6 to H.parse_headers("Host: x\r\nContent-Length: 6\r\n\r\n", {state: cl5.budget})
+    expect cl6.status to be "error"
+    expect cl6.error_code to be "conflicting_content_length"
+    set cl5_again to H.parse_headers("Host: x\r\nContent-Length: 5\r\n\r\n", {state: cl5.budget})
+    expect cl5_again.status to be "complete"
+    expect cl5_again.count to be 2
+    expect cl5_again.headers[1].name to be "Content-Length"
+
+    // Committed partial headers also carry framing state into the next chunk.
+    set committed to H.parse_headers("Host: x\r\nContent-Length: 5\r\nX: y\r\n")
+    expect committed.status to be "partial"
+    expect committed.count to be 2
+    set committed_conflict to H.parse_headers("X: y\r\nTransfer-Encoding: chunked\r\n\r\n", {state: committed.budget})
+    expect committed_conflict.error_code to be "transfer_encoding_and_content_length"
+
+    // Uncommitted pending framing headers must not fail a partial early; the
+    // conflict is still caught when the resumed chunk commits them.
+    set pending_conflict to H.parse_headers("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", {reject_smuggling: yes})
+    expect pending_conflict.status to be "partial"
+    expect pending_conflict.count to be 1
+    expect pending_conflict.budget.framing_has_content_length to be yes
+    expect pending_conflict.budget.framing_has_transfer_encoding to be no
+    set resumed_conflict to H.parse_headers("Transfer-Encoding: chunked\r\n\r\n", {state: pending_conflict.budget})
+    expect resumed_conflict.error_code to be "transfer_encoding_and_content_length"
+
+    // Explicit insecure opt-out remains available while state still tracks.
+    set allowed to H.parse_headers("Host: x\r\nTransfer-Encoding: chunked\r\n\r\n", {state: cl_partial.budget, reject_smuggling: no})
+    expect allowed.status to be "complete"
+
+    // Malformed or internally inconsistent persisted framing state fails closed.
+    expect H.parse_headers("Host: x\r\n\r\n", {state: {headers_seen: 0, framing_headers: "bad"}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("Host: x\r\n\r\n", {state: {headers_seen: 0, framing_headers: [{name: "Content-Length"}]}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("Host: x\r\n\r\n", {state: {headers_seen: 0, framing_headers: [], framing_has_content_length: yes}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("Host: x\r\n\r\n", {state: {headers_seen: 0, framing_headers: [{name: "Content-Length", value_bytes: [53]}], framing_has_content_length: no}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("Host: x\r\n\r\n", {state: {headers_seen: 0, framing_headers: [], framing_has_transfer_encoding: "yes"}}).error_code to be "invalid_budget_state"
+end
+test "non-ASCII targets reject overlong, surrogate, control, and Unicode slash/dot forms"
+    import web_httparse to H
+    for each target in [
+        "/%C0%AF",
+        "/%C1%9C",
+        "/%E0%80%AF",
+        "/%E0%9F%BF",
+        "/%ED%A0%80",
+        "/%F0%80%80%AF",
+        "/%F4%90%80%80",
+        "/%C2%85",
+        "/%EF%BC%8F",
+        "/%EF%BC%8E",
+        "/%E3%80%82",
+        "/%E2%80%A4",
+        "/%E2%80%A5",
+        "/%E2%80%A6",
+        "/%E2%88%95",
+        "/%E2%81%84"
+    ]
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n", {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n", {permissive: yes}).error_code to be "invalid_target"
+        expect H.parse_request_line("GET http://example.test" + target + " HTTP/1.1\r\n", {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    end
+    // Raw overlong, stray-continuation, and invalid-lead UTF-8 bytes in the
+    // target are rejected too.
+    set raw_overlong to [71, 69, 84, 32, 47, 192, 175, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10]
+    expect H.parse_request_line(raw_overlong, {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    set raw_stray to [71, 69, 84, 32, 47, 128, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10]
+    expect H.parse_request_line(raw_stray, {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    set raw_bad_lead to [71, 69, 84, 32, 47, 245, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10]
+    expect H.parse_request_line(raw_bad_lead, {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    set raw_truncated to [71, 69, 84, 32, 47, 195, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10]
+    expect H.parse_request_line(raw_truncated, {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    expect H.parse_request_line("GET /%C2 HTTP/1.1\r\n", {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    expect H.parse_request_line("GET /%C3%28 HTTP/1.1\r\n", {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    // Literal Unicode slash/dot equivalents and authority forms are rejected.
+    expect H.parse_request_line("GET /a" + "\uFF0F" + "b HTTP/1.1\r\n", {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    expect H.parse_request_line("GET http://exa" + "\u2215" + "mple.test/ HTTP/1.1\r\n", {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    expect H.parse_request_line("CONNECT exa" + "\uFF0F" + "mple:443 HTTP/1.1\r\n", {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    expect H.parse_request_line("GET /a" + "\uFF0E" + "b HTTP/1.1\r\n", {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    // Valid non-ASCII opt-in and isolated legacy high bytes stay compatible.
+    expect H.parse_request_line("GET /\u00E9 HTTP/1.1\r\n", {allow_non_ascii_target: yes}).status to be "complete"
+    expect H.parse_request_line("GET /%C2%A1 HTTP/1.1\r\n", {allow_non_ascii_target: yes}).status to be "complete"
+    expect H.parse_request_line("GET /%80 HTTP/1.1\r\n", {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    expect H.parse_request_line("GET /%80 HTTP/1.1\r\n", {permissive: yes}).status to be "complete"
+end
+
+test "direct header record name aliases reconcile with effective name"
+    import web_httparse to H
+    set source to [{
+        name: "Content-Length",
+        name_bytes: [88],
+        raw_name: "X",
+        raw_name_bytes: [88],
+        name_utf8_valid: no,
+        raw_name_utf8_valid: no,
+        value: "0"
+    }]
+    set found to H.find_header(source, "content-length")
+    expect found.name to be "Content-Length"
+    expect found.name_bytes to be bytes.from_text("Content-Length")
+    expect found.raw_name to be "Content-Length"
+    expect found.raw_name_bytes to be bytes.from_text("Content-Length")
+    expect found.name_utf8_valid to be yes
+    expect found.raw_name_utf8_valid to be yes
+    set looked to H.lookup_header(source, "content-length")
+    expect looked.ok to be yes
+    expect looked.header.name_bytes to be bytes.from_text("Content-Length")
+    expect looked.header.raw_name to be "Content-Length"
+    expect looked.header.raw_name_bytes to be bytes.from_text("Content-Length")
+    set detailed to H.header_values_detailed(source, "content-length")
+    expect detailed.entries[0].header.name_bytes to be bytes.from_text("Content-Length")
+    expect detailed.entries[0].header.raw_name to be "Content-Length"
+    // Byte-list raw_name aliases are canonicalized as byte lists too.
+    set byte_source to [{name: "Transfer-Encoding", name_bytes: [88], raw_name: [88], raw_name_bytes: [88], value: "chunked"}]
+    set byte_found to H.find_header(byte_source, "transfer-encoding")
+    expect byte_found.name_bytes to be bytes.from_text("Transfer-Encoding")
+    expect byte_found.raw_name to be bytes.from_text("Transfer-Encoding")
+    expect byte_found.raw_name_bytes to be bytes.from_text("Transfer-Encoding")
+    // Framing decisions still use the effective name after alias conflicts.
+    expect H.content_length(source).value to be 0
+end
