@@ -340,11 +340,12 @@ select_phase() {
         return 1
     fi
 
-    python3 - "$phases_file" "$WORKER_INDEX" <<'PY'
+    python3 - "$phases_file" "$WORKER_INDEX" "${TRACK:-}" <<'PY'
 import json, sys
 
 phases_path = sys.argv[1]
 worker_idx = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+track = sys.argv[3] if len(sys.argv) > 3 else ""
 
 with open(phases_path, "r", encoding="utf-8") as fh:
     data = json.load(fh)
@@ -364,13 +365,33 @@ for p in phases:
     deps = p.get("depends_on") or []
     if all(d in completed_ids for d in deps):
         if int(p.get("deferred_attempts") or 0) >= 3:
-            eligible_yielded.append(p["id"])
+            eligible_yielded.append(p)
         else:
-            eligible_fresh.append(p["id"])
+            eligible_fresh.append(p)
 
-eligible = eligible_fresh + eligible_yielded
-if not eligible:
+eligible_objs = eligible_fresh + eligible_yielded
+if not eligible_objs:
     sys.exit(3)
+
+if track == "pkg":
+    new_pkgs = [
+        p["id"] for p in eligible_objs
+        if not p.get("is_hardening") and int(p.get("slice") or 1) <= 1
+    ]
+    harden_pkgs = [
+        p["id"] for p in eligible_objs
+        if p.get("is_hardening") or int(p.get("slice") or 1) > 1
+    ]
+    interleaved = []
+    max_len = max(len(new_pkgs), len(harden_pkgs))
+    for i in range(max_len):
+        if i < len(new_pkgs):
+            interleaved.append(new_pkgs[i])
+        if i < len(harden_pkgs):
+            interleaved.append(harden_pkgs[i])
+    eligible = interleaved
+else:
+    eligible = [p["id"] for p in eligible_objs]
 
 chosen = eligible[worker_idx] if worker_idx < len(eligible) else eligible[0]
 print(chosen)
