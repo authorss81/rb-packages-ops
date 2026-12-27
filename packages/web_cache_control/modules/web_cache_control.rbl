@@ -1,0 +1,1039 @@
+// web_cache_control - pure Redblue Cache-Control directive parser and serializer.
+//
+// Public functions:
+//   parse_cache_control       parse a Cache-Control header into an ordered record
+//   serialize_cache_control   emit canonical Cache-Control text
+//   has_directive             test for a directive (case-insensitive)
+//   get_directive_value       read a directive value with an optional fallback
+//   strict_has_directive      strict query propagating malformed input errors
+//   strict_get_directive_value strict value query propagating invalid input
+//   get_max_age               read a validated max-age delta-seconds value
+//   is_cacheable              report whether a response may be stored
+//
+// Semantics are modelled on the MIT-licensed npm package cache-control-parser
+// (Etienne Martin) and RFC 9111 / RFC 7234 Cache-Control grammar, but the code
+// is an original pure Redblue implementation with stricter validation.
+//
+// Directive names are lowercased. Repeated directives with identical values
+// are de-duplicated at their first position; repeated directives with
+// conflicting values are rejected to prevent parser-differential cache
+// poisoning. Numeric directives are non-negative delta-seconds integers
+// bounded by 2^31. Quoted values support backslash escapes, and CR/LF/NUL, C1
+// controls, Unicode line separators and format/bidi controls are rejected.
+// Header, directive, name and value sizes are bounded in UTF-8 bytes, and
+// parsing is linear in the header length.
+
+module web_cache_control
+    constant WCC_MAX_DELTA_SECONDS to 2147483648
+    constant WCC_MAX_HEADER_LENGTH to 16384
+    constant WCC_MAX_DIRECTIVES to 512
+    constant WCC_MAX_NAME_LENGTH to 128
+    constant WCC_MAX_VALUE_LENGTH to 1024
+    constant WCC_TOKEN_CHARS to "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    constant WCC_DIGITS to "0123456789"
+    // Complete Unicode 16.0 General_Category=Cf (format control) ranges.
+    // Kept as explicit closed ranges so astral-plane controls are covered too.
+    constant WCC_FORMAT_CONTROL_RANGES to [
+        [173, 173],
+        [1536, 1541],
+        [1564, 1564],
+        [1757, 1757],
+        [1807, 1807],
+        [2192, 2193],
+        [2274, 2274],
+        [6158, 6158],
+        [8203, 8207],
+        [8234, 8238],
+        [8288, 8292],
+        [8294, 8303],
+        [65279, 65279],
+        [65529, 65531],
+        [69821, 69821],
+        [69837, 69837],
+        [78896, 78933],
+        [113824, 113827],
+        [119155, 119162],
+        [917505, 917505],
+        [917536, 917631]
+    ]
+
+    to _wcc_fail(reason)
+        set wcc_fail_message to "web_cache_control: " + reason
+        // Assert-independent fail-closed guard. The package-prefixed message is
+        // not a finite number, and a missing record field lookup plus an
+        // out-of-bounds list access are independent unconditional Runtime
+        // failures, so a host that disables assertions cannot fail open and
+        // callers still receive the library-prefixed error contract.
+        set wcc_fail_number to to_number(wcc_fail_message)
+        set wcc_fail_field to collections.field({}, wcc_fail_message)
+        set wcc_fail_empty to []
+        set wcc_fail_guard to wcc_fail_empty[length(wcc_fail_empty) + 1]
+        give back wcc_fail_guard
+    end
+
+    to _wcc_empty_record()
+        give back collections.namedtuple([], [])
+    end
+
+    to _wcc_is_numeric_directive(name)
+        if name is "max-age" or name is "s-maxage" then
+            give back yes
+        end
+        if name is "stale-while-revalidate" or name is "stale-if-error" then
+            give back yes
+        end
+        if name is "min-fresh" or name is "max-stale" then
+            give back yes
+        end
+        give back no
+    end
+
+    to _wcc_allows_bare_delta(name)
+        if name is "max-stale" then
+            give back yes
+        end
+        give back no
+    end
+
+    to _wcc_is_token_char(character)
+        give back text.index_of(WCC_TOKEN_CHARS, character) is not nothing
+    end
+
+    to _wcc_trim_ows(value)
+        set wcc_to_start to 0
+        set wcc_to_total to length(value)
+        while wcc_to_start < wcc_to_total
+            set wcc_to_char to text.slice(value, wcc_to_start, 1)
+            if wcc_to_char is not " " and wcc_to_char is not "\t" then
+                break
+            end
+            set wcc_to_start to wcc_to_start + 1
+        end
+        set wcc_to_finish to wcc_to_total
+        while wcc_to_finish > wcc_to_start
+            set wcc_to_char to text.slice(value, wcc_to_finish - 1, 1)
+            if wcc_to_char is not " " and wcc_to_char is not "\t" then
+                break
+            end
+            set wcc_to_finish to wcc_to_finish - 1
+        end
+        give back text.slice(value, wcc_to_start, wcc_to_finish - wcc_to_start)
+    end
+
+    to _wcc_char_code(character)
+        if not is_text(character) then
+            give back -1
+        end
+        if length(character) is not 1 then
+            give back -1
+        end
+        set wcc_cd_bytes to nothing
+        try
+            set wcc_cd_bytes to bytes.from_text(character)
+        catch problem
+            give back -1
+        end
+        set wcc_cd_count to length(wcc_cd_bytes)
+        if wcc_cd_count is 1 then
+            give back wcc_cd_bytes[0]
+        end
+        if wcc_cd_count is 2 then
+            give back (wcc_cd_bytes[0] - 192) * 64 + (wcc_cd_bytes[1] - 128)
+        end
+        if wcc_cd_count is 3 then
+            give back (wcc_cd_bytes[0] - 224) * 4096 + (wcc_cd_bytes[1] - 128) * 64 + (wcc_cd_bytes[2] - 128)
+        end
+        if wcc_cd_count is 4 then
+            give back (wcc_cd_bytes[0] - 240) * 262144 + (wcc_cd_bytes[1] - 128) * 4096 + (wcc_cd_bytes[2] - 128) * 64 + (wcc_cd_bytes[3] - 128)
+        end
+        give back -1
+    end
+
+    to _wcc_is_format_control(code)
+        if code < 173 or code > 917631 then
+            give back no
+        end
+        for each wcc_fc_range in WCC_FORMAT_CONTROL_RANGES
+            if code >= wcc_fc_range[0] and code <= wcc_fc_range[1] then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to _wcc_check_controls(value, label)
+        if not is_text(value) then
+            _wcc_fail(label + " must be text")
+        end
+        set wcc_cc_bytes to nothing
+        try
+            set wcc_cc_bytes to bytes.from_text(value)
+        catch problem
+            _wcc_fail(label + " is not valid UTF-8")
+        end
+        set wcc_cc_index to 0
+        set wcc_cc_total to length(wcc_cc_bytes)
+        while wcc_cc_index < wcc_cc_total
+            set wcc_cc_byte to wcc_cc_bytes[wcc_cc_index]
+            set wcc_cc_code to 0
+            set wcc_cc_step to 1
+            if wcc_cc_byte < 128 then
+                set wcc_cc_code to wcc_cc_byte
+            else if wcc_cc_byte >= 194 and wcc_cc_byte <= 223 then
+                if wcc_cc_index + 1 >= wcc_cc_total then
+                    _wcc_fail(label + " is not valid UTF-8")
+                end
+                set wcc_cc_cont1 to wcc_cc_bytes[wcc_cc_index + 1]
+                if wcc_cc_cont1 < 128 or wcc_cc_cont1 > 191 then
+                    _wcc_fail(label + " is not valid UTF-8")
+                end
+                set wcc_cc_code to (wcc_cc_byte - 192) * 64 + (wcc_cc_cont1 - 128)
+                set wcc_cc_step to 2
+            else if wcc_cc_byte >= 224 and wcc_cc_byte <= 239 then
+                if wcc_cc_index + 2 >= wcc_cc_total then
+                    _wcc_fail(label + " is not valid UTF-8")
+                end
+                set wcc_cc_cont1 to wcc_cc_bytes[wcc_cc_index + 1]
+                set wcc_cc_cont2 to wcc_cc_bytes[wcc_cc_index + 2]
+                if wcc_cc_cont1 < 128 or wcc_cc_cont1 > 191 or wcc_cc_cont2 < 128 or wcc_cc_cont2 > 191 then
+                    _wcc_fail(label + " is not valid UTF-8")
+                end
+                set wcc_cc_code to (wcc_cc_byte - 224) * 4096 + (wcc_cc_cont1 - 128) * 64 + (wcc_cc_cont2 - 128)
+                // Reject overlong encodings and UTF-16 surrogate code points.
+                if wcc_cc_code < 2048 then
+                    _wcc_fail(label + " is not valid UTF-8")
+                end
+                if wcc_cc_code >= 55296 and wcc_cc_code <= 57343 then
+                    _wcc_fail(label + " is not valid UTF-8")
+                end
+                set wcc_cc_step to 3
+            else if wcc_cc_byte >= 240 and wcc_cc_byte <= 244 then
+                if wcc_cc_index + 3 >= wcc_cc_total then
+                    _wcc_fail(label + " is not valid UTF-8")
+                end
+                set wcc_cc_cont1 to wcc_cc_bytes[wcc_cc_index + 1]
+                set wcc_cc_cont2 to wcc_cc_bytes[wcc_cc_index + 2]
+                set wcc_cc_cont3 to wcc_cc_bytes[wcc_cc_index + 3]
+                if wcc_cc_cont1 < 128 or wcc_cc_cont1 > 191 or wcc_cc_cont2 < 128 or wcc_cc_cont2 > 191 or wcc_cc_cont3 < 128 or wcc_cc_cont3 > 191 then
+                    _wcc_fail(label + " is not valid UTF-8")
+                end
+                set wcc_cc_code to (wcc_cc_byte - 240) * 262144 + (wcc_cc_cont1 - 128) * 4096 + (wcc_cc_cont2 - 128) * 64 + (wcc_cc_cont3 - 128)
+                // Reject overlong encodings and scalar values above U+10FFFF.
+                if wcc_cc_code < 65536 or wcc_cc_code > 1114111 then
+                    _wcc_fail(label + " is not valid UTF-8")
+                end
+                set wcc_cc_step to 4
+            else
+                _wcc_fail(label + " is not valid UTF-8")
+            end
+            if wcc_cc_code is not 9 then
+                if wcc_cc_code < 32 or wcc_cc_code is 127 then
+                    _wcc_fail(label + " contains a control character")
+                end
+                if wcc_cc_code >= 128 and wcc_cc_code <= 159 then
+                    _wcc_fail(label + " contains a control character")
+                end
+                if wcc_cc_code is 8232 or wcc_cc_code is 8233 then
+                    _wcc_fail(label + " contains a line separator")
+                end
+                if wcc_cc_code >= 173 and _wcc_is_format_control(wcc_cc_code) then
+                    _wcc_fail(label + " contains a format control character")
+                end
+            end
+            set wcc_cc_index to wcc_cc_index + wcc_cc_step
+        end
+        give back value
+    end
+
+    to _wcc_utf8_byte_length(value, label, max_bytes)
+        if not is_text(value) then
+            _wcc_fail(label + " must be text")
+        end
+        set wcc_ubl_limit to WCC_MAX_HEADER_LENGTH
+        if is_number(max_bytes) then
+            set wcc_ubl_limit to max_bytes
+        end
+        // Every codepoint encodes to at least one UTF-8 byte, so an oversized
+        // character count can be rejected before materializing any bytes.
+        if length(value) > wcc_ubl_limit then
+            give back wcc_ubl_limit + 1
+        end
+        set wcc_ubl_bytes to nothing
+        try
+            set wcc_ubl_bytes to bytes.from_text(value)
+        catch problem
+            _wcc_fail(label + " is not valid UTF-8")
+        end
+        give back length(wcc_ubl_bytes)
+    end
+
+    to _wcc_check_value_length(value, label)
+        if _wcc_utf8_byte_length(value, label, WCC_MAX_VALUE_LENGTH) > WCC_MAX_VALUE_LENGTH then
+            _wcc_fail(label + " exceeds the maximum length")
+        end
+        give back value
+    end
+
+    to _wcc_check_value_text(value, label)
+        if not is_text(value) then
+            _wcc_fail(label + " must be text")
+        end
+        _wcc_check_value_length(value, label)
+        _wcc_check_controls(value, label)
+        give back value
+    end
+
+    to _wcc_validate_name(name)
+        if not is_text(name) then
+            _wcc_fail("directive name must be text")
+        end
+        if _wcc_utf8_byte_length(name, "directive name", WCC_MAX_HEADER_LENGTH) > WCC_MAX_HEADER_LENGTH then
+            _wcc_fail("directive name exceeds the maximum length")
+        end
+        set wcc_vn_value to _wcc_trim_ows(name)
+        if wcc_vn_value is "" then
+            _wcc_fail("directive name must not be empty")
+        end
+        if _wcc_utf8_byte_length(wcc_vn_value, "directive name", WCC_MAX_NAME_LENGTH) > WCC_MAX_NAME_LENGTH then
+            _wcc_fail("directive name exceeds the maximum length")
+        end
+        set wcc_vn_index to 0
+        while wcc_vn_index < length(wcc_vn_value)
+            set wcc_vn_char to text.slice(wcc_vn_value, wcc_vn_index, 1)
+            if not _wcc_is_token_char(wcc_vn_char) then
+                _wcc_fail("directive name contains an invalid character")
+            end
+            set wcc_vn_index to wcc_vn_index + 1
+        end
+        give back lowercase(wcc_vn_value)
+    end
+
+    to _wcc_query_name(name)
+        if not is_text(name) then
+            give back nothing
+        end
+        set wcc_qn_name to nothing
+        try
+            set wcc_qn_name to _wcc_validate_name(name)
+        catch problem
+            give back nothing
+        end
+        give back wcc_qn_name
+    end
+
+    to _wcc_is_valid_token(value)
+        if not is_text(value) then
+            give back no
+        end
+        if value is "" then
+            give back no
+        end
+        if _wcc_utf8_byte_length(value, "directive value", WCC_MAX_VALUE_LENGTH) > WCC_MAX_VALUE_LENGTH then
+            give back no
+        end
+        set wcc_ivt_index to 0
+        while wcc_ivt_index < length(value)
+            set wcc_ivt_char to text.slice(value, wcc_ivt_index, 1)
+            if not _wcc_is_token_char(wcc_ivt_char) then
+                give back no
+            end
+            set wcc_ivt_index to wcc_ivt_index + 1
+        end
+        give back yes
+    end
+
+    to _wcc_validate_record_value(name, value)
+        if type_of(value) is "yes/no" then
+            if _wcc_is_numeric_directive(name) and not _wcc_allows_bare_delta(name) then
+                _wcc_fail(name + " requires a delta-seconds value")
+            end
+            give back yes
+        end
+        if is_number(value) then
+            if _wcc_is_numeric_directive(name) then
+                _wcc_validate_delta_number(value, name)
+            else
+                _wcc_validate_whole_number(value, name)
+            end
+            give back yes
+        end
+        if is_text(value) then
+            if _wcc_is_numeric_directive(name) then
+                _wcc_parse_delta(value, name)
+            else
+                _wcc_check_value_text(value, "directive value")
+            end
+            give back yes
+        end
+        if value is nothing then
+            _wcc_fail(name + " requires an explicit boolean flag or value")
+        end
+        _wcc_fail("unsupported value for directive " + name)
+        give back no
+    end
+
+    to _wcc_validate_whole_number(value, name)
+        if not is_number(value) then
+            _wcc_fail(name + " must be a number")
+        end
+        if value is not value then
+            _wcc_fail(name + " must be a finite number")
+        end
+        if not (value >= -9007199254740991) or not (value <= 9007199254740991) then
+            _wcc_fail(name + " must be a finite whole number")
+        end
+        set wcc_vwn_floor to 0
+        try
+            set wcc_vwn_floor to math.floor(value)
+        catch wcc_vwn_problem
+            _wcc_fail(name + " must be a finite whole number")
+        end
+        if wcc_vwn_floor is not value then
+            _wcc_fail(name + " must be a whole number")
+        end
+        if wcc_vwn_floor is 0 then
+            give back 0
+        end
+        give back wcc_vwn_floor
+    end
+
+    to _wcc_validate_delta_number(value, name)
+        if not is_number(value) then
+            _wcc_fail(name + " must be a number")
+        end
+        if value is not value then
+            _wcc_fail(name + " must be a finite number")
+        end
+        if value < 0 then
+            _wcc_fail(name + " must not be negative")
+        end
+        if value > WCC_MAX_DELTA_SECONDS then
+            _wcc_fail(name + " overflows the delta-seconds range")
+        end
+        if not (value >= 0) or not (value <= WCC_MAX_DELTA_SECONDS) then
+            _wcc_fail(name + " must be a finite whole number")
+        end
+        set wcc_vdn_floor to 0
+        try
+            set wcc_vdn_floor to math.floor(value)
+        catch wcc_vdn_problem
+            _wcc_fail(name + " must be a finite whole number")
+        end
+        if wcc_vdn_floor is not value then
+            _wcc_fail(name + " must be a whole number")
+        end
+        if wcc_vdn_floor < 0 then
+            _wcc_fail(name + " must not be negative")
+        end
+        if wcc_vdn_floor > WCC_MAX_DELTA_SECONDS then
+            _wcc_fail(name + " overflows the delta-seconds range")
+        end
+        if wcc_vdn_floor is 0 then
+            give back 0
+        end
+        give back wcc_vdn_floor
+    end
+
+    to _wcc_values_equal(name, left, right)
+        if _wcc_is_numeric_directive(name) then
+            if type_of(left) is "yes/no" or type_of(right) is "yes/no" then
+                if type_of(left) is type_of(right) and left is right then
+                    give back yes
+                end
+                give back no
+            end
+            set wcc_ve_left to nothing
+            set wcc_ve_right to nothing
+            if is_number(left) then
+                set wcc_ve_left to _wcc_validate_delta_number(left, name)
+            else if is_text(left) then
+                set wcc_ve_left to _wcc_parse_delta(left, name)
+            else
+                give back no
+            end
+            if is_number(right) then
+                set wcc_ve_right to _wcc_validate_delta_number(right, name)
+            else if is_text(right) then
+                set wcc_ve_right to _wcc_parse_delta(right, name)
+            else
+                give back no
+            end
+            if wcc_ve_left is wcc_ve_right then
+                give back yes
+            end
+            give back no
+        end
+        if type_of(left) is not type_of(right) then
+            give back no
+        end
+        if left is right then
+            give back yes
+        end
+        give back no
+    end
+
+    to _wcc_canonicalize_record(record)
+        if not is_record(record) then
+            _wcc_fail("expected a directive record")
+        end
+        set wcc_cr_names to []
+        set wcc_cr_seen to collections.defaultdict(no)
+        set wcc_cr_values to collections.defaultdict(nothing)
+        set wcc_cr_count to 0
+        for each wcc_cr_raw_key in keys(record)
+            set wcc_cr_count to wcc_cr_count + 1
+            if wcc_cr_count > WCC_MAX_DIRECTIVES then
+                _wcc_fail("too many directives")
+            end
+            set wcc_cr_name to _wcc_validate_name(wcc_cr_raw_key)
+            set wcc_cr_value to collections.field(record, wcc_cr_raw_key)
+            _wcc_validate_record_value(wcc_cr_name, wcc_cr_value)
+            if collections.get(wcc_cr_seen, wcc_cr_name).value is no then
+                set wcc_cr_seen to collections.put(wcc_cr_seen, wcc_cr_name, yes)
+                set wcc_cr_names to push(wcc_cr_names, wcc_cr_name)
+                set wcc_cr_values to collections.put(wcc_cr_values, wcc_cr_name, wcc_cr_value)
+            else
+                set wcc_cr_previous to collections.get(wcc_cr_values, wcc_cr_name).value
+                if not _wcc_values_equal(wcc_cr_name, wcc_cr_previous, wcc_cr_value) then
+                    _wcc_fail("conflicting duplicate directive " + wcc_cr_name)
+                end
+            end
+        end
+        set wcc_cr_ordered_values to []
+        for each wcc_cr_ordered_name in wcc_cr_names
+            set wcc_cr_ordered_values to push(wcc_cr_ordered_values, collections.get(wcc_cr_values, wcc_cr_ordered_name).value)
+        end
+        give back collections.namedtuple(wcc_cr_names, wcc_cr_ordered_values)
+    end
+
+    to _wcc_split_directives(source)
+        set wcc_sd_parts to []
+        set wcc_sd_current to []
+        set wcc_sd_in_quotes to no
+        set wcc_sd_escaped to no
+        set wcc_sd_index to 0
+        while wcc_sd_index < length(source)
+            set wcc_sd_char to text.slice(source, wcc_sd_index, 1)
+            if wcc_sd_escaped then
+                set wcc_sd_current to push(wcc_sd_current, wcc_sd_char)
+                set wcc_sd_escaped to no
+            else if wcc_sd_char is "\\" and wcc_sd_in_quotes then
+                set wcc_sd_current to push(wcc_sd_current, wcc_sd_char)
+                set wcc_sd_escaped to yes
+            else if wcc_sd_char is "\"" then
+                set wcc_sd_current to push(wcc_sd_current, wcc_sd_char)
+                if wcc_sd_in_quotes then
+                    set wcc_sd_in_quotes to no
+                else
+                    set wcc_sd_in_quotes to yes
+                end
+            else if wcc_sd_char is "," and not wcc_sd_in_quotes then
+                set wcc_sd_parts to push(wcc_sd_parts, text.join(wcc_sd_current, ""))
+                set wcc_sd_current to []
+            else
+                set wcc_sd_current to push(wcc_sd_current, wcc_sd_char)
+            end
+            set wcc_sd_index to wcc_sd_index + 1
+        end
+        if wcc_sd_in_quotes then
+            _wcc_fail("unterminated quoted directive value")
+        end
+        if wcc_sd_escaped then
+            _wcc_fail("trailing backslash in quoted directive value")
+        end
+        set wcc_sd_parts to push(wcc_sd_parts, text.join(wcc_sd_current, ""))
+        give back wcc_sd_parts
+    end
+
+    to _wcc_parse_quoted(raw)
+        set wcc_pq_out to []
+        set wcc_pq_index to 1
+        set wcc_pq_closed to no
+        while wcc_pq_index < length(raw)
+            set wcc_pq_char to text.slice(raw, wcc_pq_index, 1)
+            if wcc_pq_char is "\"" then
+                set wcc_pq_closed to yes
+                set wcc_pq_index to wcc_pq_index + 1
+                break
+            end
+            if wcc_pq_char is "\\" then
+                if wcc_pq_index + 1 >= length(raw) then
+                    _wcc_fail("trailing backslash in quoted directive value")
+                end
+                set wcc_pq_next to text.slice(raw, wcc_pq_index + 1, 1)
+                set wcc_pq_out to push(wcc_pq_out, wcc_pq_next)
+                set wcc_pq_index to wcc_pq_index + 2
+            else
+                set wcc_pq_out to push(wcc_pq_out, wcc_pq_char)
+                set wcc_pq_index to wcc_pq_index + 1
+            end
+        end
+        if wcc_pq_closed is no then
+            _wcc_fail("unterminated quoted directive value")
+        end
+        while wcc_pq_index < length(raw)
+            set wcc_pq_char to text.slice(raw, wcc_pq_index, 1)
+            if wcc_pq_char is not " " and wcc_pq_char is not "\t" then
+                _wcc_fail("unexpected text after quoted directive value")
+            end
+            set wcc_pq_index to wcc_pq_index + 1
+        end
+        give back text.join(wcc_pq_out, "")
+    end
+
+    to _wcc_parse_value(raw)
+        if raw is "" then
+            _wcc_fail("directive value must not be empty")
+        end
+        // Worst case every decoded byte is escaped to two raw bytes and the
+        // surrounding quotes add two more; decoded length is checked below.
+        if _wcc_utf8_byte_length(raw, "directive value", 2 * WCC_MAX_VALUE_LENGTH + 2) > 2 * WCC_MAX_VALUE_LENGTH + 2 then
+            _wcc_fail("directive value exceeds the maximum length")
+        end
+        if text.slice(raw, 0, 1) is "\"" then
+            set wcc_pv_text to _wcc_parse_quoted(raw)
+            _wcc_check_value_text(wcc_pv_text, "quoted directive value")
+            give back {value: wcc_pv_text, quoted: yes}
+        end
+        if not _wcc_is_valid_token(raw) then
+            _wcc_fail("directive value is not a valid token")
+        end
+        give back {value: raw, quoted: no}
+    end
+
+    to _wcc_parse_custom_value(raw, parsed_value)
+        if parsed_value.quoted then
+            give back parsed_value.value
+        end
+        set wcc_pcv_value to parsed_value.value
+        if not is_text(wcc_pcv_value) then
+            give back wcc_pcv_value
+        end
+        if wcc_pcv_value is "" or wcc_pcv_value is "-" then
+            give back wcc_pcv_value
+        end
+        set wcc_pcv_negative to no
+        set wcc_pcv_start to 0
+        if text.slice(wcc_pcv_value, 0, 1) is "-" then
+            set wcc_pcv_negative to yes
+            set wcc_pcv_start to 1
+        end
+        set wcc_pcv_first to text.slice(wcc_pcv_value, wcc_pcv_start, 1)
+        if wcc_pcv_first is "0" then
+            // Only canonical "0" is numeric; "-0" and leading zeros stay text.
+            if length(wcc_pcv_value) is not 1 or wcc_pcv_negative then
+                give back wcc_pcv_value
+            end
+        else if text.index_of("123456789", wcc_pcv_first) is nothing then
+            give back wcc_pcv_value
+        end
+        set wcc_pcv_index to wcc_pcv_start
+        while wcc_pcv_index < length(wcc_pcv_value)
+            if text.index_of(WCC_DIGITS, text.slice(wcc_pcv_value, wcc_pcv_index, 1)) is nothing then
+                give back wcc_pcv_value
+            end
+            set wcc_pcv_index to wcc_pcv_index + 1
+        end
+        set wcc_pcv_number to nothing
+        try
+            set wcc_pcv_number to to_number(wcc_pcv_value)
+        catch wcc_pcv_problem
+            give back wcc_pcv_value
+        end
+        try
+            set wcc_pcv_number to _wcc_validate_whole_number(wcc_pcv_number, "directive value")
+        catch wcc_pcv_problem2
+            give back wcc_pcv_value
+        end
+        give back wcc_pcv_number
+    end
+
+    to _wcc_parse_delta(value, name)
+        if not is_text(value) then
+            _wcc_fail(name + " must be a non-negative integer")
+        end
+        if value is "" then
+            _wcc_fail(name + " must not be empty")
+        end
+        if _wcc_utf8_byte_length(value, name, WCC_MAX_VALUE_LENGTH) > WCC_MAX_VALUE_LENGTH then
+            _wcc_fail(name + " exceeds the maximum length")
+        end
+        set wcc_pd_index to 0
+        while wcc_pd_index < length(value)
+            set wcc_pd_char to text.slice(value, wcc_pd_index, 1)
+            if text.index_of("0123456789", wcc_pd_char) is nothing then
+                _wcc_fail(name + " must be a non-negative integer")
+            end
+            set wcc_pd_index to wcc_pd_index + 1
+        end
+        set wcc_pd_start to 0
+        while wcc_pd_start < length(value) - 1 and text.slice(value, wcc_pd_start, 1) is "0"
+            set wcc_pd_start to wcc_pd_start + 1
+        end
+        set wcc_pd_digits to text.slice(value, wcc_pd_start, length(value) - wcc_pd_start)
+        if length(wcc_pd_digits) > 10 then
+            _wcc_fail(name + " overflows the delta-seconds range")
+        end
+        set wcc_pd_total to 0
+        set wcc_pd_index to 0
+        while wcc_pd_index < length(wcc_pd_digits)
+            set wcc_pd_digit to text.index_of("0123456789", text.slice(wcc_pd_digits, wcc_pd_index, 1))
+            set wcc_pd_total to wcc_pd_total * 10 + wcc_pd_digit
+            set wcc_pd_index to wcc_pd_index + 1
+        end
+        if wcc_pd_total > WCC_MAX_DELTA_SECONDS then
+            _wcc_fail(name + " overflows the delta-seconds range")
+        end
+        give back wcc_pd_total
+    end
+
+    to parse_cache_control(source)
+        if not is_text(source) then
+            _wcc_fail("parse_cache_control expects a text header")
+        end
+        if _wcc_utf8_byte_length(source, "cache-control header", WCC_MAX_HEADER_LENGTH) > WCC_MAX_HEADER_LENGTH then
+            _wcc_fail("cache-control header exceeds the maximum length")
+        end
+        if _wcc_trim_ows(source) is "" then
+            give back _wcc_empty_record()
+        end
+        _wcc_check_controls(source, "cache-control header")
+        set wcc_pc_names to []
+        set wcc_pc_seen to collections.defaultdict(no)
+        set wcc_pc_values to collections.defaultdict(nothing)
+        set wcc_pc_count to 0
+        for each wcc_pc_segment_raw in _wcc_split_directives(source)
+            set wcc_pc_count to wcc_pc_count + 1
+            if wcc_pc_count > WCC_MAX_DIRECTIVES then
+                _wcc_fail("too many directives")
+            end
+            set wcc_pc_segment to _wcc_trim_ows(wcc_pc_segment_raw)
+            if wcc_pc_segment is "" then
+                _wcc_fail("empty directive in cache-control header")
+            end
+            set wcc_pc_equals to text.index_of(wcc_pc_segment, "=")
+            if wcc_pc_equals is nothing then
+                set wcc_pc_name to _wcc_validate_name(wcc_pc_segment)
+                if _wcc_is_numeric_directive(wcc_pc_name) and not _wcc_allows_bare_delta(wcc_pc_name) then
+                    _wcc_fail(wcc_pc_name + " requires a delta-seconds value")
+                end
+                set wcc_pc_value to yes
+            else
+                set wcc_pc_name to _wcc_validate_name(text.slice(wcc_pc_segment, 0, wcc_pc_equals))
+                set wcc_pc_raw_value to _wcc_trim_ows(text.slice(wcc_pc_segment, wcc_pc_equals + 1, length(wcc_pc_segment) - wcc_pc_equals - 1))
+                set wcc_pc_parsed_value to _wcc_parse_value(wcc_pc_raw_value)
+                if _wcc_is_numeric_directive(wcc_pc_name) then
+                    if wcc_pc_parsed_value.quoted then
+                        _wcc_fail(wcc_pc_name + " must be an unquoted delta-seconds value")
+                    end
+                    set wcc_pc_value to _wcc_parse_delta(wcc_pc_parsed_value.value, wcc_pc_name)
+                else
+                    set wcc_pc_value to _wcc_parse_custom_value(wcc_pc_raw_value, wcc_pc_parsed_value)
+                end
+            end
+            if collections.get(wcc_pc_seen, wcc_pc_name).value is no then
+                set wcc_pc_seen to collections.put(wcc_pc_seen, wcc_pc_name, yes)
+                set wcc_pc_names to push(wcc_pc_names, wcc_pc_name)
+                set wcc_pc_values to collections.put(wcc_pc_values, wcc_pc_name, wcc_pc_value)
+            else
+                set wcc_pc_previous to collections.get(wcc_pc_values, wcc_pc_name).value
+                if not _wcc_values_equal(wcc_pc_name, wcc_pc_previous, wcc_pc_value) then
+                    _wcc_fail("conflicting duplicate directive " + wcc_pc_name)
+                end
+            end
+        end
+        set wcc_pc_ordered_values to []
+        for each wcc_pc_ordered_name in wcc_pc_names
+            set wcc_pc_ordered_values to push(wcc_pc_ordered_values, collections.get(wcc_pc_values, wcc_pc_ordered_name).value)
+        end
+        give back collections.namedtuple(wcc_pc_names, wcc_pc_ordered_values)
+    end
+
+    to _wcc_to_directives(cache_control)
+        if is_text(cache_control) then
+            give back parse_cache_control(cache_control)
+        end
+        if not is_record(cache_control) then
+            _wcc_fail("expected cache-control text or a directive record")
+        end
+        if "directives" is in keys(cache_control) then
+            set wcc_td_inner to collections.field(cache_control, "directives")
+            if is_record(wcc_td_inner) then
+                if length(keys(cache_control)) is not 1 then
+                    _wcc_fail("directives wrapper must not contain other keys")
+                end
+                give back _wcc_canonicalize_record(wcc_td_inner)
+            end
+        end
+        give back _wcc_canonicalize_record(cache_control)
+    end
+
+    to _wcc_quote_value(value)
+        _wcc_check_value_text(value, "directive value")
+        set wcc_qv_out to ["\""]
+        set wcc_qv_index to 0
+        while wcc_qv_index < length(value)
+            set wcc_qv_char to text.slice(value, wcc_qv_index, 1)
+            if wcc_qv_char is "\\" then
+                set wcc_qv_out to push(wcc_qv_out, "\\\\")
+            else if wcc_qv_char is "\"" then
+                set wcc_qv_out to push(wcc_qv_out, "\\\"")
+            else
+                set wcc_qv_out to push(wcc_qv_out, wcc_qv_char)
+            end
+            set wcc_qv_index to wcc_qv_index + 1
+        end
+        set wcc_qv_out to push(wcc_qv_out, "\"")
+        give back text.join(wcc_qv_out, "")
+    end
+
+    to _wcc_format_nonnegative_integer(value)
+        if value is 0 then
+            give back "0"
+        end
+        set wcc_fni_digits to []
+        set wcc_fni_remaining to value
+        while wcc_fni_remaining > 0
+            set wcc_fni_remainder to wcc_fni_remaining % 10
+            set wcc_fni_digits to push(wcc_fni_digits, text.slice(WCC_DIGITS, wcc_fni_remainder, 1))
+            set wcc_fni_remaining to math.floor(wcc_fni_remaining / 10)
+        end
+        give back text.join(reverse(wcc_fni_digits), "")
+    end
+
+    to _wcc_format_delta_number(value, name)
+        set wcc_fdn_integer to _wcc_validate_delta_number(value, name)
+        give back _wcc_format_nonnegative_integer(wcc_fdn_integer)
+    end
+
+    to _wcc_format_whole_number(value, name)
+        set wcc_fwn_integer to _wcc_validate_whole_number(value, name)
+        if wcc_fwn_integer < 0 then
+            give back "-" + _wcc_format_nonnegative_integer(0 - wcc_fwn_integer)
+        end
+        give back _wcc_format_nonnegative_integer(wcc_fwn_integer)
+    end
+
+    to serialize_cache_control(cache_control)
+        set wcc_sc_directives to _wcc_to_directives(cache_control)
+        if not is_record(wcc_sc_directives) then
+            _wcc_fail("serialize_cache_control expects a directive record")
+        end
+        set wcc_sc_parts to []
+        for each wcc_sc_key in keys(wcc_sc_directives)
+            set wcc_sc_name to wcc_sc_key
+            set wcc_sc_value to collections.field(wcc_sc_directives, wcc_sc_key)
+            if type_of(wcc_sc_value) is "yes/no" then
+                if wcc_sc_value then
+                    if _wcc_is_numeric_directive(wcc_sc_name) and not _wcc_allows_bare_delta(wcc_sc_name) then
+                        _wcc_fail(wcc_sc_name + " requires a delta-seconds value")
+                    end
+                    set wcc_sc_parts to push(wcc_sc_parts, wcc_sc_name)
+                end
+            else if is_number(wcc_sc_value) then
+                if _wcc_is_numeric_directive(wcc_sc_name) then
+                    set wcc_sc_number to _wcc_format_delta_number(wcc_sc_value, wcc_sc_name)
+                else
+                    set wcc_sc_number to _wcc_format_whole_number(wcc_sc_value, wcc_sc_name)
+                end
+                set wcc_sc_parts to push(wcc_sc_parts, wcc_sc_name + "=" + wcc_sc_number)
+            else if is_text(wcc_sc_value) then
+                if _wcc_is_numeric_directive(wcc_sc_name) then
+                    set wcc_sc_delta to _wcc_parse_delta(wcc_sc_value, wcc_sc_name)
+                    set wcc_sc_parts to push(wcc_sc_parts, wcc_sc_name + "=" + _wcc_format_nonnegative_integer(wcc_sc_delta))
+                else
+                    set wcc_sc_parts to push(wcc_sc_parts, wcc_sc_name + "=" + _wcc_quote_value(wcc_sc_value))
+                end
+            else
+                _wcc_fail("unsupported value for directive " + wcc_sc_name)
+            end
+        end
+        set wcc_sc_header to text.join(wcc_sc_parts, ", ")
+        if _wcc_utf8_byte_length(wcc_sc_header, "serialized cache-control header", WCC_MAX_HEADER_LENGTH) > WCC_MAX_HEADER_LENGTH then
+            _wcc_fail("serialized cache-control header exceeds the maximum length")
+        end
+        give back wcc_sc_header
+    end
+
+    // Strict query helpers propagate parse/validation failures as Runtime
+    // failure instead of collapsing invalid input to absent/fallback. Use these
+    // when security policy decisions must distinguish malformed headers from
+    // absent directives; the total helpers below remain for best-effort callers.
+    to strict_has_directive(cache_control, name)
+        set wcc_shd_name to _wcc_validate_name(name)
+        if not is_text(cache_control) and not is_record(cache_control) then
+            _wcc_fail("expected cache-control text or a directive record")
+        end
+        set wcc_shd_directives to _wcc_to_directives(cache_control)
+        if not is_record(wcc_shd_directives) then
+            _wcc_fail("expected a directive record")
+        end
+        for each wcc_shd_key in keys(wcc_shd_directives)
+            if wcc_shd_key is wcc_shd_name then
+                set wcc_shd_value to collections.field(wcc_shd_directives, wcc_shd_key)
+                if type_of(wcc_shd_value) is "yes/no" and wcc_shd_value is no then
+                    give back no
+                end
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to strict_get_directive_value(cache_control, name, fallback)
+        set wcc_sgd_name to _wcc_validate_name(name)
+        if not is_text(cache_control) and not is_record(cache_control) then
+            _wcc_fail("expected cache-control text or a directive record")
+        end
+        set wcc_sgd_directives to _wcc_to_directives(cache_control)
+        if not is_record(wcc_sgd_directives) then
+            _wcc_fail("expected a directive record")
+        end
+        for each wcc_sgd_key in keys(wcc_sgd_directives)
+            if wcc_sgd_key is wcc_sgd_name then
+                set wcc_sgd_value to collections.field(wcc_sgd_directives, wcc_sgd_key)
+                if type_of(wcc_sgd_value) is "yes/no" and wcc_sgd_value is no then
+                    give back fallback
+                end
+                give back wcc_sgd_value
+            end
+        end
+        give back fallback
+    end
+
+    to has_directive(cache_control, name)
+        set wcc_hd_name to _wcc_query_name(name)
+        if wcc_hd_name is nothing then
+            give back no
+        end
+        if not is_text(cache_control) and not is_record(cache_control) then
+            give back no
+        end
+        set wcc_hd_directives to nothing
+        try
+            set wcc_hd_directives to _wcc_to_directives(cache_control)
+        catch problem
+            give back no
+        end
+        if not is_record(wcc_hd_directives) then
+            give back no
+        end
+        for each wcc_hd_key in keys(wcc_hd_directives)
+            if wcc_hd_key is wcc_hd_name then
+                set wcc_hd_value to collections.field(wcc_hd_directives, wcc_hd_key)
+                if type_of(wcc_hd_value) is "yes/no" and wcc_hd_value is no then
+                    give back no
+                end
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to get_directive_value(cache_control, name, fallback)
+        set wcc_gdv_answer to fallback
+        set wcc_gdv_name to _wcc_query_name(name)
+        if wcc_gdv_name is nothing then
+            give back wcc_gdv_answer
+        end
+        if not is_text(cache_control) and not is_record(cache_control) then
+            give back wcc_gdv_answer
+        end
+        set wcc_gdv_directives to nothing
+        try
+            set wcc_gdv_directives to _wcc_to_directives(cache_control)
+        catch problem
+            give back wcc_gdv_answer
+        end
+        if not is_record(wcc_gdv_directives) then
+            give back wcc_gdv_answer
+        end
+        for each wcc_gdv_key in keys(wcc_gdv_directives)
+            if wcc_gdv_key is wcc_gdv_name then
+                set wcc_gdv_value to collections.field(wcc_gdv_directives, wcc_gdv_key)
+                if type_of(wcc_gdv_value) is "yes/no" and wcc_gdv_value is no then
+                    give back fallback
+                end
+                set wcc_gdv_answer to wcc_gdv_value
+            end
+        end
+        give back wcc_gdv_answer
+    end
+
+    to get_max_age(cache_control)
+        set wcc_gma_value to get_directive_value(cache_control, "max-age", nothing)
+        if is_number(wcc_gma_value) then
+            set wcc_gma_answer to nothing
+            try
+                set wcc_gma_answer to _wcc_validate_delta_number(wcc_gma_value, "max-age")
+            catch wcc_gma_problem
+                give back nothing
+            end
+            give back wcc_gma_answer
+        end
+        if is_text(wcc_gma_value) then
+            set wcc_gma_delta to nothing
+            try
+                set wcc_gma_delta to _wcc_parse_delta(wcc_gma_value, "max-age")
+            catch problem
+                give back nothing
+            end
+            give back wcc_gma_delta
+        end
+        give back nothing
+    end
+
+    to is_cacheable(cache_control, scope)
+        if not is_text(cache_control) and not is_record(cache_control) then
+            give back no
+        end
+        set wcc_ic_scope to "shared"
+        if scope is not nothing then
+            if not is_text(scope) then
+                give back no
+            end
+            if length(scope) > 64 then
+                give back no
+            end
+            set wcc_ic_scope to lowercase(_wcc_trim_ows(scope))
+        end
+        if wcc_ic_scope is not "shared" and wcc_ic_scope is not "private" then
+            give back no
+        end
+        set wcc_ic_directives to nothing
+        try
+            set wcc_ic_directives to _wcc_to_directives(cache_control)
+        catch problem
+            give back no
+        end
+        if not is_record(wcc_ic_directives) then
+            give back no
+        end
+        set wcc_ic_private to no
+        for each wcc_ic_key in keys(wcc_ic_directives)
+            if wcc_ic_key is "no-store" then
+                set wcc_ic_value to collections.field(wcc_ic_directives, wcc_ic_key)
+                if type_of(wcc_ic_value) is "yes/no" and wcc_ic_value is no then
+                    // Explicitly disabled no-store does not block caching.
+                else
+                    give back no
+                end
+            end
+            if wcc_ic_key is "private" then
+                set wcc_ic_private_value to collections.field(wcc_ic_directives, wcc_ic_key)
+                if type_of(wcc_ic_private_value) is not "yes/no" or wcc_ic_private_value is not no then
+                    set wcc_ic_private to yes
+                end
+            end
+        end
+        if wcc_ic_scope is "shared" and wcc_ic_private is yes then
+            give back no
+        end
+        give back yes
+    end
+
+    // Note: in records a yes/no `no` value means "disabled/omitted". In header
+    // text `foo=no` the token `no` is an ordinary string value, not a boolean
+    // false; security queries such as no-store/private therefore fail closed.
+    export parse_cache_control, serialize_cache_control, has_directive, get_directive_value, strict_has_directive, strict_get_directive_value, get_max_age, is_cacheable
+end

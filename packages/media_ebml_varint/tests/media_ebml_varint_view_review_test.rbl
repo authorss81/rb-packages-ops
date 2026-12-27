@@ -1,0 +1,348 @@
+// Regression tests for the validated buffer-view API and review fixes.
+//
+// Covers view validation and hard caps, forged/evicted handles, next without
+// start, numeric text in record data, size-record max_id_length rejection,
+// read_uint length record reconciliation, UTF-8 chunk boundaries and mixed
+// byte limits, and the documented 2^53 return-type boundary.
+
+test "validated buffer views are immutable handles with a hard list cap"
+    import media_ebml_varint to E
+    set source to [128, 129]
+    set view to E.buffer_view(source)
+    expect view.kind to be "media_ebml_varint.buffer_view"
+    expect view.view to be yes
+    expect view.validated to be yes
+    expect view.immutable to be yes
+    expect view.length to be 2
+    expect view.size to be 2
+    expect type_of(view.data) to be "list"
+    expect E.read_vint(view) to be 0
+    expect E.read_vint_at(view, 1).value to be 1
+    expect E.read_uint(view, 0, 2) to be 32897
+    expect E.is_unknown_size(view) to be no
+    // Every decoder accepts a view, including is_unknown_size and element IDs.
+    set id_view to E.buffer_view([191])
+    expect E.read_element_id(id_view) to be 191
+    expect E.read_element_id_at(id_view).value to be 191
+    expect E.is_unknown_size(id_view) to be no
+    set sentinel_view to E.buffer_view([255])
+    expect E.is_unknown_size(sentinel_view) to be yes
+    expect E.is_unknown_size(sentinel_view, {offset: 0, width: 1}) to be yes
+    // validate_buffer is the documented alias and text views expose bytes.
+    expect E.validate_buffer([255]).length to be 1
+    set text_view to E.buffer_view("\u0080")
+    expect text_view.length to be 2
+    expect E.read_vint_at(text_view, 0).value to be 66
+    // Malformed bytes fail during view construction before any index is used.
+    set caught to no
+    try
+        E.buffer_view([128, 999])
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "index 1") to be yes
+    end
+    expect caught to be yes
+    // The 1 MiB cap applies to lists as well as text, with an exact boundary.
+    set one_mib_text to "a"
+    set step to 0
+    while step < 20
+        set one_mib_text to one_mib_text + one_mib_text
+        set step to step + 1
+    end
+    set exact_list to bytes.from_text(one_mib_text)
+    expect length(exact_list) to be 1048576
+    set exact_view to E.buffer_view(exact_list)
+    expect exact_view.length to be 1048576
+    set over_list to push(exact_list, 128)
+    expect length(over_list) to be 1048577
+    set caught to no
+    set message to ""
+    try
+        E.buffer_view(over_list)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "byte list exceeds") to be yes
+    expect contains(message, "1048576") to be yes
+end
+
+test "forged and evicted view handles cannot bypass validation"
+    import media_ebml_varint to E
+    set real to E.buffer_view([128, 129])
+    // A live token paired with different valid data fails closed instead of
+    // silently decoding the canonical registered bytes.
+    set forged to {
+        kind: "media_ebml_varint.buffer_view",
+        token: real.token,
+        length: 2,
+        data: [128, 130]
+    }
+    // Decode and explicit verification both reject the forged same-length
+    // alias against the authoritative registry snapshot.
+    set caught_forged to no
+    try
+        set ignored_forged to E.read_vint_at(forged, 0)
+    catch error of Runtime failure
+        set caught_forged to yes
+        expect contains(to_text(failure.message), "media_ebml_varint:") to be yes
+    end
+    expect caught_forged to be yes
+    expect E.verify_view(forged).ok to be no
+    // A matching handle still resolves to the canonical bytes.
+    expect E.read_vint_at({kind: "media_ebml_varint.buffer_view", token: real.token, length: 2, data: [128, 129]}, 0).value to be 0
+    // A live token cannot be paired with a contradictory length.
+    set caught to no
+    try
+        E.read_vint_at({
+            kind: "media_ebml_varint.buffer_view",
+            token: real.token,
+            length: 1,
+            data: [128]
+        }, 0)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "contradicts") to be yes
+    end
+    expect caught to be yes
+    // Unknown tokens are never trusted; even valid-looking payloads fail
+    // closed instead of falling back to caller-supplied bytes.
+    set caught to no
+    try
+        E.read_vint_at({
+            kind: "media_ebml_varint.buffer_view",
+            token: "unknown-token",
+            data: [999]
+        }, 0)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "token is unknown") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        E.read_vint_at({
+            kind: "media_ebml_varint.buffer_view",
+            token: "unknown-token",
+            length: 1
+        }, 0)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    // Bounded registry eviction is durable: an evicted handle fails closed
+    // even when its old record still carries its original data.
+    set original to E.buffer_view([128, 129])
+    set step to 0
+    while step < 70
+        set scratch to E.buffer_view([255])
+        set step to step + 1
+    end
+    set caught to no
+    try
+        E.read_vint_at(original, 0)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "evicted") to be yes
+    end
+    expect caught to be yes
+    set stale_forged to {
+        kind: "media_ebml_varint.buffer_view",
+        token: original.token,
+        length: 2,
+        data: [999, 999]
+    }
+    set caught to no
+    try
+        E.read_vint_at(stale_forged, 0)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "record positions, numeric-text data, and size max_id_length fail closed"
+    import media_ebml_varint to E
+    // next requires start even for otherwise small, well-formed records.
+    set bad_next to [
+        {value: 127, width: 1, next: 1},
+        {unknown: yes, value: 127, width: 1, next: 999},
+        {raw: 255, width: 1, next: 1},
+        {bytes: [255], next: 1}
+    ]
+    for each candidate in bad_next
+        set caught to no
+        set message to ""
+        try
+            E.is_unknown_size(candidate)
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "next requires start") to be yes
+    end
+    expect E.is_unknown_size({raw: 255, width: 1, start: 5, next: 6}) to be yes
+    // Numeric text in record numeric fields is rejected consistently, and
+    // text in data is rejected instead of being silently interpreted as a
+    // UTF-8 byte buffer.
+    expect E.is_unknown_size({value: 127}) to be yes
+    expect E.is_unknown_size({raw: 255, width: 1}) to be yes
+    expect E.is_unknown_size({data: 127, width: 1}) to be yes
+    set bad_text_numeric to [
+        {value: "127"},
+        {raw: "255", width: "1"}
+    ]
+    for each candidate in bad_text_numeric
+        set caught to no
+        set message to ""
+        try
+            E.is_unknown_size(candidate)
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "whole number") to be yes
+    end
+    set bad_data to [
+        {data: "127"},
+        {data: "127", width: 1},
+        {value: 127, width: 1, data: "127"},
+        {data: "127", width: 1, start: 0, next: 1}
+    ]
+    for each candidate in bad_data
+        set caught to no
+        set message to ""
+        try
+            E.is_unknown_size(candidate)
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "record field data") to be yes
+    end
+    // max_id_length is only meaningful on Element ID records, never sizes.
+    set bad_size_limits to [
+        {kind: "size", value: 127, width: 1, max_id_length: 4},
+        {kind: "size", value: 127, width: 1, max_id_length: 1},
+        {value: 127, width: 1, max_id_length: 4},
+        {raw: 255, width: 1, max_id_length: 4}
+    ]
+    for each candidate in bad_size_limits
+        set caught to no
+        set message to ""
+        try
+            E.is_unknown_size(candidate)
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "max_id_length") to be yes
+    end
+    expect E.is_unknown_size({kind: "element_id", marker_included: yes, value: 16511, raw: 16511, width: 2, max_id_length: 2}) to be no
+end
+
+test "read_uint reconciles inline and third-argument length records"
+    import media_ebml_varint to E
+    expect E.read_uint([9, 1, 2, 3], {offset: 1, length: 2}, {}) to be 258
+    expect E.read_uint([9, 1, 2, 3], {offset: 1, length: 2}, {length: 2}) to be 258
+    expect E.read_uint([9, 1, 2, 3], {offset: 1, length: 2}, decimal.from_text("2")) to be 258
+    expect E.read_uint([9, 1, 2, 3], {offset: 1}, {}) to be 66051
+    expect E.read_uint([9, 1, 2, 3], {}, {length: 2}) to be 2305
+    expect E.read_uint_at([9, 1, 2, 3], {offset: 1, length: 2}, {}).value to be 258
+    set bad_reads to [
+        [[9, 1, 2, 3], {offset: 1, length: 2}, {length: 3}],
+        [[9, 1, 2, 3], {offset: 1, length: 2}, {bogus: yes}],
+        [[9, 1, 2, 3], {offset: 1, length: 2}, {length: 2, bogus: yes}]
+    ]
+    for each call in bad_reads
+        set caught to no
+        try
+            E.read_uint(call[0], call[1], call[2])
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+end
+
+test "UTF-8 chunk boundaries preserve astral and ZWJ scalars and mixed limits"
+    import media_ebml_varint to E
+    set prefix to "a"
+    set step to 0
+    while step < 12
+        set prefix to prefix + prefix
+        set step to step + 1
+    end
+    expect length(prefix) to be 4096
+    set prefix to text.slice(prefix, 0, 4095)
+    set family to "👨‍👩‍👧‍👦"
+    set mixed to prefix + family + "😀\u0080"
+    set view to E.buffer_view(mixed)
+    expect length(mixed) to be 4104
+    expect view.length to be 4126
+    // Byte offsets stay aligned across the 4096-code-point chunk boundary.
+    expect E.read_vint_at(view, 4095).value to be 112
+    expect E.read_vint_at(view, 4124).value to be 66
+    // Mixed ASCII, astral, and ZWJ scalars under the character bound but over
+    // the UTF-8 byte bound are rejected without splitting scalars.
+    set mixed_over to "a😀\u0080" + family
+    set step to 0
+    while step < 16
+        set mixed_over to mixed_over + mixed_over
+        set step to step + 1
+    end
+    expect length(mixed_over) to be 655360
+    set caught to no
+    set message to ""
+    try
+        E.buffer_view(mixed_over)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "UTF-8 byte input limit") to be yes
+end
+
+test "2^53 return-type boundary is stable for read_vint and read_uint"
+    import media_ebml_varint to E
+    set below_dec to decimal.from_text("9007199254740991")
+    set at_dec to decimal.from_text("9007199254740992")
+    set above_dec to decimal.from_text("9007199254740993")
+    set below to E.read_vint(E.write_vint(below_dec))
+    expect type_of(below) to be "number"
+    expect below to be 9007199254740991
+    set at_bound to E.read_vint(E.write_vint(at_dec))
+    expect type_of(at_bound) to be "number"
+    expect at_bound to be 9007199254740992
+    set above to E.read_vint(E.write_vint(above_dec))
+    expect type_of(above) to be "decimal"
+    expect decimal.to_text(above) to be "9007199254740993"
+    set above_at to E.read_vint_at(E.write_vint(above_dec))
+    expect type_of(above_at.value) to be "decimal"
+    expect type_of(above_at.value_decimal) to be "decimal"
+    expect decimal.to_text(above_at.value_decimal) to be "9007199254740993"
+    set u_below to E.read_uint([0, 31, 255, 255, 255, 255, 255, 255], 0, 8)
+    expect type_of(u_below) to be "number"
+    expect u_below to be 9007199254740991
+    set u_at to E.read_uint([0, 32, 0, 0, 0, 0, 0, 0], 0, 8)
+    expect type_of(u_at) to be "number"
+    expect u_at to be 9007199254740992
+    set u_above to E.read_uint([0, 32, 0, 0, 0, 0, 0, 1], 0, 8)
+    expect type_of(u_above) to be "decimal"
+    expect decimal.to_text(u_above) to be "9007199254740993"
+    set u_above_at to E.read_uint_at([0, 32, 0, 0, 0, 0, 0, 1], 0, 8)
+    expect type_of(u_above_at.value) to be "decimal"
+    expect decimal.to_text(u_above_at.value_decimal) to be "9007199254740993"
+    // Finite numbers beyond 2^53 are simply not sentinel patterns; decimals stay exact.
+    expect E.is_unknown_size(9007199254740992) to be no
+    expect E.is_unknown_size(9007199254740994) to be no
+    expect E.unknown_size_width(9007199254740994) to be nothing
+    expect E.is_unknown_size(decimal.from_text("9007199254740994")) to be no
+    expect E.is_unknown_size(decimal.from_text("72057594037927935"), 8) to be yes
+end

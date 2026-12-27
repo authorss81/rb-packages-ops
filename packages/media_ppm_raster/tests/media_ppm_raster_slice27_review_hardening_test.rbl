@@ -1,0 +1,379 @@
+// Slice 27 review remediation: adversarial capability comparison, HMAC tag
+// forgery, bounded revocation page growth with atomic capacity failure,
+// bounded stale-clock drift, strict owner-touched validation, and explicit
+// cross-scope isolation coverage.
+
+test "slice27: revocation page growth is bounded and fails atomically at capacity"
+    import media_ppm_raster to M
+    to mpr_owner_valid(token)
+        try
+            M.get_pixel({handle: "00000000-0000-0000-0000-000000000000"}, 0, 0, token)
+        catch error of Runtime
+            if text.contains(to_text(error), "unknown buffer") then
+                give back yes
+            end
+            give back no
+        end
+    end
+    set default_canvas to M.new_buffer(1, 1, [1, 2, 3])
+    set bystander to M.new_owner()
+    set bystander_canvas to M.new_buffer(2, 1, [4, 5, 6], bystander)
+    // Align the next minted sequence number to a fresh 4096-bit page.
+    set probe_owner to M.new_owner()
+    set probe_prefix to text.slice(probe_owner, 0, 8)
+    set probe_seq to 0
+    set parse_i to 0
+    while parse_i < 8
+        set parse_digit to text.index_of("0123456789abcdef", text.slice(probe_prefix, parse_i, 1))
+        set probe_seq to probe_seq * 16 + parse_digit
+        set parse_i to parse_i + 1
+    end
+    set next_seq to probe_seq + 1
+    set discard to 0
+    while next_seq % 4096 is not 0
+        set next_seq to next_seq + 1
+        set discard to discard + 1
+    end
+    set discard_i to 0
+    while discard_i < discard
+        M.new_owner()
+        set discard_i to discard_i + 1
+    end
+    // Occupy exactly MAX_REVOKED_PAGES (80) distinct revocation pages with one exact bit each.
+    set page_tokens to []
+    set page_index to 0
+    while page_index < 80
+        set page_token to M.new_owner()
+        append("page_tokens", page_token)
+        M.revoke_owner(page_token)
+        set skip_i to 0
+        while skip_i < 4095
+            M.new_owner()
+            set skip_i to skip_i + 1
+        end
+        set page_index to page_index + 1
+    end
+    // The 81st distinct page must fail closed before any state mutation.
+    set overflow_token to M.new_owner()
+    set overflow_canvas to M.new_buffer(2, 1, [7, 8, 9], overflow_token)
+    set overflow_handle to overflow_canvas.handle
+    set rejected to no
+    set message to ""
+    try
+        M.revoke_owner(overflow_token)
+    catch error of Runtime
+        set rejected to yes
+        set message to to_text(error)
+    end
+    expect rejected to be yes
+    expect text.contains(message, "media_ppm_raster:") to be yes
+    expect text.contains(message, "owner revocation capacity exhausted") to be yes
+    // Failed overflow preserved the candidate, every live bystander, exact
+    // earlier revocations, and idempotent re-revocation on existing pages.
+    expect mpr_owner_valid(overflow_token) to be yes
+    expect M._mpr_handle_is_retired(overflow_handle) to be no
+    expect M.get_pixel(overflow_canvas, 1, 0, overflow_token).b to be 9
+    expect mpr_owner_valid(bystander) to be yes
+    expect M.get_pixel(bystander_canvas, 1, 0, bystander).b to be 6
+    expect M.get_pixel(default_canvas, 0, 0).r to be 1
+    expect mpr_owner_valid(page_tokens[0]) to be no
+    expect mpr_owner_valid(page_tokens[40]) to be no
+    expect mpr_owner_valid(page_tokens[79]) to be no
+    M.revoke_owner(page_tokens[0])
+    M.revoke_owner(page_tokens[79])
+    expect mpr_owner_valid(page_tokens[0]) to be no
+    expect mpr_owner_valid(page_tokens[79]) to be no
+    M.clear_buffers(overflow_token)
+    M.clear_buffers(bystander)
+end
+
+test "slice27: clamp drift budget fails closed with explicit stale-clock error"
+    import media_ppm_raster to M
+    set initial to {initialized: no, last_raw_ms: 0, monotonic_ms: 0, drift_ms: 0}
+    set started to M._mpr_clock_advance(initial, 1000)
+    expect started.initialized to be yes
+    expect started.monotonic_ms to be 1000
+    expect started.last_raw_ms to be 1000
+    expect started.drift_ms to be 0
+    set normal to M._mpr_clock_advance(started, 1500)
+    expect normal.monotonic_ms to be 1500
+    expect normal.drift_ms to be 0
+    // Backward jumps clamp within budget and advance the raw baseline so a
+    // returning clock cannot permanently freeze monotonic idle time.
+    set backward to M._mpr_clock_advance(normal, 1200)
+    expect backward.monotonic_ms to be 1500
+    expect backward.last_raw_ms to be 1200
+    expect backward.drift_ms to be 300
+    set returned to M._mpr_clock_advance(backward, 1700)
+    expect returned.monotonic_ms to be 2000
+    expect returned.drift_ms to be 300
+    // Oversized forward jumps advance at most the step cap and charge excess
+    // to the drift budget. Exactly 60000ms total drift is allowed, then the
+    // next discontinuity fails closed without producing a frozen clock.
+    set cursor to {initialized: yes, last_raw_ms: 100000, monotonic_ms: 100000, drift_ms: 0}
+    set jump_i to 0
+    while jump_i < 6
+        set next_cursor to M._mpr_clock_advance(cursor, cursor.last_raw_ms + 20000)
+        expect next_cursor.monotonic_ms to be cursor.monotonic_ms + 10000
+        expect next_cursor.drift_ms to be cursor.drift_ms + 10000
+        set cursor to next_cursor
+        set jump_i to jump_i + 1
+    end
+    expect cursor.drift_ms to be 60000
+    set rejected to no
+    set message to ""
+    try
+        M._mpr_clock_advance(cursor, cursor.last_raw_ms + 20000)
+    catch error of Runtime
+        set rejected to yes
+        set message to to_text(error)
+    end
+    expect rejected to be yes
+    expect text.contains(message, "media_ppm_raster:") to be yes
+    expect text.contains(message, "stale-clock") to be yes
+    // Malformed clock states and non-finite samples reject before any loop.
+    for each bad_state in [{initialized: no}, {initialized: yes, last_raw_ms: 0, monotonic_ms: 0}, {initialized: yes, last_raw_ms: 0, monotonic_ms: 0, drift_ms: 0 - 1}, {initialized: yes, last_raw_ms: 0, monotonic_ms: 0, drift_ms: 1.5}]
+        set state_rejected to no
+        try
+            M._mpr_clock_advance(bad_state, 1)
+        catch error of Runtime
+            set state_rejected to yes
+        end
+        expect state_rejected to be yes
+    end
+    for each bad_raw in [0 - 1, 1.5, "1"]
+        set raw_rejected to no
+        try
+            M._mpr_clock_advance(started, bad_raw)
+        catch error of Runtime
+            set raw_rejected to yes
+        end
+        expect raw_rejected to be yes
+    end
+    for each bad_kind in ["nan", "inf"]
+        set raw_rejected to no
+        try
+            set bad_raw to 0
+            if bad_kind is "nan" then
+                set bad_raw to 0 / 0
+            else
+                set bad_raw to 1.0 / 0.0
+            end
+            M._mpr_clock_advance(started, bad_raw)
+        catch error of Runtime
+            set raw_rejected to yes
+        end
+        expect raw_rejected to be yes
+    end
+end
+
+test "slice27: owner touched timestamps are mandatory and fail closed"
+    import media_ppm_raster to M
+    expect M._mpr_owner_touched({touched: 0}) to be 0
+    expect M._mpr_owner_touched({touched: 1234}) to be 1234
+    set bad_entries to [
+        {},
+        {touched: "1"},
+        {touched: nothing},
+        {touched: 1.5},
+        {touched: 0 - 1},
+        {touched: 9007199254740992}
+    ]
+    for each bad_entry in bad_entries
+        set rejected to no
+        set message to ""
+        try
+            M._mpr_owner_touched(bad_entry)
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect text.contains(message, "media_ppm_raster:") to be yes
+        expect text.contains(message, "buffer owner ledger is inconsistent") to be yes
+    end
+    for each bad_kind in ["nan", "inf", "ninf"]
+        set rejected to no
+        set message to ""
+        try
+            set bad_touched to 0
+            if bad_kind is "nan" then
+                set bad_touched to 0 / 0
+            else if bad_kind is "inf" then
+                set bad_touched to 1.0 / 0.0
+            else
+                set bad_touched to (0 - 1.0) / 0.0
+            end
+            M._mpr_owner_touched({touched: bad_touched})
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+    end
+    set copy_rejected to no
+    try
+        M._mpr_copy_owner_entry({handle: "owner", owner: "owner", pixels: 0, buffers: 0, handles: []})
+    catch error of Runtime
+        set copy_rejected to yes
+    end
+    expect copy_rejected to be yes
+end
+
+test "slice27: owner HMAC tag forgery and repeated forged rotation fail closed"
+    import media_ppm_raster to M
+    to mpr_owner_valid(token)
+        try
+            M.get_pixel({handle: "00000000-0000-0000-0000-000000000000"}, 0, 0, token)
+        catch error of Runtime
+            if text.contains(to_text(error), "unknown buffer") then
+                give back yes
+            end
+            give back no
+        end
+    end
+    set victim to M.new_owner()
+    set victim_canvas to M.new_buffer(2, 1, [21, 22, 23], victim)
+    set default_canvas to M.new_buffer(1, 1, [31, 32, 33])
+    // Tamper every position with another valid alphabet character: no tag,
+    // sequence prefix, or separator mutation may authenticate.
+    set tamper_positions to 0
+    while tamper_positions < 36
+        set original_char to text.slice(victim, tamper_positions, 1)
+        if tamper_positions is 8 or tamper_positions is 13 or tamper_positions is 18 or tamper_positions is 23 then
+            if original_char is "a" then
+                set replacement_char to "b"
+            else if original_char is "b" then
+                set replacement_char to "a"
+            else
+                set replacement_char to "0"
+            end
+        else
+            if original_char is "0" then
+                set replacement_char to "1"
+            else if original_char is "1" then
+                set replacement_char to "2"
+            else
+                set replacement_char to "0"
+            end
+        end
+        set forged to text.slice(victim, 0, tamper_positions) + replacement_char + text.slice(victim, tamper_positions + 1, 35 - tamper_positions)
+        expect forged is not victim to be yes
+        expect mpr_owner_valid(forged) to be no
+        expect mpr_owner_valid(forged) to be no
+        set rejected to no
+        try
+            M.new_buffer(1, 1, [1, 2, 3], forged)
+        catch error of Runtime
+            set rejected to yes
+        end
+        expect rejected to be yes
+        set tamper_positions to tamper_positions + 1
+    end
+    // Repeat forged key rotations/resets around revocations; each must reject
+    // atomically without revoking live capabilities or touching default state.
+    set index to 0
+    while index < 8
+        set doomed to M.new_owner()
+        set doomed_canvas to M.new_buffer(1, 1, [41 + index, 42, 43], doomed)
+        M.revoke_owner(doomed)
+        for each forged_key in ["forged", "", victim, doomed_canvas.handle, "default"]
+            set rotate_rejected to no
+            set message to ""
+            try
+                M._mpr_rotate_owner_epoch(forged_key)
+            catch error of Runtime
+                set rotate_rejected to yes
+                set message to to_text(error)
+            end
+            expect rotate_rejected to be yes
+            expect text.contains(message, "capability is invalid") to be yes
+            set reset_rejected to no
+            try
+                M._mpr_reset_owner_epoch(forged_key)
+            catch error of Runtime
+                set reset_rejected to yes
+            end
+            expect reset_rejected to be yes
+        end
+        expect mpr_owner_valid(victim) to be yes
+        expect mpr_owner_valid(doomed) to be no
+        expect M.get_pixel(victim_canvas, 1, 0, victim).b to be 23
+        expect M.get_pixel(default_canvas, 0, 0).r to be 31
+        set index to index + 1
+    end
+    M.clear_buffers(victim)
+end
+
+test "slice27: capability scopes and default scope cannot clear each other"
+    import media_ppm_raster to M
+    set caller_a to M.new_owner()
+    set caller_b to M.new_owner()
+    set default_canvas to M.new_buffer(2, 1, [51, 52, 53])
+    set canvas_a to M.new_buffer(2, 1, [61, 62, 63], caller_a)
+    set canvas_b to M.new_buffer(2, 1, [71, 72, 73], caller_b)
+    // A capability caller cannot address another capability scope or the
+    // implicit default scope through delete/clear/reclaim helpers.
+    for each forged_owner in [caller_b, "default", "legacy-owner"]
+        set delete_rejected to no
+        try
+            M.delete_buffer(default_canvas, forged_owner)
+        catch error of Runtime
+            set delete_rejected to yes
+        end
+        expect delete_rejected to be yes
+        expect M.get_pixel(default_canvas, 1, 0).b to be 53
+    end
+    // Cross-capability destruction and omitted-owner deletion of authenticated
+    // buffers both fail closed without affecting the victim scope.
+    for each attempt in ["delete-b-with-a", "delete-b-default-owner", "clear-default-label", "reclaim-default-label"]
+        set rejected to no
+        try
+            if attempt is "delete-b-with-a" then
+                M.delete_buffer(canvas_b, caller_a)
+            else if attempt is "delete-b-default-owner" then
+                M.delete_buffer(canvas_b)
+            else if attempt is "clear-default-label" then
+                M.clear_buffers("default")
+            else
+                M.reclaim_idle_buffers(1000, "default")
+            end
+        catch error of Runtime
+            set rejected to yes
+        end
+        expect rejected to be yes
+        expect M.get_pixel(default_canvas, 1, 0).b to be 53
+        expect M.get_pixel(canvas_b, 1, 0, caller_b).b to be 73
+    end
+    // The implicit default scope is an ephemeral shared convenience scope;
+    // authenticated capabilities are the isolation boundary between callers.
+    // Reclaiming caller_a's own scope never touches caller_b or default.
+    expect M.reclaim_idle_buffers(1000, caller_a) to be 0
+    M.clear_buffers(caller_a)
+    expect M.get_pixel(canvas_b, 1, 0, caller_b).b to be 73
+    expect M.get_pixel(default_canvas, 1, 0).b to be 53
+    set default_gone to no
+    try
+        M.get_pixel(canvas_a, 0, 0, caller_a)
+    catch error of Runtime
+        set default_gone to yes
+    end
+    expect default_gone to be yes
+    // Omitted-owner clearing is rejected and leaves both default and
+    // authenticated scopes intact; destructive clearing always requires an
+    // explicit authenticated capability.
+    set omitted_rejected to no
+    set omitted_message to ""
+    try
+        M.clear_buffers()
+    catch error of Runtime
+        set omitted_rejected to yes
+        set omitted_message to to_text(error)
+    end
+    expect omitted_rejected to be yes
+    expect text.contains(omitted_message, "owner capability is invalid") to be yes
+    expect M.get_pixel(canvas_b, 1, 0, caller_b).b to be 73
+    expect M.get_pixel(default_canvas, 1, 0).b to be 53
+    // Cleanup only touches the final authenticated scope.
+    M.clear_buffers(caller_b)
+end

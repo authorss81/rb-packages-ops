@@ -1,0 +1,370 @@
+// math_finance — pure Redblue time-value-of-money calculations.
+//
+// Rates are decimal fractions (0.05 means five percent) and are validated to
+// be finite and strictly greater than -1. Periods are finite, non-negative
+// numbers of compounding periods; payment-oriented functions require at least
+// one period. Cash flows are ordered with the time-zero flow first:
+// [-100, 110] means an outflow of 100 today and an inflow of 110 one period
+// later.
+//
+// Payments use the conventional end-of-period (ordinary annuity) timing by
+// default. An optional "when" argument accepts "end", "begin"/"beginning",
+// or the numeric values 0 and 1. The sign convention is the usual one for
+// financial functions: outflows are negative and inflows are positive.
+//
+// The API and formula choices follow numpy-financial (BSD-3-Clause) and the
+// standard present/future-value, annuity, NPV, and IRR formulas. This is an
+// original pure Redblue implementation with no FFI, native shim, or copied
+// source code.
+module math_finance
+    constant MF_MIN_X to 1.0e-308
+    to _mf_fail(code, detail)
+        assert(no, "math_finance: " + code + ": " + detail)
+        give back nothing
+    end
+
+    to _mf_is_finite(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not value then
+            give back no
+        end
+        if value - value is not 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _mf_require_number(value, label)
+        if not _mf_is_finite(value) then
+            give back _mf_fail("domain_error", label + " must be a finite number")
+        end
+        give back value
+    end
+
+    to _mf_require_rate(rate)
+        set mf_r_value to _mf_require_number(rate, "rate")
+        if mf_r_value <= 0 - 1 then
+            give back _mf_fail("domain_error", "rate must be greater than -1")
+        end
+        give back mf_r_value
+    end
+
+    to _mf_require_periods(periods, allow_zero)
+        set mf_p_value to _mf_require_number(periods, "periods")
+        if mf_p_value < 0 then
+            give back _mf_fail("domain_error", "periods must not be negative")
+        end
+        if not allow_zero and mf_p_value is 0 then
+            give back _mf_fail("domain_error", "periods must be greater than zero")
+        end
+        give back mf_p_value
+    end
+
+    to _mf_require_when(when)
+        if when is nothing then
+            give back 0
+        end
+        if when is "end" then
+            give back 0
+        end
+        if when is "begin" or when is "beginning" then
+            give back 1
+        end
+        if when is 0 or when is 1 then
+            give back when
+        end
+        give back _mf_fail("domain_error", "when must be end, begin, 0, or 1")
+    end
+
+    to _mf_require_result(value, label)
+        if not _mf_is_finite(value) then
+            give back _mf_fail("non_finite_result", label + " is not representable")
+        end
+        give back value
+    end
+
+    to _mf_cash_flows(values)
+        if not is_list(values) then
+            give back _mf_fail("domain_error", "cash flows must be a list of finite numbers")
+        end
+        set mf_c_out to []
+        for each mf_c_item in values
+            set mf_c_out to push(mf_c_out, _mf_require_number(mf_c_item, "cash flow"))
+        end
+        give back mf_c_out
+    end
+
+    to _mf_sign(value)
+        if value > 0 then
+            give back 1
+        end
+        if value < 0 then
+            give back 0 - 1
+        end
+        give back 0
+    end
+
+    to _mf_sign_changes(values)
+        set mf_sc_previous to 0
+        set mf_sc_count to 0
+        for each mf_sc_value in values
+            set mf_sc_sign to _mf_sign(mf_sc_value)
+            if mf_sc_sign is not 0 then
+                if mf_sc_previous is not 0 and mf_sc_sign is not mf_sc_previous then
+                    set mf_sc_count to mf_sc_count + 1
+                end
+                set mf_sc_previous to mf_sc_sign
+            end
+        end
+        give back mf_sc_count
+    end
+
+    to _mf_trim_leading_zeros(values)
+        set mf_tz_start to 0
+        while mf_tz_start < length(values)
+            if values[mf_tz_start] is not 0 then
+                break
+            end
+            set mf_tz_start to mf_tz_start + 1
+        end
+        set mf_tz_out to []
+        set mf_tz_index to mf_tz_start
+        while mf_tz_index < length(values)
+            set mf_tz_out to push(mf_tz_out, values[mf_tz_index])
+            set mf_tz_index to mf_tz_index + 1
+        end
+        give back mf_tz_out
+    end
+
+    // Evaluate sum(cash_flows[i] * x^i) with Horner's method. Used by the IRR
+    // solver with x = 1 / (1 + rate), which is positive for every valid rate.
+    to _mf_at_x(values, x)
+        set mf_x_result to 0
+        set mf_x_index to length(values) - 1
+        while mf_x_index >= 0
+            set mf_x_result to mf_x_result * x + values[mf_x_index]
+            set mf_x_index to mf_x_index - 1
+        end
+        give back mf_x_result
+    end
+
+    to _mf_bracket(values)
+        set mf_b_first_sign to _mf_sign(values[0])
+        set mf_b_one to _mf_at_x(values, 1)
+        if mf_b_one is 0 then
+            give back {found: yes, exact: yes, lo: 1, hi: 1}
+        end
+        set mf_b_one_sign to _mf_sign(mf_b_one)
+        if mf_b_one_sign is not mf_b_first_sign then
+            set mf_b_hi to 1
+            set mf_b_lo to 0.5
+            set mf_b_guard to 0
+            while mf_b_guard < 4096
+                set mf_b_value to _mf_at_x(values, mf_b_lo)
+                if mf_b_value is 0 then
+                    give back {found: yes, exact: yes, lo: mf_b_lo, hi: mf_b_lo}
+                end
+                if _mf_sign(mf_b_value) is not mf_b_one_sign then
+                    break
+                end
+                set mf_b_hi to mf_b_lo
+                set mf_b_lo to mf_b_lo / 2
+                if mf_b_lo is 0 then
+                    give back {found: no, exact: no, lo: mf_b_lo, hi: mf_b_hi}
+                end
+                set mf_b_guard to mf_b_guard + 1
+            end
+            if mf_b_guard >= 4096 then
+                give back {found: no, exact: no, lo: mf_b_lo, hi: mf_b_hi}
+            end
+            give back {found: yes, exact: no, lo: mf_b_lo, hi: mf_b_hi}
+        end
+        set mf_b_lo to 1
+        set mf_b_hi to 2
+        set mf_b_guard to 0
+        while mf_b_guard < 4096
+            set mf_b_value to _mf_at_x(values, mf_b_hi)
+            if mf_b_value is 0 then
+                give back {found: yes, exact: yes, lo: mf_b_hi, hi: mf_b_hi}
+            end
+            if _mf_sign(mf_b_value) is not mf_b_first_sign then
+                break
+            end
+            set mf_b_lo to mf_b_hi
+            set mf_b_hi to mf_b_hi * 2
+            if mf_b_hi - mf_b_hi is not 0 then
+                give back {found: no, exact: no, lo: mf_b_lo, hi: mf_b_hi}
+            end
+            set mf_b_guard to mf_b_guard + 1
+        end
+        if mf_b_guard >= 4096 then
+            give back {found: no, exact: no, lo: mf_b_lo, hi: mf_b_hi}
+        end
+        give back {found: yes, exact: no, lo: mf_b_lo, hi: mf_b_hi}
+    end
+
+    to _mf_solve(values)
+        set mf_s_bracket to _mf_bracket(values)
+        if not mf_s_bracket.found then
+            give back _mf_fail("non_convergence", "could not bracket a real internal rate of return")
+        end
+        set mf_s_lo to mf_s_bracket.lo
+        set mf_s_hi to mf_s_bracket.hi
+        if mf_s_bracket.exact then
+            if mf_s_lo < MF_MIN_X then
+                give back _mf_fail("non_convergence", "internal rate of return is outside the representable rate domain")
+            end
+            give back _mf_require_result(1 / mf_s_lo - 1, "internal rate of return")
+        end
+        set mf_s_lo_value to _mf_at_x(values, mf_s_lo)
+        set mf_s_lo_sign to _mf_sign(mf_s_lo_value)
+        set mf_s_iteration to 0
+        while mf_s_iteration < 256
+            set mf_s_mid to (mf_s_lo + mf_s_hi) / 2
+            set mf_s_mid_value to _mf_at_x(values, mf_s_mid)
+            if mf_s_mid_value is 0 then
+                set mf_s_lo to mf_s_mid
+                set mf_s_hi to mf_s_mid
+                break
+            end
+            if _mf_sign(mf_s_mid_value) is mf_s_lo_sign then
+                set mf_s_lo to mf_s_mid
+            else
+                set mf_s_hi to mf_s_mid
+            end
+            if mf_s_hi - mf_s_lo <= 0.000000000000001 * mf_s_hi then
+                break
+            end
+            set mf_s_iteration to mf_s_iteration + 1
+        end
+        set mf_s_x to (mf_s_lo + mf_s_hi) / 2
+        if mf_s_x < MF_MIN_X then
+            give back _mf_fail("non_convergence", "internal rate of return is outside the representable rate domain")
+        end
+        give back _mf_require_result(1 / mf_s_x - 1, "internal rate of return")
+    end
+
+    // Present value of a lump sum, or of a lump sum plus an ordinary annuity
+    // paid at the end of each period. With the optional fifth argument set to
+    // "begin" or 1, payments are treated as annuity-due payments.
+    to present_value(rate, periods, future_value, payment, when)
+        set mf_pv_rate to _mf_require_rate(rate)
+        set mf_pv_periods to _mf_require_periods(periods, yes)
+        set mf_pv_future to _mf_require_number(future_value, "future value")
+        set mf_pv_payment to 0
+        if payment is not nothing then
+            set mf_pv_payment to _mf_require_number(payment, "payment")
+        end
+        set mf_pv_when to _mf_require_when(when)
+        if mf_pv_rate is 0 then
+            give back _mf_require_result(0 - (mf_pv_future + mf_pv_payment * mf_pv_periods), "present value")
+        end
+        set mf_pv_growth to math.pow(1 + mf_pv_rate, mf_pv_periods)
+        set mf_pv_annuity to (1 + mf_pv_rate * mf_pv_when) * (mf_pv_growth - 1) / mf_pv_rate
+        give back _mf_require_result(0 - (mf_pv_future + mf_pv_payment * mf_pv_annuity) / mf_pv_growth, "present value")
+    end
+
+    // Future value of a lump sum, or of a lump sum plus an ordinary annuity.
+    to future_value(rate, periods, present_value, payment, when)
+        set mf_fv_rate to _mf_require_rate(rate)
+        set mf_fv_periods to _mf_require_periods(periods, yes)
+        set mf_fv_present to _mf_require_number(present_value, "present value")
+        set mf_fv_payment to 0
+        if payment is not nothing then
+            set mf_fv_payment to _mf_require_number(payment, "payment")
+        end
+        set mf_fv_when to _mf_require_when(when)
+        if mf_fv_rate is 0 then
+            give back _mf_require_result(0 - (mf_fv_present + mf_fv_payment * mf_fv_periods), "future value")
+        end
+        set mf_fv_growth to math.pow(1 + mf_fv_rate, mf_fv_periods)
+        set mf_fv_annuity to (1 + mf_fv_rate * mf_fv_when) * (mf_fv_growth - 1) / mf_fv_rate
+        give back _mf_require_result(0 - (mf_fv_present * mf_fv_growth + mf_fv_payment * mf_fv_annuity), "future value")
+    end
+
+    // Net present value of a cash-flow series whose first value occurs at
+    // time zero. The value is sum(cash_flows[i] / (1 + rate)^i).
+    to net_present_value(rate, cash_flows)
+        set mf_npv_rate to _mf_require_rate(rate)
+        set mf_npv_flows to _mf_cash_flows(cash_flows)
+        if length(mf_npv_flows) is 0 then
+            give back 0
+        end
+        set mf_npv_total to 0
+        set mf_npv_index to 0
+        set mf_npv_discount to 1
+        while mf_npv_index < length(mf_npv_flows)
+            set mf_npv_total to mf_npv_total + mf_npv_flows[mf_npv_index] / mf_npv_discount
+            set mf_npv_discount to mf_npv_discount * (1 + mf_npv_rate)
+            set mf_npv_index to mf_npv_index + 1
+        end
+        give back _mf_require_result(mf_npv_total, "net present value")
+    end
+
+    // Internal rate of return for a cash-flow series. Exactly one sign change
+    // is required: that convention gives a unique real rate in the valid domain
+    // rate > -1. Empty, all-positive, and all-negative series are rejected, and
+    // multiple sign changes are reported as ambiguous rather than guessing one
+    // of several possible roots.
+    to internal_rate_of_return(cash_flows, guess)
+        set mf_irr_flows to _mf_cash_flows(cash_flows)
+        if length(mf_irr_flows) is 0 then
+            give back _mf_fail("domain_error", "cash flows must not be empty")
+        end
+        set mf_irr_changes to _mf_sign_changes(mf_irr_flows)
+        if mf_irr_changes is 0 then
+            give back _mf_fail("domain_error", "cash flows must include at least one negative and one positive value")
+        end
+        if mf_irr_changes > 1 then
+            give back _mf_fail("multiple_sign_changes", "cash flows change sign more than once; the internal rate of return is ambiguous")
+        end
+        if guess is not nothing then
+            set mf_irr_guess to _mf_require_number(guess, "guess")
+            if mf_irr_guess <= 0 - 1 then
+                give back _mf_fail("domain_error", "guess must be greater than -1")
+            end
+        end
+        set mf_irr_reduced to _mf_trim_leading_zeros(mf_irr_flows)
+        if length(mf_irr_reduced) is 0 then
+            give back _mf_fail("domain_error", "cash flows must include a nonzero value")
+        end
+        give back _mf_solve(mf_irr_reduced)
+    end
+
+    // Payment per period for a loan or annuity. Positive present value means
+    // money received today, so the resulting payment is negative (an outflow).
+    to payment(rate, periods, present_value, future_value, when)
+        set mf_pm_rate to _mf_require_rate(rate)
+        set mf_pm_periods to _mf_require_periods(periods, no)
+        set mf_pm_present to _mf_require_number(present_value, "present value")
+        set mf_pm_future to 0
+        if future_value is not nothing then
+            set mf_pm_future to _mf_require_number(future_value, "future value")
+        end
+        set mf_pm_when to _mf_require_when(when)
+        if mf_pm_rate is 0 then
+            give back _mf_require_result(0 - (mf_pm_present + mf_pm_future) / mf_pm_periods, "payment")
+        end
+        set mf_pm_growth to math.pow(1 + mf_pm_rate, mf_pm_periods)
+        set mf_pm_denominator to (1 + mf_pm_rate * mf_pm_when) * (mf_pm_growth - 1) / mf_pm_rate
+        if mf_pm_denominator is 0 then
+            give back _mf_fail("domain_error", "payment denominator is zero")
+        end
+        give back _mf_require_result(0 - (mf_pm_present * mf_pm_growth + mf_pm_future) / mf_pm_denominator, "payment")
+    end
+
+    // Common aliases used by financial libraries.
+    to npv(rate, cash_flows)
+        give back net_present_value(rate, cash_flows)
+    end
+
+    to irr(cash_flows)
+        give back internal_rate_of_return(cash_flows)
+    end
+
+    to pmt(rate, periods, present_value, future_value, when)
+        give back payment(rate, periods, present_value, future_value, when)
+    end
+end

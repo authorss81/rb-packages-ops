@@ -1,0 +1,161 @@
+// Regression coverage for the final review findings: full keyed BLAKE3 state
+// seal (no lossy 32-bit buffer tag), non-throwing verification predicate,
+// canonical key-owner labels, owner-quota isolation by key material, exposed
+// TTL ceiling, and BLAKE3-compatible zero-length XOF output.
+
+test "review fixes: limits exposes the enforced TTL maximum"
+    import crypto_blake3 to B
+    set limits to B.blake3_limits()
+    expect limits.key_ttl_max_seconds to be 3600
+    expect limits.key_ttl_seconds to be 300
+    set caught to no
+    try
+        B.blake3_keyed_init_with_policy("whats the Elvish word for friend", "ttl-max", 3601)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "review fixes: seal binds full buffer and rejects old rolling-tag collisions"
+    import crypto_blake3 to B
+    // Under the old 32-bit rolling tag these two equal-length buffers collided:
+    // delta 1*131 + (-131)*1 = 0 mod 2^32. The keyed BLAKE3 MAC must still
+    // reject swapping the buffer while keeping the copied seal.
+    set first to B.blake3_update(B.blake3_init(), [0, 131])
+    set second to B.blake3_update(B.blake3_init(), [1, 0])
+    expect first.seal is not second.seal to be yes
+    set collided to {kind: first.kind, key_token: first.key_token, chunk_counter_low: first.chunk_counter_low, chunk_counter_high: first.chunk_counter_high, cv_stack: first.cv_stack, buffer: [1, 0], seal: first.seal}
+    set result to B.blake3_xof_result(collided, 32)
+    expect result.ok to be no
+    expect result.kind to be "invalid_state"
+    expect result.bytes to be []
+    // Mutating a single byte late in a larger pending buffer is also sealed.
+    set long_buffer to []
+    set index to 0
+    while index < 128
+        set long_buffer to push(long_buffer, index)
+        set index to index + 1
+    end
+    set long_state to B.blake3_update(B.blake3_init(), long_buffer)
+    set swapped to []
+    set index to 0
+    while index < 127
+        set swapped to push(swapped, long_buffer[index])
+        set index to index + 1
+    end
+    set swapped to push(swapped, 255)
+    set tampered to {kind: long_state.kind, key_token: long_state.key_token, chunk_counter_low: long_state.chunk_counter_low, chunk_counter_high: long_state.chunk_counter_high, cv_stack: long_state.cv_stack, buffer: swapped, seal: long_state.seal}
+    expect B.blake3_xof_result(tampered, 1).kind to be "invalid_state"
+    expect B.blake3_finalize(long_state) to be B.blake3_hash(long_buffer)
+    // Canonical UTF-8 byte handling: text and its exact byte list produce
+    // identical sealed states (length prefixes use UTF-8 byte counts).
+    set text_state to B.blake3_update(B.blake3_init(), "é日")
+    set bytes_state to B.blake3_update(B.blake3_init(), [195, 169, 230, 151, 165])
+    expect text_state.buffer to be [195, 169, 230, 151, 165]
+    expect bytes_state.buffer to be text_state.buffer
+    expect B.blake3_finalize(text_state) to be B.blake3_finalize(bytes_state)
+end
+
+test "review fixes: keyed verify is a single non-throwing predicate"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set good_hex to B.blake3_keyed_hex(key, "abc")
+    expect B.blake3_keyed_verify(key, "abc", good_hex) to be yes
+    expect B.blake3_keyed_verify_hex(key, "abc", good_hex) to be yes
+    set bad_cases to [
+        ["short", "abc", good_hex],
+        [key, 42, good_hex],
+        [key, nothing, good_hex],
+        [nothing, "abc", good_hex],
+        [key, "abc", "short"],
+        [key, "abc", 42],
+        [key, "abc", nothing],
+        [key, "abc", []],
+        [key, "abc", [256]],
+        [key, "abc", "zz" + text.slice(good_hex, 2, 62)]
+    ]
+    set index to 0
+    while index < length(bad_cases)
+        set case to bad_cases[index]
+        expect B.blake3_keyed_verify(case[0], case[1], case[2]) to be no
+        expect B.blake3_keyed_verify_hex(case[0], case[1], case[2]) to be no
+        set index to index + 1
+    end
+end
+
+test "review fixes: canonical key owner ignores integer versus float bytes"
+    import crypto_blake3 to B
+    set int_key to []
+    set float_key to []
+    set index to 0
+    while index < 32
+        set int_key to push(int_key, (index * 7) % 256)
+        set float_key to push(float_key, (index * 7) % 256 + 0.0)
+        set index to index + 1
+    end
+    set int_state to B.blake3_update(B.blake3_keyed_init(int_key), "abc")
+    set float_state to B.blake3_update(B.blake3_keyed_init(float_key), "abc")
+    expect B.blake3_finalize(int_state) to be B.blake3_finalize(float_state)
+    expect B.blake3_finalize(int_state) to be B.blake3_keyed_hash(int_key, "abc")
+    B.blake3_invalidate(int_state)
+    B.blake3_invalidate(float_state)
+end
+
+test "review fixes: owner-label squatting is isolated and saturation fails closed"
+    import crypto_blake3 to B
+    set attacker_key to "whats the Elvish word for friend"
+    set victim_key to "abcdefghijklmnopqrstuvwxyz012345"
+    set max_owner to B.blake3_limits().key_principal_quota
+    set handles to []
+    set index to 0
+    while index < max_owner
+        set handles to push(handles, B.blake3_keyed_init_owned(attacker_key, "shared-owner"))
+        set index to index + 1
+    end
+    // Quota buckets are bound to key material, so the attacker's saturated
+    // label cannot squat the victim's allowance for the same label.
+    set victim to B.blake3_keyed_init_owned(victim_key, "shared-owner")
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    expect B.blake3_xof_result(handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(handles[max_owner - 1], 1).ok to be yes
+    expect hex.encode(B.blake3_finalize(victim)) to be B.blake3_keyed_hex(victim_key, "")
+    // The attacker is at its own cap: fail closed, never evict live handles.
+    set caught_spoof to no
+    try
+        B.blake3_keyed_init_owned(attacker_key, "shared-owner")
+    catch error of Runtime failure
+        set caught_spoof to yes
+    end
+    expect caught_spoof to be yes
+    expect B.blake3_xof_result(handles[0], 1).ok to be yes
+    // Explicit invalidation frees exactly one attacker slot.
+    B.blake3_invalidate(handles[0])
+    set recycled to B.blake3_keyed_init_owned(attacker_key, "shared-owner")
+    expect B.blake3_xof_result(recycled, 1).ok to be yes
+    expect B.blake3_xof_result(handles[0], 1).ok to be no
+    expect B.blake3_xof_result(handles[1], 1).ok to be yes
+    expect B.blake3_xof_result(victim, 1).ok to be yes
+    B.blake3_invalidate(victim)
+    B.blake3_invalidate(recycled)
+end
+
+test "review fixes: zero-length XOF output is valid across all entry points"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set state to B.blake3_update(B.blake3_init(), "abc")
+    expect B.blake3_xof(state, 0) to be []
+    expect B.blake3_xof_result(state, 0).bytes to be []
+    expect B.blake3_xof_result(state, 0).ok to be yes
+    expect B.blake3_xof_hex(state, 0) to be ""
+    expect B.blake3_xof(state, 0, 63) to be []
+    expect B.blake3_xof_result(state, 0, B.blake3_limits().max_seek).ok to be yes
+    expect B.blake3_keyed_xof(key, "abc", 0) to be []
+    expect B.blake3_keyed_xof_seek(key, "abc", 0, 63) to be []
+    expect B.blake3_keyed_xof_result(key, "abc", 0, 0).ok to be yes
+    expect B.blake3_keyed_xof_result(key, "abc", 0, 0).bytes to be []
+    expect B.blake3_derive_key_len("BLAKE3 2019-12-27 16:29:52 test vectors context", "material", 0) to be []
+    // Zero length must not relax negative or overflow validation.
+    expect B.blake3_xof_result(state, -1).kind to be "invalid_output_length"
+    expect B.blake3_keyed_xof_result(key, "abc", 0, B.blake3_limits().max_seek + 1).kind to be "unsupported_range"
+end

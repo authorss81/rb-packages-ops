@@ -1,0 +1,148 @@
+// Slice 18 review hardening: bounded stopword list validation before any
+// aggregate join, explicit byte-order sorting independent of host collation,
+// prototype/cache-key safety for attacker-controlled tokens, and primary
+// term-frequency field-name budget enforcement.
+test "slice18: list stopwords are validated per entry before any join"
+    import ai_bm25_rank to B
+    // Non-text entries in a list still report the stopword error.
+    set non_text_caught to no
+    set non_text_message to ""
+    try
+        B.tokenize("cat", {stopwords: ["the", 7]})
+    catch error of Runtime problem
+        set non_text_caught to yes
+        set non_text_message to to_text(problem.message)
+    end
+    expect non_text_caught to be yes
+    expect contains(non_text_message, "stopwords") to be yes
+    // Many large entries exceed the aggregate stopword character cap and must
+    // fail from the per-entry pre-pass rather than an unbounded join.
+    set big_chunks to []
+    set chunk_index to 0
+    while chunk_index < 3000
+        append("big_chunks", "a")
+        set chunk_index to chunk_index + 1
+    end
+    set big_word to text.join(big_chunks, "")
+    set big_list to []
+    set list_index to 0
+    while list_index < 70
+        append("big_list", big_word)
+        set list_index to list_index + 1
+    end
+    set stop_caught to no
+    set stop_message to ""
+    try
+        B.tokenize("cat", {stopwords: big_list})
+    catch error of Runtime problem
+        set stop_caught to yes
+        set stop_message to to_text(problem.message)
+    end
+    expect stop_caught to be yes
+    expect contains(stop_message, "stopwords") to be yes
+end
+
+test "slice18: frequency records group byte-distinct terms deterministically"
+    import ai_bm25_rank to B
+    set freq to B.term_freq(["a", "Z", "é", "z", "Z", "é"], {lowercase: no})
+    set names to keys(freq)
+    expect length(names) to be 4
+    expect collections.field(freq, "a") to be 1
+    expect collections.field(freq, "Z") to be 2
+    expect collections.field(freq, "é") to be 2
+    expect collections.field(freq, "z") to be 1
+    // Reversed input yields the same counts without relying on host sort.
+    set reversed to B.term_freq(["é", "Z", "z", "a", "é", "Z"], {lowercase: no})
+    expect collections.field(reversed, "a") to be 1
+    expect collections.field(reversed, "Z") to be 2
+    expect collections.field(reversed, "é") to be 2
+    expect collections.field(reversed, "z") to be 1
+    // Stopword lookup uses byte ordering and stays exact for non-ASCII text.
+    expect B.tokenize("Z a é z", {lowercase: no, stopwords: ["é", "Z"]}) to be ["a", "z"]
+end
+
+test "slice18: prototype-like tokens are safe as cache keys and field names"
+    import ai_bm25_rank to B
+    set tokens to ["__proto__", "constructor", "__proto__", "hasOwnProperty", "__proto__"]
+    set out to B.tokenize(tokens, {lowercase: no})
+    expect length(out) to be 5
+    expect out[0] to be "__proto__"
+    expect out[1] to be "constructor"
+    expect out[2] to be "__proto__"
+    expect out[3] to be "hasOwnProperty"
+    expect out[4] to be "__proto__"
+    set freq to B.term_freq(tokens, {lowercase: no})
+    set freq_keys to keys(freq)
+    expect length(freq_keys) to be 3
+    set total to 0
+    for each key in freq_keys
+        set total to total + collections.field(freq, key)
+    end
+    expect total to be 5
+    set docs to [["__proto__"], ["constructor"], ["hasOwnProperty"]]
+    set idf_value to B.idf(["__proto__"], docs, {lowercase: no})
+    expect idf_value > 0 to be yes
+    expect idf_value - idf_value to be 0
+    // Prototype-like terms must survive dedup and scoring; a query dropped by
+    // map-key collisions would silently score zero and all docs would tie.
+    for each risky in ["constructor", "hasOwnProperty", "toString", "__proto__"]
+        set doc to risky + " filler"
+        set one_score to B.score_doc(risky, doc, [doc, "filler filler"], {lowercase: no})
+        expect one_score > 0 to be yes
+        expect one_score - one_score to be 0
+        // Repeated query tokens deduplicate to a single occurrence.
+        set dup_score to B.score_doc(risky + " " + risky + " " + risky, doc, [doc, "filler filler"], {lowercase: no})
+        expect one_score - dup_score to be 0
+        set ranked to B.rank_corpus(risky, [doc, "filler filler"], {lowercase: no})
+        expect length(ranked) to be 2
+        expect ranked[0].score > 0 to be yes
+        expect ranked[0].index to be 0
+        expect ranked[1].score to be 0
+    end
+    set doc_list to [["__proto__"], ["constructor"], ["hasOwnProperty"]]
+    set ranked to B.rank_corpus("constructor", doc_list, {lowercase: no})
+    expect length(ranked) to be 3
+    expect ranked[0].index to be 1
+    expect ranked[0].score > 0 to be yes
+    // A multi-token query with a prototype-like token still scores every
+    // surviving term instead of dropping the colliding term.
+    set tokens_doc to "constructor __proto__ hasOwnProperty"
+    set multi to B.score_doc("constructor __proto__ hasOwnProperty", tokens_doc, [tokens_doc], {lowercase: no})
+    expect multi > 0 to be yes
+    expect multi - multi to be 0
+end
+
+test "slice18: many unique field names stay bounded at the list character cap"
+    import ai_bm25_rank to B
+    set base_chunks to []
+    set base_index to 0
+    while base_index < 900
+        append("base_chunks", "a")
+        set base_index to base_index + 1
+    end
+    set base to text.join(base_chunks, "")
+    set ok_tokens to []
+    set ok_index to 0
+    while ok_index < 200
+        append("ok_tokens", base + to_text(ok_index))
+        set ok_index to ok_index + 1
+    end
+    set ok_freq to B.term_freq(ok_tokens, {lowercase: no})
+    expect length(keys(ok_freq)) to be 200
+    set too_many to []
+    set bad_index to 0
+    while bad_index < 230
+        append("too_many", base + to_text(bad_index))
+        set bad_index to bad_index + 1
+    end
+    set caught to no
+    set message to ""
+    try
+        B.term_freq(too_many, {lowercase: no})
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "200000") to be yes
+end

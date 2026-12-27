@@ -1,0 +1,166 @@
+// Slice 25 review hardening: first-call self-check work accounting,
+// fail-closed post-conversion field bounds, and bounded/reclaimed streaming
+// state capability registry behavior.
+
+test "slice25: first host call charges exactly the aggregate work budget"
+    import crypto_hkdf to H
+    to hk25_make_text(piece, count)
+        set hk25_mt_out to piece
+        while length(hk25_mt_out) < count
+            set hk25_mt_out to hk25_mt_out + hk25_mt_out
+        end
+        give back text.slice(hk25_mt_out, 0, count)
+    end
+
+    // The lazy first-use local-oracle self-check runs on this call without
+    // consuming the public per-call work allowance, so the first host-backed
+    // call in a fresh process sees exactly its own compression work: 65,527
+    // bytes is exactly 1,024 blocks and is accepted.
+    set hk25_max_text to hk25_make_text("a", 65527)
+    expect length(hk25_max_text) to be 65527
+    expect H.sha256_hex(hk25_max_text) to be "645c9625f56aa3182c41c47ce418535c6b6849b54edb8d210799e1e002d0ce2b"
+    expect H.sha256_hex(hk25_max_text) to be "645c9625f56aa3182c41c47ce418535c6b6849b54edb8d210799e1e002d0ce2b"
+
+    // One byte over the 1,024-block cap still rejects with the work budget
+    // error, proving no hidden first-call allowance or uncharged headroom.
+    set hk25_over_text to hk25_make_text("a", 65528)
+    set hk25_caught to no
+    set hk25_message to ""
+    try
+        H.sha256_hex(hk25_over_text)
+    catch error of Runtime failure
+        set hk25_caught to yes
+        set hk25_message to failure.message
+    end
+    expect hk25_caught to be yes
+    expect contains(hk25_message, "crypto_hkdf:") to be yes
+    expect contains(hk25_message, "data must be at most 65527 bytes") to be yes
+end
+
+test "slice25: public HKDF field guards fail closed on role cap and budget"
+    import crypto_hkdf to H
+    // Normal public derivation and extraction still work.
+    expect length(H.hkdf_extract("salt", "ikm")) to be 32
+    expect length(H.hkdf_derive("ikm", "salt", "info", 32)) to be 32
+
+    // Public text path still enforces field validation with prefixed errors.
+    set hk25_caught to no
+    set hk25_message to ""
+    try
+        H.hkdf_expand("short-prk", "longer-than-two", 32)
+    catch error of Runtime failure
+        set hk25_caught to yes
+        set hk25_message to failure.message
+    end
+    expect hk25_caught to be yes
+    expect contains(hk25_message, "crypto_hkdf:") to be yes
+
+    // Invalid field containers fail closed before any HMAC work.
+    set hk25_caught to no
+    set hk25_message to ""
+    try
+        H.hkdf_derive("ikm", "salt", yes, 0)
+    catch error of Runtime failure
+        set hk25_caught to yes
+        set hk25_message to failure.message
+    end
+    expect hk25_caught to be yes
+    expect contains(hk25_message, "crypto_hkdf:") to be yes
+    expect contains(hk25_message, "info must be text or a list of byte values") to be yes
+end
+
+test "slice25: live capabilities are never evicted by unrelated stream churn"
+    import crypto_hkdf to H
+    set hk25_block to []
+    set hk25_i to 0
+    while hk25_i < 64
+        set hk25_block to push(hk25_block, (hk25_i * 3 + 1) % 256)
+        set hk25_i to hk25_i + 1
+    end
+    // Mint more abandoned live capabilities than the old 256-entry registry
+    // bound. Stateless authenticated capabilities must remain valid.
+    set hk25_first to H.sha256_update(H.sha256_init(), hk25_block)
+    expect hk25_first.work to be 1
+    set hk25_last to hk25_first
+    set hk25_s to 1
+    while hk25_s < 300
+        set hk25_state to H.sha256_update(H.sha256_init(), hk25_block)
+        expect hk25_state.work to be 1
+        set hk25_last to hk25_state
+        set hk25_s to hk25_s + 1
+    end
+    expect hex.encode(H.sha256_final(hk25_first)) to be "ce7ccfd59b8c3d5ca8bb16d35920e9373a5742e0017ca2e2eceafc44324cc657"
+    expect hex.encode(H.sha256_final(hk25_last)) to be "ce7ccfd59b8c3d5ca8bb16d35920e9373a5742e0017ca2e2eceafc44324cc657"
+
+    // Superseded and finalized capabilities are still revoked/consumed; only
+    // the registry-based live-token eviction path was removed.
+    set hk25_old to H.sha256_update(H.sha256_init(), hk25_block)
+    set hk25_new to H.sha256_update(hk25_old, hk25_block)
+    set hk25_refused to no
+    try
+        H.sha256_final(hk25_old)
+    catch error of Runtime failure
+        set hk25_refused to yes
+        expect contains(failure.message, "crypto_hkdf:") to be yes
+    end
+    expect hk25_refused to be yes
+    expect H.sha256_final(hk25_new) to be H.sha256_digest(chain(hk25_block, hk25_block))
+    set hk25_refused to no
+    try
+        H.sha256_final(hk25_new)
+    catch error of Runtime failure
+        set hk25_refused to yes
+    end
+    expect hk25_refused to be yes
+end
+
+test "slice25: append-only revocation ledger preserves replay refusal"
+    import crypto_hkdf to H
+    set hk25_block to []
+    set hk25_i to 0
+    while hk25_i < 64
+        set hk25_block to push(hk25_block, (hk25_i * 7 + 3) % 256)
+        set hk25_i to hk25_i + 1
+    end
+    // The oldest finalized token is revoked immediately.
+    set hk25_first_state to H.sha256_update(H.sha256_init(), hk25_block)
+    set hk25_first_digest to hex.encode(H.sha256_final(hk25_first_state))
+    set hk25_caught to no
+    try
+        H.sha256_final(hk25_first_state)
+    catch error of Runtime failure
+        set hk25_caught to yes
+    end
+    expect hk25_caught to be yes
+
+    // Finalizing more than the former 256-entry FIFO cap must never evict an
+    // older revocation: the aged-out token stays refused.
+    set hk25_s to 0
+    while hk25_s < 260
+        set hk25_state to H.sha256_update(H.sha256_init(), hk25_block)
+        set hk25_discard to H.sha256_final(hk25_state)
+        set hk25_s to hk25_s + 1
+    end
+    set hk25_caught to no
+    set hk25_message to ""
+    try
+        H.sha256_final(hk25_first_state)
+    catch error of Runtime failure
+        set hk25_caught to yes
+        set hk25_message to failure.message
+    end
+    expect hk25_caught to be yes
+    expect contains(hk25_message, "crypto_hkdf:") to be yes
+    expect contains(hk25_message, "state hash is inconsistent with the processed byte length") to be yes
+
+    set hk25_recent to H.sha256_update(H.sha256_init(), hk25_block)
+    set hk25_recent_digest to hex.encode(H.sha256_final(hk25_recent))
+    expect length(hk25_recent_digest) to be 64
+    set hk25_caught to no
+    try
+        H.sha256_final(hk25_recent)
+    catch error of Runtime failure
+        set hk25_caught to yes
+    end
+    expect hk25_caught to be yes
+end

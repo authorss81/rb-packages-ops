@@ -1,0 +1,368 @@
+// Slice 38 review hardening: per-call reserved-name snapshot isolation,
+// fail-closed malformed host-string conversion/validation, and public API tail
+// ordering, alias validation, stability, and mutation isolation.
+test "slice38: reserved field-name set is snapshotted per call"
+    import ai_bm25_rank to B
+    // Hostile prototype/API/export/underscore names must always take the
+    // injective escaped fallback, including repeated calls with normal calls
+    // interleaved between them.
+    set round to 0
+    while round < 3
+        set counts to B.term_freq(["constructor", "constructor", "__proto__", "toString", "_hidden", "Cat"], {lowercase: no})
+        set actual_keys to keys(counts)
+        expect actual_keys to be ["x636f6e7374727563746f72", "x5f5f70726f746f5f5f", "x746f537472696e67", "x5f68696464656e", "x436174"]
+        expect collections.field(counts, "x636f6e7374727563746f72") to be 2
+        expect collections.field(counts, "x5f5f70726f746f5f5f") to be 1
+        expect collections.field(counts, "x746f537472696e67") to be 1
+        expect collections.field(counts, "x5f68696464656e") to be 1
+        expect collections.field(counts, "x436174") to be 1
+        for each forbidden in ["constructor", "__proto__", "toString", "_hidden", "Cat"]
+            expect forbidden is in actual_keys to be no
+        end
+        // Ordinary safe mixed-case fields remain direct and are unaffected by
+        // the prior hostile names or by any caller-visible mutable state.
+        expect keys(B.term_freq(["Cat"], {lowercase: no})) to be ["Cat"]
+        // Public exports and aliases are reserved too and never become direct
+        // record fields.
+        set export_names to ["tokenize", "term_freq", "idf_from_counts", "idf", "score_doc", "rank_corpus", "rank", "then", "catch", "prototype"]
+        set export_counts to B.term_freq(export_names, {lowercase: no})
+        set export_keys to keys(export_counts)
+        expect length(export_keys) to be length(export_names)
+        for each export_key in export_keys
+            expect text.slice(export_key, 0, 1) to be "x"
+            expect collections.field(export_counts, export_key) to be 1
+        end
+        set round to round + 1
+    end
+end
+
+test "slice38: malformed host-string conversion fails closed on every route"
+    import ai_bm25_rank to B
+    set messages to []
+    set constructed_routes to 0
+    // Lone surrogate escapes may be rejected by the host parser today. If a
+    // host ever materializes one as text, every public route must surface the
+    // package's catchable Runtime error rather than a host encoding exception.
+    set lone to nothing
+    set lone_constructed to no
+    try
+        set lone to json.parse("\"\\ud800\"")
+        set lone_constructed to yes
+    catch problem
+        set lone_constructed to no
+    end
+    if lone_constructed then
+        set route_calls to 0
+        try
+            B.tokenize(lone)
+        catch error of Runtime problem
+            append("messages", to_text(problem.message))
+            set route_calls to route_calls + 1
+        end
+        try
+            B.term_freq(lone)
+        catch error of Runtime problem
+            append("messages", to_text(problem.message))
+            set route_calls to route_calls + 1
+        end
+        try
+            B.idf(lone, ["cat"])
+        catch error of Runtime problem
+            append("messages", to_text(problem.message))
+            set route_calls to route_calls + 1
+        end
+        try
+            B.score_doc(lone, "cat", ["cat"])
+        catch error of Runtime problem
+            append("messages", to_text(problem.message))
+            set route_calls to route_calls + 1
+        end
+        try
+            B.rank_corpus("cat", [lone])
+        catch error of Runtime problem
+            append("messages", to_text(problem.message))
+            set route_calls to route_calls + 1
+        end
+        try
+            B.tokenize([lone])
+        catch error of Runtime problem
+            append("messages", to_text(problem.message))
+            set route_calls to route_calls + 1
+        end
+        try
+            B.tokenize("ok", {stopwords: [lone]})
+        catch error of Runtime problem
+            append("messages", to_text(problem.message))
+            set route_calls to route_calls + 1
+        end
+        expect route_calls to be 7
+        set constructed_routes to constructed_routes + route_calls
+    end
+
+    // Overlong, surrogate-encoded, truncated, and out-of-range byte sequences
+    // are either refused at construction or must be rejected by every route
+    // with the documented catchable UTF-8 error.
+    set bad_sequences to [
+        [128], [191], [192, 175], [193, 191], [224, 128, 128],
+        [237, 160, 128], [240, 128, 128, 128], [244, 144, 128, 128],
+        [248, 136, 128, 128, 128], [255], [97, 255, 98], [97, 192, 175, 98]
+    ]
+    set refused_construction to 0
+    set checked_constructed to 0
+    for each seq in bad_sequences
+        set malformed to nothing
+        set constructed to no
+        try
+            set malformed to bytes.text(seq)
+            set constructed to yes
+        catch problem
+            set refused_construction to refused_construction + 1
+        end
+        if constructed then
+            set local_messages to []
+            try
+                B.tokenize(malformed)
+            catch error of Runtime problem
+                append("local_messages", to_text(problem.message))
+            end
+            try
+                B.term_freq(malformed)
+            catch error of Runtime problem
+                append("local_messages", to_text(problem.message))
+            end
+            try
+                B.idf(malformed, ["cat"])
+            catch error of Runtime problem
+                append("local_messages", to_text(problem.message))
+            end
+            try
+                B.score_doc(malformed, "cat", ["cat"])
+            catch error of Runtime problem
+                append("local_messages", to_text(problem.message))
+            end
+            try
+                B.rank_corpus("cat", [malformed])
+            catch error of Runtime problem
+                append("local_messages", to_text(problem.message))
+            end
+            expect length(local_messages) to be 5
+            for each local_message in local_messages
+                expect contains(local_message, "valid UTF-8") to be yes
+            end
+            set checked_constructed to checked_constructed + 1
+        end
+    end
+    expect refused_construction + checked_constructed to be length(bad_sequences)
+    for each message in messages
+        expect contains(message, "valid UTF-8") to be yes
+    end
+    // Package remains usable after every malformed-input failure.
+    expect B.tokenize("Still, usable!") to be ["still", "usable"]
+end
+
+test "slice38: term_freq and idf public tail edge cases"
+    import ai_bm25_rank to B
+    // term_freq empty input yields an empty safe record; repeated terms keep
+    // first-appearance order and exact counts.
+    set empty_counts to B.term_freq("")
+    expect keys(empty_counts) to be []
+    set counts to B.term_freq("cat dog cat bird dog cat")
+    expect keys(counts) to be ["cat", "dog", "bird"]
+    expect collections.field(counts, "cat") to be 3
+    expect collections.field(counts, "dog") to be 2
+    expect collections.field(counts, "bird") to be 1
+    expect collections.field(B.term_frequencies("cat cat dog"), "cat") to be 2
+    // idf numeric count aliases, boundaries, and invalid arguments.
+    expect B.idf(0, 0) to be 0
+    expect B.idf(0, 5) to be B.idf_from_counts(0, 5)
+    expect B.idf(5, 5) to be B.idf_from_counts(5, 5)
+    expect B.idf(5, 5) > 0 to be yes
+    set invalid_idf to 0
+    for each pair in [[-1, 2], [3, 2], [1.5, 2], ["cat", 2], [1, "cat"], [1, yes]]
+        try
+            B.idf_from_counts(pair[0], pair[1])
+        catch error of Runtime problem
+            set invalid_idf to invalid_idf + 1
+        end
+    end
+    expect invalid_idf to be 6
+    // Single-token text/list/case-normalized term idf agree; empty corpus and
+    // empty/filtered term return 0; multi-token after stopword filtering fails
+    // closed with the one-token contract.
+    set corpus to ["Cat sat", "dog ran"]
+    expect B.idf("CAT", corpus) to be B.idf(["cat"], corpus)
+    expect B.idf("cat", []) to be 0
+    expect B.idf("", corpus) to be 0
+    expect B.idf("the", corpus, {stopwords: ["the"]}) to be 0
+    set multi_caught to no
+    set multi_message to ""
+    try
+        B.idf("cat dog", corpus)
+    catch error of Runtime problem
+        set multi_caught to yes
+        set multi_message to to_text(problem.message)
+    end
+    expect multi_caught to be yes
+    expect contains(multi_message, "exactly one token") to be yes
+end
+
+test "slice38: score_doc alias, option precedence, and input isolation"
+    import ai_bm25_rank to B
+    set query to ["Cat", "cat"]
+    set document to ["cat", "sat"]
+    set corpus to [["cat", "sat"], ["dog", "ran"], ["cat", "cat"]]
+    set query_snapshot to ["Cat", "cat"]
+    set document_snapshot to ["cat", "sat"]
+    set corpus_snapshot to [["cat", "sat"], ["dog", "ran"], ["cat", "cat"]]
+    set base_score to B.score_doc(query, document, corpus)
+    expect is_number(base_score) to be yes
+    expect base_score > 0 to be yes
+    expect math.abs(B.score_document(query, document, corpus) - base_score) < 0.000000001 to be yes
+    expect math.abs(B.bm25_score(query, document, corpus) - base_score) < 0.000000001 to be yes
+    expect query to be query_snapshot
+    expect document to be document_snapshot
+    expect corpus to be corpus_snapshot
+    // Empty corpus and empty query/document edge behavior.
+    expect B.score_doc("cat", "cat", []) to be 0
+    expect B.score_doc("", "cat", ["cat"]) to be 0
+    expect B.score_doc("cat", "", ["cat"]) to be 0
+    // Every option alias is validated, including conflicting aliases where the
+    // later one is invalid.
+    set invalid_cases to [
+        {k1: -1}, {k1: 1000001}, {k1: "x"}, {b: -0.1}, {b: 1.1},
+        {b: 2, b_param: 0.5}, {use_idf: "yes"}, {use_idf: yes, idf: no, k1: -1},
+        {unknown_option: 1}
+    ]
+    set option_failures to 0
+    for each invalid_options in invalid_cases
+        set failed to no
+        try
+            B.score_doc("cat", "cat", corpus, invalid_options)
+        catch error of Runtime problem
+            set failed to yes
+        end
+        if failed then
+            set option_failures to option_failures + 1
+        end
+    end
+    // Unknown options are ignored, so only the eight invalid option records
+    // above must fail; verify that explicitly.
+    expect option_failures to be 8
+    // Valid boundary options remain finite.
+    expect is_number(B.score_doc("cat", "cat", corpus, {k1: 0, b: 0, use_idf: no})) to be yes
+    expect is_number(B.score_doc("cat", "cat", corpus, {k1: 1000000, b: 1, use_idf: yes})) to be yes
+end
+
+test "slice38: rank_corpus stability, limit validation, and result isolation"
+    import ai_bm25_rank to B
+    set shared to ["cat", "cat"]
+    set corpus to [shared, ["cat", "cat"], ["dog"], shared]
+    set ranked to B.rank_corpus("cat", corpus)
+    expect length(ranked) to be 4
+    expect ranked[0].index to be 0
+    expect ranked[1].index to be 1
+    expect ranked[2].index to be 3
+    expect ranked[3].index to be 2
+    expect ranked[0].score to be ranked[1].score
+    expect ranked[1].score to be ranked[2].score
+    expect ranked[2].score > ranked[3].score to be yes
+    for each item in ranked
+        expect keys(item) to be ["index", "score", "document"]
+    end
+    // Returned documents are private per-result copies, distinct from each
+    // other and from every caller-owned nested list.
+    set first_document to ranked[0].document
+    append("first_document", "mutated")
+    expect ranked[0].document to be ["cat", "cat"]
+    expect ranked[1].document to be ["cat", "cat"]
+    expect ranked[2].document to be ["cat", "cat"]
+    expect shared to be ["cat", "cat"]
+    expect corpus[1] to be ["cat", "cat"]
+    // Limit and alias handling: zero returns empty, oversized returns all,
+    // first present alias wins after all present aliases validate.
+    expect B.rank_corpus("cat", corpus, {limit: 0}) to be []
+    expect length(B.rank_corpus("cat", corpus, {limit: 99})) to be 4
+    expect length(B.rank_corpus("cat", corpus, {limit: 1, top_k: 3})) to be 1
+    expect length(B.rank_corpus("cat", corpus, {top_k: 2, topk: 3})) to be 2
+    set invalid_limits to [
+        -1, 1.5, "1", yes, no, nothing, 4503599627370496
+    ]
+    set limit_failures to 0
+    for each invalid_limit in invalid_limits
+        set failed to no
+        try
+            B.rank_corpus("cat", corpus, {limit: invalid_limit})
+        catch error of Runtime problem
+            set failed to yes
+        end
+        if failed then
+            set limit_failures to limit_failures + 1
+        end
+    end
+    expect limit_failures to be length(invalid_limits)
+    // Later invalid alias still fails even when earlier alias is valid.
+    set alias_caught to no
+    try
+        B.rank_corpus("cat", corpus, {limit: 1, top_k: -1})
+    catch error of Runtime problem
+        set alias_caught to yes
+    end
+    expect alias_caught to be yes
+    // Public rank aliases match exactly and leave caller inputs unchanged.
+    expect B.rank_documents("cat", corpus, {limit: 2})[0].index to be B.rank("cat", corpus, {limit: 2})[0].index
+    expect length(B.rank("cat", corpus, {limit: 2})) to be 2
+    // Query validation still runs for empty corpus and zero limit.
+    set query_caught to no
+    try
+        B.rank_corpus("cat dog", [], {limit: 0})
+    catch error of Runtime problem
+        set query_caught to yes
+    end
+    expect query_caught to be no
+    expect B.rank_corpus("", [], {limit: 0}) to be []
+end
+
+test "slice38: option validation precedes corpus snapshot failures"
+    import ai_bm25_rank to B
+    // Invalid options fail before a hostile corpus validation error.
+    set caught to no
+    set message to ""
+    try
+        B.rank_corpus("cat", "not-a-corpus", {k1: -1})
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "k1 must not be negative") to be yes
+    set caught to no
+    set message to ""
+    try
+        B.score_doc("cat", "cat", "not-a-corpus", {b: 2})
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "b must be between 0 and 1") to be yes
+end
+
+test "slice38: public aliases preserve behavior and export surface"
+    import ai_bm25_rank to B
+    set corpus to ["Dog", "cat"]
+    expect B.tokenise("Cat, cat") to be B.tokenize("Cat, cat")
+    expect B.rank_documents("CAT", corpus) to be B.rank_corpus("CAT", corpus)
+    expect B.rank("CAT", corpus) to be B.rank_corpus("CAT", corpus)
+    expect B.term_frequencies("a a b") to be B.term_freq("a a b")
+    expect B.inverse_document_frequency("cat", corpus) to be B.idf("cat", corpus)
+    expect B.score_document("cat", "cat", corpus) to be B.bm25_score("cat", "cat", corpus)
+    // Failures on one alias leave every other alias usable.
+    set caught to no
+    try
+        B.rank_documents("cat", "bad")
+    catch error of Runtime problem
+        set caught to yes
+    end
+    expect caught to be yes
+    expect B.rank("cat", ["dog", "cat"])[0].index to be 1
+end

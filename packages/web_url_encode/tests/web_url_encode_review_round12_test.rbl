@@ -1,0 +1,270 @@
+// Review round 12: bounded chunked decode fast path, raw query byte cap with
+// leading '?', and form parser semicolon/NUL regression coverage.
+
+test "round12: semicolons are not parameter separators"
+    import web_url_encode as F
+    expect F.form_urlencoded_parse_pairs("a=1;b=2") to be [["a", "1;b=2"]]
+    expect F.form_urlencoded_parse_pairs("a=1;b=2&c=3") to be [["a", "1;b=2"], ["c", "3"]]
+    set parsed to F.form_urlencoded_parse("a=1;b=2")
+    expect length(keys(parsed)) to be 1
+    expect collections.field(parsed, "a") to be "1;b=2"
+    expect F.form_encode_component("a=1;b=2") to be "a%3D1%3Bb%3D2"
+end
+
+test "round12: NUL-prefixed malformed escapes still reject with package prefix"
+    import web_url_encode as F
+    set nul to bytes.text([0])
+    to wue_r12_rejects(action, value)
+        set result to "sentinel"
+        try
+            if action is "decode" then
+                set result to F.url_decode_component(value)
+            else if action is "form_decode" then
+                set result to F.form_decode_component(value)
+            else if action is "parse_pairs" then
+                set result to F.form_urlencoded_parse_pairs(value)
+            else
+                set result to F.form_urlencoded_parse(value)
+            end
+        catch error of Runtime
+            if result is "sentinel" and text.contains(to_text(error.message), "web_url_encode: ") then
+                give back yes
+            end
+        end
+        give back no
+    end
+    expect wue_r12_rejects("decode", nul + "%ZZ") to be yes
+    expect wue_r12_rejects("form_decode", nul + "%ZZ") to be yes
+    expect wue_r12_rejects("parse_pairs", "k=" + nul + "%ZZ") to be yes
+    expect wue_r12_rejects("parse", "k=" + nul + "%ZZ") to be yes
+    // Valid escapes after a literal NUL still decode exactly.
+    expect F.url_decode_component(nul + "%41") to be nul + "A"
+    expect F.form_urlencoded_parse_pairs("k=" + nul + "%41") to be [["k", nul + "A"]]
+end
+
+test "round12: mixed multibyte query raw byte cap includes leading question mark"
+    import web_url_encode as F
+    to wue_r12_repeat_eacute(count)
+        set chunk to "é"
+        while length(chunk) < count
+            set chunk to chunk + chunk
+        end
+        give back text.slice(chunk, 0, count)
+    end
+    to wue_r12_parse_rejects(value)
+        set result to "sentinel"
+        try
+            set result to F.form_urlencoded_parse_pairs(value)
+        catch error of Runtime
+            if result is "sentinel" and text.contains(to_text(error.message), "web_url_encode: ") and text.contains(to_text(error.message), "maximum length") then
+                give back yes
+            end
+        end
+        give back no
+    end
+    // 524288 * 2 bytes = 1048576 bytes exactly without '?'.
+    set at_bytes to wue_r12_repeat_eacute(524288)
+    expect length(F.form_urlencoded_parse_pairs(at_bytes)) to be 1
+    expect wue_r12_parse_rejects(at_bytes + "a") to be yes
+    // With '?', the raw input is 1 + 1048576 = 1048577 bytes even though the
+    // stripped query is exactly at the byte cap; it must be rejected.
+    expect wue_r12_parse_rejects("?" + at_bytes) to be yes
+    // Exact raw-byte cap with '?': 1 + 1048574 + 1 = 1048576 bytes.
+    set at_with_q to "?" + wue_r12_repeat_eacute(524287) + "a"
+    expect length(bytes.from_text(at_with_q)) to be 1048576
+    expect length(F.form_urlencoded_parse_pairs(at_with_q)) to be 1
+    expect wue_r12_parse_rejects(at_with_q + "a") to be yes
+end
+
+test "round12: decode fast path stays chunk-bounded and wraps host errors"
+    import web_url_encode as F
+    to wue_r12_repeat_chars(piece, count)
+        set wue_r12_rep_out to piece
+        while length(wue_r12_rep_out) < count
+            set wue_r12_rep_out to wue_r12_rep_out + wue_r12_rep_out
+        end
+        give back text.slice(wue_r12_rep_out, 0, count)
+    end
+    to wue_r12_decode_rejects(value, plus_to_space)
+        set wue_r12_dec_result to "sentinel"
+        try
+            if plus_to_space then
+                set wue_r12_dec_result to F.form_decode_component(value)
+            else
+                set wue_r12_dec_result to F.url_decode_component(value)
+            end
+        catch error of Runtime
+            if wue_r12_dec_result is "sentinel" and text.contains(to_text(error.message), "web_url_encode: ") then
+                give back yes
+            end
+        end
+        give back no
+    end
+    // Exercise the chunk-bounded native path with input spanning several
+    // chunks, including escapes that land on chunk boundaries.
+    set wue_r12_many_escapes to wue_r12_repeat_chars("%41", 18000)
+    set wue_r12_many_started to time.now()
+    set wue_r12_many_decoded to F.url_decode_component(wue_r12_many_escapes)
+    set wue_r12_many_finished to time.now()
+    set wue_r12_many_elapsed to (wue_r12_many_finished.seconds - wue_r12_many_started.seconds) + (wue_r12_many_finished.nanoseconds - wue_r12_many_started.nanoseconds) / 1000000000
+    expect length(wue_r12_many_decoded) to be 6000
+    expect wue_r12_many_decoded to be wue_r12_repeat_chars("A", 6000)
+    expect wue_r12_many_elapsed < 5 to be yes
+    // Malformed escapes in an otherwise dense stream fall back cleanly and
+    // keep the package-prefixed catchable error at chunk boundaries.
+    expect wue_r12_decode_rejects(wue_r12_repeat_chars("%41", 16383) + "%ZZ", no) to be yes
+    expect wue_r12_decode_rejects(wue_r12_repeat_chars("%41", 16383) + "%4G", yes) to be yes
+    expect wue_r12_decode_rejects(wue_r12_repeat_chars("%41", 16383) + "%", no) to be yes
+    // Escapes split across the chunk boundary still decode correctly.
+    set boundary_chunk to "%41"
+    while length(boundary_chunk) < 16384
+        set boundary_chunk to boundary_chunk + boundary_chunk
+    end
+    set boundary_at to text.slice(boundary_chunk, 0, 16383)
+    expect length(F.url_decode_component(boundary_at)) to be 5461
+    // Chunk boundary immediately before an escape and immediately inside it.
+    set prefix to "a"
+    while length(prefix) < 16383
+        set prefix to prefix + prefix
+    end
+    set prefix to text.slice(prefix, 0, 16383)
+    expect F.url_decode_component(prefix + "%42%43") to be prefix + "BC"
+    set prefix2 to "a"
+    while length(prefix2) < 16382
+        set prefix2 to prefix2 + prefix2
+    end
+    set prefix2 to text.slice(prefix2, 0, 16382)
+    expect F.url_decode_component(prefix2 + "%42%43") to be prefix2 + "BC"
+    // plus-to-space spans the chunk boundary too.
+    expect F.form_decode_component(prefix + "+") to be prefix + " "
+end
+
+test "round12: mixed decode differential on chunk boundaries and byte-cap (behavioral)"
+    import web_url_encode as F
+    to wue_r12_repeat_chars(piece, count)
+        set wue_r12_rep_out to piece
+        while length(wue_r12_rep_out) < count
+            set wue_r12_rep_out to wue_r12_rep_out + wue_r12_rep_out
+        end
+        give back text.slice(wue_r12_rep_out, 0, count)
+    end
+    to wue_r12_ref_hex(byte)
+        if byte >= 48 and byte <= 57 then
+            give back byte - 48
+        end
+        if byte >= 65 and byte <= 70 then
+            give back byte - 55
+        end
+        if byte >= 97 and byte <= 102 then
+            give back byte - 87
+        end
+        give back nothing
+    end
+    to wue_r12_ref_utf8_len(value, limit)
+        // Bounded chunk measurement (mirrors implementation) so over-cap is
+        // detected before full decode/allocation. Slice from fixed offsets to
+        // stay linear on large multibyte inputs.
+        set total to 0
+        set offset to 0
+        set chars to length(value)
+        while offset < chars
+            set take to chars - offset
+            if take > 16384 then
+                set take to 16384
+            end
+            set piece to text.slice(value, offset, take)
+            set total to total + length(bytes.from_text(piece))
+            if total > limit then
+                give back total
+            end
+            set offset to offset + take
+        end
+        give back total
+    end
+    to wue_r12_ref_decode(value, plus_to_space)
+        if not is_text(value) then
+            give back to_number("reference: not text")
+        end
+        if length(value) > 1048576 then
+            give back to_number("reference: too long")
+        end
+        if wue_r12_ref_utf8_len(value, 1048576) > 1048576 then
+            give back to_number("reference: too long")
+        end
+        set raw to bytes.from_text(value)
+        set out to []
+        set i to 0
+        set n to length(raw)
+        while i < n
+            set b to raw[i]
+            if b is 43 and plus_to_space then
+                set out to push(out, 32)
+                set i to i + 1
+            else if b is 37 then
+                if i + 2 >= n then
+                    give back to_number("reference: bad escape")
+                end
+                set h to wue_r12_ref_hex(raw[i + 1])
+                set l to wue_r12_ref_hex(raw[i + 2])
+                if h is nothing or l is nothing then
+                    give back to_number("reference: bad escape")
+                end
+                set out to push(out, h * 16 + l)
+                set i to i + 3
+            else
+                set out to push(out, b)
+                set i to i + 1
+            end
+        end
+        give back bytes.text(out)
+    end
+    to wue_r12_cmp(value, plus_to_space)
+        set actual to "ok"
+        set expected to "ok"
+        set a_bad to no
+        set e_bad to no
+        try
+            if plus_to_space then
+                set actual to F.form_decode_component(value)
+            else
+                set actual to F.url_decode_component(value)
+            end
+        catch error of Runtime
+            set a_bad to yes
+        end
+        try
+            set expected to wue_r12_ref_decode(value, plus_to_space)
+        catch error of Runtime
+            set e_bad to yes
+        end
+        if a_bad is not e_bad then
+            give back no
+        end
+        if a_bad then
+            give back yes
+        end
+        give back actual is expected
+    end
+    // Chunk-boundary mixed/malformed cases (small, fast).
+    set p16383 to wue_r12_repeat_chars("a", 16383)
+    set p16382 to wue_r12_repeat_chars("a", 16382)
+    set p16384 to wue_r12_repeat_chars("a", 16384)
+    for each v in [p16383 + "%41%42", p16382 + "%41%42", p16383 + "%C3%A9%E2%82%AC", p16384 + "+%41", p16383 + "%", p16383 + "%ZZ", p16382 + "%4G%41", p16383 + "%C3%28", p16383 + "é%41", p16383 + "%2B+z"]
+        expect wue_r12_cmp(v, no) to be yes
+        expect wue_r12_cmp(v, yes) to be yes
+    end
+    // Multibyte byte-cap boundary: chars at cap but UTF-8 bytes over cap.
+    // Reference rejects early via bounded byte-cap check (no huge allocation).
+    set mb_over to "é" + wue_r12_repeat_chars("%41", 1048575)
+    expect length(mb_over) to be 1048576
+    expect length(bytes.from_text(mb_over)) to be 1048577
+    expect wue_r12_cmp(mb_over, no) to be yes
+    expect wue_r12_cmp(mb_over, yes) to be yes
+    // Exact UTF-8 byte cap with multibyte content accepted (no-escape path).
+    // Avoid byte-wise reference here (would be O(n) per-byte in interpreter);
+    // assert actual behavior directly.
+    set mb_at to wue_r12_repeat_chars("é", 524288)
+    expect length(bytes.from_text(mb_at)) to be 1048576
+    expect F.url_decode_component(mb_at) to be mb_at
+    expect F.form_decode_component(mb_at) to be mb_at
+end

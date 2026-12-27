@@ -1,0 +1,239 @@
+// sys_actor_mailbox - Bounded priority actor mailbox with backpressure and poison-pill DLQ routing.
+module sys_actor_mailbox
+    to create(capacity, max_retries, overflow_policy)
+        if not is_number(capacity) or capacity < 1 then
+            give back {ok: no, error: "capacity must be >= 1"}
+        end
+        if not is_number(max_retries) or max_retries < 0 then
+            give back {ok: no, error: "max_retries must be >= 0"}
+        end
+        set _cr_pol to "reject"
+        if is_text(overflow_policy) then
+            if overflow_policy is "reject" or overflow_policy is "drop_oldest" then
+                set _cr_pol to overflow_policy
+            else
+                give back {ok: no, error: "invalid overflow_policy"}
+            end
+        end
+        give back {
+            ok: yes,
+            mailbox: {
+                capacity: floor(capacity),
+                max_retries: floor(max_retries),
+                overflow_policy: _cr_pol,
+                high: [],
+                normal: [],
+                low: [],
+                dlq: [],
+                dropped: 0
+            }
+        }
+    end
+
+    to _total_len(mb)
+        give back length(mb.high) + length(mb.normal) + length(mb.low)
+    end
+
+    to _drop_first(arr)
+        set _df_out to []
+        set _df_i to 1
+        while _df_i < length(arr)
+            append("_df_out", arr[_df_i])
+            set _df_i to _df_i + 1
+        end
+        give back _df_out
+    end
+
+    to send(mb, msg_id, payload, priority)
+        if not is_record(mb) or not is_text(msg_id) then
+            give back {ok: no, error: "invalid mailbox or msg_id"}
+        end
+        set _sn_prio to "normal"
+        if is_text(priority) then
+            if priority is "high" or priority is "normal" or priority is "low" then
+                set _sn_prio to priority
+            else
+                give back {ok: no, error: "priority must be high, normal, or low"}
+            end
+        end
+
+        set _sn_hi to mb.high
+        set _sn_nm to mb.normal
+        set _sn_lo to mb.low
+        set _sn_dropped to mb.dropped
+
+        if _total_len(mb) >= mb.capacity then
+            if mb.overflow_policy is "reject" then
+                give back {ok: no, error: "mailbox full", mailbox: mb}
+            end
+            // drop_oldest: evict from lowest non-empty lane first
+            if length(_sn_lo) > 0 then
+                set _sn_lo to _drop_first(_sn_lo)
+            else if length(_sn_nm) > 0 then
+                set _sn_nm to _drop_first(_sn_nm)
+            else if length(_sn_hi) > 0 then
+                set _sn_hi to _drop_first(_sn_hi)
+            end
+            set _sn_dropped to _sn_dropped + 1
+        end
+
+        set _sn_env to {id: msg_id, payload: payload, priority: _sn_prio, attempts: 0}
+        if _sn_prio is "high" then
+            set _sn_hi_next to []
+            set _sn_i to 0
+            while _sn_i < length(_sn_hi)
+                append("_sn_hi_next", _sn_hi[_sn_i])
+                set _sn_i to _sn_i + 1
+            end
+            append("_sn_hi_next", _sn_env)
+            set _sn_hi to _sn_hi_next
+        else if _sn_prio is "normal" then
+            set _sn_nm_next to []
+            set _sn_i to 0
+            while _sn_i < length(_sn_nm)
+                append("_sn_nm_next", _sn_nm[_sn_i])
+                set _sn_i to _sn_i + 1
+            end
+            append("_sn_nm_next", _sn_env)
+            set _sn_nm to _sn_nm_next
+        else
+            set _sn_lo_next to []
+            set _sn_i to 0
+            while _sn_i < length(_sn_lo)
+                append("_sn_lo_next", _sn_lo[_sn_i])
+                set _sn_i to _sn_i + 1
+            end
+            append("_sn_lo_next", _sn_env)
+            set _sn_lo to _sn_lo_next
+        end
+
+        give back {
+            ok: yes,
+            mailbox: {
+                capacity: mb.capacity,
+                max_retries: mb.max_retries,
+                overflow_policy: mb.overflow_policy,
+                high: _sn_hi,
+                normal: _sn_nm,
+                low: _sn_lo,
+                dlq: mb.dlq,
+                dropped: _sn_dropped
+            }
+        }
+    end
+
+    to receive(mb)
+        if not is_record(mb) then
+            give back {ok: no, error: "invalid mailbox"}
+        end
+        set _rc_msg to nothing
+        set _rc_hi to mb.high
+        set _rc_nm to mb.normal
+        set _rc_lo to mb.low
+
+        if length(_rc_hi) > 0 then
+            set _rc_msg to _rc_hi[0]
+            set _rc_hi to _drop_first(_rc_hi)
+        else if length(_rc_nm) > 0 then
+            set _rc_msg to _rc_nm[0]
+            set _rc_nm to _drop_first(_rc_nm)
+        else if length(_rc_lo) > 0 then
+            set _rc_msg to _rc_lo[0]
+            set _rc_lo to _drop_first(_rc_lo)
+        end
+
+        give back {
+            ok: yes,
+            message: _rc_msg,
+            mailbox: {
+                capacity: mb.capacity,
+                max_retries: mb.max_retries,
+                overflow_policy: mb.overflow_policy,
+                high: _rc_hi,
+                normal: _rc_nm,
+                low: _rc_lo,
+                dlq: mb.dlq,
+                dropped: mb.dropped
+            }
+        }
+    end
+
+    to nack(mb, msg, reason)
+        if not is_record(mb) or not is_record(msg) then
+            give back {ok: no, error: "invalid mailbox or message"}
+        end
+        set _nk_attempts to msg.attempts + 1
+        if _nk_attempts > mb.max_retries then
+            set _nk_dlq to []
+            set _nk_i to 0
+            while _nk_i < length(mb.dlq)
+                append("_nk_dlq", mb.dlq[_nk_i])
+                set _nk_i to _nk_i + 1
+            end
+            append("_nk_dlq", {id: msg.id, payload: msg.payload, attempts: _nk_attempts, reason: reason})
+            give back {
+                ok: yes,
+                routed_to_dlq: yes,
+                mailbox: {
+                    capacity: mb.capacity,
+                    max_retries: mb.max_retries,
+                    overflow_policy: mb.overflow_policy,
+                    high: mb.high,
+                    normal: mb.normal,
+                    low: mb.low,
+                    dlq: _nk_dlq,
+                    dropped: mb.dropped
+                }
+            }
+        end
+
+        // Re-enqueue with incremented attempt count
+        set _nk_retry to {id: msg.id, payload: msg.payload, priority: msg.priority, attempts: _nk_attempts}
+        set _nk_hi to mb.high
+        set _nk_nm to mb.normal
+        set _nk_lo to mb.low
+        if msg.priority is "high" then
+            set _nk_hi_n to []
+            set _nk_i to 0
+            while _nk_i < length(_nk_hi)
+                append("_nk_hi_n", _nk_hi[_nk_i])
+                set _nk_i to _nk_i + 1
+            end
+            append("_nk_hi_n", _nk_retry)
+            set _nk_hi to _nk_hi_n
+        else if msg.priority is "normal" then
+            set _nk_nm_n to []
+            set _nk_i to 0
+            while _nk_i < length(_nk_nm)
+                append("_nk_nm_n", _nk_nm[_nk_i])
+                set _nk_i to _nk_i + 1
+            end
+            append("_nk_nm_n", _nk_retry)
+            set _nk_nm to _nk_nm_n
+        else
+            set _nk_lo_n to []
+            set _nk_i to 0
+            while _nk_i < length(_nk_lo)
+                append("_nk_lo_n", _nk_lo[_nk_i])
+                set _nk_i to _nk_i + 1
+            end
+            append("_nk_lo_n", _nk_retry)
+            set _nk_lo to _nk_lo_n
+        end
+
+        give back {
+            ok: yes,
+            routed_to_dlq: no,
+            mailbox: {
+                capacity: mb.capacity,
+                max_retries: mb.max_retries,
+                overflow_policy: mb.overflow_policy,
+                high: _nk_hi,
+                normal: _nk_nm,
+                low: _nk_lo,
+                dlq: mb.dlq,
+                dropped: mb.dropped
+            }
+        }
+    end
+end
