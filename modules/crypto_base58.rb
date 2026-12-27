@@ -1,0 +1,1 @@
+../packages/crypto_base58/src/crypto_base58.rb

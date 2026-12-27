@@ -1,0 +1,246 @@
+test "slice26 fix330 wide builder linked lookup is charged and bounded"
+    import data_toml_parse as T
+    import time
+    // Create a wide root table whose first key is at the tail of the builder
+    // linked head, then repeatedly extend that oldest table. Each lookup walks
+    // the linked list, so uncharged O(N*M) work would bypass parse budgets.
+    set parts to ["[k0]"]
+    set i to 1
+    while i < 1500
+        append("parts", "[k" + to_text(i) + "]")
+        set i to i + 1
+    end
+    set i to 0
+    while i < 6000
+        append("parts", "[k0.s" + to_text(i) + "]")
+        set i to i + 1
+    end
+    set source to text.join(parts, "\n") + "\n"
+    expect length(source) is less than 1048576 to be yes
+    set started to time.now()
+    set rejected to no
+    set message to ""
+    try
+        T.parse_toml(source)
+    catch error of Runtime failure
+        set rejected to yes
+        set message to failure.message
+    end
+    set finished to time.now()
+    set elapsed to (finished.seconds - started.seconds) + (finished.nanoseconds - started.nanoseconds) / 1000000000
+    expect rejected to be yes
+    expect contains(message, "parse work exceeds maximum supported size") to be yes
+    expect elapsed is less than 60 to be yes
+    // Rejection resets parse accounting and does not wedge later calls.
+    expect T.toml_get(T.parse_toml("ok = 1\n"), "ok") to be 1
+    expect T.toml_stringify({ok: 1}) to be "ok = 1"
+end
+
+test "slice26 fix330 decimal 39 to 64 digit overflow fails through parser cleanup"
+    import data_toml_parse as T
+    import decimal
+    set max_text to "170141183460469231731687303715884105727"
+    expect T._dtp_integer_exact_text(max_text) to be max_text
+    set bad_values to [
+        "999999999999999999999999999999999999999",
+        "9999999999999999999999999999999999999999",
+        "9" + "000000000000000000000000000000000000000000000000000000000000000"
+    ]
+    expect length(bad_values[0]) is 39 to be yes
+    expect length(bad_values[1]) is 40 to be yes
+    expect length(bad_values[2]) is 64 to be yes
+    for each bad in bad_values
+        set exact_rejected to no
+        set exact_message to ""
+        try
+            set ignored to T._dtp_exact_integer(bad)
+        catch error of Runtime failure
+            set exact_rejected to yes
+            set exact_message to failure.message
+        end
+        expect exact_rejected to be yes
+        expect contains(exact_message, "invalid internal integer value") to be yes
+        set text_rejected to no
+        set text_message to ""
+        try
+            set ignored to T._dtp_integer_exact_text(bad)
+        catch error of Runtime failure
+            set text_rejected to yes
+            set text_message to failure.message
+        end
+        expect text_rejected to be yes
+        expect contains(text_message, "invalid internal integer value") to be yes
+        // No busy flag or parser-state leak remains after each rejection.
+        expect T.toml_get(T.parse_toml("ok = 2\n"), "ok") to be 2
+        expect T.toml_stringify({ok: 2}) to be "ok = 2"
+    end
+    // Public parse still reports out-of-range decimal integers as a normal
+    // parser rejection and recovers cleanly.
+    set parse_rejected to no
+    set parse_message to ""
+    try
+        T.parse_toml("n = " + bad_values[0] + "\n")
+    catch error of Runtime failure
+        set parse_rejected to yes
+        set parse_message to failure.message
+    end
+    expect parse_rejected to be yes
+    expect contains(parse_message, "integer is out of range") to be yes
+    expect T.toml_get_exact(T.parse_toml("n = 42\n"), "n") is not nothing to be yes
+    expect T._dtp_exact_integer("-9223372036854775808") is not nothing to be yes
+end
+
+test "slice26 fix330 huge record stringify child expansion fails before pushing tasks"
+    import data_toml_parse as T
+    import time
+    // A first nested list value bypasses the flat serializer fast path and
+    // reaches the mirror builder. The wide record must be rejected before the
+    // mirror queues one task per field.
+    set names to []
+    set vals to []
+    set i to 0
+    while i < 25000
+        append("names", "k" + to_text(i))
+        if i is 0 then
+            append("vals", [1])
+        else
+            append("vals", i)
+        end
+        set i to i + 1
+    end
+    set wide_record to collections.namedtuple(names, vals)
+    set started to time.now()
+    set rejected to no
+    set message to ""
+    try
+        T.toml_stringify(wide_record)
+    catch error of Runtime failure
+        set rejected to yes
+        set message to failure.message
+    end
+    set finished to time.now()
+    set elapsed to (finished.seconds - started.seconds) + (finished.nanoseconds - started.nanoseconds) / 1000000000
+    expect rejected to be yes
+    expect contains(message, "TOML value traversal exceeds maximum supported size") to be yes
+    expect elapsed is less than 10 to be yes
+    // A wide nested list also fails before pushing every child task.
+    set huge_list to []
+    set i to 0
+    while i < 25000
+        append("huge_list", i)
+        set i to i + 1
+    end
+    set list_rejected to no
+    set list_message to ""
+    try
+        T.toml_stringify({rows: huge_list})
+    catch error of Runtime failure
+        set list_rejected to yes
+        set list_message to failure.message
+    end
+    expect list_rejected to be yes
+    expect contains(list_message, "TOML value traversal exceeds maximum supported size") to be yes
+    // Parser and serializer remain usable after hostile traversal rejections.
+    expect T.toml_get(T.parse_toml("after = 3\n"), "after") to be 3
+    expect T.toml_stringify({after: 3}) to be "after = 3"
+end
+
+test "slice26 fix330 unauthenticated secret and salt helpers fail closed"
+    import data_toml_parse as T
+    import decimal
+    for each bad_capability in ["guess", "", nothing, 12345, [1, 2]]
+        set secret_rejected to no
+        set secret_message to ""
+        try
+            T._dtp_ensure_secret(bad_capability)
+        catch error of Runtime failure
+            set secret_rejected to yes
+            set secret_message to failure.message
+        end
+        expect secret_rejected to be yes
+        expect contains(secret_message, "invalid internal TOML capability") to be yes
+        set salt_rejected to no
+        set salt_message to ""
+        try
+            set ignored to T._dtp_derive_hash_salts(bad_capability)
+        catch error of Runtime failure
+            set salt_rejected to yes
+            set salt_message to failure.message
+        end
+        expect salt_rejected to be yes
+        expect contains(salt_message, "invalid internal TOML capability") to be yes
+    end
+    // Wrapper digest validates its private capability before touching secrets
+    // or deriving a MAC and never wedges the public API.
+    set digest_rejected to no
+    set digest_message to ""
+    try
+        set ignored to T._dtp_wrapper_digest("integer", decimal.from_text("16"), "0x10", "guess")
+    catch error of Runtime failure
+        set digest_rejected to yes
+        set digest_message to failure.message
+    end
+    expect digest_rejected to be yes
+    expect contains(digest_message, "invalid internal wrapper capability") to be yes
+    expect T.toml_get(T.parse_toml("ok = 4\n"), "ok") to be 4
+    expect T.toml_stringify({ok: 4}) to be "ok = 4"
+end
+
+test "slice26 fix330 multibyte byte length amplification checks UTF-8 bytes early"
+    import data_toml_parse as T
+    import time
+    set emoji to bytes.text([240, 159, 152, 128])
+    set chunk_parts to []
+    set i to 0
+    while i < 100
+        append("chunk_parts", emoji)
+        set i to i + 1
+    end
+    set chunk to text.join(chunk_parts, "")
+    set parts to []
+    set i to 0
+    while i < 2700
+        append("parts", chunk)
+        set i to i + 1
+    end
+    set huge_utf8 to text.join(parts, "")
+    // 270000 characters (below DTP_MAX_PATH_TEXT_LENGTH) but 1080000 UTF-8
+    // bytes (above the path-text byte cap).
+    expect length(huge_utf8) is less than 1050625 to be yes
+    set started to time.now()
+    set rejected to no
+    set message to ""
+    try
+        set ignored to T._dtp_byte_len(huge_utf8)
+    catch error of Runtime failure
+        set rejected to yes
+        set message to failure.message
+    end
+    set finished to time.now()
+    set elapsed to (finished.seconds - started.seconds) + (finished.nanoseconds - started.nanoseconds) / 1000000000
+    expect rejected to be yes
+    expect contains(message, "text exceeds maximum supported size") to be yes
+    expect elapsed is less than 5 to be yes
+    // A multibyte path segment just over the key byte cap rejects before any
+    // full string-to-bytes allocation and still allows later lookups.
+    set long_key_parts to []
+    set i to 0
+    while i < 300
+        append("long_key_parts", emoji)
+        set i to i + 1
+    end
+    set long_key to text.join(long_key_parts, "")
+    expect length(long_key) is 300 to be yes
+    set path_rejected to no
+    set path_message to ""
+    try
+        set ignored to T.toml_get({k: 1}, [long_key])
+    catch error of Runtime failure
+        set path_rejected to yes
+        set path_message to failure.message
+    end
+    expect path_rejected to be yes
+    expect contains(path_message, "path segment exceeds maximum supported length") to be yes
+    expect T.toml_get(T.parse_toml("ok = 5\n"), "ok") to be 5
+    expect T.toml_stringify({ok: 5}) to be "ok = 5"
+end

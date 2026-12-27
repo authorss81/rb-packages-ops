@@ -1,0 +1,166 @@
+// Review round 14 hardening for sys_os_release (pkg-sys-249):
+// deterministic public parse_file success parity, empty-hint and empty-file
+// pinned snapshot mismatches, bounded multibyte raw-hint validation, NaN/size
+// validator normalization, and private /tmp worktree trusted-root policy.
+test "round14: deterministic public parse_file success and failure paths"
+    import sys_os_release as O
+    set osr_standard to ["/etc/os-release", "/usr/lib/os-release", "/usr/local/lib/os-release", "/etc/initrd-release"]
+    set osr_checked to 0
+    for each osr_path in osr_standard
+        if files_exists(osr_path) then
+            set osr_parsed to O.parse_file(osr_path)
+            expect is_record(osr_parsed) to be yes
+            set osr_manual to O.parse_os_release(files_read(osr_path))
+            expect O.ordered_keys(osr_parsed) to be O.ordered_keys(osr_manual)
+            expect O.get_value(osr_parsed, "ID") to be O.get_value(osr_manual, "ID")
+            set osr_checked to osr_checked + 1
+        end
+    end
+    expect osr_checked >= 1 to be yes
+    // Public parse_file still rejects non-allowlisted fixture paths regardless
+    // of whether they exist.
+    set osr_fixture to "tests/fixtures/ubuntu_22_04_os-release"
+    if not files_exists(osr_fixture) then
+        set osr_fixture to "packages/sys_os_release/tests/fixtures/ubuntu_22_04_os-release"
+    end
+    set osr_public_msg to ""
+    try
+        O.parse_file(osr_fixture)
+    catch error of Runtime failure
+        set osr_public_msg to failure.message
+    end
+    expect contains(osr_public_msg, "sys_os_release:") to be yes
+    expect contains(osr_public_msg, "not an allowed regular file location") to be yes
+end
+
+test "round14: empty raw hint and empty-file pinned snapshot mismatches fail closed"
+    import sys_os_release as O
+    import path
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_path to osr_root + "/sys_os_release_r14_hint_" + to_text(random_number()) + ".txt"
+    try
+        set osr_content to "ID=a\nNAME=b\n"
+        files_write(osr_path, osr_content)
+        set osr_abs to to_text(path.realpath(osr_path))
+        set osr_pin to O._osr_open_pinned_file(osr_abs)
+        expect is_record(osr_pin) to be yes
+        // An explicitly supplied empty hint is still text and must mismatch a
+        // nonempty file instead of falling through to heuristic reconstruction.
+        set osr_h to files_open_lines(osr_path)
+        set osr_msg to ""
+        try
+            O._osr_stream_reader_lines_with_hint(osr_h, length(osr_content), osr_pin.fd_name, "")
+        catch error of Runtime failure
+            set osr_msg to failure.message
+        end
+        expect contains(osr_msg, "sys_os_release:") to be yes
+        expect contains(osr_msg, "path changed during read") to be yes
+        files_close(osr_h)
+        O._osr_close_handle_quietly(osr_pin.handle)
+        // Empty file: mismatched nonempty hint, bogus pinned fd and wrong
+        // expected size all fail closed before the empty-content fast path.
+        files_write(osr_path, "")
+        set osr_pin2 to O._osr_open_pinned_file(osr_abs)
+        set osr_h2 to files_open_lines(osr_path)
+        expect O._osr_stream_reader_lines_with_hint(osr_h2, 0, osr_pin2.fd_name, "") to be ""
+        files_close(osr_h2)
+        set osr_h3 to files_open_lines(osr_path)
+        set osr_msg3 to ""
+        try
+            O._osr_stream_reader_lines_with_hint(osr_h3, 0, osr_pin2.fd_name, "ID=x\n")
+        catch error of Runtime failure
+            set osr_msg3 to failure.message
+        end
+        expect contains(osr_msg3, "sys_os_release:") to be yes
+        expect contains(osr_msg3, "path changed during read") to be yes
+        files_close(osr_h3)
+        set osr_h4 to files_open_lines(osr_path)
+        set osr_msg4 to ""
+        try
+            O._osr_stream_reader_lines_pinned(osr_h4, 0, "999999")
+        catch error of Runtime failure
+            set osr_msg4 to failure.message
+        end
+        expect contains(osr_msg4, "sys_os_release:") to be yes
+        expect contains(osr_msg4, "path changed during read") to be yes
+        files_close(osr_h4)
+        O._osr_close_handle_quietly(osr_pin2.handle)
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+end
+
+test "round14: internal validators reject malformed sizes and bound multibyte hints"
+    import sys_os_release as O
+    import path
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    for each osr_bad in [nothing, "12", [1], {size: 1}, -1, 1.5, 8388609]
+        expect O._osr_reconstruct_stream_parts([], 0, osr_bad).status to be "error"
+        set osr_h to files_open_lines(osr_root + "/ubuntu_22_04_os-release")
+        set osr_bad_msg to ""
+        try
+            O._osr_stream_reader_lines(osr_h, osr_bad)
+        catch error of Runtime failure
+            set osr_bad_msg to failure.message
+        end
+        expect contains(osr_bad_msg, "sys_os_release:") to be yes
+        expect contains(osr_bad_msg, "expected_size must be a nonnegative integer") to be yes
+        files_close(osr_h)
+    end
+    set osr_path to osr_root + "/sys_os_release_r14_multi_" + to_text(random_number()) + ".txt"
+    try
+        set osr_text to "ID=café\nNAME=déjàvu\n"
+        files_write(osr_path, osr_text)
+        set osr_abs to to_text(path.realpath(osr_path))
+        set osr_pin to O._osr_open_pinned_file(osr_abs)
+        set osr_h to files_open_lines(osr_path)
+        // Character length equals expected_size but UTF-8 bytes exceed it; the
+        // helper must reject in bounded chunks without accepting the hint.
+        set osr_hint to "éééé"
+        expect length(osr_hint) to be 4
+        expect O._osr_stream_exact_raw_content(osr_h, ["éééé"], 4, osr_pin.fd_name, osr_hint) to be nothing
+        expect O._osr_stream_exact_raw_content(osr_h, ["éééé"], 8, osr_pin.fd_name, osr_hint) to be "éééé"
+        files_close(osr_h)
+        O._osr_close_handle_quietly(osr_pin.handle)
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+end
+
+test "round14: private worktree roots under /tmp are exempt only inside caller cwd"
+    import sys_os_release as O
+    // The public denied-root predicate remains conservative for /tmp itself
+    // and arbitrary subtrees not anchored to the caller working directory.
+    expect O._osr_is_denied_trusted_root("/tmp") to be yes
+    expect O._osr_is_denied_trusted_root("/tmp/nested") to be yes
+    expect O._osr_is_allowed_private_tmp_root("/tmp", "/tmp") to be no
+    expect O._osr_is_allowed_private_tmp_root("/tmp/other", "/tmp/private_worktree") to be no
+    expect O._osr_is_allowed_private_tmp_root("/tmp/private_worktree", "/tmp/private_worktree") to be yes
+    expect O._osr_is_allowed_private_tmp_root("/tmp/private_worktree/tests/fixtures", "/tmp/private_worktree") to be yes
+    expect O._osr_is_allowed_private_tmp_root("/var/tmp/private_worktree", "/var/tmp/private_worktree") to be yes
+    expect O._osr_is_allowed_private_tmp_root("/run/private", "/run/private") to be no
+    // Existing explicit-rejection behavior for parse_file_trusted(..., "/tmp")
+    // remains in place.
+    set osr_fixture to "tests/fixtures/ubuntu_22_04_os-release"
+    if not files_exists(osr_fixture) then
+        set osr_fixture to "packages/sys_os_release/tests/fixtures/ubuntu_22_04_os-release"
+    end
+    set osr_msg to ""
+    try
+        O.parse_file_trusted(osr_fixture, "/tmp")
+    catch error of Runtime failure
+        set osr_msg to failure.message
+    end
+    expect contains(osr_msg, "sys_os_release:") to be yes
+    expect contains(osr_msg, "world-writable") to be yes
+end

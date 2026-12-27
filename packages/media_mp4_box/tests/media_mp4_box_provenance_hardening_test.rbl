@@ -1,0 +1,368 @@
+// Provenance and edge-case hardening regression tests for media_mp4_box.
+//
+// Covers released iteration-context tombstones, rejection of unregistered
+// validated/reused contexts, lease proof recomputation and cross-owner stolen
+// proofs, cursor-start boundary retention across boundary-window truncation,
+// 2^53 offset+size arithmetic, non-finite and decimal negative-zero numeric
+// inputs, nested size-zero boxes, and failed-registration byte accounting.
+
+test "provenance: released iteration contexts are tombstoned against replay"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 8, 102, 114, 101, 101, 0, 0, 0, 8, 115, 107, 105, 112]
+    set context to M.create_iter_context(data, 0, 16)
+    expect M.iter_boxes(context)[1].type to be "skip"
+    expect M.release_iter_context(context) to be yes
+    expect M.release_iter_context(context) to be no
+    set caught to no
+    set message to ""
+    try
+        M.iter_boxes_page(context, nothing, nothing, nothing, 10)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect text.index_of(message, "released") is not nothing to be yes
+    expect text.index_of(message, "stale or unknown") is not nothing to be yes
+    // A never-registered id stays generically stale rather than looking
+    // released, and a forged record cannot revive the tombstoned id.
+    set never to {kind: "iter_context", validated: yes, reopened: yes, context_id: "ctx-never", context_token: "cts-never", data: data, start: 0, limit: 16}
+    set never_caught to no
+    set never_message to ""
+    try
+        M.iter_boxes_page(never, nothing, nothing, nothing, 10)
+    catch error of Runtime failure
+        set never_caught to yes
+        set never_message to failure.message
+    end
+    expect never_caught to be yes
+    expect text.index_of(never_message, "released") to be nothing
+    expect text.index_of(never_message, "stale or unknown") is not nothing to be yes
+    // Releasing still removes retained bytes: a fresh context registers.
+    set fresh to M.create_iter_context(data, 0, 16)
+    expect M.release_iter_context(fresh) to be yes
+end
+
+test "provenance: unregistered validated and reused contexts are rejected"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 8, 102, 114, 101, 101, 0, 0, 0, 8, 115, 107, 105, 112]
+    set forged_validated to {kind: "iter_context", validated: yes, data: data, start: 0, limit: 16}
+    set validated_caught to no
+    set validated_message to ""
+    try
+        M.iter_boxes(forged_validated)
+    catch error of Runtime failure
+        set validated_caught to yes
+        set validated_message to failure.message
+    end
+    expect validated_caught to be yes
+    expect text.index_of(validated_message, "not registered") is not nothing to be yes
+    set forged_reused to {kind: "iter_context", reused: yes, data: data, start: 0, limit: 16}
+    set reused_caught to no
+    set reused_message to ""
+    try
+        M.iter_boxes_page(forged_reused, nothing, nothing, nothing, 10)
+    catch error of Runtime failure
+        set reused_caught to yes
+        set reused_message to failure.message
+    end
+    expect reused_caught to be yes
+    expect text.index_of(reused_message, "not registered") is not nothing to be yes
+    // A context id without its registered secret is also rejected.
+    set context to M.create_iter_context(data, 0, 16)
+    set forged_live to {kind: "iter_context", validated: yes, reused: yes, context_id: context.context_id, context_token: "cts-wrong", data: data, start: 0, limit: 16}
+    set live_caught to no
+    try
+        M.iter_boxes_page(forged_live, nothing, nothing, nothing, 10)
+    catch error of Runtime failure
+        set live_caught to yes
+    end
+    expect live_caught to be yes
+    expect M.release_iter_context(context) to be yes
+end
+
+test "provenance: leases require a live unbound handle and matching owner proof"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4, 0, 0, 0, 8, 115, 107, 105, 112]
+    set page to M.iter_boxes_page(data, 0, 20, nothing, 10)
+    set lease to page.iter_lease
+    expect lease.kind to be "iter_lease"
+    expect page.boxes[0].iter_lease.source_handle is lease.source_handle to be yes
+    // A valid owner-scoped token paired with the default owner's stolen proof
+    // must not release the foreign handle.
+    set cap to M.create_owner_capability("lease-owner-stolen-proof")
+    set box to M.parse_box_header(data, nothing, nothing, cap)
+    set box_handle to box.source_handle
+    set cross_owner to {kind: "iter_lease", source_handle: box_handle, buffer_handle: box_handle, _mmb_release_proof: lease._mmb_release_proof}
+    expect M.release_iter_lease(cross_owner) to be no
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(box_handle, cap) to be yes
+    // Proofs are bound to their own token: swapping proofs between two live
+    // raw leases fails and leaves both usable.
+    set other_page to M.iter_boxes_page(data, 0, 20, nothing, 10)
+    expect other_page.iter_lease.source_handle is lease.source_handle to be no
+    set swapped to {kind: "iter_lease", source_handle: other_page.iter_lease.source_handle, buffer_handle: other_page.iter_lease.source_handle, _mmb_release_proof: lease._mmb_release_proof}
+    expect M.release_iter_lease(swapped) to be no
+    expect M.payload_slice(other_page.boxes[0], 0, 4) to be [1, 2, 3, 4]
+    expect M.release_iter_lease(other_page.iter_lease) to be yes
+    // A forged context record that copies a real proof but claims ownership
+    // of a different registered handle must not mint a lease.
+    set second_cap to M.create_owner_capability("lease-owner-forged-context")
+    set second_box to M.parse_box_header(data, nothing, nothing, second_cap)
+    set forged_ctx to {kind: "iter_context", validated: yes, source_owned: yes, source_handle: second_box.source_handle, data: data, start: 0, limit: 20, _mmb_release_proof: lease._mmb_release_proof}
+    set forged_caught to no
+    try
+        M.iter_boxes_page(forged_ctx, nothing, nothing, nothing, 10)
+    catch error of Runtime failure
+        set forged_caught to yes
+    end
+    expect forged_caught to be yes
+    expect M.payload_slice(second_box, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(second_box.source_handle, second_cap) to be yes
+    expect M.release_iter_lease(lease) to be yes
+    expect M.release_iter_lease(lease) to be no
+end
+
+test "hardening: cursor-start boundary survives boundary window truncation"
+    import media_mp4_box to M
+    set data to []
+    set box_count to 300
+    set index to 0
+    while index < box_count
+        set data to push(data, 0)
+        set data to push(data, 0)
+        set data to push(data, 0)
+        set data to push(data, 8)
+        set data to push(data, 102)
+        set data to push(data, 114)
+        set data to push(data, 101)
+        set data to push(data, 101)
+        set index to index + 1
+    end
+    set context to M.create_iter_context(data, 0, length(data))
+    set cursor to 0
+    set pages to 0
+    while pages < 290
+        set page to M.iter_boxes_page(context, nothing, nothing, cursor, 1)
+        expect page.count to be 1
+        expect page.next_offset is cursor + 8 to be yes
+        set cursor to page.next_offset
+        set pages to pages + 1
+    end
+    // The start boundary remains addressable after many window trims.
+    set start_page to M.iter_boxes_page(context, nothing, nothing, 0, 1)
+    expect start_page.count to be 1
+    expect start_page.boxes[0].offset to be 0
+    // Recent and moderately older boundaries still validate.
+    set recent_page to M.iter_boxes_page(context, nothing, nothing, cursor, 1)
+    expect recent_page.count to be 1
+    expect recent_page.boxes[0].offset to be cursor
+    set earlier to 100 * 8
+    set earlier_page to M.iter_boxes_page(context, nothing, nothing, earlier, 1)
+    expect earlier_page.count to be 1
+    expect earlier_page.boxes[0].offset to be earlier
+    // A misaligned cursor is still rejected after truncation.
+    set misaligned_caught to no
+    set misaligned_message to ""
+    try
+        M.iter_boxes_page(context, nothing, nothing, 4, 1)
+    catch error of Runtime failure
+        set misaligned_caught to yes
+        set misaligned_message to failure.message
+    end
+    expect misaligned_caught to be yes
+    expect text.index_of(misaligned_message, "cursor is not on a box boundary") is not nothing to be yes
+    expect M.release_iter_context(context) to be yes
+end
+
+test "hardening: 2^53 boundary offsets and sizes fail closed without rounding"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 8, 102, 114, 101, 101]
+    set safe_max to 9007199254740991
+    expect M.validate_box_size(decimal.from_text("9007199254740992"), 8) to be yes
+    expect M.validate_box_size(decimal.from_text("18446744073709551616"), 8) to be no
+    set box to M.parse_box_header(data, 0, decimal.from_text("9007199254740991"))
+    expect box.parent_truncated to be yes
+    expect box.end_offset to be 8
+    // An offset beyond the safe-integer range is refused rather than rounded.
+    set big_caught to no
+    set big_message to ""
+    try
+        M.parse_box_header(data, decimal.from_text("9007199254740992"))
+    catch error of Runtime failure
+        set big_caught to yes
+        set big_message to failure.message
+    end
+    expect big_caught to be yes
+    expect text.index_of(big_message, "larger than this runtime can index") is not nothing to be yes
+    // The largest safe offset with a maximal u64 parent limit still clamps to
+    // the buffer and fails the offset-beyond-parent check.
+    set edge_caught to no
+    set edge_message to ""
+    try
+        M.parse_box_header(data, safe_max, decimal.from_text("18446744073709551615"))
+    catch error of Runtime failure
+        set edge_caught to yes
+        set edge_message to failure.message
+    end
+    expect edge_caught to be yes
+    expect text.index_of(edge_message, "beyond the parent boundary") is not nothing to be yes
+    // Huge explicit read/slice starts are rejected, not wrapped into range.
+    set slice_caught to no
+    try
+        M.payload_slice(box, safe_max, nothing)
+    catch error of Runtime failure
+        set slice_caught to yes
+    end
+    expect slice_caught to be yes
+    set iter_caught to no
+    try
+        M.iter_boxes(data, safe_max, nothing)
+    catch error of Runtime failure
+        set iter_caught to yes
+    end
+    expect iter_caught to be yes
+end
+
+test "hardening: non-finite numbers and decimal negative zero are handled consistently"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 8, 102, 114, 101, 101]
+    for each bad_text in ["nan", "NaN", "Infinity", "-Infinity", "1e309", "0x10", "+8", " 8", "8 ", "8.0", "1e10"]
+        set caught to no
+        try
+            set parsed_value to decimal.from_text(bad_text)
+            M.parse_box_header(data, parsed_value)
+        catch error of Runtime failure
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+    // decimal negative zero is exactly zero: accepted as offset zero.
+    set neg_zero to decimal.from_text("-0")
+    set box to M.parse_box_header(data, neg_zero)
+    expect box.offset to be 0
+    expect box.type to be "free"
+    // As a parent end it truncates the box to zero bytes rather than being
+    // treated as omitted/unbounded.
+    set end_caught to no
+    set end_message to ""
+    try
+        M.parse_box_header(data, 0, neg_zero)
+    catch error of Runtime failure
+        set end_caught to yes
+        set end_message to failure.message
+    end
+    expect end_caught to be yes
+    expect text.index_of(end_message, "truncated") is not nothing to be yes
+    // Negative-zero decimal byte values normalize to byte 0 consistently.
+    set neg_zero_bytes to [neg_zero, neg_zero, neg_zero, neg_zero, 102, 114, 101, 101]
+    set parsed_decimals to M.parse_box_header(neg_zero_bytes)
+    expect parsed_decimals.size_zero to be yes
+    expect parsed_decimals.type to be "free"
+    expect parsed_decimals.offset to be 0
+end
+
+test "hardening: nested size-zero boxes stop at their immediate parent"
+    import media_mp4_box to M
+    // moov(24) contains a size-zero free box; the trailing skip is a sibling
+    // of moov and must not be swallowed into the child iteration.
+    set data to [
+        0, 0, 0, 24, 109, 111, 111, 118,
+        0, 0, 0, 0, 102, 114, 101, 101,
+        0, 0, 0, 8, 115, 107, 105, 112
+    ]
+    set moov to M.parse_box_header(data)
+    expect moov.type to be "moov"
+    expect moov.end_offset to be 24
+    set children to M.iter_boxes(moov)
+    expect length(children) to be 1
+    expect children[0].type to be "free"
+    expect children[0].size_zero to be yes
+    expect children[0].offset to be 8
+    expect children[0].end_offset to be 24
+    expect children[0].size to be 16
+    expect children[0].size_zero_swallows_siblings to be yes
+    // Nested size-zero containers: a top-level size-zero moov swallows the
+    // trailing skip, and its size-zero child stops at the same parent end.
+    set nested to [
+        0, 0, 0, 0, 109, 111, 111, 118,
+        0, 0, 0, 0, 102, 114, 101, 101,
+        0, 0, 0, 8, 115, 107, 105, 112
+    ]
+    set outer to M.parse_box_header(nested)
+    expect outer.end_offset to be length(nested)
+    expect outer.size_zero to be yes
+    set outer_children to M.iter_boxes(outer)
+    expect length(outer_children) to be 1
+    expect outer_children[0].type to be "free"
+    expect outer_children[0].size_zero to be yes
+    expect outer_children[0].offset to be 8
+    expect outer_children[0].end_offset to be length(nested)
+    // Deep nesting: moov(40) -> trak(24) -> size-zero free stops at 32, not
+    // at the outer moov end 40 and not at the file end.
+    set deep to [
+        0, 0, 0, 40, 109, 111, 111, 118,
+        0, 0, 0, 24, 116, 114, 97, 107,
+        0, 0, 0, 0, 102, 114, 101, 101,
+        0, 0, 0, 8, 115, 107, 105, 112,
+        0, 0, 0, 8, 115, 107, 105, 112
+    ]
+    set deep_moov to M.parse_box_header(deep)
+    expect deep_moov.end_offset to be 40
+    set deep_moov_children to M.iter_boxes(deep_moov)
+    expect length(deep_moov_children) to be 2
+    set deep_trak to deep_moov_children[0]
+    expect deep_trak.type to be "trak"
+    expect deep_trak.end_offset to be 32
+    set deep_free to M.iter_boxes(deep_trak)[0]
+    expect deep_free.type to be "free"
+    expect deep_free.end_offset to be 32
+    expect deep_free.size to be 16
+end
+
+test "hardening: context flood stays bounded and admits fresh contexts without leaks"
+    import media_mp4_box to M
+    set data to [
+        0, 0, 0, 24, 109, 111, 111, 118,
+        0, 0, 0, 8, 102, 114, 101, 101,
+        0, 0, 0, 8, 115, 107, 105, 112
+    ]
+    // A parsed container is already backed by a default-owned source handle,
+    // so contexts created from it register distinct plain owner labels
+    // without minting new handles.
+    set box to M.parse_box_header(data)
+    set contexts to []
+    set index to 0
+    while index < 64
+        set context to M.create_iter_context(box, nothing, nothing, "acct-label-" + to_text(index))
+        set contexts to push(contexts, context)
+        set index to index + 1
+    end
+    // Further registrations by new plain owners are admitted under the
+    // unified table bounds rather than being rejected by the old population
+    // cap; every new handle is accounted for in the bounded context table.
+    set index to 0
+    while index < 40
+        set extra_context to M.create_iter_context(data, 0, length(data), "acct-extra-" + to_text(index))
+        expect extra_context.kind to be "iter_context"
+        set index to index + 1
+    end
+    set fresh to M.create_iter_context(data, 0, length(data), "acct-fresh-label")
+    set fresh_page to M.iter_boxes_page(fresh, nothing, nothing, nothing, 10)
+    expect fresh_page.count to be 1
+    expect fresh_page.boxes[0].type to be "moov"
+    expect M.release_iter_context(fresh) to be yes
+    // The oldest established anchor context remains live and reusable.
+    set page to M.iter_boxes_page(contexts[0], nothing, nothing, nothing, 10)
+    expect page.count to be 2
+    expect page.boxes[0].type to be "free"
+    expect M.release_iter_context(contexts[0]) to be yes
+    // Raw iteration keeps its full bounded lease behavior after the flood.
+    set rounds to 0
+    while rounds < 20
+        set boxes to M.iter_boxes(data, 0, length(data))
+        expect length(boxes) to be 1
+        expect M.release_iter_lease(boxes[0].iter_lease) to be yes
+        set rounds to rounds + 1
+    end
+end

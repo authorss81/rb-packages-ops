@@ -1,0 +1,256 @@
+// Adversarial registry identity, fail-closed saturation, scrubbing, and expiry
+// tests for the review findings: owner-label quotas are bound to key material
+// so labels cannot be squatted, saturation never silently evicts live handles,
+// no reversible key material is embedded in bucket/owner labels, expired
+// handles are swept on every verification/resolution/stats path, and a verified
+// state cannot be forged by reusing cached canonical bytes.
+
+test "registry adversarial: owner labels are bound to key material against quota squatting"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set fresh_key to "abcdefghijklmnopqrstuvwxyz012345"
+    set max_owner to B.blake3_limits().key_principal_quota
+    set before to B.blake3_registry_stats()
+    set handles to []
+    set index to 0
+    while index < max_owner
+        set state to B.blake3_keyed_init_with_policy(key, "quota-label", 300)
+        set handles to push(handles, state)
+        set index to index + 1
+    end
+    set after_fill to B.blake3_registry_stats()
+    expect after_fill.handles - before.handles to be max_owner
+    expect after_fill.owners - before.owners to be 1
+    // A different key sharing the same owner label gets its own quota bucket
+    // and is not denied by the attacker's saturated bucket.
+    set fresh_state to B.blake3_keyed_init_with_policy(fresh_key, "quota-label", 300)
+    expect B.blake3_xof_result(fresh_state, 1).ok to be yes
+    expect B.blake3_registry_stats("quota-label").handles to be max_owner + 1
+    expect B.blake3_registry_stats("quota-label").owners to be 2
+    // The original key is at its own cap: fail closed, never evict live state.
+    set caught to no
+    try
+        B.blake3_keyed_init_with_policy(key, "quota-label", 300)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set after_probe to B.blake3_registry_stats()
+    expect after_probe.handles to be after_fill.handles + 1
+    expect B.blake3_xof_result(handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(handles[max_owner - 1], 1).ok to be yes
+    expect B.blake3_xof_result(fresh_state, 1).ok to be yes
+    // Explicit invalidation by the owning key frees exactly one slot.
+    B.blake3_invalidate(handles[0])
+    set recycled to B.blake3_keyed_init_with_policy(key, "quota-label", 300)
+    expect B.blake3_xof_result(recycled, 1).ok to be yes
+    expect B.blake3_xof_result(handles[0], 1).ok to be no
+    expect B.blake3_xof_result(handles[1], 1).ok to be yes
+    expect B.blake3_xof_result(fresh_state, 1).ok to be yes
+    B.blake3_invalidate(recycled)
+    B.blake3_invalidate(fresh_state)
+end
+
+test "registry adversarial: singleton-bucket churn cannot evict other principals"
+    import crypto_blake3 to B
+    to local_key(index)
+        set key_bytes to [math.floor(index / 256) % 256, index % 256]
+        set pad to 0
+        while pad < 30
+            set key_bytes to push(key_bytes, (index + pad) % 251)
+            set pad to pad + 1
+        end
+        give back key_bytes
+    end
+    set limits to B.blake3_limits()
+    set max_registry to limits.key_registry_max
+    set base to B.blake3_registry_stats()
+    set handles to []
+    set index to 0
+    while index < max_registry
+        set state to B.blake3_keyed_init_owned(local_key(index), "singleton-" + to_text(index))
+        set handles to push(handles, state)
+        set index to index + 1
+    end
+    // Every key-principal bucket is a singleton and the registry is full.
+    set full to B.blake3_registry_stats()
+    expect full.handles - base.handles to be max_registry
+    // A brand-new principal cannot evict any singleton: fail closed instead.
+    set caught to no
+    try
+        B.blake3_keyed_init_owned("abcdefghijklmnopqrstuvwxyz012345", "singleton-newcomer")
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    // Every singleton from the first, middle, and last of the churn survives.
+    expect B.blake3_xof_result(handles[0], 1).ok to be yes
+    expect B.blake3_xof_result(handles[math.floor(max_registry / 2)], 1).ok to be yes
+    expect B.blake3_xof_result(handles[max_registry - 1], 1).ok to be yes
+    // An existing principal also fails closed at global saturation; explicit
+    // invalidation frees its own singleton slot without touching others.
+    set caught_own to no
+    try
+        B.blake3_keyed_init_owned(local_key(7), "singleton-7")
+    catch error of Runtime failure
+        set caught_own to yes
+    end
+    expect caught_own to be yes
+    expect B.blake3_xof_result(handles[7], 1).ok to be yes
+    B.blake3_invalidate(handles[7])
+    set recycled to B.blake3_keyed_init_owned(local_key(7), "singleton-7")
+    expect B.blake3_xof_result(recycled, 1).ok to be yes
+    expect B.blake3_xof_result(handles[7], 1).ok to be no
+    expect B.blake3_xof_result(handles[8], 1).ok to be yes
+    expect B.blake3_xof_result(handles[7 - 1], 1).ok to be yes
+    B.blake3_invalidate(recycled)
+    // The remaining singleton handles are intentionally left resident: the
+    // final assertions above already prove they survived churn, and this file
+    // owns its own VM instance.
+end
+
+test "registry adversarial: expiry is scrubbed on the verify path without register or size"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set base to B.blake3_registry_stats()
+    set state to B.blake3_update(B.blake3_keyed_init_with_policy(key, "expiry-verify", 0.5), "abc")
+    set live to B.blake3_registry_stats()
+    expect live.handles - base.handles to be 1
+    expect B.blake3_xof_result(state, 1).ok to be yes
+    // Wait past the TTL without calling register/size.
+    set start to time.now()
+    set start_s to start.seconds + start.nanoseconds / 1000000000
+    set waited to no
+    while waited is no
+        set now to time.now()
+        set now_s to now.seconds + now.nanoseconds / 1000000000
+        if now_s - start_s > 0.7 then
+            set waited to yes
+        end
+    end
+    // Stats sweep expired records before reporting, so diagnostics report
+    // live counts rather than stale resident buckets.
+    set swept_by_stats to B.blake3_registry_stats()
+    expect swept_by_stats.handles - base.handles to be 0
+    expect swept_by_stats.owners - base.owners to be 0
+    // The first probe through verification also rejects the expired state.
+    set result to B.blake3_xof_result(state, 1)
+    expect result.ok to be no
+    expect result.kind to be "invalid_state"
+    expect result.detail to be "state key handle is unknown, expired, or bound to a different mode"
+    set swept to B.blake3_registry_stats()
+    expect swept.handles - base.handles to be 0
+    expect swept.owners - base.owners to be 0
+    // The expired handle cannot be resurrected or replayed by update either.
+    set caught to no
+    try
+        B.blake3_update(state, "x")
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set after_update to B.blake3_registry_stats()
+    expect after_update.handles - base.handles to be 0
+end
+
+test "registry adversarial: expiry is scrubbed by resolution and invalidate fails closed"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set base to B.blake3_registry_stats()
+    set state to B.blake3_update(B.blake3_keyed_init_with_policy(key, "expiry-resolve", 0.5), "abc")
+    expect B.blake3_xof_result(state, 1).ok to be yes
+    set start to time.now()
+    set start_s to start.seconds + start.nanoseconds / 1000000000
+    set waited to no
+    while waited is no
+        set now to time.now()
+        set now_s to now.seconds + now.nanoseconds / 1000000000
+        if now_s - start_s > 0.7 then
+            set waited to yes
+        end
+    end
+    // Reset/derive style guards go through verification and resolution; the
+    // expired handle is scrubbed and rejected with the uniform detail.
+    set caught to no
+    try
+        B.blake3_reset(state)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    set swept to B.blake3_registry_stats()
+    expect swept.handles - base.handles to be 0
+    // Invalidating an already-expired handle also fails closed and keeps the
+    // registry clean.
+    set caught_inv to no
+    try
+        B.blake3_invalidate(state)
+    catch error of Runtime failure
+        set caught_inv to yes
+    end
+    expect caught_inv to be yes
+    set final_stats to B.blake3_registry_stats()
+    expect final_stats.handles - base.handles to be 0
+end
+
+test "registry adversarial: exported stats and states expose no tokens or key material"
+    import crypto_blake3 to B
+    set stats to B.blake3_registry_stats()
+    expect keys(stats) to be ["handles", "owners"]
+    expect is_number(stats.handles) to be yes
+    expect is_number(stats.owners) to be yes
+    set key to "whats the Elvish word for friend"
+    set state to B.blake3_update(B.blake3_keyed_init(key), "abc")
+    set state_keys to keys(state)
+    expect "bucket" is in state_keys to be no
+    expect "owner" is in state_keys to be no
+    expect "kfp" is in state_keys to be no
+    expect "words" is in state_keys to be no
+    // Handles are opaque registry ids, never a reversible dump of key bytes.
+    expect text.slice(state.key_token, 0, 2) to be "k:"
+    expect length(state.key_token) < 128 to be yes
+    expect state.key_token is not key to be yes
+    // Distinct keys receive distinct opaque handles and distinct default owner
+    // buckets, so default-owner accounting cannot alias two keys.
+    set before to B.blake3_registry_stats()
+    set second to B.blake3_keyed_init("abcdefghijklmnopqrstuvwxyz012345")
+    expect second.key_token is not state.key_token to be yes
+    set after to B.blake3_registry_stats()
+    expect after.owners - before.owners to be 1
+    expect after.handles - before.handles to be 1
+    B.blake3_invalidate(second)
+    B.blake3_invalidate(state)
+end
+
+test "registry adversarial: scrubbed cache entry cannot authenticate tampered state"
+    import crypto_blake3 to B
+    set key to "whats the Elvish word for friend"
+    set state to B.blake3_update(B.blake3_keyed_init_owned(key, "cache-scrub"), "abc")
+    // Warm and verify repeatedly, then tamper with the buffer while keeping
+    // the genuine seal and token.
+    set round to 0
+    while round < 4
+        expect B.blake3_xof_result(state, 1).ok to be yes
+        set round to round + 1
+    end
+    set tampered to {kind: state.kind, key_token: state.key_token, chunk_counter_low: state.chunk_counter_low, chunk_counter_high: state.chunk_counter_high, cv_stack: state.cv_stack, buffer: [97, 98, 100], seal: state.seal}
+    set rejected to B.blake3_xof_result(tampered, 1)
+    expect rejected.ok to be no
+    expect rejected.kind to be "invalid_state"
+    expect rejected.detail to be "state authentication tag does not match state contents"
+    // Flipping only a seal word is also rejected and never resurrects a cache.
+    set flipped_seal to [state.seal[0] + 1]
+    set index to 1
+    while index < length(state.seal)
+        set flipped_seal to push(flipped_seal, state.seal[index])
+        set index to index + 1
+    end
+    set forged_seal to {kind: state.kind, key_token: state.key_token, chunk_counter_low: state.chunk_counter_low, chunk_counter_high: state.chunk_counter_high, cv_stack: state.cv_stack, buffer: state.buffer, seal: flipped_seal}
+    expect B.blake3_xof_result(forged_seal, 1).ok to be no
+    // Genuine state remains valid until invalidated, then is scrubbed.
+    expect hex.encode(B.blake3_finalize(state)) to be B.blake3_keyed_hex(key, "abc")
+    B.blake3_invalidate(state)
+    set after to B.blake3_xof_result(state, 1)
+    expect after.ok to be no
+    expect after.detail to be "state key handle is unknown, expired, or bound to a different mode"
+end

@@ -1,0 +1,324 @@
+// Slice 40 adversarial coverage for net_arp_packet (pkg-fix-331).
+// Covers review findings: astral-plane UTF-8 chunking and exact encoded-byte
+// limits, invalid-UTF-8 byte preservation, fail-closed auto framing for short
+// unknown EtherTypes, and the final frame-size invariant across build_arp /
+// build_ethernet padding and min_length.
+
+test "slice40 astral-plane UTF-8 chunks preserve code points and byte limits"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set astral to "😀"
+    expect length(astral) to be 1
+    expect length(bytes.from_text(astral)) to be 4
+
+    // 4095 ASCII characters followed by a 4-byte emoji: the emoji starts at
+    // the 4096th character (chunk boundary) and must encode as one unit.
+    set p1 to "a"
+    set p2 to p1 + p1
+    set p4 to p2 + p2
+    set p8 to p4 + p4
+    set p16 to p8 + p8
+    set p32 to p16 + p16
+    set p64 to p32 + p32
+    set p128 to p64 + p64
+    set p256 to p128 + p128
+    set p512 to p256 + p256
+    set p1024 to p512 + p512
+    set p2048 to p1024 + p1024
+    set boundary_text to p2048 + p1024 + p512 + p256 + p128 + p64 + p32 + p16 + p8 + p4 + p2 + p1
+    expect length(boundary_text) to be 4095
+    set astral_straddle to boundary_text + astral + "b"
+    set built to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: astral_straddle})
+    expect length(built) to be 14 + 4095 + 4 + 1
+    set parsed to net_arp_packet.parse_ethernet(built)
+    expect length(parsed.payload) to be 4095 + 4 + 1
+    expect parsed.payload[4095] to be 240
+    expect parsed.payload[4096] to be 159
+    expect parsed.payload[4097] to be 152
+    expect parsed.payload[4098] to be 128
+    expect parsed.payload[4099] to be 98
+
+    // A long run of astral characters encodes consistently across chunks.
+    set many_astral to astral
+    set step to 0
+    while step < 12
+        set many_astral to many_astral + many_astral
+        set step to step + 1
+    end
+    expect length(many_astral) to be 4096
+    expect length(bytes.from_text(many_astral)) to be 16384
+    set many_frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: many_astral})
+    expect length(many_frame) to be 14 + 16384
+    set many_parsed to net_arp_packet.parse_ethernet(many_frame)
+    expect length(many_parsed.payload) to be 16384
+    expect many_parsed.payload[0] to be 240
+    expect many_parsed.payload[16383] to be 128
+
+    // Character count below the byte limit but encoded size at the exact
+    // 65535/65536 frame boundary: bytes, not characters, must be counted.
+    // 16380 emoji = 65520 bytes; + "a" = 65521 payload bytes -> 65535 frame.
+    set astral_16384 to astral
+    set step to 0
+    while step < 14
+        set astral_16384 to astral_16384 + astral_16384
+        set step to step + 1
+    end
+    expect length(astral_16384) to be 16384
+    set astral_16380 to text.slice(astral_16384, 0, 16380)
+    set max_payload_text to astral_16380 + "a"
+    expect length(max_payload_text) to be 16381
+    expect length(bytes.from_text(max_payload_text)) to be 65521
+    set max_frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: max_payload_text})
+    expect length(max_frame) to be 65535
+    expect max_frame[65534] to be 97
+    set max_parsed to net_arp_packet.parse_ethernet(max_frame)
+    expect length(max_parsed.payload) to be 65521
+    expect max_parsed.payload[65520] to be 97
+
+    // One byte more must be rejected with the byte-length diagnostic.
+    set over_payload_text to astral_16380 + "ab"
+    expect length(bytes.from_text(over_payload_text)) to be 65522
+    set caught_over to no
+    set over_msg to ""
+    try
+        net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: over_payload_text})
+    catch error of Runtime
+        set caught_over to yes
+        set over_msg to to_text(error.message)
+    end
+    expect caught_over to be yes
+    expect contains(over_msg, "exceeds the maximum") to be yes
+
+    // 16384 astral characters = 65536 encoded bytes even though the character
+    // count is far below 65535; must still be rejected as oversize.
+    set caught_huge to no
+    set huge_msg to ""
+    try
+        net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: astral_16384})
+    catch error of Runtime
+        set caught_huge to yes
+        set huge_msg to to_text(error.message)
+    end
+    expect caught_huge to be yes
+    expect contains(huge_msg, "exceeds the maximum") to be yes
+end
+
+test "slice40 invalid UTF-8 byte sequences are preserved, never re-decoded"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    // Overlong, truncated, lone-surrogate, and out-of-range UTF-8 shapes.
+    set invalid_utf8 to [192, 128, 224, 128, 128, 237, 160, 128, 244, 144, 128, 128, 255, 254, 0, 128]
+    set frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: invalid_utf8})
+    set parsed to net_arp_packet.parse_ethernet(frame)
+    expect parsed.payload to be invalid_utf8
+    expect net_arp_packet.build_ethernet(parsed) to be frame
+    // Raw byte lists containing non-UTF-8 octets remain acceptable in ARP
+    // address octets and round-trip through explicit bare ARP parsing.
+    set arp_bytes to net_arp_packet.build_arp({opcode: 1, sender_mac: [0, 1, 2, 3, 254, 255], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 1]})
+    expect length(arp_bytes) to be 28
+    // Bytes 12-13 are 0xFEFF, an EtherType-range tail, so auto mode now fails
+    // closed and explicit "bare" is required.
+    set auto_caught to no
+    try
+        net_arp_packet.parse_arp(arp_bytes)
+    catch e
+        set auto_caught to yes
+    end
+    expect auto_caught to be yes
+    set bare_parsed to net_arp_packet.parse_arp(arp_bytes, "bare")
+    expect bare_parsed.sender_mac to be [0, 1, 2, 3, 254, 255]
+    expect net_arp_packet.build_arp(bare_parsed) to be arp_bytes
+end
+
+test "slice40 short unknown EtherType tails fail closed in auto mode"
+    import net_arp_packet
+    set mac_unknown to [0, 1, 2, 3, 18, 52]
+    set arp_unknown to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_unknown, sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 1]})
+    expect length(arp_unknown) to be 28
+    expect arp_unknown[12] to be 18
+    expect arp_unknown[13] to be 52
+
+    // parse_arp auto mode must reject the buffer whose bytes 12-13 look like
+    // an unassigned EtherType (0x1234), matching parse_ethernet's opaque
+    // framing interpretation instead of accepting it as bare ARP.
+    set caught_auto to no
+    try
+        net_arp_packet.parse_arp(arp_unknown)
+    catch e
+        set caught_auto to yes
+    end
+    expect caught_auto to be yes
+    expect net_arp_packet.checksum_valid(arp_unknown) to be no
+    expect net_arp_packet.is_gratuitous_arp(arp_unknown) to be no
+
+    // Explicit bare/arp/raw formats still accept the genuine bare packet.
+    set bare_ok to net_arp_packet.parse_arp(arp_unknown, "bare")
+    expect bare_ok.sender_mac to be mac_unknown
+    set arp_ok to net_arp_packet.parse_arp(arp_unknown, "arp")
+    expect arp_ok.sender_mac to be mac_unknown
+    set raw_ok to net_arp_packet.parse_arp(arp_unknown, "raw")
+    expect raw_ok.sender_mac to be mac_unknown
+    expect net_arp_packet.checksum_valid(arp_unknown, nothing, "bare") to be yes
+
+    // The first unassigned EtherType value 0x0600 (1536) and the reserved
+    // 1501..1535 gap both fail closed in auto mode; the gap is neither an
+    // 802.3 length nor a valid EtherType, so parse_arp must agree with
+    // parse_ethernet instead of accepting a bare-ARP reinterpretation.
+    set arp_1536 to net_arp_packet.build_arp({opcode: 1, sender_mac: [0, 1, 2, 3, 6, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 1]})
+    set caught_1536 to no
+    try
+        net_arp_packet.parse_arp(arp_1536)
+    catch e
+        set caught_1536 to yes
+    end
+    expect caught_1536 to be yes
+
+    set arp_1535 to net_arp_packet.build_arp({opcode: 1, sender_mac: [0, 1, 2, 3, 5, 255], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 1]})
+    set caught_1535 to no
+    try
+        net_arp_packet.parse_arp(arp_1535)
+    catch e
+        set caught_1535 to yes
+    end
+    expect caught_1535 to be yes
+    expect net_arp_packet.parse_arp(arp_1535, "bare").sender_mac to be [0, 1, 2, 3, 5, 255]
+    expect net_arp_packet.parse_ethernet(arp_1535).valid to be no
+    expect net_arp_packet.checksum_valid(arp_1535) to be no
+    expect net_arp_packet.checksum_valid(arp_1535, nothing, "bare") to be yes
+
+    set arp_1501 to net_arp_packet.build_arp({opcode: 1, sender_mac: [0, 1, 2, 3, 5, 221], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 1]})
+    set caught_1501 to no
+    try
+        net_arp_packet.parse_arp(arp_1501)
+    catch e
+        set caught_1501 to yes
+    end
+    expect caught_1501 to be yes
+    expect net_arp_packet.parse_arp(arp_1501, "bare").sender_mac to be [0, 1, 2, 3, 5, 221]
+    expect net_arp_packet.parse_ethernet(arp_1501).valid to be no
+    expect net_arp_packet.checksum_valid(arp_1501) to be no
+
+    // Every >=14-byte bare ARP tail fails closed in auto mode; explicit bare
+    // framing keeps parsing the classic sender MAC tail.
+    set arp_plain to net_arp_packet.build_arp({opcode: 1, sender_mac: [0, 1, 2, 3, 8, 0], sender_ip: [10, 0, 0, 2], target_mac: [6, 7, 8, 9, 10, 11], target_ip: [10, 0, 0, 1]})
+    expect net_arp_packet.checksum_valid(arp_plain) to be no
+    expect net_arp_packet.parse_arp(arp_plain, "bare").sender_mac to be [0, 1, 2, 3, 8, 0]
+    expect net_arp_packet.checksum_valid(arp_plain, nothing, "bare") to be yes
+end
+
+test "slice40 ARP padding cannot exceed the maximum frame length"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set ip_s to [10, 0, 0, 2]
+    set ip_t to [10, 0, 0, 1]
+    set base to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t})
+    expect length(base) to be 28
+
+    // Build a natively constructed zero run so 65535-byte frames stay fast.
+    set nul_text to "\u0000"
+    set step to 0
+    while step < 16
+        set nul_text to nul_text + nul_text
+        set step to step + 1
+    end
+    expect length(nul_text) to be 65536
+    set zeros_65507 to bytes.from_text(text.slice(nul_text, 0, 65507))
+    expect length(zeros_65507) to be 65507
+    set raw_max to chain(base, zeros_65507)
+    expect length(raw_max) to be 65535
+
+    // 28 + 65507 = 65535 is the maximum legal ARP packet.
+    set max_arp to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t, raw: raw_max, padding: zeros_65507, padding_length: 65507, packet_length: 65535})
+    expect length(max_arp) to be 65535
+    expect max_arp to be raw_max
+    set parsed_max to net_arp_packet.parse_arp(max_arp, "bare")
+    expect parsed_max.padding_length to be 65507
+    expect length(parsed_max.padding) to be 65507
+    expect net_arp_packet.checksum_valid(max_arp, nothing, "bare") to be yes
+    expect net_arp_packet.build_arp(parsed_max) to be max_arp
+
+    // 28 + 65508 = 65536 must be rejected before allocation.
+    set caught_len to no
+    try
+        net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t, raw: raw_max, padding_length: 65508})
+    catch error of Runtime
+        set caught_len to yes
+    end
+    expect caught_len to be yes
+
+    // Explicit padding byte lists obey the same final-size invariant.
+    set zeros_65508 to chain(zeros_65507, [0])
+    expect length(zeros_65508) to be 65508
+    set caught_list to no
+    try
+        net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t, raw: raw_max, padding: zeros_65508, padding_length: 65508, packet_length: 65536})
+    catch e
+        set caught_list to yes
+    end
+    expect caught_list to be yes
+end
+
+test "slice40 Ethernet padding and min_length never exceed the maximum frame"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set ip_s to [10, 0, 0, 2]
+    set ip_t to [10, 0, 0, 1]
+    set arp to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t})
+
+    // Maximum legal Ethernet+ARP frame via min_length: 65535 bytes.
+    set max_frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, payload: arp, min_length: 65535})
+    expect length(max_frame) to be 65535
+    set parsed_max to net_arp_packet.parse_ethernet(max_frame)
+    expect parsed_max.valid to be yes
+    expect parsed_max.padding_length to be 65535 - 42
+    expect net_arp_packet.checksum_valid(max_frame) to be yes
+    expect net_arp_packet.build_ethernet(parsed_max) to be max_frame
+
+    // min_length above the frame cap is rejected.
+    set caught_min to no
+    try
+        net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, payload: arp, min_length: 65536})
+    catch e
+        set caught_min to yes
+    end
+    expect caught_min to be yes
+
+    // Explicit max padding: 42 + 65493 = 65535 is legal, one more is not.
+    set max_pad_frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, payload: arp, padding: 65493})
+    expect length(max_pad_frame) to be 65535
+    expect net_arp_packet.parse_ethernet(max_pad_frame).valid to be yes
+
+    set caught_pad to no
+    try
+        net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, payload: arp, padding: 65494})
+    catch e
+        set caught_pad to yes
+    end
+    expect caught_pad to be yes
+
+    // Padding combined with min_length still respects the cap.
+    set caught_combo to no
+    try
+        net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, payload: arp, padding: 65493, min_length: 65535})
+    catch e
+        set caught_combo to yes
+    end
+    // 42 + 65493 = 65535 and min_length 65535 is a no-op, so this is legal.
+    expect caught_combo to be no
+    set combo_frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, payload: arp, padding: 65493, min_length: 65535})
+    expect length(combo_frame) to be 65535
+    expect combo_frame to be max_pad_frame
+
+    // A raw frame declaring more padding than the cap allows is rejected.
+    set caught_raw to no
+    try
+        net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, payload: arp, padding: 65535})
+    catch e
+        set caught_raw to yes
+    end
+    expect caught_raw to be yes
+end

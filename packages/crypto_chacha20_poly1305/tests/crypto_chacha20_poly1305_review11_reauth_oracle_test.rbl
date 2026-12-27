@@ -1,0 +1,111 @@
+// Review slice 11 closing tests for the exported tracker header-MAC signing
+// oracle finding: no raw re-authentication or entry-minting helper is exported,
+// and every appended tracker entry must be derived and authenticated from its
+// owning key through registration (never raw caller-supplied entries).
+
+test "no exported tracker header re-authentication or raw entry minting helper"
+    import crypto_chacha20_poly1305 to C
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.nonce_policy.tracker_reauth_helper_exported to be no
+    expect profile.nonce_policy.tracker_reauth_helper_prefix_guarded to be no
+    expect profile.nonce_policy.tracker_reauth_helper_deletion_rejected to be no
+    expect profile.nonce_policy.tracker_raw_entry_mint_helper_exported to be no
+    expect profile.nonce_policy.tracker_batch_registration_helper_exported to be yes
+    expect profile.nonce_policy.tracker_batch_registration_requires_owning_key to be yes
+    expect profile.nonce_policy.tracker_batch_registration_verifies_existing_header to be yes
+    set reauth_caught to no
+    try
+        C._cp_tracker_with_entries({}, [])
+    catch error of Runtime problem
+        expect contains(problem.message, "_cp_tracker_with_entries") to be yes
+        expect contains(problem.message, "has no function") to be yes
+        set reauth_caught to yes
+    end
+    expect reauth_caught to be yes
+    set mint_caught to no
+    try
+        C._cp_tracker_entry_record([], [])
+    catch error of Runtime problem
+        expect contains(problem.message, "_cp_tracker_entry_record") to be yes
+        expect contains(problem.message, "has no function") to be yes
+        set mint_caught to yes
+    end
+    expect mint_caught to be yes
+end
+
+test "externally supplied forged entries cannot obtain a valid tracker header MAC"
+    import crypto_chacha20_poly1305 to C
+    set victim_key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set attacker_key to hex.decode("1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100")
+    set victim_nonce to hex.decode("0102030405060708090a0b0c")
+    set fresh_nonce to hex.decode("1112131415161718191a1b1c")
+    set zero_mac to "0000000000000000000000000000000000000000000000000000000000000000"
+    set seeded to C.chacha20_poly1305_tracked_seal(C.chacha20_poly1305_nonce_tracker(), victim_key, victim_nonce, "seed", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect seeded.ok to be yes
+    set victim_tracker to seeded.tracker
+    set victim_entry to victim_tracker.entries[0]
+    // Even a structurally perfect entry authenticator derived with the victim
+    // key cannot be appended without a valid process-bound header MAC.
+    set victim_subkey_hex to C._cp_tracker_subkey_hex(victim_key, "entry_mac", C.chacha20_poly1305_non_production_acknowledgment())
+    set valid_entry_mac to C._cp_hmac_sha256_hex(hex.decode(victim_subkey_hex), bytes.from_text("crypto_chacha20_poly1305:nonce_tracker:entry_mac:hmac_sha256:v3:" + hex.encode(fresh_nonce)), C.chacha20_poly1305_non_production_acknowledgment())
+    set forged_entry to {key_id: victim_entry.key_id, nonce: hex.encode(fresh_nonce), mac: valid_entry_mac}
+    set forged_entries to [victim_entry, forged_entry]
+    set forged_tracker to {kind: victim_tracker.kind, version: victim_tracker.version, secret: victim_tracker.secret, entries: forged_entries, mac: victim_tracker.mac}
+    set forged_result to C.chacha20_poly1305_tracked_encrypt_result(forged_tracker, victim_key, fresh_nonce, "blocked", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect forged_result.ok to be no
+    expect forged_result.error_code to be "invalid_tracker"
+    expect contains(forged_result.error, "header authentication failed") to be yes
+    expect forged_result.ciphertext to be []
+    // A zero/stale header MAC over any externally supplied raw entry fails
+    // before duplicate scanning or per-entry key derivation.
+    set forged_zero_entry to {key_id: victim_entry.key_id, nonce: hex.encode(fresh_nonce), mac: zero_mac}
+    set forged_zero_tracker to {kind: victim_tracker.kind, version: victim_tracker.version, secret: victim_tracker.secret, entries: [victim_entry, forged_zero_entry], mac: victim_tracker.mac}
+    set forged_zero_result to C.chacha20_poly1305_tracked_seal_result(forged_zero_tracker, victim_key, fresh_nonce, "blocked", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect forged_zero_result.ok to be no
+    expect forged_zero_result.error_code to be "invalid_tracker"
+    expect contains(forged_zero_result.error, "header authentication failed") to be yes
+    expect forged_zero_result.sealed to be []
+    // Registration helper accepts only an owning key and nonces: a copied
+    // non-empty tracker handle cannot be used to append entries under an
+    // unrelated attacker key (multi-tenant capacity-exhaustion guard).
+    set foreign_add to C._cp_tracker_register_nonces(victim_tracker, attacker_key, [fresh_nonce], C.chacha20_poly1305_non_production_acknowledgment())
+    expect foreign_add.ok to be no
+    expect foreign_add.error_code to be "invalid_tracker"
+    expect contains(foreign_add.error, "restricted to keys already present") to be yes
+    expect contains(keys(foreign_add), "tracker") to be no
+    set added to C._cp_tracker_register_nonces(victim_tracker, victim_key, [fresh_nonce], C.chacha20_poly1305_non_production_acknowledgment())
+    expect added.ok to be yes
+    expect length(added.tracker.entries) to be 2
+    expect added.tracker.entries[0] to be victim_entry
+    expect added.tracker.entries[1].nonce to be hex.encode(fresh_nonce)
+    expect added.tracker.entries[1].key_id is victim_entry.key_id to be yes
+    expect added.tracker.mac is not victim_tracker.mac to be yes
+    // The batch-registered fresh nonce is consumed for the victim key, while
+    // a distinct fresh nonce can still be consumed legitimately.
+    expect C.chacha20_poly1305_tracked_seal_result(added.tracker, victim_key, fresh_nonce, "replay", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+    set another_nonce to hex.decode("222222222222222222222222")
+    set victim_fresh to C.chacha20_poly1305_tracked_seal_result(added.tracker, victim_key, another_nonce, "ok", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect victim_fresh.ok to be yes
+    expect length(victim_fresh.tracker.entries) to be 3
+    expect C.chacha20_poly1305_tracked_seal_result(victim_fresh.tracker, victim_key, victim_nonce, "replay", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+    // A tampered tracker carrying a stale header MAC is refused before any
+    // new batch entry can be derived or signed.
+    set stale_mac_tracker to {kind: victim_tracker.kind, version: victim_tracker.version, secret: victim_tracker.secret, entries: forged_entries, mac: victim_tracker.mac}
+    set stale_result to C._cp_tracker_register_nonces(stale_mac_tracker, attacker_key, [fresh_nonce], C.chacha20_poly1305_non_production_acknowledgment())
+    expect stale_result.error_code to be "invalid_tracker"
+    expect contains(stale_result.error, "header authentication failed") to be yes
+    expect contains(keys(stale_result), "tracker") to be no
+    // Malformed tracker/header/key/nonce shapes fail closed with typed errors.
+    expect C._cp_tracker_register_nonces(nothing, attacker_key, [fresh_nonce], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tracker"
+    expect C._cp_tracker_register_nonces({kind: victim_tracker.kind, version: victim_tracker.version, secret: victim_tracker.secret, entries: "bad", mac: victim_tracker.mac}, attacker_key, [fresh_nonce], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tracker"
+    expect C._cp_tracker_register_nonces({kind: victim_tracker.kind, version: victim_tracker.version, secret: victim_tracker.secret, entries: [forged_entry], mac: zero_mac}, attacker_key, [fresh_nonce], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tracker"
+    expect C._cp_tracker_register_nonces(victim_tracker, [1, 2], [fresh_nonce], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_key"
+    expect C._cp_tracker_register_nonces(victim_tracker, victim_key, nothing, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_nonce"
+    expect C._cp_tracker_register_nonces(victim_tracker, victim_key, [nothing], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_nonce"
+    expect C._cp_tracker_register_nonces(victim_tracker, victim_key, [fresh_nonce, fresh_nonce], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+    // Empty batch preserves the exact valid tracker state for an owning key.
+    set unchanged to C._cp_tracker_register_nonces(victim_tracker, victim_key, [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect unchanged.ok to be yes
+    expect unchanged.tracker.entries to be victim_tracker.entries
+    expect unchanged.tracker.mac to be victim_tracker.mac
+end

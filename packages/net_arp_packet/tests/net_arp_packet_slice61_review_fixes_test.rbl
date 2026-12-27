@@ -1,0 +1,249 @@
+// Slice 61 review-fix regressions (pkg-fix-331): bounded non-enumerating
+// record probing for over-cap records, and auto-mode checksum_valid(expected)
+// rejection of corrupt IPv4 header checksums.
+
+test "slice61 over-cap records use bounded fixed-work probing"
+    import net_arp_packet
+    set names128 to []
+    set values128 to []
+    set index to 0
+    while index < 128
+        set names128 to push(names128, "f" + to_text(index))
+        set values128 to push(values128, index)
+        set index to index + 1
+    end
+    set at_cap to collections.namedtuple(names128, values128)
+
+    // The fixed probe pass is charged to the caller's shared budget before
+    // any field lookup, so a starved budget fails closed even for at-cap
+    // records instead of doing unaccounted work.
+    set tiny to net_arp_packet._npa_probe_record_fields(at_cap, {remaining: 1, exceeded: no})
+    expect tiny.ok to be no
+    expect tiny.budget.exceeded to be yes
+
+    set over_cap to collections.namedtuple(push(names128, "overflow"), push(values128, 128))
+    set over_probe to net_arp_packet._npa_probe_record_fields(over_cap, net_arp_packet._npa_field_budget_new())
+    expect over_probe.ok to be no
+    expect over_probe.names to be []
+    expect over_probe.values to be []
+    expect over_probe.budget.exceeded to be no
+    expect over_probe.budget.remaining < 917504 to be yes
+
+    // A record thousands of fields wide incurs exactly the same fixed probe
+    // cost as the 129-field boundary record, proving work/allocation does not
+    // scale with hostile record width before the cap is enforced.
+    set huge_names to []
+    set huge_values to []
+    set index to 0
+    while index < 4096
+        set huge_names to push(huge_names, "w" + to_text(index))
+        set huge_values to push(huge_values, index)
+        set index to index + 1
+    end
+    set huge to collections.namedtuple(huge_names, huge_values)
+    set huge_probe to net_arp_packet._npa_probe_record_fields(huge, net_arp_packet._npa_field_budget_new())
+    expect huge_probe.ok to be no
+    expect huge_probe.names to be []
+    expect huge_probe.budget.exceeded to be no
+    expect huge_probe.budget.remaining is over_probe.budget.remaining to be yes
+    expect net_arp_packet._npa_capped_keys(huge) is nothing to be yes
+    expect net_arp_packet.checksum_valid(huge) to be no
+    expect net_arp_packet.is_gratuitous_arp(huge) to be no
+end
+
+test "slice61 auto checksum_valid expected rejects corrupt IPv4 checksum"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set good_v4 to [69, 0, 0, 20, 28, 70, 64, 0, 64, 6, 178, 14, 172, 16, 10, 99, 172, 16, 10, 12]
+    set bad_v4 to [69, 0, 0, 20, 28, 70, 64, 0, 64, 6, 179, 14, 172, 16, 10, 99, 172, 16, 10, 12]
+    set good_frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 2048, payload: good_v4})
+    set bad_frame to chain(mac_t, mac_s, [8, 0], bad_v4)
+    set good_stored to good_v4[10] * 256 + good_v4[11]
+    set bad_stored to bad_v4[10] * 256 + bad_v4[11]
+
+    // Auto mode remains correct for a valid checksum (stored fields 10..11
+    // are canonical zero in the all-zero test payload too).
+    expect net_arp_packet.checksum_valid(good_frame, good_stored) to be yes
+    expect net_arp_packet.checksum_valid(good_frame, good_stored, "ethernet") to be yes
+    expect net_arp_packet.checksum_valid(good_frame, good_stored, "frame") to be yes
+    set zero_v4 to [69, 0, 0, 20, 102, 226, 0, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]
+    set zero_frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 2048, payload: zero_v4})
+    expect net_arp_packet.checksum_valid(zero_frame, 0) to be yes
+
+    // A structurally valid IPv4 frame with a corrupt header checksum must fail
+    // auto-mode expected validation even when expected equals the stored field,
+    // matching explicit ethernet/frame semantics.
+    expect net_arp_packet.checksum_valid(bad_frame, bad_stored) to be no
+    expect net_arp_packet.checksum_valid(bad_frame, bad_stored, "ethernet") to be no
+    expect net_arp_packet.checksum_valid(bad_frame, bad_stored, "frame") to be no
+    expect net_arp_packet.checksum_valid(bad_frame, good_stored) to be no
+    expect net_arp_packet.checksum_valid(bad_frame, nothing) to be no
+    expect net_arp_packet.checksum_valid(bad_frame, bad_stored, "auto") to be no
+
+    // Record-wrapped Ethernet frames follow the same auto expected rule.
+    set good_record to {destination_mac: mac_t, source_mac: mac_s, ethertype: 2048, payload: good_v4, raw: good_frame}
+    set bad_record to {destination_mac: mac_t, source_mac: mac_s, ethertype: 2048, payload: bad_v4, raw: bad_frame}
+    expect net_arp_packet.checksum_valid(good_record, good_stored) to be yes
+    expect net_arp_packet.checksum_valid(bad_record, bad_stored) to be no
+end
+
+test "slice61 nested over-cap records fail closed on alias and payload comparisons"
+    import net_arp_packet
+    set names129 to []
+    set values129 to []
+    set index to 0
+    while index < 129
+        set names129 to push(names129, "f" + to_text(index))
+        set values129 to push(values129, index)
+        set index to index + 1
+    end
+    // Two distinct namedtuple instances with identical content. Before the
+    // fix, unadmitted record equality fell back to native structural `is`,
+    // which would return yes after scanning the over-cap fields.
+    set over_a to collections.namedtuple(names129, values129)
+    set over_b to collections.namedtuple(names129, values129)
+
+    set direct to net_arp_packet._npa_same_value_depth(over_a, over_b, 0, net_arp_packet._npa_field_budget_new())
+    expect direct.same to be no
+    expect direct.budget.exceeded to be no
+
+    // Alias path: a small admitted wrapper carries the two over-cap nested
+    // record values under conflicting aliases. The lookup must fail closed
+    // (not silently accept native structural equality).
+    set nested_wrapper to {sender_mac: over_a, sender_mac_address: over_b}
+    expect net_arp_packet._npa_capped_keys(nested_wrapper) is not nothing to be yes
+    set alias_caught to no
+    try
+        net_arp_packet._npa_alias_ok(nested_wrapper)
+    catch alias_error
+        set alias_caught to yes
+    end
+    expect alias_caught to be yes
+
+    // Payload path: conflicting payload/data aliases carrying over-cap nested
+    // records must also fail closed rather than use native record equality.
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set payload_wrapper to {
+        destination_mac: mac_t, source_mac: mac_s, ethertype: 12345,
+        payload: over_a, data: over_b
+    }
+    expect net_arp_packet._npa_capped_keys(payload_wrapper) is not nothing to be yes
+    set payload_caught to no
+    try
+        set payload_state to net_arp_packet._npa_eth_alias_values_ok_budget(payload_wrapper, net_arp_packet._npa_field_budget_new())
+        if not payload_state.ok then
+            set payload_caught to yes
+        end
+    catch payload_error
+        set payload_caught to yes
+    end
+    expect payload_caught to be yes
+end
+
+test "slice61 documented Ethernet to/from MAC aliases are admitted"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set ip_s to [10, 0, 0, 2]
+    set ip_t to [10, 0, 0, 1]
+    set arp to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t})
+    // `to`/`from` are reserved words in record literals, so construct an
+    // equivalent record through collections.namedtuple.
+    set aliased to collections.namedtuple(["to", "from", "ethertype", "payload"], [mac_t, mac_s, 2054, arp])
+    expect net_arp_packet._npa_capped_keys(aliased) is not nothing to be yes
+    expect net_arp_packet._npa_eth_alias_values_ok(aliased) to be yes
+    set frame to net_arp_packet.build_ethernet(aliased)
+    expect length(frame) to be 42
+    set parsed to net_arp_packet.parse_ethernet(frame)
+    expect parsed.valid to be yes
+    expect parsed.destination_mac to be mac_t
+    expect parsed.source_mac to be mac_s
+
+    // Text aliases also remain accepted through the same admission path.
+    set text_aliased to collections.namedtuple(["to", "from", "ethertype", "payload"], ["06:07:08:09:0a:0b", "00:01:02:03:08:00", 2054, arp])
+    expect net_arp_packet.build_ethernet(text_aliased) to be frame
+    // Conflicting to/from aliases still fail closed.
+    set conflict to collections.namedtuple(["to", "destination_mac", "from", "source_mac", "ethertype", "payload"], [mac_t, mac_s, mac_s, mac_t, 2054, arp])
+    set conflict_caught to no
+    try
+        net_arp_packet.build_ethernet(conflict)
+    catch conflict_error
+        set conflict_caught to yes
+    end
+    expect conflict_caught to be yes
+end
+
+test "slice61 ARP metadata markers reject coerced runtime types"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set ip_s to [10, 0, 0, 2]
+    set ip_t to [10, 0, 0, 1]
+    set arp to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t})
+    set meta to {
+        hardware_type: 1, protocol_type: 2048, hardware_length: 6, protocol_length: 4, opcode: 1,
+        sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t,
+        valid: yes, truncated: no, has_padding: no, checksum_valid: no,
+        sender_mac_length: 6, target_mac_length: 6,
+        sender_mac_is_mac: yes, target_mac_is_mac: yes,
+        sender_mac_is_ethernet: yes, target_mac_is_ethernet: yes,
+        is_classic_widths: yes, is_arp: yes, is_rarp: no, is_request: yes, is_reply: no
+    }
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be yes
+
+    // Numeric marker positions reject booleans and fractions.
+    set meta.sender_mac_length to yes
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.sender_mac_length to 6.5
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.sender_mac_length to 6
+    set meta.target_mac_length to no
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.target_mac_length to 6
+
+    // Boolean marker positions must be exact yes/no, not numeric coercions.
+    set meta.has_padding to 0
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.has_padding to no
+    set meta.valid to 1
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.valid to yes
+    set meta.truncated to 0
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.truncated to no
+    set meta.checksum_valid to 0
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.checksum_valid to no
+    set meta.sender_mac_is_mac to 1
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.sender_mac_is_mac to yes
+    set meta.target_mac_is_mac to 1
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.target_mac_is_mac to yes
+    set meta.sender_mac_is_ethernet to 1
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.sender_mac_is_ethernet to yes
+    set meta.target_mac_is_ethernet to 1
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.target_mac_is_ethernet to yes
+    set meta.is_classic_widths to 1
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.is_classic_widths to yes
+    set meta.is_arp to 1
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.is_arp to yes
+    set meta.is_rarp to 0
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.is_rarp to no
+    set meta.is_request to 1
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.is_request to yes
+    set meta.is_reply to 0
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be no
+    set meta.is_reply to no
+
+    // Canonical metadata still passes after all coercions are restored.
+    expect net_arp_packet._npa_arp_meta_ok_view_c(net_arp_packet._npa_capped_keys(meta), arp, 1) to be yes
+end

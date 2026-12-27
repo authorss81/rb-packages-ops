@@ -1,0 +1,204 @@
+// web_httparse - round-11 review fixes: contradictory smuggling option
+// precedence, pending-header budget accounting on error paths, and the
+// default-vs-strict percent-escape contract.
+
+test "contradictory smuggling options fail closed across aliases"
+    import web_httparse to H
+    set te_cl to "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
+    for each opts in [
+        {allow_smuggling: no, allow_framing_conflicts: yes},
+        {allow_framing_conflicts: no, allow_smuggling: yes},
+        {allow_smuggling: no, reject_smuggling: no},
+        {allow_framing_conflicts: no, strict_framing: no},
+        {allow_smuggling: no, allow_framing_conflicts: no},
+        {allow_smuggling: yes, reject_smuggling: no, allow_framing_conflicts: no},
+        {allow_framing_conflicts: yes, strict: yes}
+    ]
+        expect H.parse_headers(te_cl, opts).error_code to be "transfer_encoding_and_content_length"
+    end
+    // Consistent permissive aliases and explicit legacy opt-outs still work.
+    expect H.parse_headers(te_cl, {allow_smuggling: yes}).status to be "complete"
+    expect H.parse_headers(te_cl, {allow_framing_conflicts: yes}).status to be "complete"
+    expect H.parse_headers(te_cl, {reject_smuggling: no}).status to be "complete"
+    expect H.parse_headers(te_cl, {reject_smuggling: no, allow_smuggling: yes}).status to be "complete"
+    expect H.parse_headers(te_cl, {strict_framing: no, allow_framing_conflicts: yes}).status to be "complete"
+    // Explicit strict flags always win over permissive aliases.
+    expect H.parse_headers(te_cl, {reject_smuggling: yes, allow_smuggling: yes}).error_code to be "transfer_encoding_and_content_length"
+    expect H.parse_headers(te_cl, {strict_framing: yes, allow_framing_conflicts: yes}).error_code to be "transfer_encoding_and_content_length"
+end
+
+test "narrow compatibility option denials win over broad permissive aliases"
+    import web_httparse to H
+    // Obsolete versions remain rejected when explicitly denied alongside
+    // broad permissive aliases.
+    expect H.parse_request_line("GET / HTTP/1.2\r\n", {permissive: yes, allow_obsolete_version: no}).error_code to be "invalid_version"
+    expect H.parse_status_line("HTTP/1.2 200 OK\r\n", {legacy: yes, allow_legacy_versions: no}).error_code to be "invalid_version"
+    // Extended status codes remain rejected when explicitly denied.
+    expect H.parse_status_line("HTTP/1.1 600 X\r\n", {compat: yes, allow_extended_status: no}).error_code to be "invalid_status_code"
+    expect H.parse_status_line("HTTP/1.1 600 X\r\n", {permissive: yes, allow_extended_status_codes: no}).error_code to be "invalid_status_code"
+    // Non-ASCII targets remain rejected when explicitly denied.
+    expect H.parse_request_line("GET /\u00E9 HTTP/1.1\r\n", {permissive: yes, allow_non_ascii_target: no}).error_code to be "invalid_target"
+    // Contradictory broad aliases fail closed (strict grammar).
+    expect H.parse_request_line("GET / HTTP/1.2\r\n", {permissive: yes, legacy: no}).error_code to be "invalid_version"
+    // Consistent opt-ins remain functional.
+    expect H.parse_request_line("GET / HTTP/1.2\r\n", {permissive: yes}).status to be "complete"
+    expect H.parse_request_line("GET /\u00E9 HTTP/1.1\r\n", {allow_non_ascii_target: yes}).status to be "complete"
+end
+
+test "header budget error reports only committed headers and budget counters"
+    import web_httparse to H
+    // Blank-line termination: pending header is not committed when its output
+    // weight exceeds the aggregate budget.
+    set state to {headers_seen: 7, continuations_seen: 0, lines_seen: 0, output_bytes: 8388608 - 1}
+    set res to H.parse_headers("A: 1\r\n\r\n", {state: state})
+    expect res.status to be "error"
+    expect res.error_code to be "header_budget_exceeded"
+    expect length(res.headers) to be 0
+    expect res.count to be 0
+    expect res.header_count to be 0
+    expect res.headers_seen to be 7
+    expect res.budget.headers_seen to be 7
+    expect collections.field(res.budget, "headers") to be 7
+
+    // New-line finalization: pending header is not committed before the
+    // budget check, so the error remains aligned with the returned list.
+    set res2 to H.parse_headers("A: 1\r\nB: 2\r\n\r\n", {state: state})
+    expect res2.status to be "error"
+    expect res2.error_code to be "header_budget_exceeded"
+    expect length(res2.headers) to be 0
+    expect res2.count to be 0
+    expect res2.header_count to be 0
+    expect res2.headers_seen to be 7
+    expect res2.budget.headers_seen to be 7
+
+    // Continuation error: a pending header is excluded from both headers and
+    // the committed header counter.
+    set resumed to H.parse_headers("D: 4\r\nE: 5\r\n\r\n", {state: {headers_seen: 3, continuations_seen: 0, lines_seen: 0, output_bytes: 0}})
+    expect resumed.status to be "complete"
+    set fold_error to H.parse_headers("A: 1\r\nX: y\r\n bad\r\n\r\n", {reject_smuggling: no, allow_obs_fold: no, state: {headers_seen: 3, continuations_seen: 0, lines_seen: 0, output_bytes: 0}})
+    expect fold_error.status to be "error"
+    expect fold_error.error_code to be "obs_fold_rejected"
+    expect length(fold_error.headers) to be 1
+    expect fold_error.count to be 1
+    expect fold_error.header_count to be 1
+    expect fold_error.headers_seen to be 4
+    expect fold_error.budget.headers_seen to be 4
+end
+
+test "percent escape policy separates unconditional and strict-canonical rejects"
+    import web_httparse to H
+    // Ambiguous delimiter/path escapes are rejected unconditionally, including
+    // under explicit strict canonical mode.
+    for each escape in ["%2E", "%2e", "%2F", "%2f", "%3A", "%40", "%5B", "%5D", "%5C", "%23", "%25", "%26", "%3D", "%3B", "%3F", "%3f"]
+        set target to "/a" + escape + "b"
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n").error_code to be "invalid_target"
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n", {strict_target_canonical: yes}).error_code to be "invalid_target"
+    end
+    // Default mode still rejects encoded controls, high bytes without opt-in,
+    // and decoded traversal segments.
+    expect H.parse_request_line("GET /a%00b HTTP/1.1\r\n").error_code to be "invalid_target"
+    expect H.parse_request_line("GET /a%7Fb HTTP/1.1\r\n").error_code to be "invalid_target"
+    expect H.parse_request_line("GET /%80 HTTP/1.1\r\n").error_code to be "invalid_target"
+    expect H.parse_request_line("GET /%2e%2e/x HTTP/1.1\r\n").error_code to be "invalid_target"
+    expect H.parse_request_line("GET /%2E/x HTTP/1.1\r\n").error_code to be "invalid_target"
+
+    // Strict canonical mode additionally rejects encoded unreserved bytes,
+    // other punctuation, and lowercase hex that default mode accepts.
+    expect H.parse_request_line("GET /ok%41 HTTP/1.1\r\n").status to be "complete"
+    expect H.parse_request_line("GET /ok%41 HTTP/1.1\r\n", {strict_target_canonical: yes}).error_code to be "invalid_target"
+    expect H.parse_request_line("GET /a%3fb HTTP/1.1\r\n").error_code to be "invalid_target"
+    expect H.parse_request_line("GET /a%3fb HTTP/1.1\r\n", {strict_target_canonical: yes}).error_code to be "invalid_target"
+    expect H.parse_request_line("GET /a%2ab HTTP/1.1\r\n").status to be "complete"
+    expect H.parse_request_line("GET /a%2ab HTTP/1.1\r\n", {strict_target_canonical: yes}).error_code to be "invalid_target"
+    expect H.parse_request_line("GET /a%20b HTTP/1.1\r\n").error_code to be "invalid_target"
+    expect H.parse_request_line("GET /a%20b HTTP/1.1\r\n", {strict_target_canonical: yes}).error_code to be "invalid_target"
+    expect H.parse_request_line("GET /ok%41 HTTP/1.1\r\n", {strict_target_canonical: yes, canonical_target: no}).error_code to be "invalid_target"
+
+    // Skipped start lines share the same default vs strict policy.
+    expect H.parse_headers("GET /ok%41 HTTP/1.1\r\nHost: x\r\n\r\n", {skip_start_line: yes}).status to be "complete"
+    expect H.parse_headers("GET /ok%41 HTTP/1.1\r\nHost: x\r\n\r\n", {skip_start_line: yes, strict_target_canonical: yes}).error_code to be "missing_colon"
+end
+
+test "contradictory skip_start_line aliases fail closed order-independently"
+    import web_httparse to H
+    set message to "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+    for each opts in [
+        {skip_start_line: yes, allow_start_line: no},
+        {skip_start_line: yes, start_line: no},
+        {skip_start_line: yes, start_line: "headers"},
+        {skip_start_line: yes, mode: "headers"},
+        {skip_start_line: yes, headers_only: yes},
+        {allow_start_line: yes, start_line: "none"},
+        {mode: "message", start_line: "headers_only"}
+    ]
+        expect H.parse_headers(message, opts).error_code to be "option_conflict"
+        expect H.parse_headers_only(message, opts).error_code to be "option_conflict"
+        expect H.parse_headers_strict(message, opts).error_code to be "option_conflict"
+    end
+    // Consistent positive aliases still skip, consistent denials do not.
+    // A literal duplicate key collapses to its last value and fails closed.
+    expect H.parse_headers(message, {skip_start_line: yes, skip_start_line: no}).error_code to be "missing_colon"
+    expect H.parse_headers(message, {skip_start_line: yes, allow_start_line: yes}).status to be "complete"
+    expect H.parse_headers(message, {start_line: "message", mode: "complete"}).status to be "complete"
+    expect H.parse_headers(message, {start_line: "headers", mode: "headers"}).error_code to be "missing_colon"
+    // Message mode rejects contradictory explicit skip denials fail-closed.
+    expect H.parse_message_headers(message, {start_line: no}).error_code to be "option_conflict"
+    expect H.parse_message_headers(message, {mode: "headers"}).error_code to be "option_conflict"
+end
+
+test "parsed output budget caps caller-raised limits before MAX_HEADER_COUNT"
+    import web_httparse to H
+    set block to "A: 1\r\n"
+    while length(block) < 393216
+        set block to block + block
+    end
+    set res to H.parse_headers(block + "\r\n", {max_headers: 65536})
+    expect res.status to be "error"
+    expect res.error_code to be "header_budget_exceeded"
+    expect res.count < 65536 to be yes
+    expect length(res.headers) is res.count to be yes
+    expect res.header_count is res.count to be yes
+    expect res.budget.output_bytes <= 8388608 to be yes
+end
+
+test "direct header record value aliases are canonicalized consistently"
+    import web_httparse to H
+    expect H.content_length([{name: "Content-Length", value: "5", value_bytes: [49]}]).value to be 1
+    set mixed to [{
+        name: "X",
+        value: "5",
+        value_bytes: [49],
+        raw_value: [53],
+        raw_value_bytes: [54],
+        value_utf8_valid: yes,
+        raw_value_utf8_valid: yes
+    }]
+    set found to H.find_header(mixed, "x")
+    expect found.value to be "1"
+    expect found.value_bytes to be [49]
+    expect found.raw_value to be [49]
+    expect found.raw_value_bytes to be [49]
+    expect found.value_utf8_valid to be yes
+    set looked to H.lookup_header(mixed, "x")
+    expect looked.ok to be yes
+    expect looked.value to be "1"
+    expect looked.header.value to be "1"
+    expect looked.header.value_bytes to be [49]
+    expect looked.header.raw_value_bytes to be [49]
+    set detailed to H.header_values_detailed(mixed, "x")
+    expect detailed.ok to be yes
+    expect detailed.values to be ["1"]
+    expect detailed.entries[0].header.value to be "1"
+    expect detailed.entries[0].header.raw_value_bytes to be [49]
+
+    set conflicting_raw to [{name: "X", value_bytes: [49], raw_value_bytes: [50]}]
+    set found_raw to H.find_header(conflicting_raw, "x")
+    expect found_raw.value_bytes to be [49]
+    expect found_raw.raw_value_bytes to be [49]
+
+    set invalid_mix to [{name: "X", value: "5", value_bytes: [255], raw_value_bytes: [254]}]
+    expect H.find_header(invalid_mix, "x").value to be ""
+    expect H.find_header(invalid_mix, "x").value_bytes to be [255]
+    expect H.find_header(invalid_mix, "x").raw_value_bytes to be [255]
+    expect H.header_values(invalid_mix, "x") to be []
+end

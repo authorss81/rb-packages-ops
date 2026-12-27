@@ -1,0 +1,206 @@
+// Review round 15 hardening for sys_os_release (pkg-sys-249):
+// special-file/FIFO denial without blocking, same-inode same-size content
+// rewrite detection through the pinned digest and optional stat metadata
+// guard, numeric validator edge values, and ordered_keys precondition docs.
+test "round15: special files and device targets fail closed without blocking"
+    import sys_os_release as O
+    import path
+    // Existing character devices, FIFOs or pseudo-files are rejected by the
+    // pre-open lstat guard before files_open_lines can block. /dev/zero is
+    // always present; /run/systemd/inaccessible/fifo is checked when present.
+    for each osr_special in ["/dev/zero", "/dev/null", "/run/systemd/inaccessible/fifo"]
+        set osr_stat to O._osr_lstat_file_path(osr_special)
+        if osr_stat is not nothing then
+            expect collections.field(osr_stat, "kind") is not "file" to be yes
+            expect O._osr_stat_is_regular_file(osr_stat) to be no
+            set osr_msg to ""
+            try
+                O._osr_open_pinned_file(osr_special)
+            catch error of Runtime failure
+                set osr_msg to failure.message
+            end
+            expect contains(osr_msg, "sys_os_release:") to be yes
+            expect contains(osr_msg, "not a regular file") to be yes
+        end
+    end
+    // Optional stat metadata guard rejects hard links, group/other-writable
+    // modes, symlinks and non-regular kinds whenever a host exposes them.
+    expect O._osr_stat_is_regular_file({kind: "file", size: 10, is_symlink: no}) to be yes
+    expect O._osr_stat_is_regular_file({kind: "file", size: 10, is_symlink: no, nlink: 1, mode: 420}) to be yes
+    expect O._osr_stat_is_regular_file({kind: "file", size: 10, is_symlink: no, nlink: 1, mode: "644"}) to be yes
+    expect O._osr_stat_is_regular_file({kind: "file", size: 10, is_symlink: no, nlink: 2, mode: 420}) to be no
+    expect O._osr_stat_is_regular_file({kind: "file", size: 10, is_symlink: yes, nlink: 1}) to be no
+    expect O._osr_stat_is_regular_file({kind: "file", size: 10, is_symlink: no, nlink: 1, mode: 436}) to be no
+    expect O._osr_stat_is_regular_file({kind: "file", size: 10, is_symlink: no, nlink: 1, mode: 438}) to be no
+    expect O._osr_stat_is_regular_file({kind: "file", size: 10, is_symlink: no, nlink: 1, mode: "664"}) to be no
+    expect O._osr_stat_is_regular_file({kind: "file", size: 10, is_symlink: no, nlink: 1, mode: "999"}) to be no
+    expect O._osr_stat_is_regular_file({kind: "file", size: -1, is_symlink: no, nlink: 1}) to be no
+    expect O._osr_stat_is_regular_file({kind: "file", size: 10, is_symlink: no, nlink: "1"}) to be no
+    expect O._osr_stat_is_regular_file({kind: "other", size: 0, is_symlink: no}) to be no
+    // A hook that replaces the fixture with a directory/special target is
+    // caught by the tight lstat recheck before the open syscall.
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_path to osr_root + "/sys_os_release_r15_swap_" + to_text(random_number()) + ".txt"
+    try
+        files_write(osr_path, "ID=ok\n")
+        set osr_abs to to_text(path.realpath(osr_path))
+        to osr_remove_before_open()
+            files_delete(osr_path)
+        end
+        set osr_msg to ""
+        try
+            O._osr_open_pinned_file_with_pre_open_hook(osr_abs, osr_remove_before_open)
+        catch error of Runtime failure
+            set osr_msg to failure.message
+        end
+        expect contains(osr_msg, "sys_os_release:") to be yes
+        expect contains(osr_msg, "cannot read file") to be yes
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+end
+
+test "round15: same-inode same-size in-place rewrite fails pinned digest checks"
+    import sys_os_release as O
+    import path
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_path to osr_root + "/sys_os_release_r15_rewrite_" + to_text(random_number()) + ".txt"
+    set osr_a to "ID=aaaa\nNAME=a\n"
+    set osr_b to "ID=bbbb\nNAME=b\n"
+    expect length(osr_a) to be length(osr_b)
+    try
+        files_write(osr_path, osr_a)
+        set osr_abs to to_text(path.realpath(osr_path))
+        set osr_pin to O._osr_open_pinned_file(osr_abs)
+        expect is_record(osr_pin) to be yes
+        expect O._osr_pinned_entry_still_matches(osr_pin, osr_abs) to be yes
+        set osr_before_id to O._osr_fdinfo_identity(osr_pin.fd_name)
+        // Rewrite in place with identical inode, mount, path and byte size.
+        files_write(osr_path, osr_b)
+        set osr_after_id to O._osr_fdinfo_identity(osr_pin.fd_name)
+        expect osr_after_id.ino to be osr_before_id.ino
+        expect osr_after_id.mnt_id to be osr_before_id.mnt_id
+        expect path.same_file("/proc/self/fd/" + osr_pin.fd_name, osr_abs) to be yes
+        // Root/int-only metadata would not notice; the pinned content digest
+        // and read comparison must reject the stable rewrite.
+        expect O._osr_pinned_entry_still_matches(osr_pin, osr_abs) to be no
+        set osr_verify_msg to ""
+        try
+            O._osr_verify_pinned_open(osr_pin, osr_abs, osr_abs, length(osr_a))
+        catch error of Runtime failure
+            set osr_verify_msg to failure.message
+        end
+        expect contains(osr_verify_msg, "sys_os_release:") to be yes
+        expect contains(osr_verify_msg, "path changed during read") to be yes
+        set osr_read_msg to ""
+        set osr_read_result to nothing
+        try
+            set osr_read_result to O._osr_read_pinned_once(osr_abs, osr_abs, length(osr_a), osr_pin)
+        catch error of Runtime failure
+            set osr_read_msg to failure.message
+        end
+        expect osr_read_result to be nothing
+        expect contains(osr_read_msg, "sys_os_release:") to be yes
+        expect contains(osr_read_msg, "path changed during read") to be yes
+        O._osr_close_handle_quietly(osr_pin.handle)
+        // Restore content and verify unchanged reads still succeed.
+        files_write(osr_path, osr_a)
+        set osr_pin2 to O._osr_open_pinned_file(osr_abs)
+        expect O._osr_read_pinned_once(osr_abs, osr_abs, length(osr_a), osr_pin2) to be osr_a
+        O._osr_close_handle_quietly(osr_pin2.handle)
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+end
+
+test "round15: validators reject non-finite/fractional/range edge values"
+    import sys_os_release as O
+    // Redblue exposes a single finite f64 number kind: NaN/Infinity cannot
+    // survive arithmetic, strings naming them are not numbers, and integral
+    // literals such as 1.0/-0.0 canonicalize to the same number as 1/0.
+    expect 1.0 is 1 to be yes
+    expect O._osr_validate_line_number(1) to be 1
+    expect O._osr_validate_line_number(1.0) to be 1
+    expect O._osr_validate_line_number(2147483647) to be 2147483647
+    for each osr_bad in [nothing, "1", "NaN", "Infinity", "-Infinity", 0, 0.0, -0.0, -1, 1.5, -0.5, 2147483648]
+        set osr_ok to no
+        set osr_msg to ""
+        try
+            O._osr_validate_line_number(osr_bad)
+            set osr_ok to yes
+        catch error of Runtime failure
+            set osr_msg to failure.message
+        end
+        expect osr_ok to be no
+        expect contains(osr_msg, "line_number must be a positive integer") to be yes
+    end
+    expect O._osr_validate_expected_size(0) to be 0
+    expect O._osr_validate_expected_size(0.0) to be 0
+    expect O._osr_validate_expected_size(-0.0) to be 0
+    expect O._osr_validate_expected_size(1.0) to be 1
+    expect O._osr_validate_expected_size(8388608.0) to be 8388608
+    for each osr_bad in [nothing, "0", "NaN", "Infinity", "-Infinity", [0], {size: 0}, -1, -0.5, 1.5, 8388608.5, 8388609]
+        set osr_ok to no
+        set osr_msg to ""
+        try
+            O._osr_validate_expected_size(osr_bad)
+            set osr_ok to yes
+        catch error of Runtime failure
+            set osr_msg to failure.message
+        end
+        expect osr_ok to be no
+        expect contains(osr_msg, "expected_size must be a nonnegative integer") to be yes
+    end
+    expect O._osr_reconstruct_stream_parts([], 0, 0.0).status to be "ok"
+    expect O._osr_reconstruct_stream_parts([], 0, 0.5).status to be "error"
+    expect O._osr_reconstruct_stream_parts([], 0, "NaN").status to be "error"
+    expect O._osr_reconstruct_stream_parts([], 0, "Infinity").status to be "error"
+    expect O._osr_bytes_within_size("ok", 2) to be yes
+    expect O._osr_bytes_within_size("ok", 2.0) to be yes
+    expect O._osr_bytes_within_size("ok", 2.5) to be no
+    expect O._osr_bytes_within_size("ok", -1) to be no
+    expect O._osr_bytes_within_size("ok", "NaN") to be no
+end
+
+test "round15: ordered_keys bounded-record precondition and fresh copy remain intact"
+    import sys_os_release as O
+    set osr_parsed to O.parse_os_release("ID=debian\nNAME=Debian\n")
+    set osr_first to O.ordered_keys(osr_parsed)
+    expect osr_first to be ["ID", "NAME"]
+    append("osr_first", "MUTATED")
+    expect O.ordered_keys(osr_parsed) to be ["ID", "NAME"]
+    expect contains(osr_first, "MUTATED") to be yes
+    // Raw list caps are checked before any output-list materialization or
+    // entry iteration; records built by this package are capped at MAX_KEYS.
+    set osr_commas to ","
+    while length(osr_commas) < 100000
+        set osr_commas to osr_commas + osr_commas
+    end
+    set osr_commas to text.slice(osr_commas, 0, 100000)
+    set osr_too_many_keys to text.split(osr_commas, ",")
+    expect length(osr_too_many_keys) to be 100001
+    set osr_ok_many to yes
+    set osr_many_msg to ""
+    try
+        O.ordered_keys(osr_too_many_keys)
+    catch error of Runtime failure
+        set osr_ok_many to no
+        set osr_many_msg to failure.message
+    end
+    expect osr_ok_many to be no
+    expect contains(osr_many_msg, "sys_os_release:") to be yes
+    expect contains(osr_many_msg, "too many keys") to be yes
+    expect contains(osr_many_msg, "maximum 100000") to be yes
+    expect O.ordered_keys([{key: "ID", value: "ok"}]) to be ["ID"]
+    expect O.ordered_keys([]) to be []
+end

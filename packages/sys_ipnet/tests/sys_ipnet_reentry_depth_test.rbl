@@ -1,0 +1,284 @@
+// Adversarial tests for pkg-sys-244 review: recursion/cycle guards, strict
+// edge-control rejection, decimal-safe deep equality/cache paths, and
+// exception-safe interleaved calls.
+
+test "edge controls are rejected by permissive parsers at every entry point"
+    import sys_ipnet to IP
+    set controls to ["\r", "\n", "\t", "\u000B", "\u000C", "\u0000", "\u007F", "\u0085"]
+    for each control in controls
+        set candidates to [
+            control + "10.0.0.1",
+            "10.0.0.1" + control,
+            control + "10.0.0.0/8",
+            "10.0.0.0/8" + control,
+            "10.0.0.0/" + control + "8",
+            control + "2001:db8::1",
+            "2001:db8::1" + control,
+            control + "2001:db8::/64",
+            "2001:db8::/64" + control,
+            "2001:db8::/" + control + "64"
+        ]
+        for each candidate in candidates
+            set result to IP.parse_cidr_result(candidate)
+            expect result.ok to be no
+            expect result.code to be "invalid_character"
+        end
+        expect IP._si_parse_v4_result(control + "10.0.0.1").ok to be no
+        expect IP._si_parse_v4_result("10.0.0.1" + control).ok to be no
+        expect IP._si_parse_v6_result("2001:db8::1" + control).ok to be no
+        expect IP._si_prefix_result("24" + control, 32, "prefix", no).ok to be no
+        expect IP._si_parse_text_parts(control + "10.0.0.1", no).ok to be no
+        // Space-wrapped control edges must still be rejected rather than
+        // stripped after _si_trim.
+        expect IP.parse_cidr_result(" " + control + "10.0.0.1 ").code to be "invalid_character"
+        expect IP.parse_cidr_result("10.0.0.1" + control + " ").code to be "invalid_character"
+        expect IP.parse_cidr_result("10.0.0.1", " 24" + control + " ").code to be "invalid_character"
+    end
+    // Non-ASCII whitespace at edges is never silently trimmed permissively.
+    expect IP.parse_cidr_result(" 10.0.0.0/8").code to be "invalid_character"
+    expect IP.parse_cidr_result("10.0.0.0/8 ").code to be "invalid_character"
+    // Whitespace strictly inside the literal still fails closed too.
+    expect IP.parse_cidr_result("10.0.0.0/8 ").ok to be no
+    expect IP.parse_cidr_result("10.0.0.0/8 ").ok to be no
+    expect IP.parse_cidr_result("  10.0.0.1  ").block.prefix to be 32
+    expect IP.parse_cidr_result(" 10.0.0.0/8 ").block.cidr to be "10.0.0.0/8"
+end
+
+test "self-referential alias assignments remain bounded and snapshots are finite"
+    import sys_ipnet to IP
+    // The runtime snapshots record values on assignment, so these
+    // self-referential assignment patterns stay finite; they must resolve
+    // deterministically without recursion failures or leaked state.
+    set cyclic to {address: "10.0.0.1"}
+    set cyclic.network to cyclic
+    set result to IP.parse_cidr_result(cyclic)
+    expect result.ok to be yes
+    expect result.block.address to be "10.0.0.1"
+    expect result.block.network to be "10.0.0.1"
+
+    set cyclic_host to {network: "10.0.0.0", prefix: 8}
+    set cyclic_host.address to cyclic_host
+    set host_result to IP.parse_cidr_result(cyclic_host)
+    expect host_result.ok to be yes
+    expect host_result.block.network to be "10.0.0.0"
+    expect host_result.block.prefix to be 8
+
+    set cyclic_list to ["10.0.0.1", nothing]
+    set cycle_holder to {address: cyclic_list}
+    set cycle_holder.network_addr to cycle_holder
+    set holder_result to IP.parse_cidr_result({address: cycle_holder})
+    expect holder_result.ok to be yes
+    expect holder_result.block.address to be "10.0.0.1"
+end
+
+test "structured alias chains at sixteen levels resolve and seventeen fail closed"
+    import sys_ipnet to IP
+    set at_limit to "10.0.0.1"
+    set depth to 0
+    while depth < 16
+        set at_limit to {address: "10.0.0.1", network: at_limit}
+        set depth to depth + 1
+    end
+    expect IP.parse_cidr(at_limit).address to be "10.0.0.1"
+    set nested to {address: "10.0.0.1", network: at_limit}
+    set result to IP.parse_cidr_result(nested)
+    expect result.ok to be no
+    expect result.code to be "nesting_too_deep"
+    expect IP.try_parse_cidr(nested) is nothing to be yes
+    set caught to no
+    try
+        IP.parse_cidr(nested)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+    // A much deeper chain must fail closed iteratively instead of relying on
+    // the host stack or exhausting the work budget first.
+    set very_deep to "10.0.0.0"
+    set depth to 0
+    while depth < 128
+        set very_deep to {address: "10.0.0.0", network: very_deep}
+        set depth to depth + 1
+    end
+    set deep_result to IP.parse_cidr_result(very_deep)
+    expect deep_result.ok to be no
+    expect deep_result.code to be "nesting_too_deep"
+    // Strict canonical validation shares the same bounded structured-alias
+    // depth and fails closed instead of following arbitrarily deep wrappers.
+    set strict_deep to "10.0.0.0"
+    set depth to 0
+    while depth < 16
+        set strict_deep to {address: strict_deep}
+        set depth to depth + 1
+    end
+    expect IP.parse_cidr_strict(strict_deep, 24).network to be "10.0.0.0"
+    set strict_over to {address: strict_deep}
+    set strict_caught to no
+    set strict_message to ""
+    try
+        IP.parse_cidr_strict(strict_over, 24)
+    catch error of Runtime
+        set strict_caught to yes
+        set strict_message to to_text(error)
+    end
+    expect strict_caught to be yes
+    expect text.contains(strict_message, "nesting") to be yes
+    // Subsequent public calls recover cleanly after depth exhaustion.
+    expect IP.parse_cidr("192.168.1.0/24").network to be "192.168.1.0"
+end
+
+test "deep equality and cache paths compare decimals without raising"
+    import sys_ipnet to IP
+    set dec24 to decimal.from_text("24")
+    expect IP._si_deep_equal(dec24, 24) to be no
+    expect IP._si_deep_equal(24, dec24) to be no
+    expect IP._si_deep_equal(dec24, dec24) to be yes
+    expect IP._si_deep_equal(dec24, decimal.from_text("24.000")) to be yes
+    expect IP._si_deep_equal(dec24, "24") to be no
+    expect IP._si_deep_equal({prefix: dec24}, {prefix: 24}) to be no
+    expect IP._si_deep_equal({prefix: dec24}, {prefix: decimal.from_text("24")}) to be yes
+    expect IP._si_prefix_field_matches(24, dec24, 32) to be yes
+    expect IP._si_prefix_field_matches("24", dec24, 32) to be yes
+    expect IP._si_prefix_field_matches(dec24, 24, 32) to be yes
+    expect IP._si_prefix_field_matches(dec24, dec24, 32) to be yes
+    expect IP._si_prefix_field_matches(dec24, decimal.from_text("16"), 32) to be no
+    // Sequential records mixing decimal and numeric prefixes exercise the
+    // resolution/validation caches and must stay independent.
+    set mixed to [
+        {address: "10.0.0.1", prefix: dec24},
+        {address: "10.0.0.1", prefix: 24},
+        {address: "10.0.0.0", prefix: "24"},
+        {address: "10.0.0.1", prefix: decimal.from_text("24.000000000000000000")}
+    ]
+    for each candidate in mixed
+        set result to IP.parse_cidr_result(candidate)
+        expect result.ok to be yes
+        expect result.block.prefix to be 24
+        expect result.block.network to be "10.0.0.0"
+    end
+    expect IP.parse_cidr_result("10.0.0.1", dec24).block.prefix to be 24
+    expect IP.parse_cidr_result("10.0.0.1", 24).block.prefix to be 24
+    set strict_caught to no
+    try
+        IP.parse_cidr_strict({address: "10.0.0.0", prefix: dec24})
+    catch error of Runtime
+        set strict_caught to yes
+    end
+    expect strict_caught to be yes
+end
+
+test "interleaved public calls and failures leave validation state clean"
+    import sys_ipnet to IP
+    set round to 0
+    while round < 20
+        expect IP.parse_cidr_result("10.0.0.0/8").ok to be yes
+        expect IP.parse_cidr_result({address: "10.0.0.1", ip: "10.0.0.2"}).code to be "address_conflict"
+        expect IP.contains("10.0.0.0/8", "10.1.2.3") to be yes
+        expect IP.overlaps("10.0.0.0/8", "10.0.0.0/16") to be yes
+        expect IP.prefix_mask(24, "ipv4") to be "255.255.255.0"
+        set strict_failed to no
+        try
+            IP.parse_cidr_strict("10.0.0.1/24")
+        catch error of Runtime
+            set strict_failed to yes
+        end
+        expect strict_failed to be yes
+        set deep_failed to no
+        try
+            IP.parse_cidr_result({address: {address: "10.0.0.1", prefix: 8}, prefix: 16})
+            set deep_failed to yes
+        catch error of Runtime
+            set deep_failed to no
+        end
+        expect deep_failed to be yes
+        expect IP.parse_ip_result("2001:db8::1").block.family to be "ipv6"
+        set round to round + 1
+    end
+    // Exported validation helpers remain deterministic after prior failures.
+    set block to IP.parse_cidr("10.0.0.0/24")
+    set snapshot to IP._si_snapshot(block)
+    expect IP._si_validate_block_snapshot(snapshot, block) is nothing to be yes
+    expect IP._si_validate_block_snapshot_with_cached(snapshot, block, nothing, snapshot) is nothing to be yes
+    expect IP._si_same_alias({address: "10.0.0.1", ip: "10.0.0.1"}, ["address", "ip"]).ok to be yes
+    expect IP._si_has_explicit_prefix({address: "10.0.0.0", prefix: 24}, nothing) to be yes
+end
+
+test "raw single-flight guard mutators are absent and cannot be forged"
+    import sys_ipnet to IP
+    set block to IP.parse_cidr("10.0.0.0/24")
+    set block_snap to IP._si_snapshot(block)
+    // Raw guard mutation is no longer part of the callable module surface:
+    // attempts to pin the guard or clear it mid-operation fail closed.
+    set enter_blocked to no
+    try
+        IP._si_busy_enter("probe")
+    catch error of Runtime failure
+        set enter_blocked to yes
+        expect text.contains(to_text(failure), "_si_busy_enter") to be yes
+    end
+    expect enter_blocked to be yes
+    set exit_blocked to no
+    try
+        IP._si_busy_exit()
+    catch error of Runtime failure
+        set exit_blocked to yes
+        expect text.contains(to_text(failure), "_si_busy_exit") to be yes
+    end
+    expect exit_blocked to be yes
+    // Failed forgery attempts leave public calls serialized and usable.
+    expect IP.parse_cidr("10.0.0.0/8").network to be "10.0.0.0"
+    expect IP.parse_cidr_result("10.0.0.0/8").ok to be yes
+    expect IP.try_parse_cidr("10.0.0.0/8") is not nothing to be yes
+    expect IP.prefix_mask(24, "ipv4") to be "255.255.255.0"
+    expect IP._si_snapshot(block) is not nothing to be yes
+    // An operation that fails (exception path) also releases the guard so the
+    // next call is not permanently denied service.
+    set failed to no
+    try
+        IP.parse_cidr_strict("10.0.0.1/24")
+    catch error of Runtime
+        set failed to yes
+    end
+    expect failed to be yes
+    expect IP.parse_cidr("10.0.0.0/24").network to be "10.0.0.0"
+    expect IP.parse_cidr_result("10.0.0.0/24").ok to be yes
+    expect IP._si_snapshot(block) is not nothing to be yes
+    expect IP._si_validate_block_snapshot(block_snap, block) is nothing to be yes
+    expect IP._si_validate_block_snapshot_with_cached(block_snap, block, nothing, block_snap) is nothing to be yes
+    expect IP._si_validate_block_record(block_snap, block) is nothing to be yes
+    expect IP._si_validate_block_snapshot_with_next(block_snap, block, nothing) is nothing to be yes
+end
+
+test "decimal values never raise through scalar equality, deep equality, or cache paths"
+    import sys_ipnet to IP
+    set dec0 to decimal.from_text("0")
+    set dec24 to decimal.from_text("24")
+    set dec_frac to decimal.from_text("24.5")
+    set dec_big to decimal.from_text("1234567890123456789012345")
+    expect IP._si_deep_equal_step(dec24, 24, 0, 100).equal to be no
+    expect IP._si_deep_equal_step(24, dec24, 0, 100).equal to be no
+    expect IP._si_deep_equal_step(dec24, dec24, 0, 100).equal to be yes
+    expect IP._si_deep_equal_step(dec24, dec24, dec0, dec0).equal to be no
+    expect IP._si_deep_equal([dec24, {prefix: dec24}], [dec24, {prefix: decimal.from_text("24.000")}]) to be yes
+    expect IP._si_deep_equal([dec24], [24]) to be no
+    expect IP._si_deep_equal({address: dec24}, {address: 24}) to be no
+    expect IP._si_deep_equal({address: dec_big}, {address: 1234567890123456789012345}) to be no
+    expect IP._si_prefix_field_matches(dec24, dec_frac, 32) to be no
+    expect IP._si_prefix_field_matches(dec_frac, dec24, 32) to be no
+    expect IP._si_prefix_field_matches("24", dec_big, 32) to be no
+    // Records carrying decimal metadata in canonical and non-prefix positions
+    // must stay safe and independent across the resolution cache.
+    expect IP.parse_cidr_result({address: "10.0.0.0", prefix: dec24, prefix_len: dec24}).ok to be yes
+    expect IP.parse_cidr_result({address: "10.0.0.0", prefix: 24, prefix_len: dec24}).ok to be yes
+    expect IP.parse_cidr_result({address: "10.0.0.0", prefix: dec_frac}).code to be "prefix_invalid"
+    expect IP.parse_cidr_result({address: "10.0.0.0", prefix: dec_big}).code to be "prefix_out_of_range"
+    expect IP.parse_cidr_result({address: "10.0.0.0", prefix: dec24, extra: dec_frac}) is not nothing to be yes
+    set strict_bad to no
+    try
+        IP.parse_cidr_strict({address: "10.0.0.0", prefix: dec24})
+    catch error of Runtime
+        set strict_bad to yes
+    end
+    expect strict_bad to be yes
+    expect IP.parse_cidr("10.0.0.0/24").prefix to be 24
+end

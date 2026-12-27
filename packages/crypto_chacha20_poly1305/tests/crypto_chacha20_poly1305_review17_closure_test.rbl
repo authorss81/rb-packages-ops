@@ -1,0 +1,162 @@
+// Review slice 17 closure tests:
+// 1. UUID sample validation lowercases first, checks the lowercased canonical
+//    ASCII 8-4-4-4-12 length/shape, and _cp_uuid_hex_text fails closed on
+//    malformed or expanding Unicode input.
+// 2. Empty trackers cannot bootstrap batch registration under an arbitrary key;
+//    only an existing owning-key entry authorizes batch registration.
+// 3. _cp_nonce_tracker_register validates key/nonce shape with typed
+//    invalid_key/invalid_nonce errors before header authentication or key
+//    fingerprint derivation.
+
+test "UUID sample seams reject expanding Unicode and malformed hex canonicalization"
+    import crypto_chacha20_poly1305 to C
+    set u1 to "123e4567-e89b-42d3-a456-426614174000"
+    set u2 to "223e4567-e89b-42d3-a456-426614174001"
+    set u3 to "323e4567-e89b-42d3-a456-426614174002"
+    // Canonical helper accepts uppercase and returns 32 lowercase hex chars.
+    expect C._cp_uuid_hex_text("123E4567-E89B-42D3-A456-426614174000") to be "123e4567e89b42d3a456426614174000"
+    expect C._cp_uuid_hex_text(u1) to be "123e4567e89b42d3a456426614174000"
+    // Malformed lengths/types and expanding Turkish capital I are rejected by
+    // the canonicalizer directly rather than sliced into bogus hex text.
+    set expanding_last to "123e4567-e89b-42d3-a456-42661417400İ"
+    set expanding_first to "İ23e4567-e89b-42d3-a456-426614174000"
+    expect length(expanding_last) to be 36
+    expect length(expanding_first) to be 36
+    expect length(lowercase(expanding_last)) to be 37
+    expect length(lowercase(expanding_first)) to be 37
+    expect C._cp_uuid_hex_text(expanding_last) to be ""
+    expect C._cp_uuid_hex_text(expanding_first) to be ""
+    expect C._cp_uuid_hex_text("123e4567e89b42d3a456426614174000") to be ""
+    expect C._cp_uuid_hex_text("123e4567-e89b-42d3-a456-42661417400g") to be ""
+    expect C._cp_uuid_hex_text("123e4567-e89b-42d3-a456-426614174000-extra") to be ""
+    expect C._cp_uuid_hex_text(nothing) to be ""
+    expect C._cp_uuid_hex_text(42) to be ""
+    // Sample checks and nonce derivation reject the same expansions and other
+    // non-ASCII canonical-length replacements without a nonce field.
+    set bad_samples to [
+        [expanding_last, u2, u3],
+        [expanding_first, u2, u3],
+        ["123e4567-e89b-42d3-a456-42661417400é", u2, u3],
+        ["123e4567-e89b-42d3-a456-42661417400😀", u2, u3]
+    ]
+    set index to 0
+    while index < length(bad_samples)
+        set sample to bad_samples[index]
+        set checked to C._cp_uuid_sample_check(sample)
+        expect is_record(checked) to be yes
+        expect checked.ok to be no
+        expect checked.error_code to be "random_source_failed"
+        set derived to C._cp_nonce_from_uuids(sample)
+        expect is_record(derived) to be yes
+        expect derived.ok to be no
+        expect derived.error_code to be "random_source_failed"
+        expect contains(keys(derived), "nonce") to be no
+        set index to index + 1
+    end
+end
+
+test "copied empty tracker and unrelated key cannot bootstrap or flood batch registration"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set victim_key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set attacker_key to hex.decode("1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100")
+    set victim_nonce to hex.decode("0102030405060708090a0b0c")
+    set attacker_nonce to hex.decode("1112131415161718191a1b1c")
+    set empty_tracker to C.chacha20_poly1305_nonce_tracker()
+    expect length(empty_tracker.entries) to be 0
+    // Copied fresh handles reject arbitrary-key bootstrap batches, including
+    // a full-capacity flood attempt, without mutating the input or returning a
+    // re-signed tracker.
+    set attacker_add to C._cp_tracker_register_nonces(empty_tracker, attacker_key, [attacker_nonce], C.chacha20_poly1305_non_production_acknowledgment())
+    expect attacker_add.ok to be no
+    expect attacker_add.error_code to be "invalid_tracker"
+    expect contains(attacker_add.error, "restricted to keys already present") to be yes
+    expect contains(keys(attacker_add), "tracker") to be no
+    expect length(empty_tracker.entries) to be 0
+    set victim_batch_on_empty to C._cp_tracker_register_nonces(empty_tracker, victim_key, [attacker_nonce], C.chacha20_poly1305_non_production_acknowledgment())
+    expect victim_batch_on_empty.ok to be no
+    expect victim_batch_on_empty.error_code to be "invalid_tracker"
+    // Genuine keys bootstrap through the authenticated tracked API instead.
+    set genuine_seed to C.chacha20_poly1305_tracked_seal(empty_tracker, victim_key, victim_nonce, "seed", [], ack)
+    expect genuine_seed.ok to be yes
+    expect length(genuine_seed.tracker.entries) to be 1
+    // Once a genuine owner exists, foreign keys remain blocked while the owner
+    // can append through the batch seam.
+    set foreign_batch to C._cp_tracker_register_nonces(genuine_seed.tracker, attacker_key, [attacker_nonce], C.chacha20_poly1305_non_production_acknowledgment())
+    expect foreign_batch.ok to be no
+    expect foreign_batch.error_code to be "invalid_tracker"
+    set owner_batch to C._cp_tracker_register_nonces(genuine_seed.tracker, victim_key, [attacker_nonce], C.chacha20_poly1305_non_production_acknowledgment())
+    expect owner_batch.ok to be yes
+    expect length(owner_batch.tracker.entries) to be 2
+    expect owner_batch.tracker.entries[1].key_id to be genuine_seed.tracker.entries[0].key_id
+end
+
+test "_cp_nonce_tracker_register validates key and nonce shape before header or key derivation"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set fresh_nonce to hex.decode("1112131415161718191a1b1c")
+    set seeded to C.chacha20_poly1305_tracked_seal(C.chacha20_poly1305_nonce_tracker(), key, nonce, "seed", [], ack)
+    expect seeded.ok to be yes
+    set tracker to seeded.tracker
+    set zero_mac to "0000000000000000000000000000000000000000000000000000000000000000"
+    set forged_tracker to {kind: tracker.kind, version: tracker.version, secret: tracker.secret, entries: [], mac: tracker.mac}
+    // Malformed keys and nonces return their typed errors, never internal_error.
+    expect C._cp_nonce_tracker_register(tracker, [1, 2], fresh_nonce, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_key"
+    expect C._cp_nonce_tracker_register(tracker, [300], fresh_nonce, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_key"
+    expect C._cp_nonce_tracker_register(tracker, key, [1, 2], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_nonce"
+    expect C._cp_nonce_tracker_register(tracker, key, [[300], 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_nonce"
+    expect C._cp_nonce_tracker_register(tracker, key, nothing, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_nonce"
+    // Shape validation happens before header MAC verification, so hostile
+    // callers cannot probe header diagnostics with malformed key/nonce shapes.
+    expect C._cp_nonce_tracker_register(forged_tracker, [1, 2], fresh_nonce, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_key"
+    expect C._cp_nonce_tracker_register(forged_tracker, key, [1, 2], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_nonce"
+    // Valid key/nonce still reaches header authentication and fails closed.
+    set forged_result to C._cp_nonce_tracker_register(forged_tracker, key, fresh_nonce, C.chacha20_poly1305_non_production_acknowledgment())
+    expect forged_result.error_code to be "invalid_tracker"
+    expect contains(forged_result.error, "header authentication failed") to be yes
+    // Valid registration still works after the validation reorder.
+    set registered to C._cp_nonce_tracker_register(tracker, key, fresh_nonce, C.chacha20_poly1305_non_production_acknowledgment())
+    expect registered.ok to be yes
+    expect length(registered.tracker.entries) to be 2
+    expect C._cp_nonce_tracker_register(registered.tracker, key, fresh_nonce, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+end
+
+test "oversized UUID texts are rejected before lowercase canonicalization"
+    import crypto_chacha20_poly1305 to C
+    set chunk to "123e4567-e89b-42d3-a456-426614174000"
+    set oversized to ""
+    set i to 0
+    while i < 2000
+        set oversized to oversized + chunk
+        set i to i + 1
+    end
+    expect length(oversized) to be 72000
+    set expanding_oversized to oversized + "İ"
+    expect length(expanding_oversized) to be 72001
+    // Just past the bounded ceiling is rejected too, including uppercase input.
+    set boundary_over to uppercase(chunk) + "aaaa"
+    expect length(boundary_over) to be 40
+    expect C._cp_uuid_hex_text(oversized) to be ""
+    expect C._cp_uuid_hex_text(expanding_oversized) to be ""
+    expect C._cp_uuid_hex_text(boundary_over) to be ""
+    expect C._cp_is_uuid_v4_text(oversized) to be no
+    expect C._cp_is_uuid_v4_text(expanding_oversized) to be no
+    expect C._cp_is_uuid_v4_text(boundary_over) to be no
+    // Entire sample and nonce derivation paths fail closed with typed errors.
+    set sample to [oversized, "223e4567-e89b-42d3-a456-426614174001", "323e4567-e89b-42d3-a456-426614174002"]
+    set checked to C._cp_uuid_sample_check(sample)
+    expect is_record(checked) to be yes
+    expect checked.ok to be no
+    expect checked.error_code to be "random_source_failed"
+    expect contains(checked.error, "oversized") to be yes
+    set derived to C._cp_nonce_from_uuids(sample)
+    expect is_record(derived) to be yes
+    expect derived.ok to be no
+    expect derived.error_code to be "random_source_failed"
+    expect contains(keys(derived), "nonce") to be no
+    set sample_expanding to [expanding_oversized, "223e4567-e89b-42d3-a456-426614174001", "323e4567-e89b-42d3-a456-426614174002"]
+    expect C._cp_uuid_sample_check(sample_expanding).error_code to be "random_source_failed"
+    expect C._cp_nonce_from_uuids(sample_expanding).error_code to be "random_source_failed"
+end

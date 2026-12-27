@@ -1,0 +1,224 @@
+// Slice 55 review fixes for net_arp_packet (pkg-fix-331).
+// Covers shared-budget accounting for DRC byte/text/equality/slice/zero-scan
+// helpers and recursive record comparison without fresh per-call budgets.
+
+test "slice55 bulk DRC helpers charge and exhaust the shared budget"
+    import net_arp_packet
+    set bytes to []
+    set index to 0
+    while index < 1028
+        set bytes to push(bytes, index % 256)
+        set index to index + 1
+    end
+    set zeros to []
+    set index to 0
+    while index < 1000
+        set zeros to push(zeros, 0)
+        set index to index + 1
+    end
+
+    set blo_low to net_arp_packet._npa_byte_list_ok_budget(bytes, {remaining: 10, exceeded: no})
+    expect blo_low.ok to be no
+    expect blo_low.budget.exceeded to be yes
+    set blo_ok to net_arp_packet._npa_byte_list_ok_budget(bytes, {remaining: 1000, exceeded: no})
+    expect blo_ok.ok to be yes
+    expect blo_ok.budget.exceeded to be no
+    expect blo_ok.budget.remaining < 1000 to be yes
+
+    // List cloning pays validation and allocation; the second charge can
+    // exhaust a budget that fit only the first scan.
+    set tb_list_low to net_arp_packet._npa_try_bytes_budget(bytes, {remaining: 10, exceeded: no})
+    expect tb_list_low.ok to be no
+    expect tb_list_low.budget.exceeded to be yes
+    set first_cost to 1 + math.floor(1028 / 4)
+    set tb_list_half to net_arp_packet._npa_try_bytes_budget(bytes, {remaining: first_cost, exceeded: no})
+    expect tb_list_half.ok to be no
+    expect tb_list_half.budget.exceeded to be yes
+    set tb_list_ok to net_arp_packet._npa_try_bytes_budget(bytes, {remaining: first_cost * 2, exceeded: no})
+    expect tb_list_ok.ok to be yes
+    expect tb_list_ok.budget.exceeded to be no
+
+    // Text encoding validates/encodes UTF-8 bytes before cloning.
+    set text to ""
+    set index to 0
+    while index < 1000
+        set text to text + "a"
+        set index to index + 1
+    end
+    set tb_text_low to net_arp_packet._npa_try_bytes_budget(text, {remaining: 10, exceeded: no})
+    expect tb_text_low.ok to be no
+    expect tb_text_low.budget.exceeded to be yes
+    set tb_text_ok to net_arp_packet._npa_try_bytes_budget(text, {remaining: 5000, exceeded: no})
+    expect tb_text_ok.ok to be yes
+    expect tb_text_ok.budget.exceeded to be no
+    expect length(tb_text_ok.value) to be 1000
+
+    // Native equality scans both large lists under the same shared budget.
+    set left_zeros to []
+    set right_zeros to []
+    set index to 0
+    while index < 4000
+        set left_zeros to push(left_zeros, 0)
+        set right_zeros to push(right_zeros, 0)
+        set index to index + 1
+    end
+    set eq_low to net_arp_packet._npa_list_equal_budget(left_zeros, right_zeros, {remaining: 10, exceeded: no})
+    expect eq_low.same to be no
+    expect eq_low.budget.exceeded to be yes
+    set eq_ok to net_arp_packet._npa_list_equal_budget(left_zeros, right_zeros, {remaining: 5000, exceeded: no})
+    expect eq_ok.same to be yes
+    expect eq_ok.budget.exceeded to be no
+    expect eq_ok.budget.remaining < 5000 to be yes
+
+    // Slicing charges both offset and copy length before allocating.
+    set slice_low to net_arp_packet._npa_slice_budget(left_zeros, 2000, 2000, {remaining: 10, exceeded: no})
+    expect slice_low.ok to be no
+    expect slice_low.budget.exceeded to be yes
+    set slice_ok to net_arp_packet._npa_slice_budget(left_zeros, 2000, 2000, {remaining: 5000, exceeded: no})
+    expect slice_ok.ok to be yes
+    expect slice_ok.budget.exceeded to be no
+    expect length(slice_ok.value) to be 2000
+
+    // Zero-tail range scans charge the scanned span.
+    set zero_low to net_arp_packet._npa_all_zero_range_budget(left_zeros, 28, {remaining: 10, exceeded: no})
+    expect zero_low.ok to be no
+    expect zero_low.budget.exceeded to be yes
+    set zero_ok to net_arp_packet._npa_all_zero_range_budget(left_zeros, 28, {remaining: 5000, exceeded: no})
+    expect zero_ok.ok to be yes
+    expect zero_ok.budget.exceeded to be no
+    expect zero_ok.budget.remaining < 5000 to be yes
+end
+
+test "slice55 DRC view check exhausts one shared budget on raw and padding work"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set ip_s to [10, 0, 0, 2]
+    set ip_t to [10, 0, 0, 1]
+    set arp_record to {opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t}
+    set canonical to net_arp_packet.build_arp(arp_record)
+    set zeros to []
+    set index to 0
+    while index < 1000
+        set zeros to push(zeros, 0)
+        set index to index + 1
+    end
+    set padded_raw to chain(canonical, zeros)
+    set record to {
+        opcode: 1,
+        sender_mac: mac_s,
+        sender_ip: ip_s,
+        target_mac: mac_t,
+        target_ip: ip_t,
+        raw: padded_raw,
+        padding: zeros,
+        padding_length: 1000
+    }
+    set view to net_arp_packet._npa_capped_keys(record)
+    expect view is nothing to be no
+    expect net_arp_packet._npa_drc_check(record, canonical, yes) to be yes
+
+    set low to net_arp_packet._npa_drc_check_view_budget(view, canonical, yes, {remaining: 100, exceeded: no})
+    expect low.ok to be no
+    expect low.budget.exceeded to be yes
+    set ok to net_arp_packet._npa_drc_check_view_budget(view, canonical, yes, {remaining: 100000, exceeded: no})
+    expect ok.ok to be yes
+    expect ok.budget.exceeded to be no
+    expect ok.budget.remaining < 100000 to be yes
+
+    // A text raw field pays UTF-8 decode/validation through the same budget.
+    set text to ""
+    set index to 0
+    while index < 1000
+        set text to text + "a"
+        set index to index + 1
+    end
+    set text_record to {
+        opcode: 1,
+        sender_mac: mac_s,
+        sender_ip: ip_s,
+        target_mac: mac_t,
+        target_ip: ip_t,
+        raw: text
+    }
+    set text_view to net_arp_packet._npa_capped_keys(text_record)
+    set text_low to net_arp_packet._npa_drc_check_view_budget(text_view, canonical, no, {remaining: 100, exceeded: no})
+    expect text_low.ok to be no
+    expect text_low.budget.exceeded to be yes
+end
+
+test "slice55 same-value comparison shares admission, key-byte, lookup and recursion budgets"
+    import net_arp_packet
+    // Two tiny records cost roughly 200 admission units each; a budget below
+    // that must fail closed rather than opening fresh per-record budgets.
+    set tiny_left to {opcode: 1}
+    set tiny_right to {opcode: 1}
+    set tiny_outer to {a: tiny_left, b: tiny_right}
+    set tiny_view to net_arp_packet._npa_capped_keys(tiny_outer)
+    set caught_admission to no
+    try
+        net_arp_packet._npa_field_any_view_budget_c(tiny_view, ["a", "b"], nothing, nothing, {remaining: 300, exceeded: no})
+    catch admission_budget_error
+        set caught_admission to yes
+    end
+    expect caught_admission to be yes
+
+    // Long admitted keys consume more of the shared comparison budget than
+    // short admitted keys for identical field counts and values.
+    set short_left to {opcode: 1, payload: [1, 2, 3]}
+    set short_right to {opcode: 1, payload: [1, 2, 3]}
+    set long_left to {destination_mac_text: [1, 2, 3], target_protocol_address: [1, 2, 3]}
+    set long_right to {destination_mac_text: [1, 2, 3], target_protocol_address: [1, 2, 3]}
+    set short_outer to {a: short_left, b: short_right}
+    set long_outer to {a: long_left, b: long_right}
+    set short_view to net_arp_packet._npa_capped_keys(short_outer)
+    set long_view to net_arp_packet._npa_capped_keys(long_outer)
+    set short_state to net_arp_packet._npa_field_any_view_budget_c(short_view, ["a", "b"], nothing, nothing, {remaining: 100000, exceeded: no})
+    expect short_state.budget.exceeded to be no
+    set long_state to net_arp_packet._npa_field_any_view_budget_c(long_view, ["a", "b"], nothing, nothing, {remaining: 100000, exceeded: no})
+    expect long_state.budget.exceeded to be no
+    set short_cost to 100000 - short_state.budget.remaining
+    set long_cost to 100000 - long_state.budget.remaining
+    expect long_cost - short_cost >= 60 to be yes
+
+    // Quadratically growing key lookup work is charged as field count grows.
+    set two_names to ["opcode", "payload"]
+    set two_values to [1, 2]
+    set many_names to ["opcode", "payload"]
+    set many_values to [1, 2]
+    set index to 0
+    while index < 60
+        set many_names to push(many_names, "f" + to_text(index))
+        set many_values to push(many_values, index)
+        set index to index + 1
+    end
+    set two_record to collections.namedtuple(two_names, two_values)
+    set many_record to collections.namedtuple(many_names, many_values)
+    set two_outer to {a: two_record, b: two_record}
+    set many_outer to {a: many_record, b: many_record}
+    set two_view to net_arp_packet._npa_capped_keys(two_outer)
+    set many_view to net_arp_packet._npa_capped_keys(many_outer)
+    set two_state to net_arp_packet._npa_field_any_view_budget_c(two_view, ["a", "b"], nothing, nothing, {remaining: 100000, exceeded: no})
+    set many_state to net_arp_packet._npa_field_any_view_budget_c(many_view, ["a", "b"], nothing, nothing, {remaining: 100000, exceeded: no})
+    expect two_state.budget.exceeded to be no
+    expect many_state.budget.exceeded to be no
+    expect (100000 - many_state.budget.remaining) - (100000 - two_state.budget.remaining) >= 3000 to be yes
+
+    // Nested record/list recursion adopts the returned budget and fails when
+    // the single shared cap is one unit short of the full comparison cost.
+    set nested_left to {arp: {opcode: 1, payload: [1, 2, 3, 4]}, target_ip: [10, 0, 0, 1]}
+    set nested_right to {arp: {opcode: 1, payload: [1, 2, 3, 4]}, target_ip: [10, 0, 0, 1]}
+    set nested_outer to {a: nested_left, b: nested_right}
+    set nested_view to net_arp_packet._npa_capped_keys(nested_outer)
+    set full_state to net_arp_packet._npa_field_any_view_budget_c(nested_view, ["a", "b"], nothing, nothing, {remaining: 100000, exceeded: no})
+    expect full_state.budget.exceeded to be no
+    set full_cost to 100000 - full_state.budget.remaining
+    set caught_nested to no
+    try
+        net_arp_packet._npa_field_any_view_budget_c(nested_view, ["a", "b"], nothing, nothing, {remaining: full_cost - 1, exceeded: no})
+    catch nested_budget_error
+        set caught_nested to yes
+    end
+    expect caught_nested to be yes
+    expect net_arp_packet._npa_same_value(nested_left, nested_right) to be yes
+end

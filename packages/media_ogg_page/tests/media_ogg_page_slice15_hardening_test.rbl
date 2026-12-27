@@ -1,0 +1,463 @@
+// Slice-15 hardening: additional edge and failure coverage for every exported
+// public function, including UTF-8 text lacing, zero-segment pages, CRC-skip
+// offsets, structurally invalid OggS pages with recomputed checksums,
+// interleaved serials, and incremental stream state boundaries.
+
+test "parse_page_header accepts a zero-segment page and rejects empty or trailing input"
+    import media_ogg_page to P
+    set page to P.build_page({body: [], segments: [], serial: 1, sequence: 2})
+    expect length(page) to be 27
+    set header to P.parse_page_header(page)
+    expect header.ok to be yes
+    expect header.crc_ok to be yes
+    expect header.segment_count to be 0
+    expect header.segments to be []
+    expect header.body_length to be 0
+    expect header.body to be []
+    expect header.header_size to be 27
+    expect header.next to be 27
+    set trailing to []
+    for each byte in page
+        append("trailing", byte)
+    end
+    append("trailing", 0)
+    set trailing_header to P.parse_page_header(trailing)
+    expect trailing_header.ok to be no
+    expect trailing_header.error_code to be "trailing_data"
+    expect trailing_header.expected_size to be 27
+    expect trailing_header.actual_size to be 28
+    set empty_header to P.parse_page_header([])
+    expect empty_header.ok to be no
+    expect empty_header.error_code to be "truncated_header"
+    set no_verify to P.parse_page_header(page, no)
+    expect no_verify.ok to be yes
+    expect no_verify.crc_ok to be no
+end
+
+test "parse_page decodes a CRC-skipped page at a padded offset and rejects bad decimal offsets"
+    import media_ogg_page to P
+    set page to P.build_page({body: [1, 2, 3], segments: [3], serial: 5, sequence: 4})
+    set padded to [9, 9]
+    for each byte in page
+        append("padded", byte)
+    end
+    set parsed to P.parse_page(padded, 2, no)
+    expect parsed.ok to be yes
+    expect parsed.offset to be 2
+    expect parsed.sequence to be 4
+    expect parsed.body to be [1, 2, 3]
+    expect parsed.crc_ok to be no
+    expect parsed.next to be 2 + length(page)
+    set decimal_at to P.parse_page(padded, decimal.from_text("2"), no)
+    expect decimal_at.ok to be yes
+    expect decimal_at.offset to be 2
+    set misaligned to P.parse_page(padded, 0, no)
+    expect misaligned.ok to be no
+    expect misaligned.error_code to be "bad_capture"
+    set negative_text to P.parse_page(padded, "-1", no)
+    expect negative_text.ok to be no
+    expect negative_text.error_code to be "bad_offset"
+    set fractional_text to P.parse_page(padded, "2.0", no)
+    expect fractional_text.ok to be no
+    expect fractional_text.error_code to be "bad_offset"
+    set exponent_text to P.parse_page(padded, "2e0", no)
+    expect exponent_text.ok to be no
+    expect exponent_text.error_code to be "bad_offset"
+end
+
+test "build_page handles empty and multibyte text bodies and equal aliases"
+    import media_ogg_page to P
+    set empty to P.build_page({body: "", segments: [0], serial: 3, sequence: 8})
+    expect length(empty) to be 28
+    expect P.validate_crc(empty) to be yes
+    set empty_header to P.parse_page_header(empty)
+    expect empty_header.ok to be yes
+    expect empty_header.body_length to be 0
+    expect empty_header.segments to be [0]
+    expect empty_header.ends_packet to be yes
+    set utf8 to P.build_page({body: "é", segments: [2], serial: 4, sequence: 9})
+    expect length(utf8) to be 30
+    set utf8_header to P.parse_page_header(utf8)
+    expect utf8_header.ok to be yes
+    expect utf8_header.body_length to be 2
+    expect utf8_header.body to be [195, 169]
+    set equal_aliases to P.build_page({body: "", data: [], payload: "", serial: 1, serial_number: "1"})
+    expect P.validate_crc(equal_aliases) to be yes
+    set equal_bytes to P.build_page({body: "é", data: [195, 169], serial: 1, sequence: 0})
+    expect P.validate_crc(equal_bytes) to be yes
+    set caught to no
+    try
+        P.build_page({body: "é", segments: [1], serial: 1})
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "compute_crc32 auto-zeroing ignores structurally invalid OggS pages"
+    import media_ogg_page to P
+    set page to P.build_page({body: [1, 2, 3], segments: [3], serial: 6, sequence: 1})
+    set reserved to []
+    set index to 0
+    while index < length(page)
+        if index is 5 then
+            append("reserved", 8)
+        else
+            append("reserved", page[index])
+        end
+        set index to index + 1
+    end
+    expect P.compute_crc32(reserved) to be P.compute_crc32(reserved, no)
+    expect P.compute_crc32(reserved, yes) is P.compute_crc32(reserved, no) to be no
+    set trailing to []
+    for each byte in page
+        append("trailing", byte)
+    end
+    append("trailing", 1)
+    expect P.compute_crc32(trailing) to be P.compute_crc32(trailing, no)
+    expect P.compute_crc32(trailing, yes) is P.compute_crc32(trailing, no) to be no
+    expect P.compute_crc32([], no) to be 0
+    expect P.compute_crc32("", yes) to be 0
+end
+
+test "validate_crc rejects valid-CRC pages with reserved header bits or wrong version"
+    import media_ogg_page to P
+    set page to P.build_page({body: [1, 2], segments: [2], serial: 7, sequence: 0})
+    set reserved to []
+    set index to 0
+    while index < length(page)
+        if index is 5 then
+            append("reserved", 8)
+        else
+            append("reserved", page[index])
+        end
+        set index to index + 1
+    end
+    set rc to P.compute_crc32(reserved, yes)
+    set reserved_fixed to []
+    set index to 0
+    while index < length(reserved)
+        if index is 22 then
+            append("reserved_fixed", rc % 256)
+        else if index is 23 then
+            append("reserved_fixed", math.floor(rc / 256) % 256)
+        else if index is 24 then
+            append("reserved_fixed", math.floor(rc / 65536) % 256)
+        else if index is 25 then
+            append("reserved_fixed", math.floor(rc / 16777216) % 256)
+        else
+            append("reserved_fixed", reserved[index])
+        end
+        set index to index + 1
+    end
+    expect P.validate_crc(page) to be yes
+    expect P.validate_crc(reserved_fixed) to be no
+    expect P.is_ogg_page(reserved_fixed) to be no
+    set reserved_header to P.parse_page_header(reserved_fixed)
+    expect reserved_header.ok to be no
+    expect reserved_header.error_code to be "bad_header_type"
+    set versioned to []
+    set index to 0
+    while index < length(page)
+        if index is 4 then
+            append("versioned", 1)
+        else
+            append("versioned", page[index])
+        end
+        set index to index + 1
+    end
+    set vc to P.compute_crc32(versioned, yes)
+    set version_fixed to []
+    set index to 0
+    while index < length(versioned)
+        if index is 22 then
+            append("version_fixed", vc % 256)
+        else if index is 23 then
+            append("version_fixed", math.floor(vc / 256) % 256)
+        else if index is 24 then
+            append("version_fixed", math.floor(vc / 65536) % 256)
+        else if index is 25 then
+            append("version_fixed", math.floor(vc / 16777216) % 256)
+        else
+            append("version_fixed", versioned[index])
+        end
+        set index to index + 1
+    end
+    expect P.validate_crc(version_fixed) to be no
+    expect P.validate_crc(version_fixed, yes) to be no
+    set version_header to P.parse_page_header(version_fixed)
+    expect version_header.ok to be no
+    expect version_header.error_code to be "bad_version"
+end
+
+test "validate_crc_chunks and validate_single_page handle empty chunks and single-page boundaries"
+    import media_ogg_page to P
+    set first to P.build_page({body: [1, 2], segments: [2], serial: 7, sequence: 0})
+    set second to P.build_page({body: [3], segments: [1], serial: 7, sequence: 1})
+    set stream to []
+    for each byte in first
+        append("stream", byte)
+    end
+    for each byte in second
+        append("stream", byte)
+    end
+    expect P.validate_single_page(first) to be yes
+    expect P.validate_single_page(stream) to be no
+    expect P.validate_single_page([]) to be no
+    expect P.validate_crc_chunks(["", first, [], ""], yes) to be yes
+    expect P.validate_crc_chunks(["", []], yes) to be no
+    expect P.validate_crc_chunks([first, second], yes) to be no
+    expect P.validate_crc_chunks([stream], yes) to be no
+    set caught to no
+    try
+        P.validate_single_page(nothing)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught_flag to no
+    try
+        P.validate_crc_chunks([first], "yes")
+    catch error of Runtime
+        set caught_flag to yes
+    end
+    expect caught_flag to be yes
+end
+
+test "validate_stream supports interleaved serials and alias validators"
+    import media_ogg_page to P
+    set a0 to P.build_page({body: [1, 2], segments: [2], bos: yes, sequence: 0, serial: 100})
+    set b0 to P.build_page({body: [3], segments: [1], bos: yes, eos: yes, sequence: 0, serial: 200})
+    set a1 to P.build_page({body: [4], segments: [1], eos: yes, sequence: 1, serial: 100})
+    set stream to []
+    for each byte in a0
+        append("stream", byte)
+    end
+    for each byte in b0
+        append("stream", byte)
+    end
+    for each byte in a1
+        append("stream", byte)
+    end
+    expect P.validate_stream(stream) to be yes
+    expect P.validate_stream([a0, b0]) to be no
+    expect P.validate_stream([a0, b0], {require_eos: no}) to be yes
+    expect P.validate_stream_invariants(stream) to be yes
+    expect P.validate_stream_invariants([a0, b0], {require_eos: no}) to be yes
+    set bad_sequence to P.build_page({body: [5], segments: [1], eos: yes, sequence: 3, serial: 100})
+    set bad_stream to []
+    for each byte in a0
+        append("bad_stream", byte)
+    end
+    for each byte in bad_sequence
+        append("bad_stream", byte)
+    end
+    expect P.validate_stream_invariants(bad_stream) to be no
+    expect P.validate_page_stream(stream) to be yes
+    expect P.validate_page_stream(bad_stream) to be no
+    expect P.validate_page_stream([a0, b0], {require_eos: no}) to be yes
+    set caught to no
+    try
+        P.validate_page_stream(stream, {bogus: yes})
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "validate_stream_chunks handles interleaved chunks, empties, and open streams"
+    import media_ogg_page to P
+    set a0 to P.build_page({body: [1, 2], segments: [2], bos: yes, sequence: 0, serial: 101})
+    set b0 to P.build_page({body: [3], segments: [1], bos: yes, eos: yes, sequence: 0, serial: 202})
+    set a1 to P.build_page({body: [4], segments: [1], eos: yes, sequence: 1, serial: 101})
+    expect P.validate_stream_chunks(["", a0, [], b0, "", a1, ""]) to be yes
+    expect P.validate_stream_chunks([a0], {require_eos: no}) to be yes
+    expect P.validate_stream_chunks([a0]) to be no
+    set poisoned to []
+    for each byte in a1
+        append("poisoned", byte)
+    end
+    set index to length(poisoned) - 1
+    set poisoned_tail to []
+    set cursor to 0
+    while cursor < index
+        append("poisoned_tail", poisoned[cursor])
+        set cursor to cursor + 1
+    end
+    append("poisoned_tail", 9)
+    expect P.validate_stream_chunks([a0, b0, poisoned_tail]) to be no
+    set caught to no
+    try
+        P.validate_stream_chunks([a0], {require_eos: "no"})
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "stream_state_init returns independent empty states"
+    import media_ogg_page to P
+    set s1 to P.stream_state_init()
+    set s2 to P.stream_state_init()
+    expect s1.serials to be []
+    expect s2.serials to be []
+    set page to P.build_page({body: [1], segments: [1], bos: yes, eos: yes, sequence: 0, serial: 7})
+    set r1 to P.stream_state_step(s1, page, nothing)
+    expect r1.ok to be yes
+    expect length(r1.state.serials) to be 1
+    expect length(s1.serials) to be 0
+    expect length(s2.serials) to be 0
+    expect P.stream_state_finish(s1, nothing) to be no
+end
+
+test "stream_state_step accepts empty chunks and rejects invalid options"
+    import media_ogg_page to P
+    set page to P.build_page({body: [1, 2], segments: [2], bos: yes, eos: yes, sequence: 0, serial: 8})
+    set empty_step to P.stream_state_step(P.stream_state_init(), "", nothing)
+    expect empty_step.ok to be yes
+    expect empty_step.state.serials to be []
+    expect empty_step.pending.buf to be []
+    expect P.stream_state_finish(empty_step.state, empty_step.pending) to be no
+    set next_step to P.stream_state_step(empty_step.state, "Bad!", empty_step.pending)
+    expect next_step.ok to be no
+    expect length(next_step.pending.buf) to be 0
+    set caught_chunk to no
+    try
+        P.stream_state_step(empty_step.state, [page], empty_step.pending)
+    catch error of Runtime
+        set caught_chunk to yes
+    end
+    expect caught_chunk to be yes
+    set final_step to P.stream_state_step(empty_step.state, page, empty_step.pending)
+    expect final_step.ok to be yes
+    expect P.stream_state_finish(final_step.state, final_step.pending) to be yes
+    set caught to no
+    try
+        P.stream_state_step(empty_step.state, page, nothing, {strict_granule: "yes"})
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "stream_state_finish requires completion and rejects partial pending headers"
+    import media_ogg_page to P
+    set open_page to P.build_page({body: [1, 2], segments: [2], bos: yes, sequence: 0, serial: 9})
+    set closed_page to P.build_page({body: [3], segments: [1], eos: yes, sequence: 1, serial: 9})
+    set r1 to P.stream_state_step(P.stream_state_init(), open_page, nothing)
+    expect r1.ok to be yes
+    expect P.stream_state_finish(r1.state, r1.pending) to be no
+    expect P.stream_state_finish(r1.state, r1.pending, {require_eos: no}) to be yes
+    set prefix to []
+    set index to 0
+    while index < 10
+        append("prefix", closed_page[index])
+        set index to index + 1
+    end
+    set partial to P.stream_state_step(r1.state, prefix, r1.pending)
+    expect partial.ok to be yes
+    expect length(partial.pending.buf) to be 10
+    expect P.stream_state_finish(partial.state, partial.pending, {require_eos: no}) to be no
+    set rest to []
+    set index to 10
+    while index < length(closed_page)
+        append("rest", closed_page[index])
+        set index to index + 1
+    end
+    set finished to P.stream_state_step(partial.state, rest, partial.pending)
+    expect finished.ok to be yes
+    expect P.stream_state_finish(finished.state, finished.pending) to be yes
+end
+
+test "lacing_segments measures UTF-8 bytes and handles zero and open lacing tables"
+    import media_ogg_page to P
+    set utf8 to P.lacing_segments("é", no)
+    expect utf8.count to be 2
+    expect utf8.segments to be [195, 169]
+    expect utf8.body_length to be 364
+    expect utf8.packet_count to be 2
+    expect utf8.ends_packet to be yes
+    expect utf8.continued to be no
+    expect utf8.lacing_has_255 to be no
+    set zeros to P.lacing_segments([0, 0, 0], no)
+    expect zeros.count to be 3
+    expect zeros.body_length to be 0
+    expect zeros.packet_count to be 3
+    expect zeros.ends_packet to be yes
+    expect zeros.last to be 0
+    set open to P.lacing_segments([255], no)
+    expect open.count to be 1
+    expect open.packet_count to be 0
+    expect open.ends_packet to be no
+    expect open.cont_count to be 1
+    expect open.continued_segments to be [0]
+    expect open.has_continuation to be yes
+    set caught to no
+    try
+        P.lacing_segments([1], "bogus")
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "page_lacing handles zero-segment pages and rejects non-page inputs"
+    import media_ogg_page to P
+    set page to P.build_page({body: [], segments: [], serial: 11, sequence: 0})
+    set info to P.page_lacing(page)
+    expect info.from_page to be yes
+    expect info.count to be 0
+    expect info.segment_count to be 0
+    expect info.segments to be []
+    expect info.body_length to be 0
+    expect info.ends_packet to be no
+    expect info.last to be nothing
+    set caught_empty to no
+    try
+        P.page_lacing([])
+    catch error of Runtime
+        set caught_empty to yes
+    end
+    expect caught_empty to be yes
+    set caught_short to no
+    try
+        P.page_lacing("OggS")
+    catch error of Runtime
+        set caught_short to yes
+    end
+    expect caught_short to be yes
+    set valid to P.build_page({body: [7, 8], segments: [2], serial: 12, sequence: 1})
+    expect P.page_lacing(valid).body_length to be 2
+end
+
+test "is_ogg_page is total and requires exactly one CRC-valid page"
+    import media_ogg_page to P
+    set page to P.build_page({body: [1, 2, 3], segments: [3], serial: 13, sequence: 0})
+    expect P.is_ogg_page(page) to be yes
+    set flipped to []
+    set index to 0
+    while index < length(page)
+        if index is length(page) - 1 then
+            append("flipped", 9)
+        else
+            append("flipped", page[index])
+        end
+        set index to index + 1
+    end
+    expect P.is_ogg_page(flipped) to be no
+    set doubled to []
+    for each byte in page
+        append("doubled", byte)
+    end
+    for each byte in page
+        append("doubled", byte)
+    end
+    expect P.is_ogg_page(doubled) to be no
+    expect P.is_ogg_page([]) to be no
+    expect P.is_ogg_page("") to be no
+    expect P.is_ogg_page("OggS") to be no
+    expect P.is_ogg_page(nothing) to be no
+    expect P.is_ogg_page(yes) to be no
+    expect P.is_ogg_page(decimal.from_text("1")) to be no
+    expect P.is_ogg_page({body: [1]}) to be no
+end

@@ -1,0 +1,279 @@
+// Review slice 8 hardening:
+// 1. Sticky/forked-RNG resistance: per-call counter/clock context mixing plus
+//    fail-closed repeated-output detection in the nonce generator.
+// 2. HMAC helper rejects non-byte elements instead of hashing garbage.
+// 3. Tracker state survives post-registration encryption errors.
+// 4. Foreign-key entries are authenticated when their owning key is supplied.
+// 5. UTF-8 measurement failures are caught and converted to typed errors.
+// 6. Measurement reports true lengths instead of fabricated work_cap + 1.
+
+test "nonce generator uses caller-threaded state with bounded history and fails closed on repeats"
+    import crypto_chacha20_poly1305 to C
+    set base to C._cp_nonce_raw_from_os_random()
+    set gen0 to C.chacha20_poly1305_nonce_generator()
+    expect gen0.kind to be "chacha20_poly1305_nonce_generator"
+    expect gen0.version to be 1
+    expect gen0.counter to be 0
+    expect gen0.history to be []
+    // Pure explicit-state transitions never mutate the input state.
+    set first to C._cp_nonce_generator_step(gen0, base, "unit-test-context-a")
+    expect first.ok to be yes
+    expect length(first.nonce) to be 12
+    expect first.generator.counter to be 1
+    expect length(first.generator.history) to be 1
+    expect gen0.counter to be 0
+    expect gen0.history to be []
+    // Identical input base entropy with different context must differ.
+    set second to C._cp_nonce_generator_step(first.generator, base, "unit-test-context-b")
+    expect second.ok to be yes
+    expect second.nonce is not first.nonce to be yes
+    expect second.generator.counter to be 2
+    expect length(second.generator.history) to be 2
+    // Unauthenticated/forged state (including a rollback edit of counter or
+    // history with a stale MAC) fails closed before any step work.
+    set forged_history_state to {kind: gen0.kind, version: gen0.version, counter: 1, history: [hex.encode(second.nonce), hex.encode(first.nonce)], mac: gen0.mac}
+    set forged_result to C._cp_nonce_generator_step(forged_history_state, base, "unit-test-context-b")
+    expect forged_result.ok to be no
+    expect forged_result.error_code to be "invalid_generator_state"
+    expect contains(forged_result.error, "malformed") to be yes
+    expect contains(keys(forged_result), "nonce") to be no
+    set unauth_state to {kind: gen0.kind, version: gen0.version, counter: 1, history: [hex.encode(first.nonce)]}
+    expect C._cp_nonce_generator_step(unauth_state, base, "ctx").error_code to be "invalid_generator_state"
+    set rollback_state to {kind: gen0.kind, version: gen0.version, counter: 0, history: [], mac: first.generator.mac}
+    expect C._cp_nonce_generator_step(rollback_state, base, "ctx").error_code to be "invalid_generator_state"
+    set tampered_mac_state to {kind: gen0.kind, version: gen0.version, counter: first.generator.counter, history: first.generator.history, mac: gen0.mac}
+    expect C.chacha20_poly1305_generate_nonce_with_state(tampered_mac_state).error_code to be "invalid_generator_state"
+    // Malformed/raw unauthenticated base provenance, malformed context and
+    // malformed state fail typed, never raw.
+    expect C._cp_nonce_generator_step(gen0, [1, 2], "ctx").error_code to be "random_source_failed"
+    expect C._cp_nonce_generator_step(gen0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], "ctx").error_code to be "random_source_failed"
+    expect C._cp_nonce_generator_step(gen0, [300, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], "ctx").error_code to be "random_source_failed"
+    expect C._cp_nonce_generator_step(gen0, base, 5).error_code to be "random_source_failed"
+    set bad_states to [
+        {},
+        {kind: gen0.kind, version: 99, counter: 0, history: [], mac: gen0.mac},
+        {kind: gen0.kind, version: gen0.version, counter: -1, history: [], mac: gen0.mac},
+        {kind: gen0.kind, version: gen0.version, counter: 0, history: ["not-canonical-hex"], mac: gen0.mac},
+        {kind: gen0.kind, version: gen0.version, counter: 0, history: [hex.encode(base.nonce), hex.encode(base.nonce)], mac: gen0.mac},
+        {kind: gen0.kind, version: gen0.version, counter: 0, history: []},
+        {kind: gen0.kind, version: gen0.version, counter: 0, history: [], mac: "not-a-mac"}
+    ]
+    set index to 0
+    while index < length(bad_states)
+        set current_bad to bad_states[index]
+        set rejected_state to C.chacha20_poly1305_generate_nonce_with_state(current_bad)
+        expect rejected_state.ok to be no
+        expect rejected_state.error_code to be "invalid_generator_state"
+        expect rejected_state.nonce to be []
+        expect rejected_state.generator to be current_bad
+        set index to index + 1
+    end
+    // Context length is bounded before concatenation or hashing.
+    set max_context_text to ""
+    set index to 0
+    while index < 200
+        set max_context_text to max_context_text + "x"
+        set index to index + 1
+    end
+    set at_context to C._cp_nonce_generator_step(gen0, base, max_context_text)
+    expect at_context.ok to be yes
+    set over_context to ""
+    set index to 0
+    while index < 257
+        set over_context to over_context + "y"
+        set index to index + 1
+    end
+    set over_context_result to C._cp_nonce_generator_step(gen0, base, over_context)
+    expect over_context_result.ok to be no
+    expect over_context_result.error_code to be "random_source_failed"
+    expect contains(over_context_result.error, "context") to be yes
+    expect contains(keys(over_context_result), "nonce") to be no
+    // Live stateful generator remains distinct and threads history forward.
+    set live_gen to C.chacha20_poly1305_nonce_generator()
+    set seen to []
+    set index to 0
+    while index < 16
+        set live_result to C.chacha20_poly1305_generate_nonce_with_state(live_gen)
+        expect live_result.ok to be yes
+        expect length(live_result.nonce) to be 12
+        expect contains(seen, hex.encode(live_result.nonce)) to be no
+        set seen to push(seen, hex.encode(live_result.nonce))
+        expect live_result.generator.counter to be index + 1
+        expect length(live_result.generator.history) to be index + 1
+        set live_gen to live_result.generator
+        set index to index + 1
+    end
+    // Legacy stateless export remains functional and distinct across calls.
+    set seen_stateless to []
+    set index to 0
+    while index < 16
+        set live to C.chacha20_poly1305_generate_nonce()
+        expect length(live) to be 12
+        expect contains(seen_stateless, hex.encode(live)) to be no
+        set seen_stateless to push(seen_stateless, hex.encode(live))
+        set index to index + 1
+    end
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.nonce_policy.generator_counter_mixing to be yes
+    expect profile.nonce_policy.generator_repeat_output_fails_closed to be yes
+    expect profile.nonce_policy.generator_fork_detection_out_of_scope to be yes
+    expect contains(profile.nonce_policy.generator_source, "counter") to be yes
+    expect profile.nonce_policy.generator_global_mutable_state to be no
+    expect profile.nonce_policy.generator_mutable_finalize_seam_exported to be no
+    expect profile.nonce_policy.generator_repeat_history_max to be 256
+    expect profile.nonce_policy.generator_state_authenticated to be yes
+    expect profile.nonce_policy.generator_state_forgery_rejected to be yes
+    expect profile.nonce_policy.generator_state_rollback_requires_trusted_atomic_store to be yes
+end
+
+test "HMAC helper rejects non-byte elements in key and message"
+    import crypto_chacha20_poly1305 to C
+    set valid_key to [1, 2, 3]
+    set valid_msg to [4, 5, 6]
+    expect C._cp_hmac_sha256_hex(valid_key, valid_msg, C.chacha20_poly1305_non_production_acknowledgment()) is not "" to be yes
+    set bad_values to [[999], [-1], [1.5], ["1"], [nothing], [[1]], [1, 300, 2]]
+    set index to 0
+    while index < length(bad_values)
+        set bad to bad_values[index]
+        expect C._cp_hmac_sha256_hex(bad, valid_msg, C.chacha20_poly1305_non_production_acknowledgment()) to be ""
+        expect C._cp_hmac_sha256_hex(valid_key, bad, C.chacha20_poly1305_non_production_acknowledgment()) to be ""
+        expect C._cp_hmac_sha256_hex(chain(valid_key, bad), valid_msg, C.chacha20_poly1305_non_production_acknowledgment()) to be ""
+        set index to index + 1
+    end
+    // Long key path also rejects malformed byte content before hashing.
+    set long_bad to []
+    set index to 0
+    while index < 64
+        set long_bad to push(long_bad, 1)
+        set index to index + 1
+    end
+    set long_bad to push(long_bad, 300)
+    expect C._cp_hmac_sha256_hex(long_bad, valid_msg, C.chacha20_poly1305_non_production_acknowledgment()) to be ""
+    // Explicit key/message byte caps fail closed before probe/copy work.
+    set over_key to []
+    set index to 0
+    while index < 1025
+        set over_key to push(over_key, 1)
+        set index to index + 1
+    end
+    expect C._cp_hmac_sha256_hex(over_key, valid_msg, C.chacha20_poly1305_non_production_acknowledgment()) to be ""
+    set over_message to []
+    set index to 0
+    while index < 65537
+        set over_message to push(over_message, 1)
+        set index to index + 1
+    end
+    expect C._cp_hmac_sha256_hex(valid_key, over_message, C.chacha20_poly1305_non_production_acknowledgment()) to be ""
+end
+
+test "post-registration encryption failures preserve consumed-nonce tracker state"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set tracker0 to C.chacha20_poly1305_nonce_tracker()
+    set failed to C.chacha20_poly1305_tracked_encrypt_result(tracker0, key, nonce, [999], [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect failed.ok to be no
+    expect failed.error_code to be "invalid_data"
+    expect failed.ciphertext to be []
+    expect failed.tag to be []
+    // The tracker was registered before core encryption failed and must be
+    // returned rather than discarded as an empty tracker.
+    expect is_record(failed.tracker) to be yes
+    expect length(failed.tracker.entries) to be 1
+    expect failed.tracker.entries[0].nonce to be hex.encode(nonce)
+    // Reusing the nonce against the preserved tracker is rejected.
+    set replay to C.chacha20_poly1305_tracked_encrypt_result(failed.tracker, key, nonce, "ok", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect replay.ok to be no
+    expect replay.error_code to be "nonce_reuse"
+    // Seal path preserves the same consumed-nonce tracker state.
+    set seal_failed to C.chacha20_poly1305_tracked_seal_result(tracker0, key, nonce, [999], [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect seal_failed.ok to be no
+    expect seal_failed.error_code to be "invalid_data"
+    expect length(seal_failed.tracker.entries) to be 1
+    expect C.chacha20_poly1305_tracked_seal_result(seal_failed.tracker, key, nonce, "ok", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+    // Unique-seal post-registration failures preserve the consumed-nonce
+    // tracker state and reject replay of that minted nonce.
+    set unique_failed to C.chacha20_poly1305_tracked_seal_unique(tracker0, key, [999], [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect unique_failed.ok to be no
+    expect unique_failed.error_code to be "invalid_data"
+    expect unique_failed.sealed to be []
+    expect is_record(unique_failed.tracker) to be yes
+    expect length(unique_failed.tracker.entries) to be 1
+    set unique_nonce_hex to unique_failed.tracker.entries[0].nonce
+    set unique_nonce to hex.decode(unique_nonce_hex)
+    expect C.chacha20_poly1305_tracked_seal(unique_failed.tracker, key, unique_nonce, "x", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+    expect C.chacha20_poly1305_tracked_seal_unique(unique_failed.tracker, key, [999], [], C.chacha20_poly1305_non_production_acknowledgment()).tracker.entries[0].nonce to be unique_nonce_hex
+    // Pre-registration failures echo the caller's tracker unchanged instead
+    // of returning an empty fail-open tracker. A malformed tracker is echoed
+    // verbatim; a valid tracker with a bad key retains its consumed entries.
+    set malformed_tracker to {kind: tracker0.kind, version: tracker0.version, entries: [nothing]}
+    expect C.chacha20_poly1305_tracked_encrypt_result(malformed_tracker, key, nonce, "x", [], C.chacha20_poly1305_non_production_acknowledgment()).tracker to be malformed_tracker
+    expect C.chacha20_poly1305_tracked_seal_result(malformed_tracker, key, nonce, "x", [], C.chacha20_poly1305_non_production_acknowledgment()).tracker to be malformed_tracker
+    expect C.chacha20_poly1305_tracked_seal_unique(malformed_tracker, key, "x", [], C.chacha20_poly1305_non_production_acknowledgment()).tracker to be malformed_tracker
+    set bad_key_failed to C.chacha20_poly1305_tracked_encrypt_result(failed.tracker, [1, 2], nonce, "x", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect bad_key_failed.error_code to be "invalid_key"
+    expect bad_key_failed.tracker to be failed.tracker
+    expect C.chacha20_poly1305_tracked_encrypt_result(failed.tracker, key, nonce, "ok", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.nonce_policy.tracker_post_registration_error_preserves_tracker_state to be yes
+end
+
+test "foreign-key tracker entries are authenticated when owning key is supplied"
+    import crypto_chacha20_poly1305 to C
+    set key_a to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set key_b to hex.decode("1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set seeded_a to C.chacha20_poly1305_tracked_seal(C.chacha20_poly1305_nonce_tracker(), key_a, nonce, "a", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect seeded_a.ok to be yes
+    // Add key B entry to tracker containing key A entry.
+    set two_keys to C.chacha20_poly1305_tracked_seal(seeded_a.tracker, key_b, nonce, "b", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect two_keys.ok to be yes
+    expect length(two_keys.tracker.entries) to be 2
+    // When key A is supplied later, its foreign entry is authenticated and
+    // replay is rejected with nonce_reuse.
+    expect C.chacha20_poly1305_tracked_seal(two_keys.tracker, key_a, nonce, "replay", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "nonce_reuse"
+    // A tampered entry belonging to the supplied key fails header/entry
+    // authentication (no exported re-authentication oracle can re-sign it).
+    set entry_a to two_keys.tracker.entries[0]
+    set bad_mac to "0000000000000000000000000000000000000000000000000000000000000000"
+    set tampered_entries to [{key_id: entry_a.key_id, nonce: entry_a.nonce, mac: bad_mac}, two_keys.tracker.entries[1]]
+    set tampered to {kind: two_keys.tracker.kind, version: two_keys.tracker.version, secret: two_keys.tracker.secret, entries: tampered_entries, mac: two_keys.tracker.mac}
+    expect C.chacha20_poly1305_tracked_seal(tampered, key_a, nonce, "x", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tracker"
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.nonce_policy.tracker_foreign_key_entries_authenticated_when_their_key_is_supplied to be yes
+    expect profile.nonce_policy.tracker_hmac_rejects_non_byte_values to be yes
+    expect profile.nonce_policy.tracker_header_authenticated to be yes
+    expect contains(profile.nonce_policy.tracker_threat_model, "trusted") to be yes
+end
+
+test "UTF-8 measurement wraps native regex failures and reports true lengths"
+    import crypto_chacha20_poly1305 to C
+    // Control, NUL, combining, ZWJ, astral, and replacement characters all
+    // measure exactly and match bytes.from_text.
+    set texts to ["", "abc", "a" + bytes.text([0]) + "b", "e\u0301", "\u200d", "😀", "aé€😀", bytes.text([239, 191, 189])]
+    set index to 0
+    while index < length(texts)
+        set value to texts[index]
+        expect C._cp_utf8_byte_length(value) to be length(bytes.from_text(value))
+        set index to index + 1
+    end
+    // Non-text remains a typed invalid_data error, never a raw failure.
+    expect C._cp_utf8_byte_length([1, 2]).error_code to be "invalid_data"
+    expect C._cp_utf8_byte_length({}).error_code to be "invalid_data"
+    // Over-work measurements preserve the true byte length instead of
+    // fabricating work_cap + 1.
+    set over_list to []
+    set index to 0
+    while index < 5000
+        set over_list to push(over_list, 0)
+        set index to index + 1
+    end
+    set measured_list to C._cp_measure_input(over_list, "data", "invalid_data", 65536, "too long", 4096, "too much work")
+    expect measured_list.ok to be yes
+    expect measured_list.over_work to be yes
+    expect measured_list.bytes to be 5000
+    set measured_text to C._cp_measure_input("😀😀", "data", "invalid_data", 100, "too long", 4, "too much work")
+    expect measured_text.ok to be yes
+    expect measured_text.over_work to be yes
+    expect measured_text.bytes to be 8
+end

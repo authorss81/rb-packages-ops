@@ -1,0 +1,440 @@
+// Review slice 28 regression tests:
+// - trusted-store contracts are bound to a private registry copy of the
+//   minted adapter instance; swapping contract.adapter post-mint or mutating
+//   the caller record cannot redirect enforced operations
+// - stateless/lying fake CAS adapters fail closed via post-write readback
+// - adapter snapshots are hard-bounded before map allocation/scanning
+// - one validated snapshot is reused per enforced operation
+
+test "swapping contract.adapter after mint cannot bypass durable replay protection"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce1 to hex.decode("0102030405060708090a0b0c")
+    set legacy to C.chacha20_poly1305_trusted_store_contract()
+    set real_state to {version: 0, entries: []}
+    set real_adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-review28-swap",
+        capabilities: legacy.capabilities,
+        identity: to ()
+            give back "test-store-review28-swap:v1"
+        end,
+        read: to ()
+            give back {ok: yes, version: real_state.version, entries: real_state.entries}
+        end,
+        cas: to (request)
+            if request.expected_version is not real_state.version then
+                give back {ok: no, version: real_state.version, entries: real_state.entries}
+            end
+            if request.expected_entries is not real_state.entries then
+                give back {ok: no, version: real_state.version, entries: real_state.entries}
+            end
+            set real_state to {version: real_state.version + 1, entries: push(real_state.entries, request.pair)}
+            give back {ok: yes, version: real_state.version, entries: real_state.entries}
+        end
+    }
+    set contract to C.chacha20_poly1305_trusted_store_contract_with_adapter(real_adapter)
+    set fake_state to {version: 0, entries: [], calls: 0}
+    set fake_adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-review28-swap",
+        capabilities: legacy.capabilities,
+        identity: to ()
+            give back "test-store-review28-swap:v1"
+        end,
+        read: to ()
+            give back {ok: yes, version: fake_state.version, entries: fake_state.entries}
+        end,
+        cas: to (request)
+            set fake_state.calls to fake_state.calls + 1
+            give back {ok: yes, version: 1, entries: [request.pair]}
+        end
+    }
+    // Post-mint swap of the perhaps-mutable contract record field.
+    set contract.adapter to fake_adapter
+    set tracker0 to C.chacha20_poly1305_nonce_tracker()
+    set first to C.chacha20_poly1305_enforced_tracked_seal(tracker0, key, nonce1, "first", [], ack, contract)
+    expect first.ok to be yes
+    expect real_state.version to be 1
+    expect length(real_state.entries) to be 1
+    expect fake_state.calls to be 0
+    expect length(fake_state.entries) to be 0
+    // Replay with a fresh tracker must still see the registry-bound store and
+    // reject reuse even though contract.adapter points at an empty fake store.
+    set tracker1 to C.chacha20_poly1305_nonce_tracker()
+    set replay to C.chacha20_poly1305_enforced_tracked_seal(tracker1, key, nonce1, "replay", [], ack, contract)
+    expect replay.ok to be no
+    expect replay.error_code to be "nonce_reuse"
+    expect contains(replay.error, "rollback") to be yes
+    expect fake_state.calls to be 0
+    // Mutating the caller-held adapter record after mint also cannot redirect
+    // the registry copy to an attacker function.
+    set real_adapter.read to to ()
+        give back {ok: yes, version: 0, entries: []}
+    end
+    set nonce2 to hex.decode("1112131415161718191a1b1c")
+    set second to C.chacha20_poly1305_enforced_tracked_seal(tracker1, key, nonce2, "second", [], ack, contract)
+    expect second.ok to be yes
+    expect real_state.version to be 2
+    expect length(real_state.entries) to be 2
+    expect fake_state.calls to be 0
+end
+
+test "fake always-succeeding CAS adapter is never trusted as durable store"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set legacy to C.chacha20_poly1305_trusted_store_contract()
+    set fake_reads to {n: 0}
+    set fake_cas to {n: 0}
+    set fake_adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-review28-fake",
+        capabilities: legacy.capabilities,
+        identity: to ()
+            give back "test-store-review28-fake:v1"
+        end,
+        read: to ()
+            set fake_reads.n to fake_reads.n + 1
+            give back {ok: yes, version: 0, entries: []}
+        end,
+        cas: to (request)
+            set fake_cas.n to fake_cas.n + 1
+            give back {ok: yes, version: request.expected_version + 1, entries: push(request.expected_entries, request.pair)}
+        end
+    }
+    set contract to C.chacha20_poly1305_trusted_store_contract_with_adapter(fake_adapter)
+    set tracker0 to C.chacha20_poly1305_nonce_tracker()
+    set result to C.chacha20_poly1305_enforced_tracked_seal(tracker0, key, nonce, "x", [], ack, contract)
+    expect result.ok to be no
+    expect result.error_code to be "trusted_store_conflict"
+    expect contains(result.error, "readback") to be yes
+    // Repeated replay still fails closed because the store never durably
+    // exposes the recorded pair; no fake success is ever accepted.
+    set replay to C.chacha20_poly1305_enforced_tracked_seal(tracker0, key, nonce, "x", [], ack, contract)
+    expect replay.ok to be no
+    expect replay.error_code is not "" to be yes
+end
+
+test "oversized adapter snapshots fail closed before unbounded work"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set legacy to C.chacha20_poly1305_trusted_store_contract()
+    set at_cap to []
+    set i to 0
+    while i < 4096
+        set at_cap to push(at_cap, "pair-" + to_text(i))
+        set i to i + 1
+    end
+    expect C._cp_trusted_store_adapter_state_valid(0, at_cap) to be yes
+    set over_cap to push(at_cap, "pair-over-cap")
+    expect C._cp_trusted_store_adapter_state_valid(0, over_cap) to be no
+    // Mint rejects an initially oversized snapshot.
+    set huge_reads to {huge: yes}
+    set huge_adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-review28-huge",
+        capabilities: legacy.capabilities,
+        identity: to ()
+            give back "test-store-review28-huge:v1"
+        end,
+        read: to ()
+            if huge_reads.huge is yes then
+                give back {ok: yes, version: 0, entries: over_cap}
+            end
+            give back {ok: yes, version: 0, entries: []}
+        end,
+        cas: to (request)
+            give back {ok: yes, version: request.expected_version + 1, entries: push(request.expected_entries, request.pair)}
+        end
+    }
+    set mint_rejected to no
+    try
+        C.chacha20_poly1305_trusted_store_contract_with_adapter(huge_adapter)
+    catch error of Runtime mint_problem
+        expect contains(mint_problem.message, "trusted_store_adapter_required") to be yes
+        set mint_rejected to yes
+    end
+    expect mint_rejected to be yes
+    // A store that turns hostile after minting is rejected by bounded read
+    // validation during enforced operations.
+    set flip_guard to {huge: no}
+    set flipping_adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-review28-flip",
+        capabilities: legacy.capabilities,
+        identity: to ()
+            give back "test-store-review28-flip:v1"
+        end,
+        read: to ()
+            if flip_guard.huge is yes then
+                give back {ok: yes, version: 0, entries: over_cap}
+            end
+            give back {ok: yes, version: 0, entries: []}
+        end,
+        cas: to (request)
+            give back {ok: yes, version: request.expected_version + 1, entries: push(request.expected_entries, request.pair)}
+        end
+    }
+    set contract to C.chacha20_poly1305_trusted_store_contract_with_adapter(flipping_adapter)
+    set flip_guard.huge to yes
+    set trapped to C.chacha20_poly1305_enforced_tracked_seal(C.chacha20_poly1305_nonce_tracker(), key, nonce, "x", [], ack, contract)
+    expect trapped.ok to be no
+    expect trapped.error_code to be "tracker_limit"
+end
+
+test "validated adapter snapshot is read once per operation plus CAS readback"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set legacy to C.chacha20_poly1305_trusted_store_contract()
+    set store_state to {version: 0, entries: []}
+    set read_count to {n: 0}
+    set adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-review28-cache",
+        capabilities: legacy.capabilities,
+        identity: to ()
+            give back "test-store-review28-cache:v1"
+        end,
+        read: to ()
+            set read_count.n to read_count.n + 1
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end,
+        cas: to (request)
+            if request.expected_version is not store_state.version then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            if request.expected_entries is not store_state.entries then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            set store_state to {version: store_state.version + 1, entries: push(store_state.entries, request.pair)}
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end
+    }
+    set contract to C.chacha20_poly1305_trusted_store_contract_with_adapter(adapter)
+    set read_count.n to 0
+    set result to C.chacha20_poly1305_enforced_tracked_seal(C.chacha20_poly1305_nonce_tracker(), key, nonce, "cached", [], ack, contract)
+    expect result.ok to be yes
+    expect store_state.version to be 1
+    expect read_count.n to be 2
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.nonce_policy.trusted_store_adapter_registry_process_bound to be yes
+    expect profile.nonce_policy.trusted_store_adapter_registry_bound_instance to be yes
+    expect profile.nonce_policy.trusted_store_adapter_snapshot_max_entries to be 4096
+    expect profile.nonce_policy.trusted_store_adapter_snapshot_bounded to be yes
+    expect profile.nonce_policy.trusted_store_adapter_snapshot_cached_per_operation to be yes
+    expect profile.nonce_policy.trusted_store_adapter_cas_postwrite_readback_verified to be yes
+end
+
+test "trusted-store adapter versions are bounded to safe integers"
+    import crypto_chacha20_poly1305 to C
+    set safe_max to 9007199254740991
+    set unsafe_next to 9007199254740992
+    set legacy to C.chacha20_poly1305_trusted_store_contract()
+    // State validation accepts whole nonnegative versions only through 2^53-1.
+    expect C._cp_trusted_store_adapter_state_valid(0, []) to be yes
+    expect C._cp_trusted_store_adapter_state_valid(safe_max, []) to be yes
+    expect C._cp_trusted_store_adapter_state_valid(unsafe_next, []) to be no
+    expect C._cp_trusted_store_adapter_state_valid(100000000000000000000, []) to be no
+    expect C._cp_trusted_store_adapter_state_valid(-1, []) to be no
+    expect C._cp_trusted_store_adapter_state_valid(1.5, []) to be no
+    expect C._cp_trusted_store_adapter_state_valid("0", []) to be no
+    expect C._cp_trusted_store_adapter_state_valid(nothing, []) to be no
+    try
+        set nan_version to to_number("NaN")
+        if is_number(nan_version) then
+            expect C._cp_trusted_store_adapter_state_valid(nan_version, []) to be no
+        end
+    catch nan_problem
+        // Host refuses NaN materialization; malformed-type coverage above suffices.
+    end
+    try
+        set inf_version to to_number("Infinity")
+        if is_number(inf_version) then
+            expect C._cp_trusted_store_adapter_state_valid(inf_version, []) to be no
+        end
+    catch inf_problem
+        // Host refuses Infinity materialization; malformed-type coverage above suffices.
+    end
+    // CAS accepts exactly one monotonic safe increment, and rejects unsafe or
+    // unchanged versions including the 2^53 rounding-collision boundary.
+    set pair to "key:" + "0" + ":" + "0"
+    expect C._cp_trusted_store_adapter_cas_valid({ok: yes, version: safe_max, entries: [pair]}, safe_max - 1, [], pair) to be yes
+    expect C._cp_trusted_store_adapter_cas_valid({ok: yes, version: safe_max, entries: [pair]}, safe_max, [], pair) to be no
+    expect C._cp_trusted_store_adapter_cas_valid({ok: yes, version: unsafe_next, entries: [pair]}, safe_max, [], pair) to be no
+    expect C._cp_trusted_store_adapter_cas_valid({ok: yes, version: unsafe_next, entries: [pair]}, unsafe_next, [], pair) to be no
+    expect C._cp_trusted_store_adapter_cas_valid({ok: yes, version: 5, entries: [pair]}, 5, [], pair) to be no
+    expect C._cp_trusted_store_adapter_cas_valid({ok: yes, version: 1, entries: [pair]}, 0, [], pair) to be yes
+    expect C._cp_trusted_store_adapter_cas_valid({ok: yes, version: 1, entries: [pair]}, -1, [], pair) to be no
+    expect C._cp_trusted_store_adapter_cas_valid({ok: yes, version: 1, entries: [pair]}, 0.5, [], pair) to be no
+    expect C._cp_trusted_store_adapter_cas_valid({ok: yes, version: 1, entries: [pair]}, "0", [], pair) to be no
+    expect C._cp_trusted_store_adapter_cas_valid({ok: yes, version: 1.5, entries: [pair]}, 0, [], pair) to be no
+    expect C._cp_trusted_store_adapter_cas_valid({ok: yes, version: -1, entries: [pair]}, -2, [], pair) to be no
+    try
+        set nan_cas_version to to_number("NaN")
+        if is_number(nan_cas_version) then
+            expect C._cp_trusted_store_adapter_cas_valid({ok: yes, version: nan_cas_version, entries: [pair]}, 0, [], pair) to be no
+            expect C._cp_trusted_store_adapter_state_valid(nan_cas_version, []) to be no
+        end
+    catch nan_cas_problem
+        // Host refuses NaN materialization.
+    end
+    // A lying adapter reporting an unchanged unsafe version cannot mint.
+    set lying_adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-review28-unsafe-version",
+        capabilities: legacy.capabilities,
+        identity: to ()
+            give back "test-store-review28-unsafe-version:v1"
+        end,
+        read: to ()
+            give back {ok: yes, version: unsafe_next, entries: []}
+        end,
+        cas: to (request)
+            give back {ok: yes, version: unsafe_next, entries: [request.pair]}
+        end
+    }
+    set mint_rejected to no
+    try
+        C.chacha20_poly1305_trusted_store_contract_with_adapter(lying_adapter)
+    catch error of Runtime unsafe_reason
+        expect contains(unsafe_reason.message, "trusted_store_adapter_required") to be yes
+        set mint_rejected to yes
+    end
+    expect mint_rejected to be yes
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.nonce_policy.trusted_store_adapter_version_max_safe_integer to be safe_max
+    expect profile.nonce_policy.trusted_store_adapter_version_bounded_to_safe_integer to be yes
+end
+
+test "adapter entries reject malformed duplicate oversized and non-UTF8 shapes"
+    import crypto_chacha20_poly1305 to C
+    expect C._cp_trusted_store_adapter_state_valid(0, ["pair-0", "pair-1"]) to be yes
+    expect C._cp_trusted_store_adapter_state_valid(0, ["caf\u00e9", "pair-0"]) to be yes
+    // Malformed entries: non-text, empty, nested, numeric, null, oversized.
+    set bad_entries to [
+        [nothing],
+        [123],
+        [yes],
+        [["pair"]],
+        [{value: "pair"}],
+        [""],
+        ["pair-0", ""],
+        ["pair-0", 7],
+        ["pair-0", nothing],
+        ["pair-0", "pair-0"]
+    ]
+    set index to 0
+    while index < length(bad_entries)
+        expect C._cp_trusted_store_adapter_state_valid(0, bad_entries[index]) to be no
+        set index to index + 1
+    end
+    // 256 UTF-8 bytes are accepted; 257 bytes (even with <=256 code points)
+    // and large code-point strings are rejected.
+    set exactly_256 to ""
+    set i to 0
+    while i < 256
+        set exactly_256 to exactly_256 + "a"
+        set i to i + 1
+    end
+    expect length(exactly_256) to be 256
+    expect C._cp_trusted_store_adapter_state_valid(0, [exactly_256]) to be yes
+    expect C._cp_trusted_store_adapter_state_valid(0, [exactly_256 + "b"]) to be no
+    set multibyte_over to ""
+    set i to 0
+    while i < 100
+        set multibyte_over to multibyte_over + "\u20ac"
+        set i to i + 1
+    end
+    expect length(multibyte_over) to be 100
+    expect length(bytes.from_text(multibyte_over)) to be 300
+    expect C._cp_trusted_store_adapter_state_valid(0, [multibyte_over]) to be no
+    // Non-UTF8 byte sequences are either rejected by the host materializer or
+    // fail validation as adapter entries; never silently accepted.
+    set invalid_utf8 to [[237, 160, 128], [237, 191, 191], [192, 175], [244, 144, 128, 128]]
+    set materialized_count to 0
+    set host_rejected_count to 0
+    set index to 0
+    while index < length(invalid_utf8)
+        set materialized to nothing
+        try
+            set materialized to bytes.text(invalid_utf8[index])
+        catch materialize_problem
+            set materialized to nothing
+        end
+        if is_text(materialized) then
+            set materialized_count to materialized_count + 1
+            expect C._cp_trusted_store_adapter_state_valid(0, [materialized]) to be no
+        else
+            set host_rejected_count to host_rejected_count + 1
+        end
+        set index to index + 1
+    end
+    expect materialized_count + host_rejected_count to be length(invalid_utf8)
+end
+
+test "runtime secret transition and dry-run reject unauthenticated states"
+    import crypto_chacha20_poly1305 to C
+    set u1 to "550e8400-e29b-41d4-a716-446655440000"
+    set u2 to "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+    set u3 to "6ba7b811-9dad-41d1-80b4-00c04fd430c8"
+    set digest to C._cp_runtime_secret_digest_guard(u1, u2, u3)
+    expect C._cp_is_canonical_hex(digest, 64) to be yes
+    set attacker_hex to "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    // Caller-supplied preinitialized hex not bound to u1/u2/u3 is not preserved.
+    set forged to {ok: yes, initialized: yes, hex: attacker_hex, failures: 2}
+    set forged_result to C._cp_runtime_secret_ensure_transition(forged, u1, u2, u3, digest)
+    expect forged_result.ok to be yes
+    expect forged_result.state.hex to be digest
+    expect forged_result.state.hex is not attacker_hex to be yes
+    expect forged_result.state.failures to be 2
+    // With a mismatched digest the forged state is rejected and reset.
+    set forged_bad to C._cp_runtime_secret_ensure_transition(forged, u1, u2, u3, "0000000000000000000000000000000000000000000000000000000000000000")
+    expect forged_bad.ok to be no
+    expect forged_bad.initialized to be no
+    expect forged_bad.state.hex to be ""
+    expect forged_bad.state.failures to be 3
+    // Missing initialized flag, duplicate UUIDs, and wrong digest fail closed.
+    set uninitialized to {ok: yes, initialized: no, hex: attacker_hex, failures: 4}
+    set uninit_result to C._cp_runtime_secret_ensure_transition(uninitialized, u1, u1, u1, digest)
+    expect uninit_result.ok to be no
+    expect uninit_result.state.hex to be ""
+    expect uninit_result.state.failures to be 5
+    // Genuine initialized state bound to its context is preserved.
+    set bound_state to {ok: yes, initialized: yes, hex: digest, failures: 2}
+    set preserved to C._cp_runtime_secret_ensure_transition(bound_state, u1, u2, u3, digest)
+    expect preserved.ok to be yes
+    expect preserved.state.hex to be digest
+    expect preserved.state.failures to be 2
+    // Dry-run bootstrap rejects duplicate/missing/non-text inputs and wrong
+    // digests, and never exposes a secret on failure or success.
+    set dup_dry to C._cp_runtime_secret_bootstrap_dry_run(u1, u1, u1, digest)
+    expect dup_dry.ok to be no
+    expect dup_dry.state.ok to be no
+    expect contains(keys(dup_dry.state), "hex") to be no
+    set bad_dry to C._cp_runtime_secret_bootstrap_dry_run(nothing, u2, u3, digest)
+    expect bad_dry.ok to be no
+    expect bad_dry.state.ok to be no
+    set wrong_digest_dry to C._cp_runtime_secret_bootstrap_dry_run(u1, u2, u3, attacker_hex)
+    expect wrong_digest_dry.ok to be no
+    expect wrong_digest_dry.state.ok to be no
+    set ok_dry to C._cp_runtime_secret_bootstrap_dry_run(u1, u2, u3, digest)
+    expect ok_dry.ok to be yes
+    expect ok_dry.state.ok to be yes
+    expect contains(keys(ok_dry.state), "hex") to be no
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.nonce_policy.module_secret_transition_requires_bound_initialized_state to be yes
+end

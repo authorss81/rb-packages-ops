@@ -1,0 +1,1 @@
+../src/sys_utf8_truncate.rb
