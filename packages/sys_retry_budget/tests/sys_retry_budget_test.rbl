@@ -1,0 +1,311 @@
+// Comprehensive test suite for sys_retry_budget
+
+test "Token throttle starts healthy and sheds retries below threshold"
+    import sys_retry_budget as rb
+    set th to rb.create_token_throttle(10, 2, 5)
+    expect rb.throttle_state(th) to be "healthy"
+
+    // 10 -> 8 -> 6 -> 4 (below threshold 5)
+    set r1 to rb.throttle_allow_retry(th)
+    expect r1.allowed to be yes
+    set th to r1.throttle
+    set r2 to rb.throttle_allow_retry(th)
+    expect r2.allowed to be yes
+    set th to r2.throttle
+    set r3 to rb.throttle_allow_retry(th)
+    expect r3.allowed to be yes
+    set th to r3.throttle
+    expect th.tokens to be 4
+    expect rb.throttle_state(th) to be "shedding"
+
+    set r4 to rb.throttle_allow_retry(th)
+    expect r4.allowed to be no
+    expect r4.throttle.retries_throttled to be 1
+end
+
+test "Token throttle recovers via successes up to max_tokens"
+    import sys_retry_budget as rb
+    set th to rb.create_token_throttle(10, 2, 5)
+    set th to rb.throttle_record_failure(th)
+    set th to rb.throttle_record_failure(th)
+    set th to rb.throttle_record_failure(th)
+    expect th.tokens to be 4
+    expect rb.throttle_allow_retry(th).allowed to be no
+
+    set th to rb.throttle_record_success(th)
+    set th to rb.throttle_record_success(th)
+    expect th.tokens to be 6
+    expect rb.throttle_allow_retry(th).allowed to be yes
+end
+
+test "Token throttle clamps tokens at max_tokens and 0"
+    import sys_retry_budget as rb
+    set th to rb.create_token_throttle(4, 3, 2)
+    set th to rb.throttle_record_success(th)
+    expect th.tokens to be 4
+    set th to rb.throttle_record_failure(th)
+    set th to rb.throttle_record_failure(th)
+    expect th.tokens to be 0
+end
+
+test "Sliding-window budget allows min_retries_per_window under low traffic"
+    import sys_retry_budget as rb
+    set b to rb.create_budget(10000, 0.2, 3)
+    set r1 to rb.try_withdraw_retry(b, 100)
+    expect r1.allowed to be yes
+    set r2 to rb.try_withdraw_retry(r1.budget, 200)
+    expect r2.allowed to be yes
+    set r3 to rb.try_withdraw_retry(r2.budget, 300)
+    expect r3.allowed to be yes
+    set r4 to rb.try_withdraw_retry(r3.budget, 400)
+    expect r4.allowed to be no
+end
+
+test "Sliding-window budget scales with request volume at 20 percent ratio"
+    import sys_retry_budget as rb
+    set b to rb.create_budget(10000, 0.2, 2)
+    set i to 0
+    while i < 25
+        set b to rb.record_request(b, 1000 + i, yes)
+        set i to i + 1
+    end
+    // 20% of 25 = 5 retries allowed
+    set rem to rb.remaining_budget(b, 1100)
+    expect rem.budget_cap to be 5
+    expect rem.remaining to be 5
+
+    set k to 0
+    while k < 5
+        set res to rb.try_withdraw_retry(b, 1200)
+        expect res.allowed to be yes
+        set b to res.budget
+        set k to k + 1
+    end
+    set denied to rb.try_withdraw_retry(b, 1201)
+    expect denied.allowed to be no
+end
+
+test "Sliding-window prunes expired events outside TTL"
+    import sys_retry_budget as rb
+    set b to rb.create_budget(1000, 0.2, 2)
+    set b to rb.try_withdraw_retry(b, 100).budget
+    set b to rb.try_withdraw_retry(b, 200).budget
+    expect rb.try_withdraw_retry(b, 300).allowed to be no
+
+    // After 1000ms window passes, old retries expire
+    set r_later to rb.try_withdraw_retry(b, 1500)
+    expect r_later.allowed to be yes
+end
+
+test "Exponential backoff respects base, cap, and deterministic jitter"
+    import sys_retry_budget as rb
+    expect rb.backoff_ms(0, 100, 5000, nothing) to be 100
+    expect rb.backoff_ms(3, 100, 5000, nothing) to be 800
+    expect rb.backoff_ms(10, 100, 5000, nothing) to be 5000
+
+    set j1 to rb.backoff_ms(2, 100, 5000, 42)
+    expect j1 >= 200 to be yes
+    expect j1 <= 400 to be yes
+    // Deterministic for same seed
+    expect rb.backoff_ms(2, 100, 5000, 42) to be j1
+end
+
+test "Multi-route manager enforces per-route budget independently"
+    import sys_retry_budget as rb
+    set g to rb.create_budget(10000, 0.2, 10)
+    set mgr to rb.create_manager(g, 10000, 0.2, 2)
+
+    set mgr to rb.manager_record_request(mgr, "/orders", 100, no)
+    set r1 to rb.manager_allow_retry(mgr, "/orders", 110)
+    expect r1.allowed to be yes
+    set r2 to rb.manager_allow_retry(r1.manager, "/orders", 120)
+    expect r2.allowed to be yes
+    set r3 to rb.manager_allow_retry(r2.manager, "/orders", 130)
+    expect r3.allowed to be no
+
+    // Separate route /payments still has its own budget
+    set p1 to rb.manager_allow_retry(r3.manager, "/payments", 140)
+    expect p1.allowed to be yes
+end
+
+test "Multi-route manager enforces global budget ceiling across routes"
+    import sys_retry_budget as rb
+    set g to rb.create_budget(10000, 0.2, 2)
+    set mgr to rb.create_manager(g, 10000, 0.2, 5)
+
+    set r1 to rb.manager_allow_retry(mgr, "/a", 100)
+    expect r1.allowed to be yes
+    set r2 to rb.manager_allow_retry(r1.manager, "/b", 110)
+    expect r2.allowed to be yes
+    // Global min_retries=2 is now exhausted
+    set r3 to rb.manager_allow_retry(r2.manager, "/c", 120)
+    expect r3.allowed to be no
+end
+
+test "telemetry_report summarizes requests, failures, and retry rate"
+    import sys_retry_budget as rb
+    set b to rb.create_budget(10000, 0.5, 2)
+    set b to rb.record_request(b, 100, yes)
+    set b to rb.record_request(b, 110, no)
+    set b to rb.try_withdraw_retry(b, 120).budget
+    set rep to rb.telemetry_report(b, 130)
+    expect rep.total_requests to be 2
+    expect rep.total_successes to be 1
+    expect rep.total_failures to be 1
+    expect rep.total_retries_allowed to be 1
+    expect rep.retry_rate to be 0.5
+end
+
+test "throttle_state transitions through healthy, degraded, and shedding"
+    import sys_retry_budget as rb
+    set th to rb.create_token_throttle(100, 10, 50)
+    expect rb.throttle_state(th) to be "healthy"
+    // 100 -> 60 (<= 50 + 0.35*50 = 67.5) -> degraded
+    set th to rb.throttle_record_failure(th)
+    set th to rb.throttle_record_failure(th)
+    set th to rb.throttle_record_failure(th)
+    set th to rb.throttle_record_failure(th)
+    expect rb.throttle_state(th) to be "degraded"
+    set th to rb.throttle_record_failure(th)
+    expect rb.throttle_state(th) to be "shedding"
+end
+
+test "record_request tracks successes and failures accurately"
+    import sys_retry_budget as rb
+    set b to rb.create_budget(5000, 0.2, 1)
+    set b to rb.record_request(b, 100, yes)
+    set b to rb.record_request(b, 200, yes)
+    set b to rb.record_request(b, 300, no)
+    expect b.total_requests to be 3
+    expect b.total_successes to be 2
+    expect b.total_failures to be 1
+end
+
+test "Circuit breaker trips open, probes half_open, and recovers to closed"
+    import sys_retry_budget as rb
+    set cb to rb.create_circuit_breaker(2, 5000, 2)
+    expect cb.state to be "closed"
+
+    set cb to rb.cb_record_outcome(cb, no, 100)
+    set cb to rb.cb_record_outcome(cb, no, 200)
+    expect cb.state to be "open"
+    expect cb.trips to be 1
+    expect rb.cb_allow_request(cb, 1000).allowed to be no
+
+    // After 5000ms open duration, transitions to half_open
+    set p1 to rb.cb_allow_request(cb, 5200)
+    expect p1.allowed to be yes
+    expect p1.state to be "half_open"
+    set cb to rb.cb_record_outcome(p1.breaker, yes, 5210)
+    set p2 to rb.cb_allow_request(cb, 5220)
+    expect p2.allowed to be yes
+    set cb to rb.cb_record_outcome(p2.breaker, yes, 5230)
+    expect cb.state to be "closed"
+end
+
+test "Hedged request budget computes p95 delay and caps hedge ratio"
+    import sys_retry_budget as rb
+    set hb to rb.create_hedge_budget(10000, 0.1, 50)
+    set i to 1
+    while i <= 20
+        set hb to rb.hedge_record_latency(hb, 1000 + i, i * 10, yes)
+        set i to i + 1
+    end
+    set dly to rb.hedge_delay_ms(hb, 100)
+    expect dly >= 180 to be yes
+
+    set h1 to rb.allow_hedge(hb, 1100)
+    expect h1.allowed to be yes
+    set h2 to rb.allow_hedge(h1.hedge_budget, 1110)
+    expect h2.allowed to be yes
+    // 10% of 20 = 2 hedges allowed
+    set h3 to rb.allow_hedge(h2.hedge_budget, 1120)
+    expect h3.allowed to be no
+end
+
+test "Backpressure gate honors Retry-After and caps at max_backoff_ms"
+    import sys_retry_budget as rb
+    set g to rb.create_backpressure_gate(30000)
+    expect rb.is_backed_off(g, 1000) to be no
+    set g to rb.apply_retry_after(g, 1000, 60)
+    expect rb.is_backed_off(g, 20000) to be yes
+    expect rb.is_backed_off(g, 31000) to be no
+end
+
+test "simulate_outage bounds retries during 100 percent outage"
+    import sys_retry_budget as rb
+    set rep to rb.simulate_outage(50, 100, 3)
+    expect rep.total_requests to be 50
+    // 20% of 50 = 10 retries allowed out of 150 attempted
+    expect rep.total_retries_allowed to be 10
+    expect rep.total_retries_denied to be 140
+end
+
+test "remaining_retries, budget_utilization, and reset_budget"
+    import sys_retry_budget as rb
+    set b to rb.create_budget(10000, 0.2, 5)
+    expect rb.remaining_retries(b, 100) to be 5
+    set b to rb.try_withdraw_retry(b, 100).budget
+    set util to rb.budget_utilization(b, 100)
+    expect util.allowed_cap to be 5
+    expect util.used to be 1
+    expect util.remaining to be 4
+    expect util.utilization_pct to be 20.0
+
+    set b2 to rb.reset_budget(b)
+    expect rb.remaining_retries(b2, 100) to be 5
+    expect b2.total_retries_allowed to be 0
+end
+
+test "manager route summary, all routes report, and route reset"
+    import sys_retry_budget as rb
+    set g to rb.create_budget(10000, 0.2, 10)
+    set mgr to rb.create_manager(g, 10000, 0.2, 3)
+    set mgr to rb.manager_record_request(mgr, "/a", 100, no)
+    set mgr to rb.manager_allow_retry(mgr, "/a", 110).manager
+    set mgr to rb.manager_record_request(mgr, "/b", 120, yes)
+
+    set s_a to rb.manager_route_summary(mgr, "/a", 130)
+    expect s_a.total_retries_allowed to be 1
+    expect rb.manager_route_summary(mgr, "/missing", 130) to be nothing
+
+    set all to rb.manager_all_routes_report(mgr, 130)
+    expect length(all) to be 2
+
+    set mgr to rb.manager_reset_route(mgr, "/a")
+    expect rb.manager_route_summary(mgr, "/a", 130).total_retries_allowed to be 0
+end
+
+test "cb_reset, cb_status_report, throttle recovery, and backoff_schedule"
+    import sys_retry_budget as rb
+    set cb to rb.create_circuit_breaker(1, 5000, 1)
+    set cb to rb.cb_record_outcome(cb, no, 100)
+    set rep to rb.cb_status_report(cb, 1500)
+    expect rep.state to be "open"
+    expect rep.cooldown_remaining_ms to be 3600
+    set cb2 to rb.cb_reset(cb)
+    expect cb2.state to be "closed"
+
+    set th to rb.create_token_throttle(10, 2, 5)
+    set th to rb.throttle_record_failure(th)
+    expect th.tokens to be 8
+    set th to rb.throttle_record_success(th)
+    expect th.tokens to be 9
+    expect rb.throttle_allow_request(th, 1) to be yes
+
+    set sched to rb.backoff_schedule(4, 100, 500)
+    expect length(sched) to be 4
+    expect sched[0] to be 100
+    expect sched[1] to be 200
+    expect sched[2] to be 400
+    expect sched[3] to be 500
+
+    set pol to rb.create_retry_policy(2, 100, 1000, no)
+    set b to rb.create_budget(10000, 0.2, 5)
+    set d1 to rb.should_retry_attempt(pol, b, 0, 100, nothing)
+    expect d1.retry to be yes
+    expect d1.delay_ms to be 100
+    set d2 to rb.should_retry_attempt(pol, d1.budget, 2, 110, nothing)
+    expect d2.retry to be no
+    expect d2.reason to be "max_attempts_reached"
+end

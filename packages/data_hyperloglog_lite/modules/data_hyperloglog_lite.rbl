@@ -1,0 +1,1027 @@
+// data_hyperloglog_lite - HyperLogLog cardinality estimator with harmonic mean,
+// small-range linear counting, register merge, and relative error stats.
+import text
+import json
+
+module data_hyperloglog_lite
+    to _hll_is_rec(val)
+        give back type_of(val) is "record"
+    end
+
+    to _hll_is_list(val)
+        give back type_of(val) is "list"
+    end
+
+    to _hll_is_num(val)
+        give back type_of(val) is "number"
+    end
+
+    to _hll_has_key(rec, target_key)
+        if not _hll_is_rec(rec) then
+            give back no
+        end
+        set hk_keys to keys(rec)
+        set hk_i to 0
+        while hk_i < length(hk_keys)
+            if hk_keys[hk_i] is target_key then
+                give back yes
+            end
+            set hk_i to hk_i + 1
+        end
+        give back no
+    end
+
+    to _hll_get_field(rec, target_key)
+        if not _hll_is_rec(rec) then
+            give back nothing
+        end
+        set gf_keys to keys(rec)
+        set gf_vals to values(rec)
+        set gf_i to 0
+        while gf_i < length(gf_keys)
+            if gf_keys[gf_i] is target_key then
+                give back gf_vals[gf_i]
+            end
+            set gf_i to gf_i + 1
+        end
+        give back nothing
+    end
+
+    to _hll_opt_num(opts, k, fallback_val)
+        if not _hll_has_key(opts, k) then
+            give back fallback_val
+        end
+        set on_v to _hll_get_field(opts, k)
+        if _hll_is_num(on_v) then
+            give back on_v
+        end
+        give back fallback_val
+    end
+
+    to _hll_set_list_at(arr, idx, val)
+        set sla_out to []
+        set sla_i to 0
+        while sla_i < length(arr)
+            if sla_i is idx then
+                append("sla_out", val)
+            else
+                append("sla_out", arr[sla_i])
+            end
+            set sla_i to sla_i + 1
+        end
+        give back sla_out
+    end
+
+    to _hll_pow2(k)
+        set p2_res to 1
+        set p2_i to 0
+        while p2_i < k
+            set p2_res to p2_res * 2
+            set p2_i to p2_i + 1
+        end
+        give back p2_res
+    end
+
+    to _hll_u32(x)
+        set u_m to x mod 4294967296
+        if u_m < 0 then
+            set u_m to u_m + 4294967296
+        end
+        give back floor(u_m)
+    end
+
+    // Exact 32-bit modular multiplication in IEEE-754 f64 (53-bit safe)
+    to _hll_mul32(a, b)
+        set m_a to _hll_u32(a)
+        set m_b to _hll_u32(b)
+        set m_ahi to floor(m_a / 65536)
+        set m_alo to m_a mod 65536
+        set m_hi_part to ((m_ahi * m_b) mod 65536) * 65536
+        set m_lo_part to m_alo * m_b
+        give back _hll_u32(m_hi_part + m_lo_part)
+    end
+
+    to _hll_xor32(a, b)
+        set x_res to 0
+        set x_mult to 1
+        set x_a to _hll_u32(a)
+        set x_b to _hll_u32(b)
+        set x_i to 0
+        while x_i < 32
+            if (x_a mod 2) != (x_b mod 2) then
+                set x_res to x_res + x_mult
+            end
+            set x_a to floor(x_a / 2)
+            set x_b to floor(x_b / 2)
+            set x_mult to x_mult * 2
+            set x_i to x_i + 1
+        end
+        give back x_res
+    end
+
+    to _hll_byte_val(ch)
+        set bv_table to " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{" + "|}~"
+        set bv_idx to text.index_of(bv_table, ch)
+        if bv_idx is nothing then
+            give back 63
+        end
+        give back 32 + bv_idx
+    end
+
+    // Exact 32-bit FNV-1a + Murmur3 fmix32 avalanche hash (53-bit safe, fast)
+    to _hll_hash32(item, seed)
+        set hs_s to to_text(item)
+        set hs_h to _hll_u32(2166136261 + _hll_mul32(seed + 1, 2654435761))
+        set hs_i to 0
+        set hs_n to length(hs_s)
+        while hs_i < hs_n
+            set hs_b to _hll_byte_val(text.slice(hs_s, hs_i, 1))
+            set hs_h to _hll_mul32(hs_h + hs_b + (hs_i * 131), 16777619)
+            set hs_i to hs_i + 1
+        end
+        // Murmur3 fmix32 (only 3 XORs per item, not per char)
+        set hs_h to _hll_xor32(hs_h, floor(hs_h / 65536))
+        set hs_h to _hll_mul32(hs_h, 2246822507)
+        set hs_h to _hll_xor32(hs_h, floor(hs_h / 8192))
+        set hs_h to _hll_mul32(hs_h, 3266489909)
+        set hs_h to _hll_xor32(hs_h, floor(hs_h / 65536))
+        give back hs_h
+    end
+
+    to alpha_m(m)
+        if m is 16 then
+            give back 0.673
+        end
+        if m is 32 then
+            give back 0.697
+        end
+        if m is 64 then
+            give back 0.709
+        end
+        give back 0.7213 / (1.0 + (1.079 / m))
+    end
+
+    to create_hll(precision, opts)
+        if not _hll_is_num(precision) then
+            give back {ok: no, err: "precision must be a number"}
+        end
+        set ch_p to floor(precision)
+        if ch_p < 4 or ch_p > 14 then
+            give back {ok: no, err: "precision must be in [4..14]"}
+        end
+        set ch_seed to floor(_hll_opt_num(opts, "seed", 1))
+        set ch_m to _hll_pow2(ch_p)
+        set ch_regs to []
+        set ch_i to 0
+        while ch_i < ch_m
+            append("ch_regs", 0)
+            set ch_i to ch_i + 1
+        end
+        give back {
+            ok: yes,
+            precision: ch_p,
+            m: ch_m,
+            seed: ch_seed,
+            alpha: alpha_m(ch_m),
+            registers: ch_regs,
+            items_added: 0,
+            err: ""
+        }
+    end
+
+    // Leading zeros + 1 in remaining (32 - p) bits of 32-bit hash
+    to _hll_rho(w_val, rem_bits)
+        if w_val is 0 then
+            give back rem_bits + 1
+        end
+        set rho_lead to 0
+        set rho_mask to _hll_pow2(rem_bits - 1)
+        while rho_mask >= 1
+            if floor(w_val / rho_mask) mod 2 is 1 then
+                give back rho_lead + 1
+            end
+            set rho_lead to rho_lead + 1
+            set rho_mask to floor(rho_mask / 2)
+        end
+        give back rem_bits + 1
+    end
+
+    to add(hll, item)
+        if not _hll_is_rec(hll) then
+            give back {ok: no, hll: hll, err: "Invalid HLL"}
+        end
+        set ad_h to _hll_hash32(item, hll.seed)
+        set ad_rem_bits to 32 - hll.precision
+        set ad_shift to _hll_pow2(ad_rem_bits)
+        set ad_idx to floor(ad_h / ad_shift)
+        if ad_idx >= hll.m then
+            set ad_idx to hll.m - 1
+        end
+        set ad_w to ad_h mod ad_shift
+        set ad_r to _hll_rho(ad_w, ad_rem_bits)
+
+        set ad_old to hll.registers[ad_idx]
+        set ad_regs to hll.registers
+        set ad_updated to no
+        if ad_r > ad_old then
+            set ad_regs to _hll_set_list_at(ad_regs, ad_idx, ad_r)
+            set ad_updated to yes
+        end
+        give back {
+            ok: yes,
+            updated: ad_updated,
+            hll: {
+                ok: yes,
+                precision: hll.precision,
+                m: hll.m,
+                seed: hll.seed,
+                alpha: hll.alpha,
+                registers: ad_regs,
+                items_added: hll.items_added + 1,
+                err: ""
+            },
+            err: ""
+        }
+    end
+
+    to add_batch(hll, items)
+        if not _hll_is_list(items) then
+            give back {ok: no, hll: hll, err: "items must be a list"}
+        end
+        if not _hll_is_rec(hll) then
+            give back {ok: no, hll: hll, err: "Invalid HLL"}
+        end
+        // Mutate a local copy of registers in-place? No, build local list via _hll_set_list_at or pre-bucket
+        set ab_regs to []
+        set ab_i to 0
+        while ab_i < hll.m
+            append("ab_regs", hll.registers[ab_i])
+            set ab_i to ab_i + 1
+        end
+        set ab_rem_bits to 32 - hll.precision
+        set ab_shift to _hll_pow2(ab_rem_bits)
+        set ab_n to length(items)
+        set ab_k to 0
+        while ab_k < ab_n
+            set ab_h to _hll_hash32(items[ab_k], hll.seed)
+            set ab_idx to floor(ab_h / ab_shift)
+            if ab_idx >= hll.m then
+                set ab_idx to hll.m - 1
+            end
+            set ab_w to ab_h mod ab_shift
+            set ab_r to _hll_rho(ab_w, ab_rem_bits)
+            if ab_r > ab_regs[ab_idx] then
+                set ab_regs to _hll_set_list_at(ab_regs, ab_idx, ab_r)
+            end
+            set ab_k to ab_k + 1
+        end
+        give back {
+            ok: yes,
+            added: ab_n,
+            hll: {
+                ok: yes,
+                precision: hll.precision,
+                m: hll.m,
+                seed: hll.seed,
+                alpha: hll.alpha,
+                registers: ab_regs,
+                items_added: hll.items_added + ab_n,
+                err: ""
+            },
+            err: ""
+        }
+    end
+
+    to estimate(hll)
+        set es_m to hll.m
+        set es_sum to 0.0
+        set es_zeros to 0
+        set es_i to 0
+        while es_i < es_m
+            set es_v to hll.registers[es_i]
+            if es_v is 0 then
+                set es_zeros to es_zeros + 1
+                set es_sum to es_sum + 1.0
+            else
+                set es_sum to es_sum + pow(2.0, -es_v)
+            end
+            set es_i to es_i + 1
+        end
+
+        set es_raw to hll.alpha * es_m * es_m / es_sum
+        set es_est to es_raw
+        set es_regime to "hyperloglog"
+
+        if es_raw <= (2.5 * es_m) then
+            if es_zeros > 0 then
+                // Small-range Linear Counting correction
+                set es_est to es_m * log(es_m / es_zeros)
+                set es_regime to "linear_counting"
+            end
+        else
+            // Large-range 32-bit hash collision correction (2^32 = 4294967296)
+            set es_two32 to 4294967296.0
+            if es_raw > (es_two32 / 30.0) then
+                set es_ratio to es_raw / es_two32
+                if es_ratio < 0.999999 then
+                    set es_est to -es_two32 * log(1.0 - es_ratio)
+                    set es_regime to "large_range"
+                end
+            end
+        end
+
+        give back {
+            estimate: round(es_est),
+            raw_estimate: es_raw,
+            corrected_estimate: es_est,
+            zero_registers: es_zeros,
+            fill_ratio: (es_m - es_zeros) / es_m,
+            regime: es_regime
+        }
+    end
+
+    to count(hll)
+        give back estimate(hll).estimate
+    end
+
+    to relative_error_stats(hll)
+        set res_est to estimate(hll)
+        set res_m to hll.m
+        // Standard relative error sigma = 1.04 / sqrt(m)
+        set res_sigma to 1.04 / sqrt(res_m)
+        set res_e to res_est.corrected_estimate
+        set res_ci95_margin to 1.96 * res_sigma * res_e
+        set res_lo95 to res_e - res_ci95_margin
+        if res_lo95 < 0 then
+            set res_lo95 to 0
+        end
+        set res_hi95 to res_e + res_ci95_margin
+        give back {
+            precision: hll.precision,
+            registers: res_m,
+            estimate: res_est.estimate,
+            corrected_estimate: res_e,
+            raw_estimate: res_est.raw_estimate,
+            regime: res_est.regime,
+            zero_registers: res_est.zero_registers,
+            fill_ratio: res_est.fill_ratio,
+            relative_std_error: res_sigma,
+            ci95_lower: round(res_lo95),
+            ci95_upper: round(res_hi95),
+            items_added: hll.items_added
+        }
+    end
+
+    to merge(a, b)
+        if (not _hll_is_rec(a)) or (not _hll_is_rec(b)) then
+            give back {ok: no, err: "Invalid HLL"}
+        end
+        if a.precision != b.precision or a.seed != b.seed then
+            give back {ok: no, err: "Cannot merge HLLs with mismatched precision or seed"}
+        end
+        set mg_regs to []
+        set mg_i to 0
+        while mg_i < a.m
+            set mg_va to a.registers[mg_i]
+            set mg_vb to b.registers[mg_i]
+            if mg_va >= mg_vb then
+                append("mg_regs", mg_va)
+            else
+                append("mg_regs", mg_vb)
+            end
+            set mg_i to mg_i + 1
+        end
+        give back {
+            ok: yes,
+            hll: {
+                ok: yes,
+                precision: a.precision,
+                m: a.m,
+                seed: a.seed,
+                alpha: a.alpha,
+                registers: mg_regs,
+                items_added: a.items_added + b.items_added,
+                err: ""
+            },
+            err: ""
+        }
+    end
+
+    to merge_many(hlls)
+        if not _hll_is_list(hlls) then
+            give back {ok: no, err: "hlls must be a list"}
+        end
+        if length(hlls) is 0 then
+            give back {ok: no, err: "hlls cannot be empty"}
+        end
+        set mm_cur to hlls[0]
+        set mm_i to 1
+        while mm_i < length(hlls)
+            set mm_r to merge(mm_cur, hlls[mm_i])
+            if not mm_r.ok then
+                give back mm_r
+            end
+            set mm_cur to mm_r.hll
+            set mm_i to mm_i + 1
+        end
+        give back {ok: yes, hll: mm_cur, err: ""}
+    end
+
+    to union_cardinality(a, b)
+        set uc_m to merge(a, b)
+        if not uc_m.ok then
+            give back {ok: no, cardinality: 0, err: uc_m.err}
+        end
+        give back {ok: yes, cardinality: count(uc_m.hll), err: ""}
+    end
+
+    to intersection_cardinality(a, b)
+        set ic_u to union_cardinality(a, b)
+        if not ic_u.ok then
+            give back {ok: no, cardinality: 0, err: ic_u.err}
+        end
+        set ic_ca to count(a)
+        set ic_cb to count(b)
+        set ic_inter to (ic_ca + ic_cb) - ic_u.cardinality
+        if ic_inter < 0 then
+            set ic_inter to 0
+        end
+        give back {ok: yes, cardinality: ic_inter, err: ""}
+    end
+
+    to jaccard_similarity(a, b)
+        set js_u to union_cardinality(a, b)
+        if not js_u.ok then
+            give back {ok: no, similarity: 0.0, err: js_u.err}
+        end
+        if js_u.cardinality is 0 then
+            give back {ok: yes, similarity: 1.0, err: ""}
+        end
+        set js_i to intersection_cardinality(a, b)
+        give back {ok: yes, similarity: js_i.cardinality / js_u.cardinality, err: ""}
+    end
+
+    to register_histogram(hll)
+        // Counts how many registers hold each rank value
+        set rh_max to 0
+        set rh_i to 0
+        while rh_i < hll.m
+            if hll.registers[rh_i] > rh_max then
+                set rh_max to hll.registers[rh_i]
+            end
+            set rh_i to rh_i + 1
+        end
+        set rh_counts to []
+        set rh_k to 0
+        while rh_k <= rh_max
+            append("rh_counts", 0)
+            set rh_k to rh_k + 1
+        end
+        set rh_i to 0
+        while rh_i < hll.m
+            set rh_v to hll.registers[rh_i]
+            set rh_counts to _hll_set_list_at(rh_counts, rh_v, rh_counts[rh_v] + 1)
+            set rh_i to rh_i + 1
+        end
+        give back rh_counts
+    end
+
+    to clear(hll)
+        set cl_regs to []
+        set cl_i to 0
+        while cl_i < hll.m
+            append("cl_regs", 0)
+            set cl_i to cl_i + 1
+        end
+        give back {
+            ok: yes,
+            precision: hll.precision,
+            m: hll.m,
+            seed: hll.seed,
+            alpha: hll.alpha,
+            registers: cl_regs,
+            items_added: 0,
+            err: ""
+        }
+    end
+
+    to to_json(hll)
+        give back json.stringify(hll)
+    end
+
+    to from_json(json_str)
+        set fj_rec to json.parse(json_str)
+        if not _hll_is_rec(fj_rec) then
+            give back {ok: no, err: "Invalid HLL JSON"}
+        end
+        if (not _hll_has_key(fj_rec, "precision")) or (not _hll_has_key(fj_rec, "registers")) then
+            give back {ok: no, err: "Missing required HLL fields in JSON"}
+        end
+        give back {ok: yes, hll: fj_rec, err: ""}
+    end
+
+    to optimal_precision_for_error(target_rel_error)
+        if not _hll_is_num(target_rel_error) then
+            give back {ok: no, precision: 0, err: "target_rel_error must be a number"}
+        end
+        if target_rel_error <= 0 or target_rel_error >= 1 then
+            give back {ok: no, precision: 0, err: "target_rel_error must be in (0, 1)"}
+        end
+        // sigma = 1.04 / sqrt(2^p) -> 2^p >= (1.04 / target)^2
+        set op_needed_m to pow(1.04 / target_rel_error, 2)
+        set op_p to 4
+        while op_p < 14 and _hll_pow2(op_p) < op_needed_m
+            set op_p to op_p + 1
+        end
+        set op_m to _hll_pow2(op_p)
+        give back {
+            ok: yes,
+            precision: op_p,
+            registers: op_m,
+            actual_std_error: 1.04 / sqrt(op_m),
+            err: ""
+        }
+    end
+
+    to compare_with_exact(hll, exact_cardinality)
+        set cwe_est to count(hll)
+        set cwe_abs_err to abs(cwe_est - exact_cardinality)
+        set cwe_rel_err to 0.0
+        if exact_cardinality > 0 then
+            set cwe_rel_err to cwe_abs_err / exact_cardinality
+        end
+        set cwe_sigma to 1.04 / sqrt(hll.m)
+        give back {
+            exact: exact_cardinality,
+            estimate: cwe_est,
+            abs_error: cwe_abs_err,
+            rel_error: cwe_rel_err,
+            theoretical_std_error: cwe_sigma,
+            within_3sigma: cwe_rel_err <= (3.0 * cwe_sigma)
+        }
+    end
+
+    // HyperLogLog++ Sparse Mode (auto-promotes to dense when sparse list exceeds threshold)
+    to create_sparse_hll(precision, opts)
+        set csh_p to floor(precision)
+        if csh_p < 4 or csh_p > 14 then
+            give back {ok: no, err: "precision must be in [4..14]"}
+        end
+        set csh_seed to floor(_hll_opt_num(opts, "seed", 1))
+        set csh_m to _hll_pow2(csh_p)
+        set csh_thresh to floor(_hll_opt_num(opts, "sparse_threshold", floor(csh_m / 4)))
+        if csh_thresh < 4 then
+            set csh_thresh to 4
+        end
+        give back {
+            ok: yes,
+            mode: "sparse",
+            precision: csh_p,
+            m: csh_m,
+            seed: csh_seed,
+            alpha: alpha_m(csh_m),
+            sparse_threshold: csh_thresh,
+            sparse_entries: [],
+            dense_hll: nothing,
+            items_added: 0,
+            err: ""
+        }
+    end
+
+    to sparse_to_dense(shll)
+        if shll.mode is "dense" then
+            give back shll.dense_hll
+        end
+        set std_dense to create_hll(shll.precision, {seed: shll.seed})
+        set std_regs to std_dense.registers
+        set std_i to 0
+        while std_i < length(shll.sparse_entries)
+            set std_e to shll.sparse_entries[std_i]
+            if std_e.rho > std_regs[std_e.idx] then
+                set std_regs to _hll_set_list_at(std_regs, std_e.idx, std_e.rho)
+            end
+            set std_i to std_i + 1
+        end
+        give back {
+            ok: yes,
+            precision: shll.precision,
+            m: shll.m,
+            seed: shll.seed,
+            alpha: shll.alpha,
+            registers: std_regs,
+            items_added: shll.items_added,
+            err: ""
+        }
+    end
+
+    to sparse_add(shll, item)
+        if not _hll_is_rec(shll) then
+            give back {ok: no, hll: shll, err: "Invalid sparse HLL"}
+        end
+        if shll.mode is "dense" then
+            set sa_dr to add(shll.dense_hll, item)
+            give back {
+                ok: yes,
+                hll: {
+                    ok: yes,
+                    mode: "dense",
+                    precision: shll.precision,
+                    m: shll.m,
+                    seed: shll.seed,
+                    alpha: shll.alpha,
+                    sparse_threshold: shll.sparse_threshold,
+                    sparse_entries: [],
+                    dense_hll: sa_dr.hll,
+                    items_added: shll.items_added + 1,
+                    err: ""
+                },
+                err: ""
+            }
+        end
+
+        set sa_h to _hll_hash32(item, shll.seed)
+        set sa_rem_bits to 32 - shll.precision
+        set sa_shift to _hll_pow2(sa_rem_bits)
+        set sa_idx to floor(sa_h / sa_shift)
+        if sa_idx >= shll.m then
+            set sa_idx to shll.m - 1
+        end
+        set sa_w to sa_h mod sa_shift
+        set sa_rho to _hll_rho(sa_w, sa_rem_bits)
+
+        set sa_entries to []
+        set sa_found to no
+        set sa_i to 0
+        while sa_i < length(shll.sparse_entries)
+            set sa_e to shll.sparse_entries[sa_i]
+            if sa_e.idx is sa_idx then
+                set sa_found to yes
+                if sa_rho > sa_e.rho then
+                    append("sa_entries", {idx: sa_idx, rho: sa_rho})
+                else
+                    append("sa_entries", sa_e)
+                end
+            else
+                append("sa_entries", sa_e)
+            end
+            set sa_i to sa_i + 1
+        end
+        if not sa_found then
+            append("sa_entries", {idx: sa_idx, rho: sa_rho})
+        end
+
+        if length(sa_entries) >= shll.sparse_threshold then
+            set sa_promoted_src to {
+                ok: yes,
+                mode: "sparse",
+                precision: shll.precision,
+                m: shll.m,
+                seed: shll.seed,
+                alpha: shll.alpha,
+                sparse_threshold: shll.sparse_threshold,
+                sparse_entries: sa_entries,
+                dense_hll: nothing,
+                items_added: shll.items_added + 1,
+                err: ""
+            }
+            set sa_dense to sparse_to_dense(sa_promoted_src)
+            give back {
+                ok: yes,
+                hll: {
+                    ok: yes,
+                    mode: "dense",
+                    precision: shll.precision,
+                    m: shll.m,
+                    seed: shll.seed,
+                    alpha: shll.alpha,
+                    sparse_threshold: shll.sparse_threshold,
+                    sparse_entries: [],
+                    dense_hll: sa_dense,
+                    items_added: shll.items_added + 1,
+                    err: ""
+                },
+                err: ""
+            }
+        end
+
+        give back {
+            ok: yes,
+            hll: {
+                ok: yes,
+                mode: "sparse",
+                precision: shll.precision,
+                m: shll.m,
+                seed: shll.seed,
+                alpha: shll.alpha,
+                sparse_threshold: shll.sparse_threshold,
+                sparse_entries: sa_entries,
+                dense_hll: nothing,
+                items_added: shll.items_added + 1,
+                err: ""
+            },
+            err: ""
+        }
+    end
+
+    to sparse_count(shll)
+        if shll.mode is "dense" then
+            give back count(shll.dense_hll)
+        end
+        set sc_k to length(shll.sparse_entries)
+        if sc_k is 0 then
+            give back 0
+        end
+        set sc_zeros to shll.m - sc_k
+        give back round(shll.m * log(shll.m / sc_zeros))
+    end
+
+    // Sliding-Window HyperLogLog (time-bounded distinct counting over [now - window, now])
+    to create_sliding_hll(precision, window_size, opts)
+        set csl_p to floor(precision)
+        if csl_p < 4 or csl_p > 12 then
+            give back {ok: no, err: "precision must be in [4..12]"}
+        end
+        set csl_w to window_size
+        if csl_w <= 0 then
+            give back {ok: no, err: "window_size must be > 0"}
+        end
+        set csl_seed to floor(_hll_opt_num(opts, "seed", 1))
+        set csl_m to _hll_pow2(csl_p)
+        set csl_buckets to []
+        set csl_i to 0
+        while csl_i < csl_m
+            append("csl_buckets", [])
+            set csl_i to csl_i + 1
+        end
+        give back {
+            ok: yes,
+            precision: csl_p,
+            m: csl_m,
+            seed: csl_seed,
+            alpha: alpha_m(csl_m),
+            window_size: csl_w,
+            buckets: csl_buckets,
+            err: ""
+        }
+    end
+
+    to _hll_prune_bucket(bucket, cutoff_ts)
+        set pb_out to []
+        set pb_i to 0
+        while pb_i < length(bucket)
+            if bucket[pb_i].ts >= cutoff_ts then
+                append("pb_out", bucket[pb_i])
+            end
+            set pb_i to pb_i + 1
+        end
+        give back pb_out
+    end
+
+    to sliding_add(shll, item, ts)
+        set sa_h to _hll_hash32(item, shll.seed)
+        set sa_rem_bits to 32 - shll.precision
+        set sa_shift to _hll_pow2(sa_rem_bits)
+        set sa_idx to floor(sa_h / sa_shift)
+        if sa_idx >= shll.m then
+            set sa_idx to shll.m - 1
+        end
+        set sa_w to sa_h mod sa_shift
+        set sa_rho to _hll_rho(sa_w, sa_rem_bits)
+        set sa_cutoff to ts - shll.window_size
+
+        set sa_bkt to _hll_prune_bucket(shll.buckets[sa_idx], sa_cutoff)
+        // Keep only monotonic-decreasing rho suffix (LFPP/Sliding HLL invariant)
+        set sa_next_bkt to []
+        set sa_i to 0
+        while sa_i < length(sa_bkt)
+            if sa_bkt[sa_i].rho > sa_rho then
+                append("sa_next_bkt", sa_bkt[sa_i])
+            end
+            set sa_i to sa_i + 1
+        end
+        append("sa_next_bkt", {ts: ts, rho: sa_rho})
+
+        set sa_buckets to _hll_set_list_at(shll.buckets, sa_idx, sa_next_bkt)
+        give back {
+            ok: yes,
+            hll: {
+                ok: yes,
+                precision: shll.precision,
+                m: shll.m,
+                seed: shll.seed,
+                alpha: shll.alpha,
+                window_size: shll.window_size,
+                buckets: sa_buckets,
+                err: ""
+            },
+            err: ""
+        }
+    end
+
+    to sliding_count(shll, now_ts)
+        set sc_cutoff to now_ts - shll.window_size
+        set sc_regs to []
+        set sc_i to 0
+        while sc_i < shll.m
+            set sc_bkt to shll.buckets[sc_i]
+            set sc_max_rho to 0
+            set sc_j to 0
+            while sc_j < length(sc_bkt)
+                set sc_e to sc_bkt[sc_j]
+                if sc_e.ts >= sc_cutoff and sc_e.rho > sc_max_rho then
+                    set sc_max_rho to sc_e.rho
+                end
+                set sc_j to sc_j + 1
+            end
+            append("sc_regs", sc_max_rho)
+            set sc_i to sc_i + 1
+        end
+        set sc_dense to {
+            ok: yes,
+            precision: shll.precision,
+            m: shll.m,
+            seed: shll.seed,
+            alpha: shll.alpha,
+            registers: sc_regs,
+            items_added: 0,
+            err: ""
+        }
+        give back count(sc_dense)
+    end
+
+    to hll_difference_cardinality(a, b)
+        set hdc_u to union_cardinality(a, b)
+        if not hdc_u.ok then
+            give back {ok: no, cardinality: 0, err: hdc_u.err}
+        end
+        set hdc_diff to hdc_u.cardinality - count(b)
+        if hdc_diff < 0 then
+            set hdc_diff to 0
+        end
+        give back {ok: yes, cardinality: hdc_diff, err: ""}
+    end
+
+    to hll_symmetric_difference(a, b)
+        set hsd_u to union_cardinality(a, b)
+        if not hsd_u.ok then
+            give back {ok: no, cardinality: 0, err: hsd_u.err}
+        end
+        set hsd_i to intersection_cardinality(a, b)
+        if not hsd_i.ok then
+            give back {ok: no, cardinality: 0, err: hsd_i.err}
+        end
+        set hsd_d to hsd_u.cardinality - hsd_i.cardinality
+        if hsd_d < 0 then
+            set hsd_d to 0
+        end
+        give back {ok: yes, cardinality: hsd_d, err: ""}
+    end
+
+    to hll_memory_stats(hll)
+        if not _hll_is_rec(hll) then
+            give back {ok: no, err: "Invalid HLL"}
+        end
+        set hms_m to hll.m
+        set hms_bytes to hms_m
+        set hms_rel to relative_error_stats(hll)
+        give back {
+            ok: yes,
+            precision: hll.precision,
+            registers_count: hms_m,
+            bits_per_register: 6,
+            estimated_bytes: hms_bytes,
+            std_error: hms_rel.std_error,
+            err: ""
+        }
+    end
+
+    to hll_similarity_matrix(hlls)
+        if not _hll_is_list(hlls) then
+            give back {ok: no, matrix: [], err: "hlls must be a list"}
+        end
+        set hsm_n to length(hlls)
+        set hsm_mat to []
+        set hsm_i to 0
+        while hsm_i < hsm_n
+            set hsm_row to []
+            set hsm_j to 0
+            while hsm_j < hsm_n
+                set hsm_sim to jaccard_similarity(hlls[hsm_i], hlls[hsm_j])
+                if not hsm_sim.ok then
+                    give back {ok: no, matrix: [], err: hsm_sim.err}
+                end
+                append("hsm_row", hsm_sim.similarity)
+                set hsm_j to hsm_j + 1
+            end
+            append("hsm_mat", hsm_row)
+            set hsm_i to hsm_i + 1
+        end
+        give back {ok: yes, size: hsm_n, matrix: hsm_mat, err: ""}
+    end
+
+    to create_partitioned_hll(precision, opts)
+        set cph_probe to create_hll(precision, opts)
+        if not cph_probe.ok then
+            give back {ok: no, err: cph_probe.err}
+        end
+        give back {
+            ok: yes,
+            precision: cph_probe.precision,
+            seed: cph_probe.seed,
+            partitions: [],
+            err: ""
+        }
+    end
+
+    to _hll_find_part_idx(parts, part_key)
+        set fpi_i to 0
+        while fpi_i < length(parts)
+            if parts[fpi_i].key_name is part_key then
+                give back fpi_i
+            end
+            set fpi_i to fpi_i + 1
+        end
+        give back -1
+    end
+
+    to partitioned_add(phll, part_key, item)
+        if not _hll_is_rec(phll) then
+            give back {ok: no, phll: phll, err: "Invalid partitioned HLL"}
+        end
+        set pah_k to to_text(part_key)
+        set pah_idx to _hll_find_part_idx(phll.partitions, pah_k)
+        set pah_sk to no
+        if pah_idx >= 0 then
+            set pah_sk to phll.partitions[pah_idx].hll
+        else
+            set pah_sk to create_hll(phll.precision, {seed: phll.seed})
+        end
+        set pah_r to add(pah_sk, item)
+        if not pah_r.ok then
+            give back {ok: no, phll: phll, err: pah_r.err}
+        end
+        set pah_entry to {key_name: pah_k, hll: pah_r.hll}
+        set pah_parts to phll.partitions
+        if pah_idx >= 0 then
+            set pah_parts to _hll_set_list_at(pah_parts, pah_idx, pah_entry)
+        else
+            append("pah_parts", pah_entry)
+        end
+        give back {
+            ok: yes,
+            phll: {
+                ok: yes,
+                precision: phll.precision,
+                seed: phll.seed,
+                partitions: pah_parts,
+                err: ""
+            },
+            err: ""
+        }
+    end
+
+    to partitioned_count(phll, part_key)
+        if not _hll_is_rec(phll) then
+            give back 0
+        end
+        set pc_k to to_text(part_key)
+        set pc_idx to _hll_find_part_idx(phll.partitions, pc_k)
+        if pc_idx < 0 then
+            give back 0
+        end
+        give back count(phll.partitions[pc_idx].hll)
+    end
+
+    to partitioned_total_count(phll)
+        if not _hll_is_rec(phll) then
+            give back 0
+        end
+        if length(phll.partitions) is 0 then
+            give back 0
+        end
+        set ptc_list to []
+        set ptc_i to 0
+        while ptc_i < length(phll.partitions)
+            append("ptc_list", phll.partitions[ptc_i].hll)
+            set ptc_i to ptc_i + 1
+        end
+        set ptc_m to merge_many(ptc_list)
+        if not ptc_m.ok then
+            give back 0
+        end
+        give back count(ptc_m.hll)
+    end
+
+    to partitioned_list_keys(phll)
+        if not _hll_is_rec(phll) then
+            give back []
+        end
+        set plk_out to []
+        set plk_i to 0
+        while plk_i < length(phll.partitions)
+            append("plk_out", phll.partitions[plk_i].key_name)
+            set plk_i to plk_i + 1
+        end
+        give back plk_out
+    end
+end

@@ -1,0 +1,195 @@
+test "parse and format Cache-Control directives"
+    import web_cache_vary as cv
+    set cc to cv.parse_cache_control("public, max-age=300, s-maxage=600, stale-while-revalidate=60, stale-if-error=120, immutable")
+    expect cc.is_public to be yes
+    expect cc.max_age to be 300
+    expect cc.s_maxage to be 600
+    expect cc.stale_while_revalidate to be 60
+    expect cc.stale_if_error to be 120
+    expect cc.immutable to be yes
+
+    set formatted to cv.format_cache_control(cc)
+    expect text.contains(formatted, "max-age=300") to be yes
+    expect text.contains(formatted, "s-maxage=600") to be yes
+end
+
+test "parse quoted Cache-Control extensions safely"
+    import web_cache_vary as cv
+    set cc to cv.parse_cache_control("private, max-age=60, community=\"UCI, custom\"")
+    expect cc.is_private to be yes
+    expect cc.max_age to be 60
+    expect length(cc.extensions) to be 1
+    expect cc.extensions[0].key to be "community"
+end
+
+test "parse Vary header canonicalizes, deduplicates, and sorts"
+    import web_cache_vary as cv
+    set v to cv.parse_vary("Accept-Encoding, User-Agent, accept-encoding")
+    expect length(v) to be 2
+    expect v[0] to be "accept-encoding"
+    expect v[1] to be "user-agent"
+
+    set star to cv.parse_vary("Accept-Encoding, *")
+    expect cv.is_vary_star(star) to be yes
+end
+
+test "extract and match Vary secondary keys including missing vs present"
+    import web_cache_vary as cv
+    set vary_list to cv.parse_vary("Accept-Encoding, Accept-Language")
+    set k1 to cv.extract_vary_key([{ name: "Accept-Encoding", value: "gzip,  br" }, { name: "Accept-Language", value: "en-US" }], vary_list)
+    set k2 to cv.extract_vary_key([{ name: "accept-encoding", value: "gzip, br" }, { name: "accept-language", value: "en-US" }], vary_list)
+    expect cv.vary_keys_match(k1, k2) to be yes
+
+    set k3 to cv.extract_vary_key([{ name: "Accept-Encoding", value: "gzip, br" }], vary_list)
+    expect cv.vary_keys_match(k1, k3) to be no
+end
+
+test "RFC 9111 age calculation accounts for response delay and resident time"
+    import web_cache_vary as cv
+    set age to cv.calculate_age(102, 10, 100, 104, 120)
+    expect age to be 30
+end
+
+test "freshness lifetime prefers s-maxage on shared caches"
+    import web_cache_vary as cv
+    set cc to cv.parse_cache_control("max-age=60, s-maxage=300")
+    expect cv.freshness_lifetime(cc, yes, nothing, nothing) to be 300
+    expect cv.freshness_lifetime(cc, no, nothing, nothing) to be 60
+end
+
+test "stale-while-revalidate serves stale within window unless must-revalidate"
+    import web_cache_vary as cv
+    set store to cv.create_store(yes)
+    set req_h to [{ name: "Accept-Encoding", value: "gzip" }]
+    set resp_h to [{ name: "Cache-Control", value: "max-age=10, stale-while-revalidate=20" }, { name: "Vary", value: "Accept-Encoding" }]
+    set res to cv.store_put(store, "GET", "/items", req_h, 200, resp_h, "v1", 100, 100)
+    expect res.stored to be yes
+    set store to res.store
+
+    set hit to cv.store_lookup(store, "GET", "/items", req_h, 105, no)
+    expect hit.action to be "HIT"
+    expect hit.eval.ttl to be 5
+
+    set swr to cv.store_lookup(hit.store, "GET", "/items", req_h, 118, no)
+    expect swr.action to be "STALE_REVALIDATE"
+    expect swr.eval.swr_remaining to be 12
+
+    set miss to cv.store_lookup(swr.store, "GET", "/items", req_h, 135, no)
+    expect miss.action to be "MISS"
+end
+
+test "stale-if-error serves stale only when upstream_error is true"
+    import web_cache_vary as cv
+    set store to cv.create_store(yes)
+    set resp_h to [{ name: "Cache-Control", value: "max-age=10, stale-if-error=30" }]
+    set store to cv.store_put(store, "GET", "/feed", [], 200, resp_h, "cached", 100, 100).store
+
+    set normal_expired to cv.store_lookup(store, "GET", "/feed", [], 125, no)
+    expect normal_expired.action to be "MISS"
+
+    set err_stale to cv.store_lookup(store, "GET", "/feed", [], 125, yes)
+    expect err_stale.action to be "STALE_ERROR"
+    expect err_stale.eval.sie_remaining to be 15
+end
+
+test "must-revalidate blocks stale-while-revalidate and stale-if-error"
+    import web_cache_vary as cv
+    set store to cv.create_store(no)
+    set resp_h to [{ name: "Cache-Control", value: "max-age=10, must-revalidate, stale-while-revalidate=50, stale-if-error=50" }]
+    set store to cv.store_put(store, "GET", "/strict", [], 200, resp_h, "ok", 100, 100).store
+
+    set lu to cv.store_lookup(store, "GET", "/strict", [], 120, yes)
+    expect lu.action to be "MISS"
+end
+
+test "store caches multiple Vary variants for same URL independently"
+    import web_cache_vary as cv
+    set store to cv.create_store(yes)
+    set rh to [{ name: "Cache-Control", value: "max-age=60" }, { name: "Vary", value: "Accept-Encoding" }]
+    set store to cv.store_put(store, "GET", "/doc", [{ name: "Accept-Encoding", value: "gzip" }], 200, rh, "gz-bytes", 100, 100).store
+    set store to cv.store_put(store, "GET", "/doc", [{ name: "Accept-Encoding", value: "br" }], 200, rh, "br-bytes", 100, 100).store
+
+    expect cv.store_stats(store).entry_count to be 2
+    set r_gz to cv.store_lookup(store, "GET", "/doc", [{ name: "Accept-Encoding", value: "gzip" }], 110, no)
+    expect r_gz.action to be "HIT"
+    expect r_gz.entry.body to be "gz-bytes"
+
+    set r_br to cv.store_lookup(store, "GET", "/doc", [{ name: "Accept-Encoding", value: "br" }], 110, no)
+    expect r_br.action to be "HIT"
+    expect r_br.entry.body to be "br-bytes"
+
+    set r_none to cv.store_lookup(store, "GET", "/doc", [], 110, no)
+    expect r_none.action to be "MISS"
+end
+
+test "no-store, private on shared cache, and Vary:* are not stored"
+    import web_cache_vary as cv
+    set shared to cv.create_store(yes)
+    set r1 to cv.store_put(shared, "GET", "/a", [], 200, [{ name: "Cache-Control", value: "no-store, max-age=60" }], "x", 10, 10)
+    expect r1.stored to be no
+
+    set r2 to cv.store_put(shared, "GET", "/b", [], 200, [{ name: "Cache-Control", value: "private, max-age=60" }], "x", 10, 10)
+    expect r2.stored to be no
+
+    set r3 to cv.store_put(shared, "GET", "/c", [], 200, [{ name: "Cache-Control", value: "max-age=60" }, { name: "Vary", value: "*" }], "x", 10, 10)
+    expect r3.stored to be no
+end
+
+test "purge URL removes all Vary variants and request no-cache forces revalidation"
+    import web_cache_vary as cv
+    set store to cv.create_store(yes)
+    set rh to [{ name: "Cache-Control", value: "max-age=60" }, { name: "Vary", value: "Accept" }]
+    set store to cv.store_put(store, "GET", "/p", [{ name: "Accept", value: "application/json" }], 200, rh, "j", 100, 100).store
+    set store to cv.store_put(store, "GET", "/p", [{ name: "Accept", value: "text/html" }], 200, rh, "h", 100, 100).store
+
+    set reval to cv.store_lookup(store, "GET", "/p", [{ name: "Accept", value: "application/json" }, { name: "Cache-Control", value: "no-cache" }], 105, no)
+    expect reval.action to be "REVALIDATE"
+
+    set purged to cv.store_purge_url(store, "/p")
+    expect purged.removed to be 2
+    expect cv.store_stats(purged.store).entry_count to be 0
+end
+
+test "If-None-Match weak ETag comparison and canonical cache key"
+    import web_cache_vary as cv
+    set req_h to [{ name: "If-None-Match", value: "\"v1\", W/\"v2\"" }]
+    set resp_h to [{ name: "ETag", value: "\"v2\"" }]
+    set res to cv.check_if_none_match(req_h, resp_h)
+    expect res.matched to be yes
+    expect res.status to be 304
+
+    set vlist to cv.parse_vary("Accept-Encoding, Accept")
+    set vkey to cv.extract_vary_key([{ name: "Accept-Encoding", value: "gzip" }], vlist)
+    set ckey to cv.compute_cache_key("get", "/api", vkey)
+    expect ckey to be "GET /api [accept=<absent>;accept-encoding=gzip]"
+end
+
+test "strong ETag If-Match, store eviction, hit ratio, and cacheable methods"
+    import web_cache_vary as cv
+    expect cv.etags_strong_equal("\"abc\"", "\"abc\"") to be yes
+    expect cv.etags_strong_equal("W/\"abc\"", "\"abc\"") to be no
+
+    set r_ok to cv.check_if_match([{ name: "If-Match", value: "\"v2\"" }], [{ name: "ETag", value: "\"v2\"" }])
+    expect r_ok.matched to be yes
+    expect r_ok.status to be 200
+
+    set r_fail to cv.check_if_match([{ name: "If-Match", value: "W/\"v2\"" }], [{ name: "ETag", value: "\"v2\"" }])
+    expect r_fail.matched to be no
+    expect r_fail.status to be 412
+
+    set st to cv.create_store(yes)
+    set st to cv.store_put(st, "GET", "/a", [], 200, [{ name: "Cache-Control", value: "max-age=60" }], "a", 10, 10).store
+    set st to cv.store_put(st, "GET", "/b", [], 200, [{ name: "Cache-Control", value: "max-age=60" }], "b", 10, 10).store
+    set st to cv.store_lookup(st, "GET", "/a", [], 20, no).store
+    set hr to cv.store_hit_ratio(st)
+    expect hr.hits to be 1
+    expect hr.hit_ratio to be 1.0
+
+    set ev to cv.store_evict_oldest(st, 1)
+    expect ev.evicted to be 1
+    expect cv.store_stats(ev.store).entry_count to be 1
+    expect cv.is_cacheable_method("get") to be yes
+    expect cv.is_cacheable_method("POST") to be no
+    expect cv.is_cacheable_status(200) to be yes
+    expect cv.is_cacheable_status(500) to be no
+end

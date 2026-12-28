@@ -1,0 +1,454 @@
+// Slice 15 review-blocker regression coverage:
+// 1. Tracker state authentication binds the v9 schema/indexed flag and the
+//    per-key key_macs map; stripped/absent indexed downgrades, missing or
+//    tampered key_macs, stale/orphaned key MAC maps, and invalid per-key MACs
+//    fail closed even when the full-state MAC itself is recomputed with the
+//    caller key.
+// 2. Native FFI source keeps a single finally cleanup path that cleanses/frees
+//    every native buffer, frees the EVP context, closes the library, and frees
+//    the OPENSSL_buf2hexstr allocation through its owned ASN1_STRING holder.
+// 3. Native library loading pins fixed absolute OpenSSL 3.x paths, rejects EOL
+//    1.1 candidates, requires canonical trusted-root regular files, and reports
+//    backend readiness honestly until a full native round-trip probe succeeds.
+
+
+test "slice15: tracker downgrade, key_macs tampering, and stale/orphan MACs fail closed"
+    import crypto_aes_gcm to A
+
+    to slice15_concat(left, right)
+        import hex
+        give back hex.decode(hex.encode(left) + hex.encode(right))
+    end
+
+    to slice15_pad_key(key_bytes)
+        set out to []
+        set i to 0
+        while i < 64
+            if i < length(key_bytes) then
+                set out to push(out, key_bytes[i])
+            else
+                set out to push(out, 0)
+            end
+            set i to i + 1
+        end
+        give back out
+    end
+
+    to slice15_xor_byte(left, right)
+        import math
+        set out to 0
+        set bit to 1
+        while bit < 256
+            set left_bit to math.floor(left / bit) % 2
+            set right_bit to math.floor(right / bit) % 2
+            if left_bit is not right_bit then
+                set out to out + bit
+            end
+            set bit to bit * 2
+        end
+        give back out
+    end
+
+    to slice15_hmac_sha256_hex(key_bytes, message_bytes)
+        import hex
+        set pad to slice15_pad_key(key_bytes)
+        set ipad_bytes to []
+        set opad_bytes to []
+        set i to 0
+        while i < 64
+            set ipad_bytes to push(ipad_bytes, slice15_xor_byte(pad[i], 54))
+            set opad_bytes to push(opad_bytes, slice15_xor_byte(pad[i], 92))
+            set i to i + 1
+        end
+        set inner to slice15_concat(ipad_bytes, message_bytes)
+        set inner_hex to lowercase(hash_sha256(inner))
+        set outer to hex.decode(hex.encode(opad_bytes) + inner_hex)
+        give back lowercase(hash_sha256(outer))
+    end
+
+    to slice15_state_subkey_bytes(key_bytes)
+        import bytes
+        import hex
+        set public to bytes.from_text("crypto_aes_gcm:tracker:kdf_public_key:v8")
+        set label to bytes.from_text("crypto_aes_gcm:tracker:kdf:hmac_sha256:v8:state-mac:")
+        set message to slice15_concat(label, key_bytes)
+        set subkey_hex to slice15_hmac_sha256_hex(public, message)
+        give back hex.decode(subkey_hex)
+    end
+
+    to slice15_state_mac_v9(entries, digest, seen_entries, key_macs, key_bytes)
+        import bytes
+        import hex
+        set parts to ["crypto_aes_gcm:tracker-state:hmac_sha256:v9:indexed=yes:count=" + to_text(length(entries)) + ":seen=" + to_text(length(seen_entries)) + ":keymacs=" + to_text(length(key_macs)) + ":digest=" + digest]
+        set i to 0
+        while i < length(entries)
+            set en to entries[i]
+            set parts to push(parts, "|entry:32:" + hex.encode(en.key) + ":32:" + hex.encode(en.nonce) + ":64:" + en.chain)
+            set i to i + 1
+        end
+        set i to 0
+        while i < length(seen_entries)
+            set parts to push(parts, "|seen:32:" + seen_entries[i][0])
+            set i to i + 1
+        end
+        set i to 0
+        while i < length(key_macs)
+            set parts to push(parts, "|keymac:64:" + key_macs[i][0] + ":64:" + key_macs[i][1])
+            set i to i + 1
+        end
+        set state_text to text.join(parts, "")
+        set subkey to slice15_state_subkey_bytes(key_bytes)
+        set message to bytes.from_text(state_text)
+        give back slice15_hmac_sha256_hex(subkey, message)
+    end
+
+    to slice15_expect_tracker_rejected(candidate, key_value, nonce_value, plaintext_value, needle)
+        import crypto_aes_gcm to A
+        set rejected to 0
+        try
+            A.aes_gcm_tracked_encrypt(candidate, key_value, nonce_value, plaintext_value, nothing)
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_aes_gcm:") to be yes
+            expect contains(lowercase(problem.message), lowercase(needle)) to be yes
+            set rejected to rejected + 1
+        end
+        expect rejected to be 1
+    end
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set nonce1 to hex.decode("000000000000000000000001")
+    set nonce2 to hex.decode("000000000000000000000002")
+    set plaintext to bytes.from_text("slice15 tracker hardening")
+    set base to A.aes_gcm_nonce_tracker(ack)
+    set step to A.aes_gcm_tracked_encrypt(base, key, nonce1, plaintext, nothing)
+    set tracker to step.tracker
+    expect tracker.indexed to be yes
+    expect length(tracker.key_macs) to be 1
+    expect is_text(tracker.state_mac) to be yes
+
+    // Non-indexed records carrying any authentication/indexed marker are
+    // unauthenticated downgrades, including when only one marker is retained.
+    set downgrade_state_mac_only to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: tracker.entries,
+        digest: tracker.digest,
+        count: tracker.count,
+        state_mac: tracker.state_mac
+    }
+    slice15_expect_tracker_rejected(downgrade_state_mac_only, key, nonce2, plaintext, "downgrade")
+
+    set downgrade_key_macs_only to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: tracker.entries,
+        digest: tracker.digest,
+        count: tracker.count,
+        key_macs: tracker.key_macs
+    }
+    slice15_expect_tracker_rejected(downgrade_key_macs_only, key, nonce2, plaintext, "downgrade")
+
+    set downgrade_seen_only to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: tracker.entries,
+        digest: tracker.digest,
+        count: tracker.count,
+        seen: tracker.seen
+    }
+    slice15_expect_tracker_rejected(downgrade_seen_only, key, nonce2, plaintext, "downgrade")
+
+    set downgrade_indexed_no to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: tracker.entries,
+        digest: tracker.digest,
+        count: tracker.count,
+        indexed: no
+    }
+    slice15_expect_tracker_rejected(downgrade_indexed_no, key, nonce2, plaintext, "downgrade")
+
+    // Tampering with key_macs while retaining the stale full-state MAC fails
+    // because the v9 canonical state binds the complete per-key MAC map.
+    set tampered_key_macs to [[tracker.key_macs[0][0], "0000000000000000000000000000000000000000000000000000000000000000"]]
+    set tampered_key_macs_tracker to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: tracker.entries,
+        digest: tracker.digest,
+        count: tracker.count,
+        indexed: yes,
+        seen: tracker.seen,
+        state_mac: tracker.state_mac,
+        key_macs: tampered_key_macs
+    }
+    slice15_expect_tracker_rejected(tampered_key_macs_tracker, key, nonce2, plaintext, "authentication failed")
+
+    set orphan_key_macs to [["ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0000000000000000000000000000000000000000000000000000000000000000"]]
+    set orphan_stale_mac_tracker to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: tracker.entries,
+        digest: tracker.digest,
+        count: tracker.count,
+        indexed: yes,
+        seen: tracker.seen,
+        state_mac: tracker.state_mac,
+        key_macs: orphan_key_macs
+    }
+    slice15_expect_tracker_rejected(orphan_stale_mac_tracker, key, nonce2, plaintext, "authentication failed")
+
+    // Removing key_macs from a state authenticated with key_macs is also
+    // rejected by the full-state MAC even when state_mac itself is unchanged.
+    set missing_key_macs_tracker to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: tracker.entries,
+        digest: tracker.digest,
+        count: tracker.count,
+        indexed: yes,
+        seen: tracker.seen,
+        state_mac: tracker.state_mac
+    }
+    slice15_expect_tracker_rejected(missing_key_macs_tracker, key, nonce2, plaintext, "authentication failed")
+
+    // Even with a freshly computed valid full-state MAC under the caller key,
+    // an orphaned/stale key MAC map is rejected by exact coverage validation.
+    set signed_orphan_state_mac to slice15_state_mac_v9(tracker.entries, tracker.digest, tracker.seen.entries, orphan_key_macs, key)
+    set signed_orphan_tracker to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: tracker.entries,
+        digest: tracker.digest,
+        count: tracker.count,
+        indexed: yes,
+        seen: tracker.seen,
+        state_mac: signed_orphan_state_mac,
+        key_macs: orphan_key_macs
+    }
+    slice15_expect_tracker_rejected(signed_orphan_tracker, key, nonce2, plaintext, "stale or orphaned per-key MAC")
+
+    // Even with valid coverage and a freshly computed full-state MAC, a
+    // corrupted caller per-key MAC fails fresh per-key MAC verification.
+    set signed_bad_perkey_mac to slice15_state_mac_v9(tracker.entries, tracker.digest, tracker.seen.entries, tampered_key_macs, key)
+    set signed_bad_perkey_tracker to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: tracker.entries,
+        digest: tracker.digest,
+        count: tracker.count,
+        indexed: yes,
+        seen: tracker.seen,
+        state_mac: signed_bad_perkey_mac,
+        key_macs: tampered_key_macs
+    }
+    slice15_expect_tracker_rejected(signed_bad_perkey_tracker, key, nonce2, plaintext, "per-key MAC mismatch")
+
+    // An empty indexed tracker cannot smuggle a non-empty key MAC map without
+    // a matching authenticated state.
+    set empty_with_key_macs to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: [],
+        digest: base.digest,
+        count: 0,
+        indexed: yes,
+        seen: base.seen,
+        key_macs: orphan_key_macs
+    }
+    slice15_expect_tracker_rejected(empty_with_key_macs, key, nonce1, plaintext, "authentication failed")
+
+    set empty_sentinel_with_key_macs to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: [],
+        digest: base.digest,
+        count: 0,
+        indexed: yes,
+        seen: base.seen,
+        state_mac: base.state_mac,
+        key_macs: orphan_key_macs
+    }
+    slice15_expect_tracker_rejected(empty_sentinel_with_key_macs, key, nonce1, plaintext, "authentication failed")
+
+    // The original valid snapshot remains intact and advances normally.
+    set next to A.aes_gcm_tracked_encrypt(tracker, key, nonce2, plaintext, nothing)
+    expect next.tracker.count to be 2
+    expect length(next.tracker.key_macs) to be 1
+    expect next.tracker.key_macs[0][1] is not tracker.key_macs[0][1] to be yes
+end
+
+test "slice15: FFI cleanup, zeroization, and buf2hexstr ownership are pinned in source"
+    import crypto_aes_gcm to A
+    to slice15_read_artifact(relative_name)
+        import files as F
+        if F.exists(relative_name) then
+            give back F.read(relative_name)
+        end
+        if F.exists("packages/crypto_aes_gcm/" + relative_name) then
+            give back F.read("packages/crypto_aes_gcm/" + relative_name)
+        end
+        give back ""
+    end
+
+    set source to slice15_read_artifact("src/crypto_aes_gcm.rbl")
+    expect length(source) > 100000 to be yes
+
+    // The hex conversion helper owns the OPENSSL_buf2hexstr allocation through
+    // an ASN1_STRING holder and frees it (and any untransferred pointer) in a
+    // finally block; it is never discarded after copying.
+    set ptr_start to text.index_of(source, "to _ag_platform_ptr_to_bytes")
+    set ptr_end to text.index_of(source, "to _ag_platform_read_int")
+    expect ptr_start is not nothing to be yes
+    expect ptr_end is not nothing to be yes
+    set ptr_body to text.slice(source, ptr_start, ptr_end - ptr_start)
+    expect contains(ptr_body, "OPENSSL_buf2hexstr") to be yes
+    expect contains(ptr_body, "ASN1_STRING_new") to be yes
+    expect contains(ptr_body, "ASN1_STRING_set0") to be yes
+    expect contains(ptr_body, "ASN1_STRING_get0_data") to be yes
+    expect contains(ptr_body, "ASN1_STRING_free") to be yes
+    expect contains(ptr_body, "finally") to be yes
+    expect contains(ptr_body, "ag_pp2b_transferred") to be yes
+    expect contains(ptr_body, "_ag_platform_free(lib, ag_pp2b_ptr)") to be yes
+
+    // The native crypt routine has one finally path covering every cleanup
+    // responsibility, including cleansing decrypted output and clearing the
+    // local plaintext copy on authentication failure.
+    set crypt_start to text.index_of(source, "to _ag_platform_aes_gcm_crypt")
+    set crypt_end to text.index_of(source, "to _ag_platform_status()")
+    expect crypt_start is not nothing to be yes
+    expect crypt_end is not nothing to be yes
+    expect crypt_end > crypt_start to be yes
+    set crypt_body to text.slice(source, crypt_start, crypt_end - crypt_start)
+    expect contains(crypt_body, "finally") to be yes
+    expect contains(crypt_body, "_ag_platform_cleanse_free(ag_pgc_lib, ag_pgc_key_ptr, length(key_bytes))") to be yes
+    expect contains(crypt_body, "_ag_platform_cleanse_free(ag_pgc_lib, ag_pgc_iv_ptr, length(nonce_bytes))") to be yes
+    expect contains(crypt_body, "_ag_platform_cleanse_free(ag_pgc_lib, ag_pgc_tag_ptr, tag_length)") to be yes
+    expect contains(crypt_body, "_ag_platform_cleanse_free(ag_pgc_lib, ag_pgc_aad_ptr, length(aad_bytes))") to be yes
+    expect contains(crypt_body, "_ag_platform_cleanse_free(ag_pgc_lib, ag_pgc_in_ptr, length(input_bytes))") to be yes
+    expect contains(crypt_body, "_ag_platform_cleanse_free(ag_pgc_lib, ag_pgc_out_ptr, ag_pgc_out_cap)") to be yes
+    expect contains(crypt_body, "_ag_platform_cleanse_free(ag_pgc_lib, ag_pgc_final_ptr, 16)") to be yes
+    expect contains(crypt_body, "_ag_platform_free(ag_pgc_lib, ag_pgc_outl_ptr)") to be yes
+    expect contains(crypt_body, "EVP_CIPHER_CTX_free") to be yes
+    expect contains(crypt_body, "_ag_platform_close(ag_pgc_lib)") to be yes
+    expect contains(crypt_body, "authentication failed") to be yes
+    // Decrypted output is not copied into Redblue memory before final auth.
+    set update_index to text.index_of(crypt_body, "_ag_platform_read_int(ag_pgc_lib, ag_pgc_outl_ptr)")
+    set final_index to text.index_of(crypt_body, "EVP_DecryptFinal_ex")
+    expect update_index is not nothing to be yes
+    expect final_index is not nothing to be yes
+    expect contains(crypt_body, "Do not copy decrypted plaintext into Redblue memory until") to be yes
+
+    // Library loader rejects bare sonames, EOL 1.1, untrusted canonical paths,
+    // and non-regular/symlink targets before ffi.open.
+    set open_start to text.index_of(source, "to _ag_platform_open_library")
+    set open_end to text.index_of(source, "to _ag_platform_symbol")
+    set open_body to text.slice(source, open_start, open_end - open_start)
+    expect contains(open_body, "path.realpath(ag_pol_candidate)") to be yes
+    expect contains(open_body, "_ag_platform_trusted_roots") to be yes
+    expect contains(open_body, "path.lstat(ag_pol_resolved)") to be yes
+    expect contains(open_body, "is_symlink") to be yes
+    expect contains(open_body, "ffi.open(ag_pol_resolved)") to be yes
+    expect contains(open_body, "outside trusted system roots") to be yes
+end
+
+test "slice15: native library path/version policy and truthful backend status"
+    import crypto_aes_gcm to A
+    set status to A.aes_gcm_platform_backend_status()
+    set boundary to A.aes_gcm_security_boundary()
+    set trusted_roots to boundary.production_backend.trusted_library_roots
+    expect is_list(status.library_candidates) to be yes
+    expect length(status.library_candidates) > 0 to be yes
+    set i to 0
+    while i < length(status.library_candidates)
+        set candidate to status.library_candidates[i]
+        expect is_text(candidate) to be yes
+        expect starts_with(candidate, "/") to be yes
+        expect contains(candidate, "..") to be no
+        expect contains(candidate, "libcrypto.so.1.1") to be no
+        expect contains(candidate, "libcrypto.so") to be yes
+        set under_root to no
+        set j to 0
+        while j < length(trusted_roots)
+            if starts_with(candidate, trusted_roots[j]) then
+                set under_root to yes
+            end
+            set j to j + 1
+        end
+        expect under_root to be yes
+        set i to i + 1
+    end
+    // Required symbols cover buffer allocation/free/cleanse and holder cleanup.
+    set required to status.required_symbols
+    expect contains(required, "OPENSSL_buf2hexstr") to be yes
+    expect contains(required, "ASN1_STRING_new") to be yes
+    expect contains(required, "ASN1_STRING_set0") to be yes
+    expect contains(required, "ASN1_STRING_get0_data") to be yes
+    expect contains(required, "ASN1_STRING_free") to be yes
+    expect contains(required, "CRYPTO_malloc") to be yes
+    expect contains(required, "CRYPTO_free") to be yes
+    expect contains(required, "OPENSSL_cleanse") to be yes
+    expect contains(required, "EVP_CIPHER_CTX_free") to be yes
+
+    // Backend status must not claim constant-time readiness without a complete
+    // native encrypt/decrypt/tag round-trip probe.
+    expect status.mechanism to be "ffi-openssl-evp-aes-gcm"
+    expect status.fail_closed_when_unavailable to be yes
+    expect is_text(status.reason) to be yes
+    if status.constant_time is yes then
+        expect status.available to be yes
+        expect status.native_invocation to be yes
+        expect status.native_supported_by_host to be yes
+        expect status.roundtrip_probe_passed to be yes
+        expect status.reason to be ""
+    else
+        expect status.roundtrip_probe_passed to be no
+    end
+    if status.available is not yes then
+        expect status.native_invocation to be no
+        expect status.native_supported_by_host to be no
+        expect length(status.reason) > 0 to be yes
+    end
+    if status.library is not nothing then
+        expect is_text(status.library) to be yes
+        expect starts_with(status.library, "/") to be yes
+        expect contains(status.library, "..") to be no
+        expect contains(status.library, "libcrypto.so.1.1") to be no
+    end
+
+    // Boundary metadata documents the implemented policy and host limitation.
+    expect is_list(boundary.production_backend.trusted_library_roots) to be yes
+    expect contains(boundary.production_backend.library_path_policy, "realpath") to be yes
+    expect contains(boundary.production_backend.library_path_policy, "non-symlink") to be yes
+    expect contains(boundary.production_backend.library_version_policy, "OpenSSL 3.x") to be yes
+    expect contains(boundary.production_backend.library_version_policy, "1.1") to be yes
+    expect contains(lowercase(boundary.production_backend.library_owner_mode_limit), "no uid/mode") to be yes
+    expect contains(boundary.production_backend.ffi_cleanup_policy, "finally") to be yes
+    expect contains(boundary.production_backend.ffi_cleanup_policy, "OPENSSL_buf2hexstr") to be yes
+    expect boundary.nonce_policy.tracker_state_mac_covers_key_macs to be yes
+    expect boundary.nonce_policy.tracker_key_macs_exact_coverage_verified to be yes
+    expect boundary.nonce_policy.tracker_key_macs_orphan_or_stale_rejected to be yes
+    expect boundary.nonce_policy.tracker_non_indexed_downgrade_rejected to be yes
+end

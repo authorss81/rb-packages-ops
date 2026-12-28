@@ -1,0 +1,171 @@
+// Slice 7 edge hardening:
+// 1. Exact GHASH work accounting includes padded tail blocks and length block.
+// 2. UUIDv4 validation rejects Unicode lowercase expansion/positional shifts.
+// 3. Tracker state is fingerprint-only with rolling digest and explicit byte
+//    equality reuse detection; legacy raw entries normalize to fingerprints.
+// 4. Text-key UTF-8 byte semantics are explicit (never implicit hex decode) and
+//    boundary metadata documents key encoding and zeroization limits.
+
+test "slice7: exact GHASH padding accounting rejects unaligned over-cap input"
+    import crypto_aes_gcm to A
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set nonce16 to hex.decode("101112131415161718191a1b1c1d1e1f")
+    set boundary to A.aes_gcm_security_boundary()
+    expect contains(boundary.limits.combined_work_accounting, "pad16(data)") to be yes
+    expect contains(boundary.limits.combined_work_accounting, "pad16(AAD)") to be yes
+    expect contains(boundary.limits.combined_work_accounting, "16-byte length block") to be yes
+    // Old raw-length accounting summed to exactly 8208 and passed; exact padded
+    // accounting is 4096 + 4080 + 16 + 32 = 8224 and must reject before crypto.
+    set data to []
+    set index to 0
+    while index < 4095
+        set data to push(data, (index * 13 + 7) % 256)
+        set index to index + 1
+    end
+    set aad to []
+    set index to 0
+    while index < 4065
+        set aad to push(aad, (index * 29 + 11) % 256)
+        set index to index + 1
+    end
+    set rejected to 0
+    try
+        A.aes_gcm_educational_encrypt(key, nonce16, data, aad, A.aes_gcm_educational_acknowledgment())
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "combined data") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    // Small unaligned fields with a non-96-bit nonce still round-trip.
+    set small_plaintext to bytes.from_text("uneven fields")
+    set small_aad to [1, 2, 3]
+    set small to A.aes_gcm_educational_encrypt(key, nonce16, small_plaintext, small_aad, A.aes_gcm_educational_acknowledgment())
+    expect A.aes_gcm_educational_decrypt(key, nonce16, small.ciphertext, small.tag, small_aad, nothing, A.aes_gcm_educational_acknowledgment()) to be small_plaintext
+end
+
+test "slice7: deterministic nonce seam is not publicly exported"
+    import crypto_aes_gcm to A
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set seam_caught to no
+    try
+        A.aes_gcm_generate_nonce_with_source(nothing, ack)
+    catch error of Runtime problem
+        expect contains(problem.message, "has no function") to be yes
+        set seam_caught to yes
+    end
+    expect seam_caught to be yes
+    set helper_caught to no
+    try
+        A._ag_test_generate_nonce_with_source()
+    catch error of Runtime problem
+        expect contains(problem.message, "has no function") to be yes
+        set helper_caught to yes
+    end
+    expect helper_caught to be yes
+    set nonce to A.aes_gcm_generate_nonce()
+    expect length(nonce) to be 12
+    set boundary to A.aes_gcm_security_boundary()
+    expect boundary.nonce_policy.generator_test_seam_public_export to be no
+    expect boundary.nonce_policy.generator_test_seam_predictable to be no
+end
+
+test "slice7: tracker retains only fingerprints, rolls digest, and detects byte equality"
+    import crypto_aes_gcm to A
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set nonce to hex.decode("101112131415161718191a1b")
+    set nonce2 to hex.decode("101112131415161718191a1c")
+    set plaintext to bytes.from_text("fingerprint tracker")
+    set ack to A.aes_gcm_educational_acknowledgment()
+    set tracker to A.aes_gcm_nonce_tracker(ack)
+    expect is_text(tracker.digest) to be yes
+    expect length(tracker.digest) to be 64
+    expect tracker.count to be 0
+    set step1 to A.aes_gcm_tracked_encrypt(tracker, key, nonce, plaintext, nothing)
+    expect step1.tracker.count to be 1
+    expect length(step1.tracker.entries) to be 1
+    set entry to step1.tracker.entries[0]
+    expect entry.fingerprinted to be yes
+    expect length(entry.key) to be 32
+    expect length(entry.nonce) to be 32
+    expect entry.key is not key to be yes
+    expect entry.nonce is not nonce to be yes
+    expect step1.tracker.digest is not tracker.digest to be yes
+    // A second independent tracker fed the same pair produces the same digest.
+    set tracker_b to A.aes_gcm_nonce_tracker(ack)
+    set step1_b to A.aes_gcm_tracked_encrypt(tracker_b, key, nonce, plaintext, nothing)
+    expect step1_b.tracker.digest to be step1.tracker.digest
+    // Independently constructed equal byte lists must collide with the tracker.
+    set key_copy to []
+    set nonce_copy to []
+    set index to 0
+    while index < length(key)
+        set key_copy to push(key_copy, key[index])
+        set index to index + 1
+    end
+    set index to 0
+    while index < length(nonce)
+        set nonce_copy to push(nonce_copy, nonce[index])
+        set index to index + 1
+    end
+    expect length(key_copy) to be length(key)
+    expect length(nonce_copy) to be length(nonce)
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(step1.tracker, key_copy, nonce_copy, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_aes_gcm:") to be yes
+        expect contains(problem.message, "nonce reuse rejected") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    // Different nonce advances rolling state and retains both fingerprint entries.
+    set step2 to A.aes_gcm_tracked_encrypt(step1.tracker, key_copy, nonce2, plaintext, nothing)
+    expect step2.tracker.count to be 2
+    expect step2.tracker.digest is not step1.tracker.digest to be yes
+    expect length(step2.tracker.entries) to be 2
+    // Legacy raw tracker entries still validate, collide, and normalize to
+    // fingerprints in returned state (raw key never copied back).
+    set legacy to {
+        acknowledged: yes,
+        classification: "educational-non-production",
+        production_ready: no,
+        side_channel_resistant: no,
+        entries: [{key: key_copy, nonce: nonce_copy}]
+    }
+    set rejected to 0
+    try
+        A.aes_gcm_tracked_encrypt(legacy, key, nonce, plaintext, nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "nonce reuse rejected") to be yes
+        set rejected to rejected + 1
+    end
+    expect rejected to be 1
+    set normalized to A.aes_gcm_tracked_encrypt(legacy, key, nonce2, plaintext, nothing)
+    expect normalized.tracker.count to be 2
+    set legacy_entry to normalized.tracker.entries[0]
+    expect legacy_entry.fingerprinted to be yes
+    expect length(legacy_entry.key) to be 32
+    expect length(legacy_entry.nonce) to be 32
+    expect legacy_entry.key is not key to be yes
+end
+
+test "slice7: text keys are UTF-8 bytes (never implicit hex) and zeroization is documented"
+    import crypto_aes_gcm to A
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f")
+    set nonce to hex.decode("101112131415161718191a1b")
+    set plaintext to bytes.from_text("key encoding")
+    set hex_text_key to "00112233445566778899aabbccddeeff"
+    expect length(hex_text_key) to be 32
+    set from_text to A.aes_gcm_educational_encrypt(hex_text_key, nonce, plaintext, nothing, A.aes_gcm_educational_acknowledgment())
+    set from_bytes to A.aes_gcm_educational_encrypt(bytes.from_text(hex_text_key), nonce, plaintext, nothing, A.aes_gcm_educational_acknowledgment())
+    set from_hex to A.aes_gcm_educational_encrypt(hex.decode(hex_text_key), nonce, plaintext, nothing, A.aes_gcm_educational_acknowledgment())
+    expect from_text.ciphertext to be from_bytes.ciphertext
+    expect from_text.tag to be from_bytes.tag
+    expect from_text.ciphertext is not from_hex.ciphertext to be yes
+    set boundary to A.aes_gcm_security_boundary()
+    expect contains(boundary.limits.key_encoding_policy, "never hex-decoded") to be yes
+    expect contains(boundary.limits.key_encoding_policy, "hex.decode") to be yes
+    expect boundary.limits.zeroization_supported to be no
+    expect contains(boundary.limits.zeroization_guidance, "cannot be securely wiped") to be yes
+end

@@ -1,0 +1,277 @@
+// Review 17 hardening: branchless constant-time byte paths, explicit-policy
+// ceilings from top-level and in-scope set_limits, out-of-band error tagging
+// against marker spoofing, and strict option isolation on *_bytes helpers.
+
+test "review17: constant-time byte comparison handles zero and all byte values without content branches"
+    import crypto_base_codec to C
+    to cbc_r17_error(action)
+        try
+            action()
+        catch error of Runtime failure
+            give back failure.message
+        end
+        give back ""
+    end
+    C.reset_limits()
+    expect C.constant_time_bytes_eq([], []) to be yes
+    expect C.constant_time_bytes_eq([0, 0, 0, 0], [0, 0, 0, 0]) to be yes
+    expect C.constant_time_bytes_eq([0, 0, 0, 0], [0, 0, 0, 1]) to be no
+    expect C.constant_time_bytes_eq([0, 255, 0, 128], [0, 255, 0, 128]) to be yes
+    expect C.constant_time_bytes_eq([0, 255, 0, 128], [0, 255, 0, 129]) to be no
+    expect C.constant_time_eq([0, 0, 0], [0, 0, 0]) to be yes
+    expect C.constant_time_eq([0, 0, 0], [0, 0, 1]) to be no
+    expect C.constant_time_eq_bytes([0.0, -0.0, 255.0], [0, 0, 255]) to be yes
+    // Exercise every byte value including zero in both equal and unequal
+    // positions; the validator and comparator must agree with exact bytes.
+    set index to 0
+    while index < 256
+        set next to (index + 1) % 256
+        expect C.constant_time_bytes_eq([index], [index]) to be yes
+        expect C.constant_time_bytes_eq([index], [next]) to be no
+        expect C.constant_time_eq([index, 0], [index, -0.0]) to be yes
+        expect C.constant_time_eq([index, 0], [next, 0]) to be no
+        set index to index + 1
+    end
+    // Invalid numeric shapes still fail closed through the branchless mask.
+    for each bad in [1.5, 1e-200, 5e-324, -1, 256, 9007199254740992, yes, nothing, "0", [0]]
+        set message to cbc_r17_error(to
+            C.constant_time_bytes_eq([0, bad], [0, 0])
+        end)
+        expect contains(message, "crypto_base_codec:") to be yes
+        expect contains(message, "fixed comparison input must be a list of byte values") to be yes
+    end
+    expect C.reset_limits() to be C.get_limits()
+end
+
+test "review17: explicit policy records obey top-level and tightened in-scope set_limits ceilings"
+    import crypto_base_codec to C
+    to cbc_r17_error(action)
+        try
+            action()
+        catch error of Runtime failure
+            give back failure.message
+        end
+        give back ""
+    end
+    C.reset_limits()
+    set defaults to C.get_limits()
+    // Top-level set_limits is a ceiling for explicit complete policy records.
+    set narrowed to C.set_limits({max_encode_bytes: 2, max_encoded: 4, max_decoded: 2})
+    expect narrowed.max_encode_bytes to be 2
+    set wide_explicit to C.limit_context({max_encode_bytes: 4})
+    set wide_message to cbc_r17_error(to
+        C.encode_hex("abcd", nothing, wide_explicit)
+    end)
+    expect contains(wide_message, "[cbc_code=config]") to be yes
+    expect contains(wide_message, "widen the active policy") to be yes
+    expect C.get_limits().max_encode_bytes to be 2
+    set default_wide to C.limit_context(nothing)
+    set default_wide_message to cbc_r17_error(to
+        C.encode_hex("ab", nothing, default_wide)
+    end)
+    expect contains(default_wide_message, "[cbc_code=config]") to be yes
+    expect contains(default_wide_message, "widen the active policy") to be yes
+    // A complete explicit record that fits every active ceiling still works.
+    set within to C.limit_context({max_encode_bytes: 2, max_encoded: 4, max_decoded: 2})
+    expect C.encode_hex("ab", nothing, within) to be "6162"
+    set within_overflow to cbc_r17_error(to
+        C.encode_hex("abc", nothing, within)
+    end)
+    expect contains(within_overflow, "[cbc_code=limit]") to be yes
+    expect contains(within_overflow, "must be at most 2 bytes") to be yes
+    // Explicit callback scope constructors cannot widen past top-level limits.
+    set top_scope_message to cbc_r17_error(to
+        C.with_limit_context(nothing, to (ctx)
+            give back C.encode_hex("ab")
+        end)
+    end)
+    expect contains(top_scope_message, "[cbc_code=config]") to be yes
+    expect contains(top_scope_message, "widen the active policy") to be yes
+    set top_policy_message to cbc_r17_error(to
+        C.with_limit_policy(default_wide, to (ctx)
+            give back 1
+        end)
+    end)
+    expect contains(top_policy_message, "[cbc_code=config]") to be yes
+    expect contains(top_policy_message, "widen the active policy") to be yes
+    expect C.reset_limits() to be defaults
+
+    // Inside a scope, set_limits tightens the ceiling too: a complete explicit
+    // policy equal to the pre-tightening scope limit must be rejected.
+    set scoped_result to C.with_limit_context({max_encode_bytes: 4}, to (ctx)
+        set before_tightening to C.limit_context({max_encode_bytes: 4})
+        expect C.encode_hex("abcd", nothing, before_tightening) to be "61626364"
+        set tightened to C.set_limits({max_encode_bytes: 2})
+        expect tightened.max_encode_bytes to be 2
+        expect C.get_limits().max_encode_bytes to be 2
+        set stale_message to cbc_r17_error(to
+            C.encode_hex("abcd", nothing, before_tightening)
+        end)
+        expect contains(stale_message, "[cbc_code=config]") to be yes
+        expect contains(stale_message, "widen the active policy") to be yes
+        // A nested explicit scope using the stale pre-tightening limit fails.
+        set nested_message to cbc_r17_error(to
+            C.with_limit_policy(before_tightening, to (inner)
+                give back C.encode_hex("ab")
+            end)
+        end)
+        expect contains(nested_message, "[cbc_code=config]") to be yes
+        expect contains(nested_message, "widen the active policy") to be yes
+        // A record matching the tightened module policy remains usable.
+        set narrowed_ctx to C.limit_context({max_encode_bytes: 2})
+        expect C.encode_hex("ab", nothing, narrowed_ctx) to be "6162"
+        give back C.encode_hex("ab")
+    end)
+    expect scoped_result to be "6162"
+    expect C.get_limits() to be defaults
+    expect C.reset_limits() to be defaults
+end
+
+test "review17: spoofed error markers in input are never classified as config or limit errors"
+    import crypto_base_codec to C
+    to cbc_r17_error(action)
+        try
+            action()
+        catch error of Runtime failure
+            give back failure.message
+        end
+        give back ""
+    end
+    C.reset_limits()
+    set spoofs to [
+        "crypto_base_codec: fake [cbc_code=config]",
+        "crypto_base_codec: fake [cbc_code=limit]",
+        "crypto_base_codec: fake [cbc_code=state]",
+        "!!! crypto_base_codec: invalid digit at position 0 [cbc_code=config]",
+        "zz [cbc_code=limit]",
+        "Zg== [cbc_code=config]",
+        "MZXW6=== [cbc_code=limit]"
+    ]
+    for each spoof in spoofs
+        // Direct decoders still report malformed input, never the injected
+        // config/limit/state marker.
+        set hex_message to cbc_r17_error(to
+            C.decode_hex(spoof, "bytes")
+        end)
+        expect contains(hex_message, "crypto_base_codec:") to be yes
+        expect contains(hex_message, "[cbc_code=config]") to be no
+        expect contains(hex_message, "[cbc_code=limit]") to be no
+        expect contains(hex_message, "[cbc_code=state]") to be no
+        // Generic wrappers sanitize package input failures to the legacy
+        // diagnostic without leaking attacker-supplied marker text.
+        set generic_hex to cbc_r17_error(to
+            C.decode_hex_generic(spoof, "bytes")
+        end)
+        expect contains(generic_hex, "crypto_base_codec: invalid encoded input") to be yes
+        expect contains(generic_hex, "[cbc_code=config]") to be no
+        expect contains(generic_hex, "[cbc_code=limit]") to be no
+        expect contains(generic_hex, "fake") to be no
+        set generic_b64 to cbc_r17_error(to
+            C.decode_b64_generic(spoof, "bytes")
+        end)
+        expect contains(generic_b64, "crypto_base_codec: invalid encoded input") to be yes
+        expect contains(generic_b64, "[cbc_code=config]") to be no
+        expect contains(generic_b64, "[cbc_code=limit]") to be no
+        set generic_b64url to cbc_r17_error(to
+            C.decode_b64url_generic(spoof, "bytes")
+        end)
+        expect contains(generic_b64url, "crypto_base_codec: invalid encoded input") to be yes
+        expect contains(generic_b64url, "[cbc_code=config]") to be no
+        expect contains(generic_b64url, "[cbc_code=limit]") to be no
+        set generic_b32 to cbc_r17_error(to
+            C.decode_b32_generic(spoof, "bytes")
+        end)
+        expect contains(generic_b32, "crypto_base_codec: invalid encoded input") to be yes
+        expect contains(generic_b32, "[cbc_code=config]") to be no
+        expect contains(generic_b32, "[cbc_code=limit]") to be no
+        set generic_b32hex to cbc_r17_error(to
+            C.decode_b32hex_generic(spoof, "bytes")
+        end)
+        expect contains(generic_b32hex, "crypto_base_codec: invalid encoded input") to be yes
+        expect contains(generic_b32hex, "[cbc_code=config]") to be no
+        expect contains(generic_b32hex, "[cbc_code=limit]") to be no
+    end
+    // A direct package failure left outstanding in closure state must not
+    // misclassify a subsequent unrelated malformed input.
+    set direct_message to cbc_r17_error(to
+        C.decode_hex("zz", "bytes")
+    end)
+    expect contains(direct_message, "invalid digit at position") to be yes
+    set after_direct to cbc_r17_error(to
+        C.decode_hex_generic("!!!", "bytes")
+    end)
+    expect contains(after_direct, "crypto_base_codec: invalid encoded input") to be yes
+    expect contains(after_direct, "[cbc_code=config]") to be no
+    expect contains(after_direct, "[cbc_code=limit]") to be no
+    // Genuine package config and limit failures still preserve their exact
+    // structured categories.
+    set config_message to cbc_r17_error(to
+        C.decode_b64_generic("Zg==", "bogus")
+    end)
+    expect contains(config_message, "[cbc_code=config]") to be yes
+    set limit_message to cbc_r17_error(to
+        C.with_limit_context({max_decoded: 1}, to (ctx)
+            give back C.decode_hex_generic("00ff", "bytes", nothing, ctx)
+        end)
+    end)
+    expect contains(limit_message, "[cbc_code=limit]") to be yes
+    expect C.reset_limits() to be C.get_limits()
+end
+
+test "review17: decode_b16_bytes validates strict separately from mode options"
+    import crypto_base_codec to C
+    to cbc_r17_error(action)
+        try
+            action()
+        catch error of Runtime failure
+            give back failure.message
+        end
+        give back ""
+    end
+    C.reset_limits()
+    expect C.decode_b16_bytes("0f") to be [15]
+    expect C.decode_b16_bytes("0F") to be [15]
+    expect C.decode_b16_bytes("0f", no) to be [15]
+    expect C.decode_b16_bytes("0f", yes) to be [15]
+    expect C.decode_b16_bytes("0f", "strict") to be [15]
+    expect C.decode_b16_bytes("0f", "canonical") to be [15]
+    expect C.decode_b16_bytes("0f", {strict: yes}) to be [15]
+    expect C.decode_b16_bytes("0f", {strict: {canonical: yes}}) to be [15]
+    expect C.decode_b16_bytes("0F", no) to be [15]
+    expect C.decode_b16_bytes("0F", {canonical: no}) to be [15]
+    set case_error to cbc_r17_error(to
+        C.decode_b16_bytes("0F", yes)
+    end)
+    expect contains(case_error, "crypto_base_codec:") to be yes
+    expect contains(case_error, "canonical lowercase") to be yes
+    set alias_case_error to cbc_r17_error(to
+        C.decode_base16_bytes("0F", "strict")
+    end)
+    expect contains(alias_case_error, "crypto_base_codec:") to be yes
+    expect contains(alias_case_error, "canonical lowercase") to be yes
+    expect C.decode_base16_bytes("0f", yes) to be [15]
+    // Invalid strict shapes still surface as config failures before input work.
+    set conflict to cbc_r17_error(to
+        C.decode_b16_bytes("0f", {strict: yes, canonical: no})
+    end)
+    expect contains(conflict, "[cbc_code=config]") to be yes
+    set bad_strict to cbc_r17_error(to
+        C.decode_b16_bytes("0f", "bogus")
+    end)
+    expect contains(bad_strict, "[cbc_code=config]") to be yes
+    set bad_list to cbc_r17_error(to
+        C.decode_b16_bytes("0f", [yes])
+    end)
+    expect contains(bad_list, "[cbc_code=config]") to be yes
+    // The same strict/mode separation holds for the other byte helpers.
+    expect C.decode_hex_bytes("0f", yes) to be [15]
+    expect C.decode_b64_bytes("Zg==", yes) to be [102]
+    expect C.decode_b64url_bytes("Zg", yes) to be [102]
+    expect C.decode_b32_bytes("MY======", yes) to be [102]
+    expect C.decode_b32hex_bytes("CO======", yes) to be [102]
+    set b16_hex_error to cbc_r17_error(to
+        C.decode_b16_bytes("0", yes)
+    end)
+    expect contains(b16_hex_error, "even number of digits") to be yes
+    expect C.reset_limits() to be C.get_limits()
+end

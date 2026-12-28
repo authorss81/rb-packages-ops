@@ -1,0 +1,225 @@
+// Slice-18 review fixes: bounded fail-closed termination, malformed UTF-8
+// precedence over oversized classification, byte-bounded constant-work seal
+// validation/comparison, and adversarial UUID entropy-probe rejection.
+
+test "malformed over-cap UTF-8 classifies as bad_encoding before too_large"
+    import media_ogg_page to P
+    import bytes to B
+
+    to s18_repeat(piece, count)
+        set out to piece
+        set result to ""
+        set remaining to count
+        while remaining > 0
+            if remaining % 2 is 1 then
+                set result to result + out
+            end
+            set remaining to math.floor(remaining / 2)
+            if remaining > 0 then
+                set out to out + out
+            end
+        end
+        give back result
+    end
+
+    set bad_unit to nothing
+    set host_rejected to no
+    try
+        set bad_unit to B.text([255])
+    catch error of Runtime
+        set host_rejected to yes
+    end
+    if host_rejected is no then
+        // Host text length exceeds each public cap while bytes remain malformed.
+        set malformed_over_page_cap to s18_repeat(bad_unit, 262145)
+        expect length(malformed_over_page_cap) > 262144 to be yes
+        set header to P.parse_page_header(malformed_over_page_cap)
+        expect header.ok to be no
+        expect header.error_code to be "bad_encoding"
+        set page_result to P.parse_page(malformed_over_page_cap, 0)
+        expect page_result.ok to be no
+        expect page_result.error_code to be "bad_encoding"
+        expect P.is_ogg_page(malformed_over_page_cap) to be no
+
+        set malformed_over_crc_cap to s18_repeat(bad_unit, 65308)
+        expect length(malformed_over_crc_cap) > 65307 to be yes
+        set crc_raised to no
+        set crc_message to ""
+        try
+            set ignored to P.validate_crc(malformed_over_crc_cap)
+        catch error of Runtime
+            set crc_raised to yes
+            set crc_message to to_text(error)
+        end
+        expect crc_raised to be yes
+        expect text.contains(crc_message, "UTF-8") to be yes
+        expect text.contains(crc_message, "65307") to be no
+        expect P.validate_crc(malformed_over_crc_cap) to be no
+
+        set malformed_over_stream_cap to s18_repeat(bad_unit, 1048577)
+        expect length(malformed_over_stream_cap) > 1048576 to be yes
+        set stream_raised to no
+        set stream_message to ""
+        try
+            set ignored to P.stream_state_step(P.stream_state_init(), malformed_over_stream_cap, nothing)
+        catch error of Runtime
+            set stream_raised to yes
+            set stream_message to to_text(error)
+        end
+        expect stream_raised to be yes
+        expect text.contains(stream_message, "UTF-8") to be yes
+        expect P.validate_stream(malformed_over_stream_cap) to be no
+
+        // Chunk helpers must also classify malformed over-budget text rather
+        // than silently returning no via the length shortcut.
+        set chunks_raised to no
+        try
+            set ignored to P.validate_crc_chunks([malformed_over_crc_cap])
+        catch error of Runtime
+            set chunks_raised to yes
+        end
+        expect chunks_raised to be yes
+        set stream_chunks_raised to no
+        try
+            set ignored to P.validate_stream_chunks([malformed_over_stream_cap], nothing)
+        catch error of Runtime
+            set stream_chunks_raised to yes
+        end
+        expect stream_chunks_raised to be yes
+    end
+end
+
+test "seal validation is byte-bounded and rejects oversized/malformed tamper cheaply"
+    import media_ogg_page to P
+    import bytes to B
+
+    set page to P.build_page({body: [1, 2], segments: [2], bos: yes, eos: yes, sequence: 0, serial: 201})
+    set r1 to P.stream_state_step(P.stream_state_init(), page, nothing)
+    expect r1.ok to be yes
+    expect length(r1.state.seal) to be 64
+
+    // Huge attacker seal text must fail closed without hanging or returning a
+    // valid state, both on direct state validation and pending cursor paths.
+    set huge_seal to ""
+    set index to 0
+    while index < 70000
+        set huge_seal to huge_seal + "a"
+        set index to index + 1
+    end
+    expect length(huge_seal) > 64 to be yes
+    set huge_state to {serials: r1.state.serials, last: r1.state.last, bytes: r1.state.bytes, pages: r1.state.pages, seal: huge_seal}
+    set caught_huge to no
+    set huge_message to ""
+    try
+        set ignored to P.stream_state_finish(huge_state, nothing)
+    catch error of Runtime
+        set caught_huge to yes
+        set huge_message to to_text(error)
+    end
+    expect caught_huge to be yes
+    expect text.contains(huge_message, "media_ogg_page") to be yes
+
+    // Multi-byte grapheme text with host length 64 but >64 UTF-8 bytes must
+    // also be rejected by the byte cap before conversion.
+    set over_bytes_seal to ""
+    while length(over_bytes_seal) < 64
+        set over_bytes_seal to over_bytes_seal + "é"
+    end
+    set over_bytes_seal to text.slice(over_bytes_seal, 0, 64)
+    expect length(over_bytes_seal) to be 64
+    expect length(B.from_text(over_bytes_seal)) > 64 to be yes
+    set over_state to {serials: r1.state.serials, last: r1.state.last, bytes: r1.state.bytes, pages: r1.state.pages, seal: over_bytes_seal}
+    set caught_over to no
+    try
+        set ignored to P.stream_state_finish(over_state, nothing)
+    catch error of Runtime
+        set caught_over to yes
+    end
+    expect caught_over to be yes
+
+    // Oversized seal on pending must fail too, before any lineage comparison.
+    set pending_huge to {buf: [], need: 0, seal: huge_seal}
+    set caught_pending to no
+    try
+        set ignored to P.stream_state_finish(r1.state, pending_huge)
+    catch error of Runtime
+        set caught_pending to yes
+    end
+    expect caught_pending to be yes
+
+    // Valid-format tampering still reports provenance seal mismatch.
+    set changed_char to "0"
+    if text.slice(r1.state.seal, 0, 1) is "0" then
+        set changed_char to "1"
+    end
+    set tampered_seal to changed_char + text.slice(r1.state.seal, 1, 63)
+    set tampered_state to {serials: r1.state.serials, last: r1.state.last, bytes: r1.state.bytes, pages: r1.state.pages, seal: tampered_seal}
+    set caught_tamper to no
+    set tamper_message to ""
+    try
+        set ignored to P.stream_state_finish(tampered_state, nothing)
+    catch error of Runtime
+        set caught_tamper to yes
+        set tamper_message to to_text(error)
+    end
+    expect caught_tamper to be yes
+    expect text.contains(tamper_message, "provenance seal") to be yes
+end
+
+test "stream seal UUID entropy probe rejects deterministic and sequential sources"
+    import media_ogg_page to P
+
+    set sequential_v4 to [
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002",
+        "00000000-0000-4000-8000-000000000003",
+        "00000000-0000-4000-8000-000000000004",
+        "00000000-0000-4000-8000-000000000005",
+        "00000000-0000-4000-8000-000000000006",
+        "00000000-0000-4000-8000-000000000007",
+        "00000000-0000-4000-8000-000000000008"
+    ]
+    expect P.stream_seal_uuid_samples_valid(sequential_v4) to be no
+
+    set repeated to [sequential_v4[0], sequential_v4[0], sequential_v4[0], sequential_v4[0], sequential_v4[0], sequential_v4[0], sequential_v4[0], sequential_v4[0]]
+    expect P.stream_seal_uuid_samples_valid(repeated) to be no
+
+    // Time-based UUIDv1 sequence (version nibble 1) must be rejected.
+    set v1_samples to [
+        "00000000-0000-1000-8000-000000000001",
+        "11111111-1111-1111-8111-111111111111",
+        "22222222-2222-1222-8222-222222222222",
+        "33333333-3333-1333-8333-333333333333",
+        "44444444-4444-1444-8444-444444444444",
+        "55555555-5555-1555-8555-555555555555",
+        "66666666-6666-1666-8666-666666666666",
+        "77777777-7777-1777-8777-777777777777"
+    ]
+    expect P.stream_seal_uuid_samples_valid(v1_samples) to be no
+
+    set malformed to [
+        "01234567-89ab-4cde-8123-456789abcdef",
+        "89abcdef-0123-4567-8901-23456789abcd",
+        "fedcba98-7654-4321-8af0-112233445566",
+        "00112233-4455-4677-8899-aabbccddeeff",
+        "a1b2c3d4-e5f6-4708-91a2-b3c4d5e6f708",
+        "10293847-5647-4839-8a6b-5c4d3e2f1a0b",
+        "deadbeef-cafe-4b00-9a01-feedfacec0de",
+        "not-a-uuid"
+    ]
+    expect P.stream_seal_uuid_samples_valid(malformed) to be no
+    expect P.stream_seal_uuid_samples_valid(nothing) to be no
+    expect P.stream_seal_uuid_samples_valid([]) to be no
+
+    set diverse to [
+        "01234567-89ab-4cde-8123-456789abcdef",
+        "89abcdef-0123-4567-8901-23456789abcd",
+        "fedcba98-7654-4321-8af0-112233445566",
+        "00112233-4455-4677-8899-aabbccddeeff",
+        "a1b2c3d4-e5f6-4708-91a2-b3c4d5e6f708",
+        "10293847-5647-4839-8a6b-5c4d3e2f1a0b",
+        "deadbeef-cafe-4b00-9a01-feedfacec0de",
+        "13579bdf-2468-4ace-8bdf-02468ace1357"
+    ]
+    expect P.stream_seal_uuid_samples_valid(diverse) to be yes
+end

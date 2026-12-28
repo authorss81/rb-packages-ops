@@ -1,0 +1,194 @@
+// Final security regression tests for media_mp4_box.
+//
+// Covers durable revocation under flood, revocation cascade cleanup, plain-text
+// owner allowlist enforcement, pre-hash byte validation, and exposed
+// unexported-namespace capability forgery attempts.
+
+test "final-security: revocation is durable under saturation and cascade-releases resources"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set victim_cap to M.create_owner_capability("durable-victim")
+    set victim_box to M.parse_box_header(data, nothing, nothing, victim_cap)
+    set victim_ctx to M.create_iter_context(data, 0, 12, victim_cap)
+    set first_attacker to nothing
+    set index to 0
+    while index < 160
+        set attacker_cap to M.create_owner_capability("durable-flood-" + to_text(index))
+        if first_attacker is nothing then
+            set first_attacker to attacker_cap
+        end
+        expect M.revoke_owner_capability(attacker_cap) to be yes
+        set index to index + 1
+    end
+    // Oldest revocation must not age out of any bounded ring.
+    set revived to no
+    try
+        M.parse_box_header(data, nothing, nothing, first_attacker)
+        set revived to yes
+    catch error of Runtime failure
+        set revived to no
+    end
+    expect revived to be no
+    expect M.revoke_owner_capability(first_attacker) to be no
+    expect M.release_source_handle(victim_box.source_handle, first_attacker) to be no
+    // Revoking the victim cascades its live handle and context.
+    expect M.revoke_owner_capability(victim_cap) to be yes
+    set handle_caught to no
+    try
+        M.payload_slice(victim_box, 0, 4)
+    catch error of Runtime failure
+        set handle_caught to yes
+    end
+    expect handle_caught to be yes
+    set ctx_caught to no
+    try
+        M.iter_boxes_page(victim_ctx, nothing, nothing, nothing, 10)
+    catch error of Runtime failure
+        set ctx_caught to yes
+    end
+    expect ctx_caught to be yes
+    // Repeated revocation does not resurrect or error.
+    expect M.revoke_owner_capability(victim_cap) to be no
+    expect M.release_source_handle(victim_box.source_handle, victim_cap) to be no
+end
+
+test "final-security: plain-text owners reject control, bidi, and invisible characters"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    for each bad_owner in [bytes.text([27]), bytes.text([10]), bytes.text([9]), bytes.text([226, 128, 174]), bytes.text([226, 128, 139]), bytes.text([226, 128, 168]), bytes.text([194, 160]), bytes.text([194, 173])]
+        set parse_caught to no
+        try
+            M.parse_box_header(data, nothing, nothing, bad_owner)
+        catch error of Runtime failure
+            set parse_caught to yes
+        end
+        expect parse_caught to be yes
+        set ctx_caught to no
+        try
+            M.create_iter_context(data, 0, 12, bad_owner)
+        catch error of Runtime failure
+            set ctx_caught to yes
+        end
+        expect ctx_caught to be yes
+    end
+    // Oversized plain-text owners are rejected by byte cap.
+    set oversized to "a"
+    set index to 0
+    while index < 129
+        set oversized to oversized + "a"
+        set index to index + 1
+    end
+    set cap_caught to no
+    try
+        M.parse_box_header(data, nothing, nothing, oversized)
+    catch error of Runtime failure
+        set cap_caught to yes
+    end
+    expect cap_caught to be yes
+    // Non-ASCII printable owner labels remain supported.
+    set safe_owner to bytes.text([116, 195, 169, 110, 97, 110, 116])
+    set box to M.parse_box_header(data, nothing, nothing, safe_owner)
+    expect box.source_owner to be safe_owner
+    expect M.release_source_handle(box.source_handle, safe_owner) to be yes
+end
+
+test "final-security: malformed byte lists are validated before host hashing"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set box to M.parse_box_header(data)
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    // Same-length malformed candidate lists must fail cleanly via the
+    // validating path instead of reaching host hash coercion.
+    set bad_lists to [
+        ["x", 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4],
+        [-1, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4],
+        [1.5, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4],
+        [decimal.from_text("1.5"), 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4],
+        [decimal.from_text("-1"), 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4],
+        [decimal.from_text("256"), 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4],
+        [yes, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    ]
+    for each bad in bad_lists
+        set first_caught to no
+        try
+            M._mmb_buffer_signature_known(bad, 12)
+        catch error of Runtime failure
+            set first_caught to yes
+        end
+        expect first_caught to be yes
+        set cloned to box
+        set cloned.source_data to bad
+        set second_caught to no
+        try
+            M.payload_slice(cloned, 0, 4)
+        catch error of Runtime failure
+            set second_caught to yes
+        end
+        expect second_caught to be yes
+    end
+    // Whole decimal bytes remain accepted and normalised before hashing.
+    set decimal_ok to [decimal.from_text("0"), decimal.from_text("0"), decimal.from_text("0"), decimal.from_text("12"), decimal.from_text("102"), decimal.from_text("114"), decimal.from_text("101"), decimal.from_text("101"), decimal.from_text("1"), decimal.from_text("2"), decimal.from_text("3"), decimal.from_text("4")]
+    expect M._mmb_buffer_signature_known(decimal_ok, 12) to be M._mmb_buffer_signature_known(data, 12)
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(box.source_handle) to be yes
+end
+
+test "final-security: exposed internal namespace cannot forge capabilities or read secrets"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set cap to M.create_owner_capability("namespace-victim")
+    set box to M.parse_box_header(data, nothing, nothing, cap)
+    // Signing helpers refuse guessed module capabilities.
+    set hmac_caught to no
+    try
+        M._mmb_hmac_text("mmb-owner-capability-token-v1", "guessed-capability")
+    catch error of Runtime failure
+        set hmac_caught to yes
+    end
+    expect hmac_caught to be yes
+    set mac_caught to no
+    try
+        M._mmb_cap_token_mac(999, M._mmb_cap_label_digest("namespace-victim"), "guessed-capability")
+    catch error of Runtime failure
+        set mac_caught to yes
+    end
+    expect mac_caught to be yes
+    set proof_caught to no
+    try
+        M._mmb_make_proof("forged-token", "sig", 0, 8, 8, 4, 12, 12, "box", 0, 12, no, "guessed-capability")
+    catch error of Runtime failure
+        set proof_caught to yes
+    end
+    expect proof_caught to be yes
+    set guard_caught to no
+    try
+        M._mmb_require_internal_capability("guessed-capability")
+    catch error of Runtime failure
+        set guard_caught to yes
+    end
+    expect guard_caught to be yes
+    // A token assembled from the public label digest and a guessed MAC fails.
+    set guessed_token to "moc-999-" + M._mmb_cap_label_digest("namespace-victim") + "-" + M._mmb_cap_label_digest("forged-mac")
+    expect M._mmb_cap_token_info(guessed_token, yes) to be nothing
+    expect M._mmb_cap_token_info(guessed_token, no) to be nothing
+    set forged_cap to {kind: "owner_capability", token: guessed_token, label: "namespace-victim"}
+    expect M.release_source_handle(box.source_handle, forged_cap) to be no
+    expect M.revoke_owner_capability(forged_cap) to be no
+    set register_caught to no
+    try
+        M._mmb_register_source_handle_owned(data, forged_cap)
+    catch error of Runtime failure
+        set register_caught to yes
+    end
+    expect register_caught to be yes
+    // Internal entry lookup redacts private owner tokens and bound secrets.
+    set entry to M._mmb_source_handle_entry(box.source_handle)
+    expect entry is not nothing to be yes
+    expect "bound_secret" is in keys(entry) to be no
+    expect "signature" is in keys(entry) to be no
+    expect entry.owner is not cap.label to be yes
+    // Legitimate capability still works and can release its handle.
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(box.source_handle, cap) to be yes
+    expect M.revoke_owner_capability(cap) to be yes
+end

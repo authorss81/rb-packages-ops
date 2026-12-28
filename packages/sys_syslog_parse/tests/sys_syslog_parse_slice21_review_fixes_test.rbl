@@ -1,0 +1,145 @@
+// Slice 21 review fixes: bounded oversized byte-list analysis, helper API
+// prefix-only validation without full RFC reparsing, and complete Unicode
+// whitespace/separator control detection and escaping.
+test "slice21: omitted Unicode blank separators are flagged and escaped"
+    import sys_syslog_parse to S
+    set cases to [
+        [225, 154, 128, "\\u1680"],
+        [226, 128, 128, "\\u2000"],
+        [226, 128, 138, "\\u200a"],
+        [226, 128, 175, "\\u202f"],
+        [226, 129, 159, "\\u205f"],
+        [227, 128, 128, "\\u3000"]
+    ]
+    for each entry in cases
+        set ch to bytes.text([entry[0], entry[1], entry[2]])
+        set escape to entry[3]
+        set msg to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - - before" + ch + "after")
+        expect msg.ok to be no
+        expect msg.valid to be no
+        expect msg.has_control to be yes
+        expect msg.input_has_control to be yes
+        expect "message" is in msg.control_fields to be yes
+        expect msg.message is nothing to be yes
+        expect msg.raw_message is nothing to be yes
+        expect msg.safe_message is nothing to be no
+        expect contains(msg.safe_message, escape) to be yes
+        expect contains(msg.safe_message, ch) to be no
+        set header to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host ap" + ch + "p - - - body")
+        expect header.ok to be no
+        expect header.has_control to be yes
+        expect "app_name" is in header.control_fields to be yes
+        expect header.app_name is nothing to be yes
+        expect header.safe_app_name is nothing to be yes
+        set priority to S.parse_priority("<34>" + ch)
+        expect priority.ok to be no
+        expect priority.has_control to be yes
+        expect "priority" is in priority.control_fields to be yes
+        expect priority.priority is nothing to be yes
+        expect S.severity_of("<34>" + ch) is nothing to be yes
+        expect S.facility_of("<34>" + ch) is nothing to be yes
+    end
+end
+test "slice21: severity_of/facility_of validate canonical headers without full parsing"
+    import sys_syslog_parse to S
+    set slash to bytes.text([92])
+    set body to slash
+    while length(body) < 140000
+        set body to body + body
+    end
+    set body to text.slice(body, 0, 140000)
+    set rfc3164_line to "<34>Oct 11 22:14:15 host app: " + body
+    set rfc5424_line to "<34>1 2024-01-02T03:04:05Z host app - - - " + body
+    expect length(rfc3164_line) <= 262144 to be yes
+    expect length(rfc5424_line) <= 262144 to be yes
+    // A full parse/finalize of these records hits safe-output truncation
+    // because escaping doubles every backslash, but helpers only need the
+    // validated header prefix and must resolve without re-running the full
+    // parser over the payload.
+    expect S.parse_rfc3164(rfc3164_line).ok to be no
+    expect S.parse_rfc5424(rfc5424_line).ok to be no
+    expect S.severity_of(rfc3164_line) to be 2
+    expect S.facility_of(rfc3164_line) to be 4
+    expect S.severity_of(rfc5424_line) to be 2
+    expect S.facility_of(rfc5424_line) to be 4
+    // Malformed canonical headers still fail closed in helper paths.
+    expect S.severity_of("<34>1 bad-timestamp host app - - - " + body) is nothing to be yes
+    expect S.facility_of("<34>1 bad-timestamp host app - - - " + body) is nothing to be yes
+    expect S.severity_of("<34>Oct 11 22:14:15host app: " + body) is nothing to be yes
+    expect S.facility_of("<34>Oct 11 22:14:15host app: " + body) is nothing to be yes
+    // Short malformed headers must fail closed identically to full parsing.
+    set short_bad to ["<34> garbage", "<34> XYZ 31 23:59:59 host app: SECRET", "<34>1 bad-timestamp host app - - - SECRET"]
+    for each candidate in short_bad
+        expect S.parse_syslog(candidate).ok to be no
+        expect S.severity_of(candidate) is nothing to be yes
+        expect S.facility_of(candidate) is nothing to be yes
+    end
+end
+test "slice21: oversized byte-list scan cost is bounded regardless of tail length"
+    import sys_syslog_parse to S
+    set unit to "65,"
+    set payload to unit
+    while length(payload) < 262145 * length(unit) - 1
+        set payload to payload + payload
+    end
+    set payload to text.slice(payload, 0, 262145 * length(unit) - 1)
+    // A malformed entry and control at the far tail of an oversized byte list
+    // must not influence metadata or errors; only the bounded prefix is read.
+    set huge_bad to json.parse("[" + payload + ",\"x\"]")
+    set parsed_bad to S.parse_syslog(huge_bad)
+    expect parsed_bad.ok to be no
+    expect parsed_bad.oversized_input to be yes
+    expect parsed_bad.error to be "input exceeds the maximum supported length"
+    expect length(parsed_bad.errors) to be 1
+    set huge_control to json.parse("[" + payload + ",0]")
+    set parsed_control to S.parse_syslog(huge_control)
+    expect parsed_control.ok to be no
+    expect parsed_control.oversized_input to be yes
+    expect parsed_control.input_has_control to be no
+    expect parsed_control.has_control to be no
+    expect length(parsed_control.control_fields) to be 0
+end
+test "slice21: SD control attribution stays bounded to the consumed SD element"
+    import sys_syslog_parse to S
+    set nul to bytes.text([0])
+    // Closed-but-malformed SD followed by a control-bearing tail: the control
+    // belongs to input, not structured_data_raw.
+    set malformed to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - [a k=\"SECRET\" bad] " + nul + "tail")
+    expect malformed.ok to be no
+    expect malformed.has_control to be yes
+    expect malformed.input_has_control to be yes
+    expect "structured_data_raw" is in malformed.control_fields to be no
+    expect "input" is in malformed.control_fields to be yes
+    expect malformed.structured_data to be nothing
+    expect malformed.structured_data_diagnostic is nothing to be no
+    expect contains(to_text(malformed.structured_data_diagnostic), "SECRET") to be no
+    expect contains(to_text(malformed.structured_data_diagnostic), nul) to be no
+    // Oversized multibyte SD: the char-bounded lookahead reaches past the
+    // 65536-byte element cap into the closing bracket and control tail, but
+    // only consumed bytes may influence structured_data_raw attribution.
+    set chunk to "\u00e9"
+    while length(chunk) < 35000
+        set chunk to chunk + chunk
+    end
+    set chunk to text.slice(chunk, 0, 35000)
+    set oversized to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - [a k=\"" + chunk + "\"] " + nul + "tail")
+    expect oversized.ok to be no
+    expect oversized.oversized_structured_data to be yes
+    expect oversized.has_control to be yes
+    expect oversized.input_has_control to be yes
+    expect "structured_data_raw" is in oversized.control_fields to be no
+    expect "input" is in oversized.control_fields to be yes
+    expect oversized.structured_data is nothing to be yes
+    // Valid SD followed by a controlled message attributes the control to the
+    // message fields, never structured_data_raw.
+    set valid_tail to S.parse_rfc5424("<34>1 2024-01-02T03:04:05Z host app - - [a k=\"v\"] " + nul + "tail")
+    expect valid_tail.ok to be no
+    expect valid_tail.has_control to be yes
+    expect valid_tail.input_has_control to be yes
+    expect "structured_data_raw" is in valid_tail.control_fields to be no
+    expect "structured_data" is in valid_tail.control_fields to be no
+    expect "message" is in valid_tail.control_fields to be yes
+    expect valid_tail.structured_data is nothing to be yes
+    expect valid_tail.message is nothing to be yes
+    expect valid_tail.safe_message is nothing to be no
+end

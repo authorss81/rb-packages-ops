@@ -1,0 +1,308 @@
+// Final review-gap tests for media_mp4_box.
+//
+// Covers non-ASCII HMAC proof fields, capability-token delimiter hardening,
+// iteration-cap signaling, UUID deterministic-sequence rejection, lease
+// generation binding after owner/record mutation, shared-handle buffer
+// collision discrimination, and observable context cleanup failures.
+
+test "review-gap: non-ASCII proof fields are byte-consistent and tamper-evident"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set other to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 5]
+    set unicode_a to bytes.text([116, 195, 169, 110, 97, 110, 116, 124, 58, 49])
+    set unicode_b to bytes.text([116, 195, 169, 110, 97, 110, 116, 195, 169])
+    set first to M.parse_box_header(data, nothing, nothing, unicode_a)
+    set second to M.parse_box_header(other, nothing, nothing, unicode_a)
+    expect first._mmb_proof is not second._mmb_proof to be yes
+    expect M._mmb_cap_label_digest(unicode_a) is not M._mmb_cap_label_digest(unicode_b) to be yes
+    expect M.payload_slice(first, 0, 4) to be [1, 2, 3, 4]
+    set tampered to first
+    set tampered.source_data to other
+    set caught to no
+    set message to ""
+    try
+        M.payload_slice(tampered, 0, 4)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect text.index_of(message, "source buffer") is not nothing to be yes
+    set bad_proof to first
+    set bad_proof._mmb_proof to first._mmb_proof + "é"
+    set proof_caught to no
+    try
+        M.payload_slice(bad_proof, 0, 4)
+    catch error of Runtime failure
+        set proof_caught to yes
+    end
+    expect proof_caught to be yes
+    // Capability labels may carry valid non-ASCII text; their proofs and
+    // token MACs still authenticate over exact UTF-8 bytes.
+    set cap to M.create_owner_capability(unicode_b)
+    set box to M.parse_box_header(data, nothing, nothing, cap)
+    expect box.source_owner.label to be unicode_b
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(box.source_handle, cap) to be yes
+    expect M.revoke_owner_capability(cap) to be yes
+    // Non-ASCII plain-text owners feed owner release proofs too; leases for
+    // unicode-owned handles remain usable and tamper-checked byte-for-byte.
+    set uctx to M.create_iter_context(data, 0, 12, unicode_a)
+    expect uctx.context_owner to be unicode_a
+    set upage to M.iter_boxes_page(uctx, nothing, nothing, nothing, 10)
+    expect upage.count to be 1
+    expect M.release_iter_context(uctx) to be yes
+    expect M.release_source_handle(first.source_handle, unicode_a) to be yes
+    expect M.release_source_handle(second.source_handle, unicode_a) to be yes
+end
+
+test "review-gap: capability token delimiters and hex fields are canonical"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set cap to M.create_owner_capability("delimiter-tenant")
+    set token to cap.token
+    set id_len to length(to_text(cap.owner_id))
+    set sep1 to 4 + id_len
+    // Tag is a full 256-bit SHA-256 digest: 64 hex chars plus its delimiter.
+    set sep2 to sep1 + 65
+    expect text.slice(token, sep1, 1) to be "-"
+    expect text.slice(token, sep2, 1) to be "-"
+    set bad1 to text.slice(token, 0, sep1) + ":" + text.slice(token, sep1 + 1, length(token) - sep1 - 1)
+    set bad2 to text.slice(token, 0, sep2) + ":" + text.slice(token, sep2 + 1, length(token) - sep2 - 1)
+    set box to M.parse_box_header(data, nothing, nothing, cap)
+    for each bad_token in [bad1, bad2]
+        set forged to cap
+        set forged.token to bad_token
+        set rejected to no
+        try
+            M.parse_box_header(data, nothing, nothing, forged)
+        catch error of Runtime failure
+            set rejected to yes
+        end
+        expect rejected to be yes
+        expect M.release_source_handle(box.source_handle, forged) to be no
+        expect M.revoke_owner_capability(forged) to be no
+    end
+    // A token with an embedded extra delimiter cannot shift field slices.
+    set shifted to text.slice(token, 0, 4) + "-" + text.slice(token, 4, length(token) - 4)
+    set shifted_cap to cap
+    set shifted_cap.token to shifted
+    expect M.release_source_handle(box.source_handle, shifted_cap) to be no
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(box.source_handle, cap) to be yes
+    expect M.revoke_owner_capability(cap) to be yes
+end
+
+test "review-gap: iter_boxes fails and signals has_more at the list cap"
+    import media_mp4_box to M
+    set data to [
+        0, 0, 0, 8, 102, 114, 101, 101,
+        0, 0, 0, 8, 115, 107, 105, 112
+    ]
+    set exact to M.iter_boxes(data, 0, 16, 2)
+    expect length(exact) to be 2
+    expect exact[1].type to be "skip"
+    set caught to no
+    set message to ""
+    try
+        M.iter_boxes(data, 0, 16, 1)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect text.index_of(message, "box iteration exceeded the 1-box cap") is not nothing to be yes
+    expect text.index_of(message, "has_more=yes") is not nothing to be yes
+    // Exact-cap boxes followed by trailing bytes must still fail rather than
+    // silently truncate at the cap.
+    set trailing to []
+    for each value in data
+        set trailing to push(trailing, value)
+    end
+    set trailing to push(trailing, 0)
+    set trailing to push(trailing, 0)
+    set trailing to push(trailing, 0)
+    set trailing to push(trailing, 8)
+    set truncated to no
+    set trunc_message to ""
+    try
+        M.iter_boxes(trailing, 0, 20, 2)
+    catch error of Runtime failure
+        set truncated to yes
+        set trunc_message to failure.message
+    end
+    expect truncated to be yes
+    expect text.index_of(trunc_message, "has_more=yes") is not nothing to be yes
+end
+
+test "review-gap: UUID probe rejects deterministic canonical sequences"
+    import media_mp4_box to M
+    set sequence to [
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002",
+        "00000000-0000-4000-8000-000000000003",
+        "00000000-0000-4000-8000-000000000004",
+        "00000000-0000-4000-8000-000000000005",
+        "00000000-0000-4000-8000-000000000006",
+        "00000000-0000-4000-8000-000000000007",
+        "00000000-0000-4000-8000-000000000008"
+    ]
+    expect M._mmb_uuid_text_canonical_v4(sequence[0]) to be yes
+    expect M._mmb_validate_uuid_probe(sequence) to be no
+    set duplicated to [sequence[0], sequence[0], sequence[0], sequence[0], sequence[0], sequence[0], sequence[0], sequence[0]]
+    expect M._mmb_validate_uuid_probe(duplicated) to be no
+    set malformed to [sequence[0], sequence[1], sequence[2], sequence[3], sequence[4], sequence[5], sequence[6], "00000000-0000-1000-8000-000000000008"]
+    expect M._mmb_validate_uuid_probe(malformed) to be no
+    set diverse to [
+        "01234567-89ab-4cde-8123-456789abcdef",
+        "89abcdef-0123-4567-8901-23456789abcd",
+        "fedcba98-7654-4321-8af0-112233445566",
+        "00112233-4455-4677-8899-aabbccddeeff",
+        "a1b2c3d4-e5f6-4708-91a2-b3c4d5e6f708",
+        "10293847-5647-4839-8a6b-5c4d3e2f1a0b",
+        "deadbeef-cafe-4b00-9a01-feedfacec0de",
+        "13579bdf-2468-4ace-8bdf-02468ace1357"
+    ]
+    expect M._mmb_validate_uuid_probe(diverse) to be yes
+end
+
+test "review-gap: iter lease proofs bind handle generation and owner identity"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set page1 to M.iter_boxes_page(data, 0, 12, nothing, 10)
+    set page2 to M.iter_boxes_page(data, 0, 12, nothing, 10)
+    set lease1 to page1.iter_lease
+    set lease2 to page2.iter_lease
+    expect lease1.kind to be "iter_lease"
+    expect lease1.source_handle is not lease2.source_handle to be yes
+    expect lease1._mmb_generation is not lease2._mmb_generation to be yes
+    // Public lease behavior: each lease releases only its own handle, and
+    // proof/generation material is bound per handle without exposing private
+    // table entries through the module namespace.
+    expect lease1.source_handle is not lease2.source_handle to be yes
+    expect lease1._mmb_release_proof is not lease2._mmb_release_proof to be yes
+    set inspector to M._mmb_source_handle_entry(lease1.source_handle)
+    expect inspector is not nothing to be yes
+    expect "bound_secret" is in keys(inspector) to be no
+    set inspector_owner to inspector.owner
+    expect inspector_owner is not nothing to be yes
+    // Swapping token, proof, or generation between handles fails closed.
+    set wrong_gen to lease1
+    set wrong_gen._mmb_generation to lease2._mmb_generation
+    expect M.release_iter_lease(wrong_gen) to be no
+    set swapped_owner to {kind: "iter_lease", source_handle: lease2.source_handle, buffer_handle: lease2.source_handle, _mmb_release_proof: lease1._mmb_release_proof, _mmb_generation: lease1._mmb_generation}
+    expect M.release_iter_lease(swapped_owner) to be no
+    expect M.release_iter_lease(lease1) to be yes
+    expect M.release_iter_lease(lease1) to be no
+    expect M.release_iter_lease(lease2) to be yes
+    expect M.release_iter_lease(lease2) to be no
+    // Mutating a public context owner view cannot rebind the registered
+    // context, its source handle, or its release authority to another tenant.
+    set cap_a to M.create_owner_capability("lease-generation-owner")
+    set cap_b to M.create_owner_capability("lease-generation-other")
+    set ctx to M.create_iter_context(data, 0, 12, cap_a)
+    set ctx_handle to ctx.source_handle
+    set ctx_public_mutated to ctx
+    set ctx_public_mutated.context_owner to M._mmb_public_owner(cap_b)
+    set page_mutated to M.iter_boxes_page(ctx_public_mutated, nothing, nothing, nothing, 10)
+    expect page_mutated.count to be 1
+    expect page_mutated.iter_lease to be nothing
+    expect M.release_source_handle(ctx_handle, cap_b) to be no
+    expect M.release_source_handle(ctx_handle, cap_a) to be no
+    expect M.release_iter_context(ctx_public_mutated) to be yes
+    expect M.release_iter_context(ctx) to be no
+    expect M.release_source_handle(ctx_handle, cap_a) to be no
+    expect M.release_owner_capability(cap_a) to be yes
+    expect M.release_owner_capability(cap_b) to be yes
+end
+
+test "review-gap: shared handle rejects same-length middle-byte collision via hash path"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 40, 109, 100, 97, 116]
+    set index to 0
+    while index < 32
+        set data to push(data, index + 1)
+        set index to index + 1
+    end
+    set box to M.parse_box_header(data)
+    expect box.type to be "mdat"
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    set mutated to []
+    set index to 0
+    while index < length(data)
+        if index is 24 then
+            set mutated to push(mutated, 250)
+        else
+            set mutated to push(mutated, data[index])
+        end
+        set index to index + 1
+    end
+    expect length(mutated) to be length(data)
+    expect mutated[0] to be data[0]
+    expect mutated[39] to be data[39]
+    // Same registered handle, same length, same boundary windows, different
+    // interior byte: only full SHA-256 discrimination rejects this.
+    set cloned to box
+    set cloned.source_data to mutated
+    expect cloned.source_handle to be box.source_handle
+    set caught to no
+    set message to ""
+    try
+        M.payload_slice(cloned, 0, 4)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect text.index_of(message, "does not match its source buffer") is not nothing to be yes
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(box.source_handle) to be yes
+end
+
+test "review-gap: failed registrations release staged state without leaking quota"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    // A failed parse must not retain a source handle: filling an owner's
+    // handle quota with live handles still leaves room for the failure path
+    // to release its own temporary handle cleanly.
+    set owner to M.create_owner_capability("cleanup-public-owner")
+    set failed to no
+    set index to 0
+    while index < 40
+        try
+            M.parse_box_header([0, 0, 0, 4, 102, 114, 101, 101], nothing, nothing, owner)
+        catch error of Runtime failure
+            set failed to yes
+        end
+        set index to index + 1
+    end
+    expect failed to be yes
+    // Failed registrations must not leak quota: the full per-owner handle
+    // allowance is still available and every handle stays readable.
+    set handles to []
+    set index to 0
+    while index < 32
+        set box to M.parse_box_header(data, nothing, nothing, owner)
+        set handles to push(handles, box)
+        set index to index + 1
+    end
+    expect M.payload_slice(handles[0], 0, 4) to be [1, 2, 3, 4]
+    expect M.payload_slice(handles[31], 0, 4) to be [1, 2, 3, 4]
+    // Revocation cascade releases every owned handle and context.
+    set ctx to M.create_iter_context(data, 0, 12, owner)
+    expect M.revoke_owner_capability(owner) to be yes
+    set ctx_caught to no
+    try
+        M.iter_boxes_page(ctx, nothing, nothing, nothing, 10)
+    catch error of Runtime failure
+        set ctx_caught to yes
+    end
+    expect ctx_caught to be yes
+    set payload_caught to no
+    try
+        M.payload_slice(handles[0], 0, 4)
+    catch error of Runtime failure
+        set payload_caught to yes
+    end
+    expect payload_caught to be yes
+end

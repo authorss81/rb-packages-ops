@@ -1,0 +1,226 @@
+test "create_cache validates capacity and policy"
+    import data_lru_k_cache as C
+    expect C.create_cache(0, {}).ok to be no
+    expect C.create_cache(4, {policy: "bogus"}).ok to be no
+    set c to C.create_cache(4, {policy: "lru_k", k: 2})
+    expect c.ok to be yes
+    expect c.capacity to be 4
+    expect c.k to be 2
+end
+
+test "LRU-2 resists sequential scan pollution and protects hot working set"
+    import data_lru_k_cache as C
+    set c to C.create_cache(3, {policy: "lru_k", k: 2, correlated_period: 0})
+    // Establish hot keys "h1" and "h2" with 2+ references
+    set c to C.cache_put(c, "h1", 100, 1, {}).cache
+    set c to C.cache_put(c, "h2", 200, 2, {}).cache
+    set c to C.cache_get(c, "h1", 5).cache
+    set c to C.cache_get(c, "h2", 6).cache
+
+    // Scan 5 one-hit-wonder keys; hot keys h1 and h2 must survive!
+    set c to C.cache_put(c, "s1", 1, 10, {}).cache
+    set c to C.cache_put(c, "s2", 2, 11, {}).cache
+    set c to C.cache_put(c, "s3", 3, 12, {}).cache
+    set c to C.cache_put(c, "s4", 4, 13, {}).cache
+    set c to C.cache_put(c, "s5", 5, 14, {}).cache
+
+    expect C.cache_contains(c, "h1", 15) to be yes
+    expect C.cache_contains(c, "h2", 15) to be yes
+    expect C.cache_contains(c, "s5", 15) to be yes
+    expect C.cache_contains(c, "s1", 15) to be no
+    set st to C.cache_stats(c)
+    expect st.scan_rejections >= 4 to be yes
+end
+
+test "correlated_period prevents burst reads from counting as K independent references"
+    import data_lru_k_cache as C
+    set c to C.create_cache(2, {policy: "lru_k", k: 2, correlated_period: 10})
+    set c to C.cache_put(c, "burst", "v1", 100, {}).cache
+    // Burst hits within correlated_period (100..108) -> still only 1 history entry!
+    set g1 to C.cache_get(c, "burst", 102)
+    expect g1.correlated to be yes
+    set c to g1.cache
+    set g2 to C.cache_get(c, "burst", 108)
+    expect g2.correlated to be yes
+    set c to g2.cache
+    expect length(C.cache_peek(c, "burst", 108).hist) to be 1
+
+    // Hit after correlated_period (tick 115) -> adds 2nd independent reference
+    set g3 to C.cache_get(c, "burst", 115)
+    expect g3.correlated to be no
+    expect length(C.cache_peek(g3.cache, "burst", 115).hist) to be 2
+end
+
+test "TTL expiration removes stale entries lazily and via cache_purge_expired"
+    import data_lru_k_cache as C
+    set c to C.create_cache(4, {ttl: 50})
+    set c to C.cache_put(c, "a", 1, 10, {}).cache
+    set c to C.cache_put(c, "b", 2, 10, {ttl: 100}).cache
+
+    set g_ok to C.cache_get(c, "a", 55)
+    expect g_ok.hit to be yes
+    set c to g_ok.cache
+
+    // At tick 60, "a" (10 + 50) is expired, "b" (10 + 100) is still alive
+    set g_exp to C.cache_get(c, "a", 60)
+    expect g_exp.hit to be no
+    expect g_exp.expired to be yes
+    set c to g_exp.cache
+    expect C.cache_contains(c, "b", 60) to be yes
+
+    set purged to C.cache_purge_expired(c, 120)
+    expect purged.purged_count to be 1
+    expect C.cache_stats(purged.cache).size to be 0
+end
+
+test "ghost list promotes returning evicted keys and tracks ghost_hits"
+    import data_lru_k_cache as C
+    set c to C.create_cache(2, {policy: "2q", ghost_capacity: 4})
+    set c to C.cache_put(c, "a", 1, 1, {}).cache
+    set c to C.cache_put(c, "b", 2, 2, {}).cache
+    // Put "c" -> evicts "a" into ghost_b1
+    set p to C.cache_put(c, "c", 3, 3, {})
+    expect p.evicted to be yes
+    expect p.evicted_key to be "a"
+    set c to p.cache
+
+    // Re-inserting "a" hits ghost list and promotes straight to T2
+    set p2 to C.cache_put(c, "a", 10, 4, {})
+    expect p2.ghost_promoted to be yes
+    set c to p2.cache
+    expect C.cache_peek(c, "a", 4).tier to be "T2"
+    expect C.cache_stats(c).ghost_hits to be 1
+end
+
+test "ARC-lite adapts p_target on B1 and B2 ghost hits"
+    import data_lru_k_cache as C
+    set c to C.create_cache(4, {policy: "arc_lite", ghost_capacity: 4})
+    set init_p to C.cache_stats(c).p_target
+    set c to C.cache_put(c, "k1", 1, 1, {}).cache
+    set c to C.cache_put(c, "k2", 2, 2, {}).cache
+    set c to C.cache_put(c, "k3", 3, 3, {}).cache
+    set c to C.cache_put(c, "k4", 4, 4, {}).cache
+    // Evict k1 from T1 -> B1
+    set c to C.cache_put(c, "k5", 5, 5, {}).cache
+    // Re-insert k1 -> B1 hit increases p_target
+    set c to C.cache_put(c, "k1", 11, 6, {}).cache
+    expect C.cache_stats(c).p_target >= init_p to be yes
+end
+
+test "cache_put updates existing key value and TTL without growing size"
+    import data_lru_k_cache as C
+    set c to C.create_cache(3, {})
+    set c to C.cache_put(c, "x", "old", 1, {}).cache
+    set c to C.cache_put(c, "x", "new", 5, {}).cache
+    expect C.cache_stats(c).size to be 1
+    expect C.cache_get(c, "x", 6).value to be "new"
+end
+
+test "cache_delete removes key and cache_keys lists active keys"
+    import data_lru_k_cache as C
+    set c to C.create_cache(3, {})
+    set c to C.cache_put(c, "a", 1, 1, {}).cache
+    set c to C.cache_put(c, "b", 2, 2, {}).cache
+    set d to C.cache_delete(c, "a")
+    expect d.deleted to be yes
+    set c to d.cache
+    expect C.cache_keys(c) to be ["b"]
+    expect C.cache_delete(c, "missing").deleted to be no
+end
+
+test "cache_peek does not mutate access history or stats"
+    import data_lru_k_cache as C
+    set c to C.create_cache(2, {})
+    set c to C.cache_put(c, "a", 42, 1, {}).cache
+    set pk to C.cache_peek(c, "a", 2)
+    expect pk.found to be yes
+    expect pk.value to be 42
+    expect C.cache_stats(c).hits to be 0
+    expect C.cache_stats(c).misses to be 0
+end
+
+test "telemetry computes accurate hit_rate and cache_reset_stats clears counters"
+    import data_lru_k_cache as C
+    set c to C.create_cache(3, {})
+    set c to C.cache_put(c, "a", 1, 1, {}).cache
+    set c to C.cache_get(c, "a", 2).cache
+    set c to C.cache_get(c, "missing", 3).cache
+    set st to C.cache_stats(c)
+    expect st.hits to be 1
+    expect st.misses to be 1
+    expect st.hit_rate to be 0.5
+
+    set c2 to C.cache_reset_stats(c)
+    set st2 to C.cache_stats(c2)
+    expect st2.hits to be 0
+    expect st2.misses to be 0
+    expect st2.size to be 1
+end
+
+test "LRU-3 respects k=3 backward distance over k=2"
+    import data_lru_k_cache as C
+    set c to C.create_cache(2, {policy: "lru_k", k: 3})
+    set c to C.cache_put(c, "a", 1, 1, {}).cache
+    set c to C.cache_get(c, "a", 2).cache
+    set c to C.cache_get(c, "a", 3).cache
+    set c to C.cache_put(c, "b", 2, 4, {}).cache
+    set c to C.cache_get(c, "b", 5).cache
+    // "a" has 3 refs, "b" has 2 refs -> putting "c" evicts "b"
+    set p to C.cache_put(c, "c", 3, 6, {})
+    expect p.evicted_key to be "b"
+    expect C.cache_contains(p.cache, "a", 6) to be yes
+end
+
+test "eviction prefers expired entries before evicting live entries"
+    import data_lru_k_cache as C
+    set c to C.create_cache(2, {})
+    set c to C.cache_put(c, "short", 1, 1, {ttl: 5}).cache
+    set c to C.cache_put(c, "long", 2, 2, {ttl: 100}).cache
+    set c to C.cache_get(c, "short", 3).cache
+    // At tick 10, "short" is expired even though it was accessed more recently
+    set p to C.cache_put(c, "new", 3, 10, {})
+    expect p.evicted_key to be "short"
+    expect C.cache_contains(p.cache, "long", 10) to be yes
+end
+
+test "cache_batch_put, cache_batch_get, and cache_clear work cleanly"
+    import data_lru_k_cache as C
+    set c to C.create_cache(4, {})
+    set bp to C.cache_batch_put(c, [{key_name: "k1", val: 10}, {key_name: "k2", val: 20}], 1, {})
+    expect bp.count to be 2
+    set bg to C.cache_batch_get(bp.cache, ["k1", "k2", "k3"], 2)
+    expect bg.hits to be 2
+    expect bg.results[0].value to be 10
+    expect bg.results[2].hit to be no
+    set cleared to C.cache_clear(bg.cache)
+    expect C.cache_stats(cleared).size to be 0
+end
+
+test "cache_get_or_load, cache_touch, cache_inspect_entry, cache_resize, and cache_snapshot work"
+    import data_lru_k_cache as C
+    set c to C.create_cache(4, {})
+    set r1 to C.cache_get_or_load(c, "u1", 1, "Alice", {ttl: 10})
+    expect r1.ok to be yes
+    expect r1.loaded to be yes
+    expect r1.value to be "Alice"
+
+    set r2 to C.cache_get_or_load(r1.cache, "u1", 2, "Ignored", {})
+    expect r2.hit to be yes
+    expect r2.loaded to be no
+    expect r2.value to be "Alice"
+
+    set t to C.cache_touch(r2.cache, "u1", 5, 50)
+    expect t.touched to be yes
+    set insp to C.cache_inspect_entry(t.cache, "u1", 6)
+    expect insp.found to be yes
+    expect insp.expires_at to be 55
+
+    set c2 to C.cache_put(t.cache, "u2", "Bob", 7, {}).cache
+    set c2 to C.cache_put(c2, "u3", "Cara", 8, {}).cache
+    set resz to C.cache_resize(c2, 2, 9)
+    expect resz.ok to be yes
+    expect resz.evicted_count to be 1
+
+    set snap to C.cache_snapshot(resz.cache, 9)
+    expect snap.live_count to be 2
+end

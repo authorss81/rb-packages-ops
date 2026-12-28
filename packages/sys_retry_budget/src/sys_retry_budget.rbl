@@ -1,0 +1,1025 @@
+// sys_retry_budget - Google SRE-style adaptive retry budget & token-based retry throttling.
+import math
+
+module sys_retry_budget
+    // --- Internal Helpers ---
+    to _copy_list(arr)
+        set _cl_out to []
+        if arr is nothing then
+            give back _cl_out
+        end
+        set _cl_i to 0
+        while _cl_i < length(arr)
+            append("_cl_out", arr[_cl_i])
+            set _cl_i to _cl_i + 1
+        end
+        give back _cl_out
+    end
+
+    to _clamp(val, lo, hi)
+        if val < lo then
+            give back lo
+        end
+        if val > hi then
+            give back hi
+        end
+        give back val
+    end
+
+    to _prune_window(events, now_ms, window_ms)
+        set _pw_cutoff to now_ms - window_ms
+        set _pw_out to []
+        set _pw_i to 0
+        while _pw_i < length(events)
+            if events[_pw_i].at >= _pw_cutoff then
+                append("_pw_out", events[_pw_i])
+            end
+            set _pw_i to _pw_i + 1
+        end
+        give back _pw_out
+    end
+
+    // --- Token-Bucket SRE Throttle ---
+    // Google SRE Ch. 21: client maintains tokens in [0, max_tokens].
+    // Each request/success adds +1 (up to max_tokens).
+    // Each retry/failure subtracts token_ratio (e.g., 2 or 10).
+    // Retries are rejected when tokens <= threshold (typically max_tokens / 2).
+    to create_token_throttle(max_tokens, token_ratio, threshold)
+        set _ctt_max to 100
+        if max_tokens is not nothing then
+            if max_tokens > 0 then
+                set _ctt_max to max_tokens
+            end
+        end
+        set _ctt_ratio to 2
+        if token_ratio is not nothing then
+            if token_ratio > 0 then
+                set _ctt_ratio to token_ratio
+            end
+        end
+        set _ctt_thresh to _ctt_max / 2
+        if threshold is not nothing then
+            set _ctt_thresh to _clamp(threshold, 0, _ctt_max)
+        end
+        give back {
+            max_tokens: _ctt_max,
+            tokens: _ctt_max,
+            token_ratio: _ctt_ratio,
+            threshold: _ctt_thresh,
+            successes: 0,
+            failures: 0,
+            retries_allowed: 0,
+            retries_throttled: 0
+        }
+    end
+
+    to throttle_record_success(th)
+        set _trs_tok to th.tokens + 1
+        if _trs_tok > th.max_tokens then
+            set _trs_tok to th.max_tokens
+        end
+        give back {
+            max_tokens: th.max_tokens,
+            tokens: _trs_tok,
+            token_ratio: th.token_ratio,
+            threshold: th.threshold,
+            successes: th.successes + 1,
+            failures: th.failures,
+            retries_allowed: th.retries_allowed,
+            retries_throttled: th.retries_throttled
+        }
+    end
+
+    to throttle_record_failure(th)
+        set _trf_tok to th.tokens - th.token_ratio
+        if _trf_tok < 0 then
+            set _trf_tok to 0
+        end
+        give back {
+            max_tokens: th.max_tokens,
+            tokens: _trf_tok,
+            token_ratio: th.token_ratio,
+            threshold: th.threshold,
+            successes: th.successes,
+            failures: th.failures + 1,
+            retries_allowed: th.retries_allowed,
+            retries_throttled: th.retries_throttled
+        }
+    end
+
+    to throttle_allow_retry(th)
+        if th.tokens <= th.threshold then
+            set _tar_n to {
+                max_tokens: th.max_tokens,
+                tokens: th.tokens,
+                token_ratio: th.token_ratio,
+                threshold: th.threshold,
+                successes: th.successes,
+                failures: th.failures,
+                retries_allowed: th.retries_allowed,
+                retries_throttled: th.retries_throttled + 1
+            }
+            give back {allowed: no, reason: "token throttle exhausted", throttle: _tar_n}
+        end
+        set _tar_tok to th.tokens - th.token_ratio
+        if _tar_tok < 0 then
+            set _tar_tok to 0
+        end
+        set _tar_ok to {
+            max_tokens: th.max_tokens,
+            tokens: _tar_tok,
+            token_ratio: th.token_ratio,
+            threshold: th.threshold,
+            successes: th.successes,
+            failures: th.failures,
+            retries_allowed: th.retries_allowed + 1,
+            retries_throttled: th.retries_throttled
+        }
+        give back {allowed: yes, reason: "", throttle: _tar_ok}
+    end
+
+    to throttle_state(th)
+        if th.tokens <= th.threshold then
+            give back "shedding"
+        end
+        set _ts_warn to th.threshold + ((th.max_tokens - th.threshold) * 0.35)
+        if th.tokens <= _ts_warn then
+            give back "degraded"
+        end
+        give back "healthy"
+    end
+
+    // --- Sliding-Window Retry Ratio Budget (Linkerd / Finagle style) ---
+    to create_budget(window_ms, retry_ratio, min_retries_per_window)
+        set _cb_win to 10000
+        if window_ms is not nothing then
+            if window_ms > 0 then
+                set _cb_win to window_ms
+            end
+        end
+        set _cb_ratio to 0.2
+        if retry_ratio is not nothing then
+            set _cb_ratio to _clamp(retry_ratio, 0.0, 1.0)
+        end
+        set _cb_min to 10
+        if min_retries_per_window is not nothing then
+            if min_retries_per_window >= 0 then
+                set _cb_min to min_retries_per_window
+            end
+        end
+        give back {
+            window_ms: _cb_win,
+            retry_ratio: _cb_ratio,
+            min_retries_per_window: _cb_min,
+            requests: [],
+            retries: [],
+            total_requests: 0,
+            total_successes: 0,
+            total_failures: 0,
+            total_retries_allowed: 0,
+            total_retries_denied: 0
+        }
+    end
+
+    to record_request(b, now_ms, succeeded)
+        set _rr_reqs to _prune_window(b.requests, now_ms, b.window_ms)
+        set _rr_rets to _prune_window(b.retries, now_ms, b.window_ms)
+        append("_rr_reqs", {at: now_ms, ok: succeeded})
+        set _rr_succ to b.total_successes
+        set _rr_fail to b.total_failures
+        if succeeded is yes then
+            set _rr_succ to _rr_succ + 1
+        else
+            set _rr_fail to _rr_fail + 1
+        end
+        give back {
+            window_ms: b.window_ms,
+            retry_ratio: b.retry_ratio,
+            min_retries_per_window: b.min_retries_per_window,
+            requests: _rr_reqs,
+            retries: _rr_rets,
+            total_requests: b.total_requests + 1,
+            total_successes: _rr_succ,
+            total_failures: _rr_fail,
+            total_retries_allowed: b.total_retries_allowed,
+            total_retries_denied: b.total_retries_denied
+        }
+    end
+
+    to remaining_budget(b, now_ms)
+        set _rb_reqs to _prune_window(b.requests, now_ms, b.window_ms)
+        set _rb_rets to _prune_window(b.retries, now_ms, b.window_ms)
+        set _rb_req_cnt to length(_rb_reqs)
+        set _rb_ret_cnt to length(_rb_rets)
+        set _rb_ratio_cap to math.floor(_rb_req_cnt * b.retry_ratio)
+        set _rb_cap to _rb_ratio_cap
+        if b.min_retries_per_window > _rb_cap then
+            set _rb_cap to b.min_retries_per_window
+        end
+        set _rb_rem to _rb_cap - _rb_ret_cnt
+        if _rb_rem < 0 then
+            set _rb_rem to 0
+        end
+        give back {
+            window_requests: _rb_req_cnt,
+            window_retries: _rb_ret_cnt,
+            budget_cap: _rb_cap,
+            remaining: _rb_rem
+        }
+    end
+
+    to try_withdraw_retry(b, now_ms)
+        set _twr_reqs to _prune_window(b.requests, now_ms, b.window_ms)
+        set _twr_rets to _prune_window(b.retries, now_ms, b.window_ms)
+        set _twr_req_cnt to length(_twr_reqs)
+        set _twr_ret_cnt to length(_twr_rets)
+        set _twr_cap to math.floor(_twr_req_cnt * b.retry_ratio)
+        if b.min_retries_per_window > _twr_cap then
+            set _twr_cap to b.min_retries_per_window
+        end
+        if _twr_ret_cnt >= _twr_cap then
+            set _twr_denied to {
+                window_ms: b.window_ms,
+                retry_ratio: b.retry_ratio,
+                min_retries_per_window: b.min_retries_per_window,
+                requests: _twr_reqs,
+                retries: _twr_rets,
+                total_requests: b.total_requests,
+                total_successes: b.total_successes,
+                total_failures: b.total_failures,
+                total_retries_allowed: b.total_retries_allowed,
+                total_retries_denied: b.total_retries_denied + 1
+            }
+            give back {allowed: no, reason: "retry ratio budget exhausted", budget: _twr_denied}
+        end
+        append("_twr_rets", {at: now_ms})
+        set _twr_ok to {
+            window_ms: b.window_ms,
+            retry_ratio: b.retry_ratio,
+            min_retries_per_window: b.min_retries_per_window,
+            requests: _twr_reqs,
+            retries: _twr_rets,
+            total_requests: b.total_requests,
+            total_successes: b.total_successes,
+            total_failures: b.total_failures,
+            total_retries_allowed: b.total_retries_allowed + 1,
+            total_retries_denied: b.total_retries_denied
+        }
+        give back {allowed: yes, reason: "", budget: _twr_ok}
+    end
+
+    // --- Exponential Backoff with Deterministic Jitter ---
+    to backoff_ms(attempt, base_ms, max_ms, jitter_seed)
+        set _bm_att to 0
+        if attempt is not nothing then
+            if attempt > 0 then
+                set _bm_att to math.floor(attempt)
+            end
+        end
+        if _bm_att > 16 then
+            set _bm_att to 16
+        end
+        set _bm_base to 100
+        if base_ms is not nothing then
+            if base_ms > 0 then
+                set _bm_base to base_ms
+            end
+        end
+        set _bm_cap to 30000
+        if max_ms is not nothing then
+            if max_ms >= _bm_base then
+                set _bm_cap to max_ms
+            end
+        end
+        set _bm_mult to 1
+        set _bm_i to 0
+        while _bm_i < _bm_att
+            set _bm_mult to _bm_mult * 2
+            set _bm_i to _bm_i + 1
+        end
+        set _bm_raw to _bm_base * _bm_mult
+        if _bm_raw > _bm_cap then
+            set _bm_raw to _bm_cap
+        end
+        if jitter_seed is nothing then
+            give back _bm_raw
+        end
+        // Deterministic pseudo-random jitter in [0.5 * raw, raw]
+        set _bm_h to math.abs((jitter_seed * 1103515245) + 12345)
+        set _bm_q to math.floor(_bm_h / 1000)
+        set _bm_frac to (_bm_h - (_bm_q * 1000)) / 1000.0
+        set _bm_jittered to (_bm_raw * 0.5) + (_bm_raw * 0.5 * _bm_frac)
+        give back math.floor(_bm_jittered)
+    end
+
+    // --- Multi-Route Policy Manager (Per-Route + Global Guard) ---
+    to create_manager(global_budget, default_window_ms, default_ratio, default_min_retries)
+        set _cm_g to global_budget
+        if _cm_g is nothing then
+            set _cm_g to create_budget(default_window_ms, default_ratio, default_min_retries)
+        end
+        give back {
+            global_budget: _cm_g,
+            default_window_ms: default_window_ms,
+            default_ratio: default_ratio,
+            default_min_retries: default_min_retries,
+            routes: []
+        }
+    end
+
+    to _find_route_idx(routes, route_name)
+        set _fri_i to 0
+        while _fri_i < length(routes)
+            if routes[_fri_i].name is route_name then
+                give back _fri_i
+            end
+            set _fri_i to _fri_i + 1
+        end
+        give back -1
+    end
+
+    to _replace_route(routes, idx, entry)
+        set _rrt_out to []
+        set _rrt_i to 0
+        while _rrt_i < length(routes)
+            if _rrt_i is idx then
+                append("_rrt_out", entry)
+            else
+                append("_rrt_out", routes[_rrt_i])
+            end
+            set _rrt_i to _rrt_i + 1
+        end
+        give back _rrt_out
+    end
+
+    to manager_record_request(mgr, route_name, now_ms, succeeded)
+        set _mrr_rn to to_text(route_name)
+        set _mrr_g to record_request(mgr.global_budget, now_ms, succeeded)
+        set _mrr_routes to _copy_list(mgr.routes)
+        set _mrr_idx to _find_route_idx(_mrr_routes, _mrr_rn)
+        if _mrr_idx < 0 then
+            set _mrr_rb to create_budget(mgr.default_window_ms, mgr.default_ratio, mgr.default_min_retries)
+            set _mrr_rb to record_request(_mrr_rb, now_ms, succeeded)
+            append("_mrr_routes", {name: _mrr_rn, budget: _mrr_rb})
+        else
+            set _mrr_rb2 to record_request(_mrr_routes[_mrr_idx].budget, now_ms, succeeded)
+            set _mrr_routes to _replace_route(_mrr_routes, _mrr_idx, {name: _mrr_rn, budget: _mrr_rb2})
+        end
+        give back {
+            global_budget: _mrr_g,
+            default_window_ms: mgr.default_window_ms,
+            default_ratio: mgr.default_ratio,
+            default_min_retries: mgr.default_min_retries,
+            routes: _mrr_routes
+        }
+    end
+
+    to manager_allow_retry(mgr, route_name, now_ms)
+        set _mar_rn to to_text(route_name)
+        set _mar_routes to _copy_list(mgr.routes)
+        set _mar_idx to _find_route_idx(_mar_routes, _mar_rn)
+        set _mar_rb to create_budget(mgr.default_window_ms, mgr.default_ratio, mgr.default_min_retries)
+        if _mar_idx >= 0 then
+            set _mar_rb to _mar_routes[_mar_idx].budget
+        end
+
+        // Both route budget and global budget must allow the retry
+        set _mar_r_res to try_withdraw_retry(_mar_rb, now_ms)
+        if _mar_r_res.allowed is no then
+            if _mar_idx < 0 then
+                append("_mar_routes", {name: _mar_rn, budget: _mar_r_res.budget})
+            else
+                set _mar_routes to _replace_route(_mar_routes, _mar_idx, {name: _mar_rn, budget: _mar_r_res.budget})
+            end
+            set _mar_nm1 to {
+                global_budget: mgr.global_budget,
+                default_window_ms: mgr.default_window_ms,
+                default_ratio: mgr.default_ratio,
+                default_min_retries: mgr.default_min_retries,
+                routes: _mar_routes
+            }
+            give back {allowed: no, reason: "route " + _mar_r_res.reason, manager: _mar_nm1}
+        end
+
+        set _mar_g_res to try_withdraw_retry(mgr.global_budget, now_ms)
+        if _mar_g_res.allowed is no then
+            set _mar_nm2 to {
+                global_budget: _mar_g_res.budget,
+                default_window_ms: mgr.default_window_ms,
+                default_ratio: mgr.default_ratio,
+                default_min_retries: mgr.default_min_retries,
+                routes: _mar_routes
+            }
+            give back {allowed: no, reason: "global " + _mar_g_res.reason, manager: _mar_nm2}
+        end
+
+        if _mar_idx < 0 then
+            append("_mar_routes", {name: _mar_rn, budget: _mar_r_res.budget})
+        else
+            set _mar_routes to _replace_route(_mar_routes, _mar_idx, {name: _mar_rn, budget: _mar_r_res.budget})
+        end
+        set _mar_nm3 to {
+            global_budget: _mar_g_res.budget,
+            default_window_ms: mgr.default_window_ms,
+            default_ratio: mgr.default_ratio,
+            default_min_retries: mgr.default_min_retries,
+            routes: _mar_routes
+        }
+        give back {allowed: yes, reason: "", manager: _mar_nm3}
+    end
+
+    to telemetry_report(b, now_ms)
+        set _tr_rem to remaining_budget(b, now_ms)
+        set _tr_rate to 0.0
+        if b.total_requests > 0 then
+            set _tr_rate to b.total_retries_allowed / b.total_requests
+        end
+        give back {
+            total_requests: b.total_requests,
+            total_successes: b.total_successes,
+            total_failures: b.total_failures,
+            total_retries_allowed: b.total_retries_allowed,
+            total_retries_denied: b.total_retries_denied,
+            window_requests: _tr_rem.window_requests,
+            window_retries: _tr_rem.window_retries,
+            remaining_retries: _tr_rem.remaining,
+            retry_rate: _tr_rate
+        }
+    end
+
+    // --- Circuit Breaker State Machine (Closed / Open / Half-Open) ---
+    to create_circuit_breaker(failure_threshold, open_duration_ms, half_open_max_calls)
+        set _ccb_ft to 5
+        if failure_threshold is not nothing then
+            if failure_threshold > 0 then
+                set _ccb_ft to math.floor(failure_threshold)
+            end
+        end
+        set _ccb_od to 15000
+        if open_duration_ms is not nothing then
+            if open_duration_ms > 0 then
+                set _ccb_od to open_duration_ms
+            end
+        end
+        set _ccb_ho to 3
+        if half_open_max_calls is not nothing then
+            if half_open_max_calls > 0 then
+                set _ccb_ho to math.floor(half_open_max_calls)
+            end
+        end
+        give back {
+            state: "closed",
+            failure_threshold: _ccb_ft,
+            open_duration_ms: _ccb_od,
+            half_open_max_calls: _ccb_ho,
+            consecutive_failures: 0,
+            opened_at: 0,
+            half_open_probes: 0,
+            half_open_successes: 0,
+            trips: 0
+        }
+    end
+
+    to cb_allow_request(cb, now_ms)
+        if cb.state is "closed" then
+            give back {allowed: yes, state: "closed", breaker: cb}
+        end
+        if cb.state is "open" then
+            if (now_ms - cb.opened_at) >= cb.open_duration_ms then
+                set _cba_ho to {
+                    state: "half_open",
+                    failure_threshold: cb.failure_threshold,
+                    open_duration_ms: cb.open_duration_ms,
+                    half_open_max_calls: cb.half_open_max_calls,
+                    consecutive_failures: 0,
+                    opened_at: cb.opened_at,
+                    half_open_probes: 1,
+                    half_open_successes: 0,
+                    trips: cb.trips
+                }
+                give back {allowed: yes, state: "half_open", breaker: _cba_ho}
+            end
+            give back {allowed: no, state: "open", breaker: cb}
+        end
+        // half_open
+        if cb.half_open_probes < cb.half_open_max_calls then
+            set _cba_ho2 to {
+                state: "half_open",
+                failure_threshold: cb.failure_threshold,
+                open_duration_ms: cb.open_duration_ms,
+                half_open_max_calls: cb.half_open_max_calls,
+                consecutive_failures: cb.consecutive_failures,
+                opened_at: cb.opened_at,
+                half_open_probes: cb.half_open_probes + 1,
+                half_open_successes: cb.half_open_successes,
+                trips: cb.trips
+            }
+            give back {allowed: yes, state: "half_open", breaker: _cba_ho2}
+        end
+        give back {allowed: no, state: "half_open", breaker: cb}
+    end
+
+    to cb_record_outcome(cb, succeeded, now_ms)
+        if cb.state is "closed" then
+            if succeeded is yes then
+                give back {
+                    state: "closed",
+                    failure_threshold: cb.failure_threshold,
+                    open_duration_ms: cb.open_duration_ms,
+                    half_open_max_calls: cb.half_open_max_calls,
+                    consecutive_failures: 0,
+                    opened_at: cb.opened_at,
+                    half_open_probes: 0,
+                    half_open_successes: 0,
+                    trips: cb.trips
+                }
+            end
+            set _cbr_cf to cb.consecutive_failures + 1
+            if _cbr_cf >= cb.failure_threshold then
+                give back {
+                    state: "open",
+                    failure_threshold: cb.failure_threshold,
+                    open_duration_ms: cb.open_duration_ms,
+                    half_open_max_calls: cb.half_open_max_calls,
+                    consecutive_failures: _cbr_cf,
+                    opened_at: now_ms,
+                    half_open_probes: 0,
+                    half_open_successes: 0,
+                    trips: cb.trips + 1
+                }
+            end
+            give back {
+                state: "closed",
+                failure_threshold: cb.failure_threshold,
+                open_duration_ms: cb.open_duration_ms,
+                half_open_max_calls: cb.half_open_max_calls,
+                consecutive_failures: _cbr_cf,
+                opened_at: cb.opened_at,
+                half_open_probes: 0,
+                half_open_successes: 0,
+                trips: cb.trips
+            }
+        end
+        if cb.state is "half_open" then
+            if succeeded is no then
+                give back {
+                    state: "open",
+                    failure_threshold: cb.failure_threshold,
+                    open_duration_ms: cb.open_duration_ms,
+                    half_open_max_calls: cb.half_open_max_calls,
+                    consecutive_failures: 1,
+                    opened_at: now_ms,
+                    half_open_probes: 0,
+                    half_open_successes: 0,
+                    trips: cb.trips + 1
+                }
+            end
+            set _cbr_hs to cb.half_open_successes + 1
+            if _cbr_hs >= cb.half_open_max_calls then
+                give back {
+                    state: "closed",
+                    failure_threshold: cb.failure_threshold,
+                    open_duration_ms: cb.open_duration_ms,
+                    half_open_max_calls: cb.half_open_max_calls,
+                    consecutive_failures: 0,
+                    opened_at: 0,
+                    half_open_probes: 0,
+                    half_open_successes: 0,
+                    trips: cb.trips
+                }
+            end
+            give back {
+                state: "half_open",
+                failure_threshold: cb.failure_threshold,
+                open_duration_ms: cb.open_duration_ms,
+                half_open_max_calls: cb.half_open_max_calls,
+                consecutive_failures: 0,
+                opened_at: cb.opened_at,
+                half_open_probes: cb.half_open_probes,
+                half_open_successes: _cbr_hs,
+                trips: cb.trips
+            }
+        end
+        give back cb
+    end
+
+    // --- Adaptive Hedged Request Budget (Tail-Latency Hedging) ---
+    to create_hedge_budget(window_ms, hedge_ratio, max_samples)
+        set _chb_win to 10000
+        if window_ms is not nothing then
+            if window_ms > 0 then
+                set _chb_win to window_ms
+            end
+        end
+        set _chb_rat to 0.1
+        if hedge_ratio is not nothing then
+            set _chb_rat to _clamp(hedge_ratio, 0.0, 0.5)
+        end
+        set _chb_ms to 200
+        if max_samples is not nothing then
+            if max_samples > 10 then
+                set _chb_ms to math.floor(max_samples)
+            end
+        end
+        give back {
+            budget: create_budget(_chb_win, _chb_rat, 2),
+            max_samples: _chb_ms,
+            latencies: [],
+            hedges_sent: 0,
+            hedges_denied: 0
+        }
+    end
+
+    to hedge_record_latency(hb, now_ms, latency_ms, succeeded)
+        set _hrl_b to record_request(hb.budget, now_ms, succeeded)
+        set _hrl_lats to _copy_list(hb.latencies)
+        if latency_ms is not nothing then
+            if latency_ms >= 0 then
+                append("_hrl_lats", latency_ms)
+                if length(_hrl_lats) > hb.max_samples then
+                    set _hrl_trimmed to []
+                    set _hrl_i to 1
+                    while _hrl_i < length(_hrl_lats)
+                        append("_hrl_trimmed", _hrl_lats[_hrl_i])
+                        set _hrl_i to _hrl_i + 1
+                    end
+                    set _hrl_lats to _hrl_trimmed
+                end
+            end
+        end
+        give back {
+            budget: _hrl_b,
+            max_samples: hb.max_samples,
+            latencies: _hrl_lats,
+            hedges_sent: hb.hedges_sent,
+            hedges_denied: hb.hedges_denied
+        }
+    end
+
+    to hedge_delay_ms(hb, fallback_ms)
+        if length(hb.latencies) is 0 then
+            give back fallback_ms
+        end
+        // Sort copy of latencies to get p95
+        set _hd_sorted to _copy_list(hb.latencies)
+        set _hd_n to length(_hd_sorted)
+        set _hd_i to 0
+        while _hd_i < _hd_n
+            set _hd_j to 0
+            while _hd_j < (_hd_n - _hd_i - 1)
+                if _hd_sorted[_hd_j] > _hd_sorted[_hd_j + 1] then
+                    set _hd_a to _hd_sorted[_hd_j]
+                    set _hd_b to _hd_sorted[_hd_j + 1]
+                    set _hd_rebuilt to []
+                    set _hd_k to 0
+                    while _hd_k < _hd_n
+                        if _hd_k is _hd_j then
+                            append("_hd_rebuilt", _hd_b)
+                        else
+                            if _hd_k is (_hd_j + 1) then
+                                append("_hd_rebuilt", _hd_a)
+                            else
+                                append("_hd_rebuilt", _hd_sorted[_hd_k])
+                            end
+                        end
+                        set _hd_k to _hd_k + 1
+                    end
+                    set _hd_sorted to _hd_rebuilt
+                end
+                set _hd_j to _hd_j + 1
+            end
+            set _hd_i to _hd_i + 1
+        end
+        set _hd_idx to math.floor((_hd_n - 1) * 0.95)
+        give back _hd_sorted[_hd_idx]
+    end
+
+    to allow_hedge(hb, now_ms)
+        set _ah_res to try_withdraw_retry(hb.budget, now_ms)
+        if _ah_res.allowed is yes then
+            give back {allowed: yes, hedge_budget: {
+                budget: _ah_res.budget,
+                max_samples: hb.max_samples,
+                latencies: hb.latencies,
+                hedges_sent: hb.hedges_sent + 1,
+                hedges_denied: hb.hedges_denied
+            }}
+        end
+        give back {allowed: no, hedge_budget: {
+            budget: _ah_res.budget,
+            max_samples: hb.max_samples,
+            latencies: hb.latencies,
+            hedges_sent: hb.hedges_sent,
+            hedges_denied: hb.hedges_denied + 1
+        }}
+    end
+
+    // --- Server Retry-After Backpressure Gate ---
+    to create_backpressure_gate(max_backoff_ms)
+        set _cbg_max to 120000
+        if max_backoff_ms is not nothing then
+            if max_backoff_ms > 0 then
+                set _cbg_max to max_backoff_ms
+            end
+        end
+        give back {blocked_until_ms: 0, max_backoff_ms: _cbg_max, activations: 0}
+    end
+
+    to apply_retry_after(gate, now_ms, retry_after_sec)
+        set _ara_ms to retry_after_sec * 1000
+        if _ara_ms < 0 then
+            set _ara_ms to 0
+        end
+        if _ara_ms > gate.max_backoff_ms then
+            set _ara_ms to gate.max_backoff_ms
+        end
+        set _ara_until to now_ms + _ara_ms
+        if _ara_until < gate.blocked_until_ms then
+            set _ara_until to gate.blocked_until_ms
+        end
+        give back {blocked_until_ms: _ara_until, max_backoff_ms: gate.max_backoff_ms, activations: gate.activations + 1}
+    end
+
+    to is_backed_off(gate, now_ms)
+        give back now_ms < gate.blocked_until_ms
+    end
+
+    // --- Policy Presets & Outage Simulation ---
+    to preset_conservative()
+        give back create_budget(60000, 0.1, 3)
+    end
+
+    to preset_balanced()
+        give back create_budget(10000, 0.2, 10)
+    end
+
+    to simulate_outage(total_requests, failure_rate_pct, retries_per_fail)
+        set _so_b to create_budget(60000, 0.2, 5)
+        set _so_i to 0
+        while _so_i < total_requests
+            set _so_now to 1000 + (_so_i * 10)
+            set _so_mod to _so_i - (math.floor(_so_i / 100) * 100)
+            set _so_fail to _so_mod < failure_rate_pct
+            if _so_fail is yes then
+                set _so_b to record_request(_so_b, _so_now, no)
+                set _so_r to 0
+                while _so_r < retries_per_fail
+                    set _so_res to try_withdraw_retry(_so_b, _so_now + 1)
+                    set _so_b to _so_res.budget
+                    set _so_r to _so_r + 1
+                end
+            else
+                set _so_b to record_request(_so_b, _so_now, yes)
+            end
+            set _so_i to _so_i + 1
+        end
+        give back telemetry_report(_so_b, 1000 + (total_requests * 10))
+    end
+
+    to reset_budget(b)
+        give back create_budget(b.window_ms, b.retry_ratio, b.min_retries_per_window)
+    end
+
+    to remaining_retries(b, now_ms)
+        set _rr_reqs to _prune_window(b.requests, now_ms, b.window_ms)
+        set _rr_rets to _prune_window(b.retries, now_ms, b.window_ms)
+        set _rr_cap to math.floor(length(_rr_reqs) * b.retry_ratio)
+        if _rr_cap < b.min_retries_per_window then
+            set _rr_cap to b.min_retries_per_window
+        end
+        set _rr_rem to _rr_cap - length(_rr_rets)
+        if _rr_rem < 0 then
+            set _rr_rem to 0
+        end
+        give back _rr_rem
+    end
+
+    to budget_utilization(b, now_ms)
+        set _bu_reqs to _prune_window(b.requests, now_ms, b.window_ms)
+        set _bu_rets to _prune_window(b.retries, now_ms, b.window_ms)
+        set _bu_cap to math.floor(length(_bu_reqs) * b.retry_ratio)
+        if _bu_cap < b.min_retries_per_window then
+            set _bu_cap to b.min_retries_per_window
+        end
+        set _bu_used to length(_bu_rets)
+        set _bu_rem to _bu_cap - _bu_used
+        if _bu_rem < 0 then
+            set _bu_rem to 0
+        end
+        set _bu_pct to 0.0
+        if _bu_cap > 0 then
+            set _bu_pct to (_bu_used * 100.0) / _bu_cap
+        end
+        give back {
+            allowed_cap: _bu_cap,
+            used: _bu_used,
+            remaining: _bu_rem,
+            utilization_pct: _bu_pct
+        }
+    end
+
+    to manager_reset_route(mgr, route_name)
+        set _mrr_r to to_text(route_name)
+        set _mrr_routes to []
+        set _mrr_found to no
+        set _mrr_i to 0
+        while _mrr_i < length(mgr.routes)
+            set _mrr_cur to mgr.routes[_mrr_i]
+            if _mrr_cur.name is _mrr_r then
+                append("_mrr_routes", {name: _mrr_r, budget: reset_budget(_mrr_cur.budget)})
+                set _mrr_found to yes
+            else
+                append("_mrr_routes", _mrr_cur)
+            end
+            set _mrr_i to _mrr_i + 1
+        end
+        if _mrr_found is no then
+            give back mgr
+        end
+        give back {
+            global_budget: mgr.global_budget,
+            default_window_ms: mgr.default_window_ms,
+            default_ratio: mgr.default_ratio,
+            default_min_retries: mgr.default_min_retries,
+            routes: _mrr_routes
+        }
+    end
+
+    to manager_route_summary(mgr, route_name, now_ms)
+        set _mrs_r to to_text(route_name)
+        set _mrs_i to 0
+        while _mrs_i < length(mgr.routes)
+            if mgr.routes[_mrs_i].name is _mrs_r then
+                give back telemetry_report(mgr.routes[_mrs_i].budget, now_ms)
+            end
+            set _mrs_i to _mrs_i + 1
+        end
+        give back nothing
+    end
+
+    to manager_all_routes_report(mgr, now_ms)
+        set _marr_out to []
+        set _marr_i to 0
+        while _marr_i < length(mgr.routes)
+            set _marr_cur to mgr.routes[_marr_i]
+            set _marr_rep to telemetry_report(_marr_cur.budget, now_ms)
+            append("_marr_out", {
+                route: _marr_cur.name,
+                total_requests: _marr_rep.total_requests,
+                total_retries_allowed: _marr_rep.total_retries_allowed,
+                total_retries_denied: _marr_rep.total_retries_denied
+            })
+            set _marr_i to _marr_i + 1
+        end
+        give back _marr_out
+    end
+
+    to cb_reset(cb)
+        give back {
+            state: "closed",
+            failure_threshold: cb.failure_threshold,
+            open_duration_ms: cb.open_duration_ms,
+            half_open_max_calls: cb.half_open_max_calls,
+            consecutive_failures: 0,
+            opened_at: 0,
+            half_open_probes: 0,
+            half_open_successes: 0,
+            trips: cb.trips
+        }
+    end
+
+    to cb_status_report(cb, now_ms)
+        set _cbs_rem to 0
+        if cb.state is "open" then
+            set _cbs_rem to (cb.opened_at + cb.open_duration_ms) - now_ms
+            if _cbs_rem < 0 then
+                set _cbs_rem to 0
+            end
+        end
+        give back {
+            state: cb.state,
+            consecutive_failures: cb.consecutive_failures,
+            half_open_successes: cb.half_open_successes,
+            trips: cb.trips,
+            cooldown_remaining_ms: _cbs_rem
+        }
+    end
+
+    to throttle_allow_request(th, seed)
+        set _tar_st to throttle_state(th)
+        if _tar_st is "healthy" then
+            give back yes
+        end
+        if _tar_st is "shedding" then
+            give back no
+        end
+        set _tar_h to math.abs((seed * 1103515245) + 12345)
+        set _tar_mod to _tar_h - (math.floor(_tar_h / 100) * 100)
+        give back _tar_mod >= 50
+    end
+
+    to backoff_schedule(max_attempts, base_ms, cap_ms)
+        set _bs_out to []
+        set _bs_i to 0
+        while _bs_i < max_attempts
+            append("_bs_out", backoff_ms(_bs_i, base_ms, cap_ms, nothing))
+            set _bs_i to _bs_i + 1
+        end
+        give back _bs_out
+    end
+
+    to create_retry_policy(max_attempts, base_ms, cap_ms, use_jitter)
+        give back {
+            max_attempts: max_attempts,
+            base_ms: base_ms,
+            cap_ms: cap_ms,
+            use_jitter: use_jitter
+        }
+    end
+
+    to should_retry_attempt(policy, budget, attempt_idx, now_ms, seed)
+        if attempt_idx >= policy.max_attempts then
+            give back { retry: no, delay_ms: 0, budget: budget, reason: "max_attempts_reached" }
+        end
+        set _sra_w to try_withdraw_retry(budget, now_ms)
+        if _sra_w.allowed is no then
+            give back { retry: no, delay_ms: 0, budget: _sra_w.budget, reason: "budget_exhausted" }
+        end
+        set _sra_seed to nothing
+        if policy.use_jitter is yes then
+            set _sra_seed to seed
+        end
+        set _sra_delay to backoff_ms(attempt_idx, policy.base_ms, policy.cap_ms, _sra_seed)
+        give back { retry: yes, delay_ms: _sra_delay, budget: _sra_w.budget, reason: "allowed" }
+    end
+
+    to hedge_summary(hb, now_ms)
+        set _hs_rem to remaining_retries(hb.budget, now_ms)
+        set _hs_p95 to hedge_delay_ms(hb, 0)
+        give back {
+            sample_count: length(hb.latencies),
+            p95_ms: _hs_p95,
+            hedges_sent: hb.hedges_sent,
+            hedges_denied: hb.hedges_denied,
+            remaining_budget: _hs_rem
+        }
+    end
+
+    to manager_global_utilization(mgr, now_ms)
+        give back budget_utilization(mgr.global_budget, now_ms)
+    end
+
+    to cb_is_open(cb, now_ms)
+        if cb.state is not "open" then
+            give back no
+        end
+        if now_ms >= (cb.opened_at + cb.open_duration_ms) then
+            give back no
+        end
+        give back yes
+    end
+
+    to manager_prune_all(mgr, now_ms)
+        set _mpa_g to {
+            window_ms: mgr.global_budget.window_ms,
+            retry_ratio: mgr.global_budget.retry_ratio,
+            min_retries_per_window: mgr.global_budget.min_retries_per_window,
+            requests: _prune_window(mgr.global_budget.requests, now_ms, mgr.global_budget.window_ms),
+            retries: _prune_window(mgr.global_budget.retries, now_ms, mgr.global_budget.window_ms),
+            total_requests: mgr.global_budget.total_requests,
+            total_successes: mgr.global_budget.total_successes,
+            total_failures: mgr.global_budget.total_failures,
+            total_retries_allowed: mgr.global_budget.total_retries_allowed,
+            total_retries_denied: mgr.global_budget.total_retries_denied
+        }
+        set _mpa_routes to []
+        set _mpa_i to 0
+        while _mpa_i < length(mgr.routes)
+            set _mpa_cur to mgr.routes[_mpa_i]
+            set _mpa_rb to _mpa_cur.budget
+            append("_mpa_routes", {
+                name: _mpa_cur.name,
+                budget: {
+                    window_ms: _mpa_rb.window_ms,
+                    retry_ratio: _mpa_rb.retry_ratio,
+                    min_retries_per_window: _mpa_rb.min_retries_per_window,
+                    requests: _prune_window(_mpa_rb.requests, now_ms, _mpa_rb.window_ms),
+                    retries: _prune_window(_mpa_rb.retries, now_ms, _mpa_rb.window_ms),
+                    total_requests: _mpa_rb.total_requests,
+                    total_successes: _mpa_rb.total_successes,
+                    total_failures: _mpa_rb.total_failures,
+                    total_retries_allowed: _mpa_rb.total_retries_allowed,
+                    total_retries_denied: _mpa_rb.total_retries_denied
+                }
+            })
+            set _mpa_i to _mpa_i + 1
+        end
+        give back {
+            global_budget: _mpa_g,
+            default_window_ms: mgr.default_window_ms,
+            default_ratio: mgr.default_ratio,
+            default_min_retries: mgr.default_min_retries,
+            routes: _mpa_routes
+        }
+    end
+end
