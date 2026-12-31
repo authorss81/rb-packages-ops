@@ -133,8 +133,8 @@ run_agent() {
     shift 3
 
     local role="${RBOPS_AGENT_ROLE:-build}"
-    local call_timeout="${MODEL_TIMEOUT:-3600}"
-    local idle_cap="${RBOPS_IDLE_TIMEOUT:-3600}"
+    local call_timeout="${MODEL_TIMEOUT:-1800}"
+    local idle_cap="${RBOPS_IDLE_TIMEOUT:-1800}"
     local min_output="${RBOPS_MIN_OUTPUT:-500}"
     local extra_args=()
     local run_dir="."
@@ -790,7 +790,7 @@ Goal: {goal}
 Acceptance criteria:
 {accept}
 Rules:
-1. Pure Redblue syntax only. Zero C/Rust FFI shims, zero placeholders/TODOs.
+1. Pure Redblue syntax only. Zero C/Rust FFI shims, zero placeholders/TODOs. Never stop at shallow or toy implementations — build full production-grade functionality end-to-end (across multiple slices if needed) or log `[BLOCKED_BY_CORE]` if a core primitive is missing.
 2. Prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages (crates.io, PyPI, Go, npm, C) with attribution in rb.toml.
 3. If packages/{target}/src/ already exists, preserve all existing working code/tests (never delete) and extend/harden with real-world edge cases. Assume the architecture and implementation have flaws: actively hunt for architectural loopholes and known historical pitfalls/CVEs from other languages (C, Rust, Python, JS, Go, Ruby) that could similarly affect .rbl (integer/float overflow & precision, UTF-8 vs byte indexing, module/builtin shadowing, path traversal, ReDoS/unbounded loops, NaN/Inf/nil/empty inputs, aliasing/mutation, off-by-one), write failing tests exposing them, and fix both code and tests.
 4. Run `rb test` on packages/{target}/tests/ and verify exit code 0.
@@ -806,7 +806,7 @@ Layout in current repo (STRICTLY use `.rbl` for ALL new Redblue files; NEVER cre
 Acceptance criteria:
 {accept}
 Rules:
-1. Write clean, idiomatic pure Redblue code without stubs or placeholders; prefer porting proven MIT/Apache-2.0/BSD/ISC designs.
+1. Write clean, idiomatic pure Redblue code without stubs or placeholders; prefer porting proven MIT/Apache-2.0/BSD/ISC designs. Never ship shallow facades — implement complete production-grade behavior end-to-end (across multiple slices if needed) or record `[BLOCKED_BY_CORE]` if a core primitive is missing.
 2. If apps/{target}/src/ already exists, READ its existing implementation first, preserve all working features/tests (never delete), and add the new production-hardening features + edge-case tests. Assume the architecture and implementation have flaws: actively hunt for architectural loopholes and known historical pitfalls/CVEs from other languages (C, Rust, Python, JS, Go, Ruby) that could similarly affect .rbl (integer/float overflow & precision, UTF-8 vs byte indexing, module/builtin shadowing, path traversal, ReDoS/unbounded loops, NaN/Inf/nil/empty inputs, aliasing/mutation, off-by-one), write failing tests exposing them, and fix both code and tests.
 3. Verify all tests pass using `rb test`.
 4. If blocked by missing core language/stdlib functionality, record `[BLOCKED_BY_CORE]` in docs/ledger/{target}.md (do not edit shared OUT_OF_SCOPE_FINDINGS_LEDGER.md).''')
@@ -821,7 +821,7 @@ Deliverables inside target-repo:
 Acceptance criteria:
 {accept}
 Rules:
-1. Write clean, idiomatic pure Redblue (.rbl) code without stubs or placeholders; support headless/TUI, rbos framebuffer, or WASM command-stream targets cleanly.
+1. Write clean, idiomatic pure Redblue (.rbl) code without stubs or placeholders; support headless/TUI, rbos framebuffer, or WASM command-stream targets cleanly. Never stop at shallow demos — implement complete production-grade behavior end-to-end or record `[BLOCKED_BY_CORE]` if a native primitive is missing.
 2. If components/{target}/src/ already exists, READ its existing implementation first, preserve all working features/tests, and add hardening + edge-case tests (overflow, NaN/Inf/nil/empty inputs, UTF-8 vs byte indexing, zero-size/negative rects, unbounded loops, aliasing/mutation).
 3. Verify all tests pass using `rb test`.
 4. If genuinely blocked by a missing native windowing/GPU/runtime primitive in Redblue, record `[BLOCKED_BY_CORE]` in docs/ledger/{target}.md (do not edit shared OUT_OF_SCOPE_FINDINGS_LEDGER.md).''')
@@ -870,13 +870,23 @@ run_phase() {
 
     local resumed_wip="0"
     local skip_build="0"
+    local last_verified_fp="" last_verified_rc="1" last_verified_out=""
     local is_harden
     is_harden=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); p=next(x for x in d['phases'] if x['id']==sys.argv[2]); print('1' if p.get('is_hardening') else '0')" "$OPS_ROOT/phases.json" "$phase_id" 2>/dev/null || echo 0)
     if resume_wip_checkpoint "$phase_id" "$target_name"; then
         resumed_wip="1"
-        if [ "$is_harden" != "1" ] && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" >/dev/null 2>&1; then
-            skip_build="1"
-            log "RESUMED: WIP checkpoint already passes verify.sh — skipping build turn and entering review/fix!"
+        if [ "$is_harden" != "1" ]; then
+            local resume_fp
+            resume_fp="$(tree_fingerprint)"
+            if last_verified_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1); then
+                last_verified_fp="$resume_fp"
+                last_verified_rc=0
+                skip_build="1"
+                log "RESUMED: WIP checkpoint already passes verify.sh — skipping build turn and entering review/fix!"
+            else
+                last_verified_fp="$resume_fp"
+                last_verified_rc=1
+            fi
         fi
     fi
 
@@ -993,7 +1003,23 @@ PY
     fi
     log "[GATE 1] Running delta verification gate for $target_name..."
     local gate_ok=0
-    "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" && gate_ok=1 || gate_ok=0
+    local gate_fp
+    gate_fp="$(tree_fingerprint)"
+    if [ -n "$last_verified_fp" ] && [ "$gate_fp" = "$last_verified_fp" ]; then
+        log "[GATE 1] Reusing cached verify.sh result (rc=$last_verified_rc) for unchanged tree."
+        [ "$last_verified_rc" -eq 0 ] && gate_ok=1 || gate_ok=0
+    else
+        if last_verified_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1); then
+            last_verified_rc=0
+            gate_ok=1
+        else
+            last_verified_rc=1
+            gate_ok=0
+        fi
+        printf '%s
+' "$last_verified_out"
+        last_verified_fp="$gate_fp"
+    fi
 
     # Always run adversarial review (just like rbops) even when Gate 1 passes,
     # to catch shallow code, missing edge cases, and production-readiness gaps.
@@ -1001,6 +1027,7 @@ PY
     local max_rounds=3
     local review_clean=0
     local review_failed=0
+    local review_noop=0
     local last_rlog=""
     local wip_review_file="$TARGET_REPO/.rbops_wip_review_${phase_id}.state"
     while [ "$round" -le "$((max_rounds + 1))" ]; do
@@ -1024,7 +1051,7 @@ PY
         if [ "$used_saved_review" -eq 0 ]; then
             log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
             : > "$rlog"
-            local review_req="Be fast: inspect only the target's src/ and tests/, make at most 10 tool calls, and reply with findings immediately (no narration). Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): assume the architecture has flaws and act as an adversarial senior reviewer (think like a hacker trying to break it). Actively hunt for architectural loopholes and known historical pitfalls/CVEs from C, Rust, Python, JS, Go, and Ruby that could similarly affect .rbl — check path traversal, injection, DoS/unbounded loops/ReDoS, integer/float overflow & precision, UTF-8 vs byte indexing, module/builtin shadowing, malformed/empty/nil/NaN/unicode inputs, constant-time/crypto safety, aliasing/mutation, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps. If after your audit this target still needs another dedicated hardening slice to reach world-class production quality (even at slice 3+), include a line 'NEEDS_MORE_SLICES: <concise goal for next slice>'."
+            local review_req="Be fast: inspect only the target's src/ and tests/, make at most 10 tool calls, and reply with findings immediately (no narration). Adversarial hacker/security, completeness & edge-case review round $round for '$target_name' ($phase_id): assume the architecture has flaws and act as an adversarial senior reviewer (think like a hacker trying to break it). Flag shallow/stubbed/partial implementations as [BLOCKER] — demand world-class, complete end-to-end behavior (or an explicit [BLOCKED_BY_CORE] ledger entry when a core primitive is absent). Actively hunt for architectural loopholes and known historical pitfalls/CVEs from C, Rust, Python, JS, Go, and Ruby that could similarly affect .rbl — check path traversal, injection, DoS/unbounded loops/ReDoS, integer/float overflow & precision, UTF-8 vs byte indexing, module/builtin shadowing, malformed/empty/nil/NaN/unicode inputs, constant-time/crypto safety, aliasing/mutation, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps. If after your audit this target still needs another dedicated hardening slice to reach world-class production quality (even at slice 3+), include a line 'NEEDS_MORE_SLICES: <concise goal for next slice>'."
             if toolchain_ok; then
                 if ! RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO"; then
                     log "REVIEW_FAILED: Review round $round failed across all models."
@@ -1063,7 +1090,12 @@ PY
         local before_fp after_fp
         before_fp="$(tree_fingerprint)"
         local gate_out
-        gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
+        if [ -n "$last_verified_fp" ] && [ "$before_fp" = "$last_verified_fp" ]; then
+            gate_out=$(printf '%s
+' "$last_verified_out" | tail -n 40 || true)
+        else
+            gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
+        fi
         local fix_msg="Be fast: apply every fix and write files immediately; do not narrate or re-read unchanged files. Fix all review findings and add missing edge-case tests/hardening for '$target_name' ($phase_id) without deleting existing working functionality:
 $gate_out
 $(tail -n 40 "$rlog" 2>/dev/null || true)
@@ -1072,6 +1104,11 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         after_fp="$(tree_fingerprint)"
         if [ "$before_fp" = "$after_fp" ]; then
             log "REVIEW_NOOP: Fix round $round did not modify any files in $TARGET_REPO — refusing silent pass."
+            review_noop=1
+            if [ "$used_saved_review" -eq 1 ]; then
+                log "REVIEW_STALE_CLEARED: Deleting stale saved review state $wip_review_file to break zombie loop on next attempt."
+                rm -f "$wip_review_file"
+            fi
             break
         fi
         rm -f "$wip_review_file"
@@ -1082,7 +1119,13 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL]/[MAJOR] or failed review; refusing to ship."
         local end_fp
         end_fp="$(tree_fingerprint)"
-        if [ "$review_failed" -eq 1 ] || [ "$end_fp" = "${start_fp:-}" ] || [ "${QUOTA_HIT:-0}" -eq 1 ] || grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; then
+        if [ "${QUOTA_HIT:-0}" -eq 1 ] || grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; then
+            log "DEFERRED_QUOTA: review/fix hit quota/rate limit; recording infra deferral."
+            mark_phase_status "$phase_id" "pending" "" "" "inc_defer"
+        elif [ "$review_noop" -eq 1 ] && [ "$gate_ok" -eq 1 ]; then
+            log "FAILURE_NOOP: Fix made zero edits with gate green (no quota hit); counting attempt to prevent infinite zombie loop."
+            mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
+        elif [ "$review_failed" -eq 1 ] || [ "$end_fp" = "${start_fp:-}" ]; then
             # A reviewer that failed to run (or a turn that wrote nothing) is an
             # infrastructure signal, not a defect in the target. Counting it as an
             # attempt retired whole packages after three model hiccups.
