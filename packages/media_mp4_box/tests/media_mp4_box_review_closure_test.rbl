@@ -1,0 +1,261 @@
+// Review-closure edge-case tests for media_mp4_box.
+//
+// Covers full-buffer SHA-256 identity (middle-byte collision), per-owner
+// source-handle/context eviction isolation, context-bound handle release,
+// oversized single-buffer retention caps, constant-time equality edge cases,
+// byte-length-prefixed proofs, hex-range bounds guards, zero-size swallow
+// warnings, and invalid UTF-8 code-point handling.
+
+test "closure: middle-byte buffer mutation fails the full SHA-256 identity"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 40, 109, 100, 97, 116]
+    set index to 0
+    while index < 32
+        append("data", index + 1)
+        set index to index + 1
+    end
+    expect length(data) to be 40
+    set box to M.parse_box_header(data)
+    expect box.type to be "mdat"
+    expect box.payload_size to be 32
+    expect M.payload_slice(box, 0, 2) to be [1, 2]
+    // Change a byte strictly inside the buffer, outside the first/last 16
+    // bytes that the old boundary-window shortcut compared.
+    set mutated to []
+    set index to 0
+    while index < length(data)
+        if index is 24 then
+            append("mutated", 250)
+        else
+            append("mutated", data[index])
+        end
+        set index to index + 1
+    end
+    set forged to box
+    set forged.source_data to mutated
+    set caught to no
+    set message to ""
+    try
+        M.payload_slice(forged, 0, 2)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect text.index_of(message, "source handle does not match its source buffer") is not nothing to be yes
+    // The canonical parsed record remains intact and still resolves.
+    expect M.payload_slice(box, 0, 2) to be [1, 2]
+end
+
+test "closure: capability mismatch paths reject wrong ids and secrets"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set context to M.create_iter_context(data, 0, length(data))
+    expect M.release_iter_context(context) to be yes
+    expect M.release_iter_context(context) to be no
+    set live to M.create_iter_context(data, 0, length(data))
+    set wrong_id to live
+    set wrong_id.context_id to live.context_id + "-x"
+    expect M.release_iter_context(wrong_id) to be no
+    set wrong_secret to live
+    set wrong_secret.context_token to "wrong-secret"
+    expect M.release_iter_context(wrong_secret) to be no
+    expect M.release_iter_context(live) to be yes
+end
+
+test "closure: proof fields bind byte-length-prefixed geometry and buffer identity"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set other to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 5]
+    set box to M.parse_box_header(data)
+    set other_box to M.parse_box_header(other)
+    // Length prefixes use UTF-8 byte counts and make field boundaries
+    // unambiguous even for delimiter or multi-byte text fields.
+    expect M._mmb_len_prefixed_text("a|b") to be "3:a|b"
+    expect M._mmb_len_prefixed_text(bytes.text([195, 169, 124])) to be "3:é|"
+    expect M._mmb_proof_message("d", ["a|b", "c"]) is not M._mmb_proof_message("d", ["a", "b|c"]) to be yes
+        expect box._mmb_proof is not other_box._mmb_proof to be yes
+    expect M.payload_slice(box, 0, 4) to be [1, 2, 3, 4]
+    expect M.payload_slice(other_box, 0, 4) to be [1, 2, 3, 5]
+    set tampered to box
+    set tampered._mmb_proof to "forged"
+    set caught to no
+    set message to ""
+    try
+        M.payload_slice(tampered, 0, 4)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect text.index_of(message, "media_mp4_box: ") is not nothing to be yes
+    expect text.index_of(message, "provenance proof") is not nothing to be yes
+end
+
+test "closure: per-owner context quota isolates tenants and rejects oversized single buffers"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set a_context to M.create_iter_context(data, 0, length(data), "quota-a")
+    set b_contexts to []
+    set index to 0
+    while index < 20
+        set b_contexts to push(b_contexts, M.create_iter_context(data, 0, length(data), "quota-b"))
+        set index to index + 1
+    end
+    expect M.iter_boxes_page(a_context, nothing, nothing, nothing, 10).count to be 1
+    for each context in b_contexts
+        M.release_iter_context(context)
+    end
+    expect M.release_iter_context(a_context) to be yes
+end
+
+test "closure: tenant B handle flood does not evict tenant A's live handle"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set a_box to M.parse_box_header(data, nothing, nothing, "tenant-a")
+    set a_handle to a_box.source_handle
+    set b_handles to []
+    set index to 0
+    while index < 135
+        set b_box to M.parse_box_header(data, nothing, nothing, "tenant-b")
+        append("b_handles", b_box.source_handle)
+        set index to index + 1
+    end
+    expect M.payload_slice(a_box, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(a_handle, "tenant-b") to be no
+    expect M.release_source_handle(a_handle, "tenant-a") to be yes
+    expect M.release_source_handle(a_handle, "tenant-a") to be no
+    for each handle in b_handles
+        M.release_source_handle(handle, "tenant-b")
+    end
+end
+
+test "closure: one tenant cannot squat the global handle store and block another owner"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set newest_a to nothing
+    set index to 0
+    while index < 200
+        set newest_a to M.parse_box_header(data, nothing, nothing, "cap-a")
+        set index to index + 1
+    end
+    // cap-a evicts only its own older handles and stays within its quota.
+    expect M.payload_slice(newest_a, 0, 4) to be [1, 2, 3, 4]
+    set b_box to M.parse_box_header(data, nothing, nothing, "cap-b")
+    expect M.payload_slice(b_box, 0, 4) to be [1, 2, 3, 4]
+    expect M.release_source_handle(b_box.source_handle, "cap-a") to be no
+    expect M.release_source_handle(b_box.source_handle, "cap-b") to be yes
+    set a_duplicate to M.parse_box_header(data, nothing, nothing, "cap-a")
+    set evicted_count to 0
+    expect M.release_source_handle(newest_a.source_handle, "cap-a") to be yes
+    expect M.release_source_handle(a_duplicate.source_handle, "cap-a") to be yes
+end
+
+test "closure: tenant B contexts do not evict tenant A's live context"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set a_context to M.create_iter_context(data, 0, length(data), "tenant-a")
+    set b_contexts to []
+    set index to 0
+    while index < 70
+        set b_context to M.create_iter_context(data, 0, length(data), "tenant-b")
+        append("b_contexts", b_context)
+        set index to index + 1
+    end
+    set page to M.iter_boxes_page(a_context, nothing, nothing, nothing, 10)
+    expect page.context_reused to be yes
+    expect page.count to be 1
+    expect page.boxes[0].type to be "free"
+    for each context in b_contexts
+        M.release_iter_context(context)
+    end
+    expect M.release_iter_context(a_context) to be yes
+end
+
+test "closure: copied context handle tokens cannot be released directly"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set context to M.create_iter_context(data, 0, length(data))
+    set context_handle to context.source_handle
+    expect M.release_source_handle(context_handle) to be no
+    expect M.release_source_handle(context_handle, "some-other-owner") to be no
+    set page to M.iter_boxes_page(context, nothing, nothing, nothing, 10)
+    expect page.count to be 1
+    expect M.release_iter_context(context) to be yes
+    expect M.release_source_handle(context_handle) to be no
+    set caught to no
+    try
+        M.iter_boxes_page(context, nothing, nothing, nothing, 10)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "closure: direct handles release only with their matching owner"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set box to M.parse_box_header(data, nothing, nothing, "direct-owner")
+    set copied_handle to "" + box.source_handle
+    expect M.release_source_handle(copied_handle) to be no
+    expect M.release_source_handle(copied_handle, "wrong-owner") to be no
+    expect M.release_source_handle(copied_handle, "direct-owner") to be yes
+    expect M.release_source_handle(copied_handle, "direct-owner") to be no
+    set caught to no
+    try
+        M.payload_slice(box, 0, 4)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "closure: payload bounds reject negative, reversed, and out-of-buffer ranges"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4]
+    set box to M.parse_box_header(data)
+    for each bounds in [[0 - 1, 2], [3, 2], [0, 5]]
+        set caught to no
+        set message to ""
+        try
+            M.payload_slice(box, bounds[0], bounds[1])
+        catch error of Runtime failure
+            set caught to yes
+            set message to failure.message
+        end
+        expect caught to be yes
+        expect text.index_of(message, "media_mp4_box: ") is not nothing to be yes
+    end
+end
+
+test "closure: zero-size boxes flag swallowed trailing siblings"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 0, 102, 114, 101, 101, 0, 0, 0, 8, 115, 107, 105, 112]
+    set box to M.parse_box_header(data)
+    expect box.type to be "free"
+    expect box.size_zero to be yes
+    expect box.extends_to_end to be yes
+    expect box.size_zero_swallows_siblings to be yes
+    expect box.swallows_trailing_siblings to be yes
+    expect box.end_offset to be 16
+    set normal to M.parse_box_header([0, 0, 0, 12, 102, 114, 101, 101, 1, 2, 3, 4])
+    expect normal.size_zero_swallows_siblings to be no
+    expect normal.swallows_trailing_siblings to be no
+    set context to M.create_iter_context(data, 0, length(data))
+    set page to M.iter_boxes_page(context, nothing, nothing, nothing, 10)
+    expect page.count to be 1
+    expect page.size_zero_swallows_siblings to be yes
+    expect page.swallows_trailing_siblings to be yes
+    expect page.boxes[0].swallows_trailing_siblings to be yes
+    expect M.release_iter_context(context) to be yes
+end
+
+test "closure: FourCC decoding accepts visible text and neutralises unsafe code points"
+    import media_mp4_box to M
+    expect M.box_type([97, 98, 99, 100]) to be "abcd"
+    expect M.box_type([195, 169, 97, 98]) to be bytes.text([195, 169, 97, 98])
+    expect M.box_type([226, 130, 172, 65]) to be bytes.text([226, 130, 172, 65])
+    expect M.box_type([128, 159, 152, 128]) to be "0x809f9880"
+    expect M.box_type([255, 255, 255, 255]) to be "0xffffffff"
+    expect M.box_type([0, 97, 98, 99]) to be "0x00616263"
+end

@@ -1,0 +1,317 @@
+// Regression tests for the round-3 review findings:
+// - one-time cursor progress (stale snapshots rejected)
+// - linear decimal byte-list normalization at the 1 MiB bound
+// - bounded linear verify_view alias comparison
+// - tokenless cursor-shaped records rejected
+// - fail-closed sentinel predicates for malformed/non-finite/empty inputs
+// - module-private capability state is not reachable through the public import
+
+test "stale cursor snapshots cannot replay consumed records"
+    import media_ebml_varint to E
+    set cursor to E.vint_cursor([128, 129, 130], {scope: "review3-stale-cursor"})
+    set first to E.cursor_next(cursor)
+    expect first.record.value to be 0
+    expect first.cursor.offset to be 1
+    // Reusing the pre-advance snapshot must fail closed.
+    set caught to no
+    set message to ""
+    try
+        E.cursor_next(cursor)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "contradicts") to be yes
+    // A stale cursor passed through the predicate path is rejected too.
+    set caught to no
+    try
+        E.is_unknown_size(cursor)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "contradicts") to be yes
+    // The snapshot returned by the successful step remains usable once.
+    set second to E.cursor_next(first.cursor)
+    expect second.record.value to be 1
+    expect second.cursor.offset to be 2
+    expect E.release_cursor(cursor).released to be yes
+end
+
+test "one-megabyte decimal byte-list normalization stays linear"
+    import media_ebml_varint to E
+    set t to "a"
+    set step to 0
+    while step < 20
+        set t to t + t
+        set step to step + 1
+    end
+    set prefix_text to text.slice(t, 0, 1048575)
+    set prefix_bytes to bytes.from_text(prefix_text)
+    set decimal_tail to push(prefix_bytes, decimal.from_text("97"))
+    expect length(decimal_tail) to be 1048576
+    set decimal_view to E.buffer_view(decimal_tail, {scope: "review3-decimal-1m"})
+    expect decimal_view.length to be 1048576
+    expect decimal_view.data[1048575] to be 97
+    expect E.read_vint(decimal_view, 0) to be 8545
+    // Equivalent plain-number and decimal-backed aliases verify linearly.
+    set verified to E.verify_view({
+        kind: "media_ebml_varint.buffer_view",
+        token: decimal_view.token,
+        scope: "review3-decimal-1m",
+        length: 1048576,
+        data: decimal_tail,
+        bytes: decimal_tail,
+        buffer: decimal_tail
+    })
+    expect verified.ok to be yes
+    expect verified.verified to be yes
+    expect E.release_view(decimal_view).released to be yes
+end
+
+test "verify_view verifies large handles with aliases without quadratic work"
+    import media_ebml_varint to E
+    set t to "a"
+    set step to 0
+    while step < 20
+        set t to t + t
+        set step to step + 1
+    end
+    set one_mib to bytes.from_text(t)
+    set view to E.buffer_view(one_mib, {scope: "review3-verify-1m"})
+    set index to 0
+    while index < 5
+        set result to E.verify_view(view)
+        expect result.ok to be yes
+        expect result.verified to be yes
+        expect result.length to be 1048576
+        set index to index + 1
+    end
+    // A mismatched large alias is rejected without throwing.
+    set other_text to "b"
+    set step to 0
+    while step < 20
+        set other_text to other_text + other_text
+        set step to step + 1
+    end
+    set other_bytes to bytes.from_text(other_text)
+    set forged to E.verify_view({
+        kind: "media_ebml_varint.buffer_view",
+        token: view.token,
+        scope: "review3-verify-1m",
+        length: 1048576,
+        data: other_bytes
+    })
+    expect forged.ok to be no
+    expect forged.verified to be no
+    expect E.release_view(view).released to be yes
+end
+
+test "tokenless cursor-shaped records are rejected as buffer views"
+    import media_ebml_varint to E
+    set forged_cursor to {
+        kind: "media_ebml_varint.buffer_view",
+        view: yes,
+        validated: yes,
+        immutable: yes,
+        cursor: yes,
+        cursor_kind: "size",
+        scope: "review3-tokenless-cursor",
+        length: 1,
+        size: 1,
+        offset: 0,
+        start: 0,
+        data: [128]
+    }
+    expect E.verify_view(forged_cursor).ok to be no
+    expect E.verify_view(forged_cursor).verified to be no
+    set caught to no
+    set message to ""
+    try
+        E.read_vint_at(forged_cursor, 0)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "live") to be yes
+    set caught to no
+    try
+        E.is_unknown_size(forged_cursor)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    // Cursor-only metadata without a cursor flag is rejected as well.
+    set forged_done to {
+        kind: "media_ebml_varint.buffer_view",
+        done: no,
+        length: 1,
+        data: [128]
+    }
+    expect E.verify_view(forged_done).ok to be no
+    set caught to no
+    try
+        E.read_vint_at(forged_done, 0)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "sentinel predicates fail closed on malformed, non-finite, and empty inputs"
+    import media_ebml_varint to E
+    // This host refuses to materialize NaN/Infinity values, so probe that
+    // boundary explicitly; if a host does construct them, predicates must
+    // fail closed as no/nothing instead of propagating a conversion failure.
+    set nan_value to nothing
+    set nan_constructed to no
+    try
+        set nan_value to 0.0 / 0.0
+        set nan_constructed to yes
+    catch error of Runtime failure
+        set nan_constructed to no
+    end
+    if nan_constructed is yes then
+        expect E.unknown_size_width(nan_value) to be nothing
+        expect E.is_unknown_size(nan_value) to be no
+        expect E.is_unknown_size(nan_value, 1) to be no
+        expect E.is_unknown_size(nan_value, {width: 1}) to be no
+    end
+    set inf_value to nothing
+    set inf_constructed to no
+    try
+        set inf_value to 1.0 / 0.0
+        set inf_constructed to yes
+    catch error of Runtime failure
+        set inf_constructed to no
+    end
+    if inf_constructed is yes then
+        expect E.unknown_size_width(inf_value) to be nothing
+        expect E.is_unknown_size(inf_value) to be no
+        expect E.is_unknown_size(inf_value, 8) to be no
+    end
+    set neg_inf_value to nothing
+    set neg_inf_constructed to no
+    try
+        set neg_inf_value to -1.0 / 0.0
+        set neg_inf_constructed to yes
+    catch error of Runtime failure
+        set neg_inf_constructed to no
+    end
+    if neg_inf_constructed is yes then
+        expect E.unknown_size_width(neg_inf_value) to be nothing
+        expect E.is_unknown_size(neg_inf_value) to be no
+    end
+    expect E.unknown_size_width(nothing) to be nothing
+    expect E.is_unknown_size(nothing) to be no
+    expect E.is_unknown_size(nothing, 1) to be no
+    // String spellings of non-finite numbers are never sentinels or errors.
+    expect E.unknown_size_width("NaN") to be nothing
+    expect E.unknown_size_width("Infinity") to be nothing
+    expect E.is_unknown_size("NaN") to be no
+    expect E.is_unknown_size("Infinity") to be no
+    expect E.is_unknown_size([], nothing) to be no
+    expect E.is_unknown_size([], {offset: 0}) to be no
+    expect E.is_unknown_size("", nothing) to be no
+    expect E.is_unknown_size("", {offset: 0}) to be no
+    // Unicode text is valid input and never throws through the predicate.
+    expect E.unknown_size_width("é") to be nothing
+    expect E.unknown_size_width("日本語") to be nothing
+    expect E.is_unknown_size("é") to be no
+    expect E.is_unknown_size("日本語") to be no
+    expect E.is_unknown_size("😀") to be no
+    expect E.is_unknown_size("\u0080", {offset: 1}) to be no
+    // Valid sentinel inputs keep working.
+    expect E.is_unknown_size([255]) to be yes
+    expect E.is_unknown_size(127) to be yes
+    expect E.unknown_size_width(127) to be 1
+end
+
+test "private module capability state cannot be reached through public import"
+    import media_ebml_varint to E
+    set private_names to [
+        "_mev_internal_token",
+        "_mev_view_registry",
+        "_mev_view_work_remaining",
+        "_mev_view",
+        "_mev_register_view_replace",
+        "_mev_register_view_replace_validated"
+    ]
+    for each private_name in private_names
+        set caught to no
+        if private_name is "_mev_internal_token" then
+            try
+                set probe to E._mev_internal_token
+            catch error of Runtime failure
+                set caught to yes
+            end
+        else if private_name is "_mev_view_registry" then
+            try
+                set probe to E._mev_view_registry
+            catch error of Runtime failure
+                set caught to yes
+            end
+        else if private_name is "_mev_view_work_remaining" then
+            try
+                set probe to E._mev_view_work_remaining
+            catch error of Runtime failure
+                set caught to yes
+            end
+        else if private_name is "_mev_view" then
+            try
+                set probe to E._mev_view
+            catch error of Runtime failure
+                set caught to yes
+            end
+        else if private_name is "_mev_register_view_replace" then
+            try
+                set probe to E._mev_register_view_replace
+            catch error of Runtime failure
+                set caught to yes
+            end
+        else
+            try
+                set probe to E._mev_register_view_replace_validated
+            catch error of Runtime failure
+                set caught to yes
+            end
+        end
+        expect caught to be yes
+    end
+    // Token-guarded private helpers remain callable names in Redblue, but
+    // they reject forged or missing capabilities and cannot mutate state.
+    set probe_view to E.buffer_view([128], {scope: "review3-private"})
+    set private_calls to yes
+    set guarded_ok to no
+    try
+        E._mev_require_internal("media_ebml_varint-internal:forged")
+        set guarded_ok to yes
+    catch error of Runtime failure
+        set private_calls to yes
+    end
+    expect guarded_ok to be no
+    set guarded_ok to no
+    try
+        E._mev_lookup_view_token(probe_view.token)
+        set guarded_ok to yes
+    catch error of Runtime failure
+        set private_calls to yes
+    end
+    expect guarded_ok to be no
+    set guarded_ok to no
+    try
+        E._mev_registry_revoke(probe_view.token, "review3-private", no)
+        set guarded_ok to yes
+    catch error of Runtime failure
+        set private_calls to yes
+    end
+    expect guarded_ok to be no
+    // The rejected private calls left the live handle intact.
+    expect E.verify_view(probe_view).ok to be yes
+    expect E.release_view(probe_view).released to be yes
+    // Public API remains available and unaffected.
+    expect E.read_vint([128]) to be 0
+end

@@ -1,0 +1,215 @@
+// Review-4 regression tests: aggregate metadata budgeting, trie lookup key
+// hashing/caching with large final segments, linear released-snapshot record
+// verification, and path-specificity-first route precedence.
+
+test "web_router pkg-fix-373 review4: aggregate route metadata byte budget is exact and rollback-safe"
+    import web_router as R
+    set router to R.new_router({max_total_metadata_bytes: 200, max_pattern_length: 4096, max_segments: 64})
+    set router to R.add_route(router, "GET", "/a", "a")
+    set used to router.total_metadata_bytes
+    expect used > 0 to be yes
+    expect router.max_total_metadata_bytes to be 200
+    set remaining to 200 - used
+    // A route with this pattern fits exactly; the next byte over is rejected.
+    set exact_router to R.new_router({max_total_metadata_bytes: 200, max_pattern_length: 4096, max_segments: 64})
+    set exact_router to R.add_route(exact_router, "GET", "/a", "a")
+    set base_used to exact_router.total_metadata_bytes
+    // Compute the exact aggregate for two routes, then enforce it as the cap.
+    set probe to R.new_router({max_total_metadata_bytes: 300, max_pattern_length: 4096, max_segments: 64})
+    set probe to R.add_route(probe, "GET", "/a", "a")
+    set probe to R.add_route(probe, "GET", "/b", "b")
+    set total_two to probe.total_metadata_bytes
+    set exact to R.new_router({max_total_metadata_bytes: total_two, max_pattern_length: 4096, max_segments: 64})
+    set exact to R.add_route(exact, "GET", "/a", "a")
+    set exact to R.add_route(exact, "GET", "/b", "b")
+    expect exact.total_metadata_bytes to be total_two
+    expect length(exact.routes) to be 2
+    set rejected to no
+    try
+        R.add_route(exact, "GET", "/c", "c")
+    catch error of Runtime failure
+        set rejected to text.contains(failure.message, "web_router:") and text.contains(failure.message, "metadata")
+    end
+    expect rejected to be yes
+    expect length(exact.routes) to be 2
+    expect R.match_route(exact, "GET", "/c").status to be 404
+    expect R.match_route(exact, "GET", "/b").handler to be "b"
+    // One route larger than the aggregate cap is rejected before indexing.
+    set tiny to R.new_router({max_total_metadata_bytes: 4, max_pattern_length: 4096, max_segments: 64})
+    set tiny_rejected to no
+    try
+        R.add_route(tiny, "GET", "/too-long", "x")
+    catch error of Runtime failure
+        set tiny_rejected to text.contains(failure.message, "web_router:") and text.contains(failure.message, "metadata")
+    end
+    expect tiny_rejected to be yes
+    expect length(tiny.routes) to be 0
+    // clear_routes resets the aggregate metadata accounting.
+    set cleared to R.clear_routes(exact)
+    expect cleared.total_metadata_bytes to be 0
+    set cleared to R.add_route(cleared, "GET", "/c", "c")
+    expect length(cleared.routes) to be 1
+end
+
+test "web_router pkg-fix-373 review4: path specificity outranks method priority"
+    import web_router as R
+    // The static wildcard-method route is more specific than GET /:id.
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/:id", "param-get")
+    set router to R.add_route(router, "*", "/health", "static-any")
+    set result to R.match_route(router, "GET", "/health")
+    expect result.matched to be yes
+    expect result.handler to be "static-any"
+    expect result.route.pattern to be "/health"
+    // Registration order does not change path specificity, only ties break by
+    // exact method, HEAD fallback, wildcard, then insertion order.
+    set router2 to R.new_router()
+    set router2 to R.add_route(router2, "*", "/health", "static-any")
+    set router2 to R.add_route(router2, "GET", "/:id", "param-get")
+    set result2 to R.match_route(router2, "GET", "/health")
+    expect result2.handler to be "static-any"
+    // Same path specificity: exact method still beats wildcard and HEAD
+    // fallback regardless of insertion order.
+    set method_router to R.new_router()
+    set method_router to R.add_route(method_router, "*", "/same", "wild")
+    set method_router to R.add_route(method_router, "GET", "/same", "get")
+    set method_router to R.add_route(method_router, "HEAD", "/same", "head")
+    expect R.match_route(method_router, "HEAD", "/same").handler to be "head"
+    expect R.match_route(method_router, "HEAD", "/same").head_fallback to be no
+    expect R.match_route(method_router, "GET", "/same").handler to be "get"
+    expect R.match_route(method_router, "POST", "/same").handler to be "wild"
+    set fallback_router to R.new_router()
+    set fallback_router to R.add_route(fallback_router, "*", "/same", "wild")
+    set fallback_router to R.add_route(fallback_router, "GET", "/same", "get")
+    set head to R.match_route(fallback_router, "HEAD", "/same")
+    expect head.handler to be "get"
+    expect head.head_fallback to be yes
+    // A more specific param path still beats a less specific wildcard path
+    // even when the wildcard route matches the exact method.
+    set spec_router to R.new_router()
+    set spec_router to R.add_route(spec_router, "*", "/a/*rest", "wild-path")
+    set spec_router to R.add_route(spec_router, "GET", "/a/:id", "param-path")
+    expect R.match_route(spec_router, "GET", "/a/123").handler to be "param-path"
+end
+
+test "web_router pkg-fix-373 review4: wide branching trie with large final segment stays bounded and correct"
+    import web_router as R
+    set router to R.new_router({max_pattern_length: 8192, max_path_length: 8192, max_segments: 32})
+    set index to 0
+    while index < 80
+        set router to R.add_route(router, "GET", "/p" + to_text(index) + "/:mid/:tail", "r" + to_text(index))
+        set index to index + 1
+    end
+    set router to R.add_route(router, "GET", "/p42/static/:tail", "static42")
+    set large to ""
+    while length(large) < 3000
+        set large to large + "abcdefghij"
+    end
+    set matched to R.match_route(router, "GET", "/p42/static/" + large)
+    expect matched.matched to be yes
+    expect matched.handler to be "static42"
+    expect matched.params.tail to be large
+    set param_matched to R.match_route(router, "GET", "/p42/other/" + large)
+    expect param_matched.handler to be "r42"
+    expect param_matched.params.mid to be "other"
+    expect R.match_route(router, "GET", "/p99/static/" + large).status to be 404
+end
+
+test "web_router pkg-fix-373 review4: released snapshot comparison accepts reordered valid route records and rejects wide tampering"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/wide", "h")
+    set routed to R.add_route(router, "GET", "/wide-name", "handler-value", "a-name")
+    set released to R.release_router(routed)
+    expect R.match_route(released, "GET", "/wide").handler to be "h"
+    // Reordered but semantically identical route record keys must still verify
+    // without exhausting the comparison budget.
+    set original to released.routes[1]
+    set reordered to collections.namedtuple(["order", "name", "handler", "has_wildcard", "param_count", "static_count", "param_names", "segments", "pattern", "methods"], [original.order, original.name, original.handler, original.has_wildcard, original.param_count, original.static_count, original.param_names, original.segments, original.pattern, original.methods])
+    set swapped to released
+    set swapped.routes to [released.routes[0], reordered]
+    expect R.match_route(swapped, "GET", "/wide-name").handler to be "handler-value"
+    // Missing/extra keys in a tampered record still fail closed.
+    set missing to collections.namedtuple(["order", "name", "handler", "has_wildcard", "param_count", "static_count", "param_names", "segments", "pattern"], [original.order, original.name, original.handler, original.has_wildcard, original.param_count, original.static_count, original.param_names, original.segments, original.pattern])
+    set tampered to released
+    set tampered.routes to [released.routes[0], missing]
+    set message to ""
+    try
+        R.match_route(tampered, "GET", "/wide-name")
+    catch error of Runtime failure
+        set message to failure.message
+    end
+    expect text.contains(message, "web_router:") to be yes
+end
+
+test "web_router pkg-fix-373 review4: tampered released route with oversized keyset fails as verification budget"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/wide-keys", "h")
+    set released to R.release_router(router)
+
+    // Build an attacker-sized record with more keys than the internal index
+    // bucket capacity (262144). Verification must map this to a bounded
+    // web_router route-tampering failure, never an internal map-capacity abort.
+    set alphabet to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    set alpha_len to length(alphabet)
+    set huge_keys to []
+    set huge_values to []
+    set outer to 0
+    while outer < 26
+        set c1 to text.slice(alphabet, outer, 1)
+        set middle to 0
+        while middle < alpha_len
+            set c2 to text.slice(alphabet, middle, 1)
+            set inner to 0
+            while inner < alpha_len
+                append("huge_keys", c1 + c2 + text.slice(alphabet, inner, 1))
+                append("huge_values", 0)
+                set inner to inner + 1
+            end
+            set middle to middle + 1
+        end
+        set outer to outer + 1
+    end
+    set done to no
+    set outer to 0
+    while outer < 26 and done is no
+        set c1 to text.slice(alphabet, outer, 1)
+        set middle to 0
+        while middle < alpha_len and done is no
+            set c2 to text.slice(alphabet, middle, 1)
+            set inner to 0
+            while inner < alpha_len and done is no
+                set prefix to c1 + c2 + text.slice(alphabet, inner, 1)
+                set tail to 0
+                while tail < alpha_len and done is no
+                    if length(huge_keys) >= 262145 then
+                        set done to yes
+                    else
+                        append("huge_keys", prefix + text.slice(alphabet, tail, 1))
+                        append("huge_values", 0)
+                    end
+                    set tail to tail + 1
+                end
+                set inner to inner + 1
+            end
+            set middle to middle + 1
+        end
+        set outer to outer + 1
+    end
+    expect length(huge_keys) to be 262145
+    set huge_record to collections.namedtuple(huge_keys, huge_values)
+
+    set tampered to released
+    set tampered.routes to [huge_record]
+    set message to ""
+    try
+        R.match_route(tampered, "GET", "/wide-keys")
+    catch error of Runtime failure
+        set message to failure.message
+    end
+    expect text.contains(message, "web_router:") to be yes
+    expect text.contains(message, "routes were modified") to be yes
+    expect text.contains(message, "internal index exceeded") to be no
+    expect R.match_route(released, "GET", "/wide-keys").handler to be "h"
+end

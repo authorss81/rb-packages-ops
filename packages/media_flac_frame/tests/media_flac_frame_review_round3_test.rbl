@@ -1,0 +1,236 @@
+// Review round-3 hardening: aggregate raw UTF-8 record budgets and bounded
+// bulk window materialization for large text/list inputs.
+test "record fields enforce raw UTF-8 byte and aggregate budgets before equality"
+    import media_flac_frame to F
+    set frame to [255, 248, 201, 24, 0, 194]
+    to repeat_text(target, unit)
+        set piece to unit
+        while length(piece) < target
+            set piece to piece + piece
+        end
+        give back text.slice(piece, 0, target)
+    end
+    // 300,000 four-byte characters = 1,200,000 raw bytes, above the 1 MiB
+    // input cap even though the character count is well within it.
+    set wide_scalar to repeat_text(300000, "😀")
+    expect length(wide_scalar) to be 300000
+    expect length(bytes.from_text(wide_scalar)) to be 1200000
+    set wide_option to F.try_parse_frame_header(frame, {offset: wide_scalar})
+    expect wide_option.ok to be no
+    expect wide_option.error_code to be "bad_options"
+    expect wide_option.message to be "record keys could not be read"
+    set wide_block to F.try_frame_sample_count({block_size: wide_scalar})
+    expect wide_block.ok to be no
+    expect wide_block.error_code to be "bad_block_size_record"
+    expect wide_block.message to be "'keys' record keys could not be read"
+
+    // Each list entry is individually within the raw byte cap, but 16 entries
+    // together exceed the aggregate record byte budget.
+    set entry to repeat_text(140000, "😀")
+    expect length(entry) to be 140000
+    expect length(bytes.from_text(entry)) to be 560000
+    set wide_list to []
+    set list_index to 0
+    while list_index < 16
+        set wide_list to push(wide_list, entry)
+        set list_index to list_index + 1
+    end
+    expect length(wide_list) to be 16
+    set wide_list_block to F.try_frame_sample_count({block_size: wide_list})
+    expect wide_list_block.ok to be no
+    expect wide_list_block.error_code to be "bad_block_size_record"
+    expect wide_list_block.message to be "'keys' record keys could not be read"
+
+    // Multiple scalar fields also share the aggregate budget before any
+    // namedtuple construction or structural equality comparison.
+    set aggregate_fields to collections.namedtuple(["block_size_code", "extra"], [entry, entry])
+    set aggregate_result to F.try_frame_sample_count(aggregate_fields)
+    expect aggregate_result.ok to be no
+    expect aggregate_result.error_code to be "bad_block_size_record"
+    expect aggregate_result.message to be "'keys' record keys could not be read"
+
+    // Small valid records in the same schema remain fully functional.
+    expect F.try_frame_sample_count({code: 6, extra: 255}).value to be 256
+    expect F.try_parse_frame_header(frame, {offset: 0}).ok to be yes
+end
+test "record-field text probing stops at the exact 128 KiB work boundary"
+    import media_flac_frame to F
+    to repeat_text(target, unit)
+        set piece to unit
+        while length(piece) < target
+            set piece to piece + piece
+        end
+        give back text.slice(piece, 0, target)
+    end
+    // Exactly 131072 bytes is within the work budget and reaches normal
+    // structural validation (it is still not a whole number).
+    set at_budget to repeat_text(131072, "q")
+    expect length(at_budget) to be 131072
+    set at_budget_direct to F.try_frame_sample_count({block_size: at_budget})
+    expect at_budget_direct.ok to be no
+    expect at_budget_direct.error_code to be "bad_block_size"
+    expect at_budget_direct.reason to be "block_size must be a whole number"
+    set at_budget_alias to F.try_frame_sample_count({code: at_budget})
+    expect at_budget_alias.ok to be no
+    expect at_budget_alias.error_code to be "bad_block_size_code"
+    // One byte over the budget fails closed during the bounded record probe.
+    set over_budget to repeat_text(131073, "q")
+    expect length(over_budget) to be 131073
+    set over_budget_direct to F.try_frame_sample_count({block_size: over_budget})
+    expect over_budget_direct.ok to be no
+    expect over_budget_direct.error_code to be "bad_block_size_record"
+    expect over_budget_direct.message to be "'keys' record keys could not be read"
+    set over_budget_alias to F.try_frame_sample_count({code: over_budget})
+    expect over_budget_alias.ok to be no
+    expect over_budget_alias.error_code to be "bad_block_size_record"
+    // A hostile 1 MiB scalar record field is rejected immediately instead of
+    // being UTF-8 round-tripped before the later work_limit classification.
+    set one_mib to repeat_text(1048576, "q")
+    expect length(one_mib) to be 1048576
+    set one_mib_direct to F.try_frame_sample_count({block_size: one_mib})
+    expect one_mib_direct.ok to be no
+    expect one_mib_direct.error_code to be "bad_block_size_record"
+    expect one_mib_direct.message to be "'keys' record keys could not be read"
+    set one_mib_alias to F.try_frame_sample_count({code: one_mib})
+    expect one_mib_alias.ok to be no
+    expect one_mib_alias.error_code to be "bad_block_size_record"
+end
+test "max-span text and list windows succeed while over-budget spans fail closed"
+    import media_flac_frame to F
+    to repeat_text(target, unit)
+        set piece to unit
+        while length(piece) < target
+            set piece to piece + piece
+        end
+        give back text.slice(piece, 0, target)
+    end
+    set at_budget_text to repeat_text(131072, "q")
+    set at_budget_list to bytes.from_text(at_budget_text)
+    expect F.try_crc8(at_budget_text).ok to be yes
+    expect F.try_crc8(at_budget_text).value to be F.crc8(at_budget_list)
+    expect F.try_crc16(at_budget_text).value to be F.crc16(at_budget_list)
+    set over_budget_text to repeat_text(131073, "q")
+    set over_budget_list to bytes.from_text(over_budget_text)
+    expect F.try_crc8(over_budget_text).error_code to be "work_limit"
+    expect F.try_crc16(over_budget_text).error_code to be "work_limit"
+    expect F.try_crc8(over_budget_list).error_code to be "work_limit"
+    expect F.try_crc16(over_budget_list).error_code to be "work_limit"
+
+    // Multibyte max-span windows convert in bulk and match known CRC vectors.
+    set emoji_text to repeat_text(32768, "😀")
+    expect length(bytes.from_text(emoji_text)) to be 131072
+    expect F.try_crc8(emoji_text).value to be 29
+    expect F.try_crc16(emoji_text).value to be 39086
+
+    // Over-budget lists fail closed before whole-list validation even when a
+    // specific invalid tail or head value would otherwise be reported.
+    set invalid_tail to chain(at_budget_list, [256])
+    expect length(invalid_tail) to be 131073
+    set tail_result to F.try_crc8(invalid_tail, 0, 131072)
+    expect tail_result.ok to be no
+    expect tail_result.error_code to be "work_limit"
+    set invalid_head to chain([256], at_budget_list)
+    set head_result to F.try_crc8(invalid_head, 0, 131072)
+    expect head_result.ok to be no
+    expect head_result.error_code to be "work_limit"
+end
+
+test "one-MiB tail-invalid list rejects span-one windows within work budget"
+    import media_flac_frame to F
+    to repeat_text(target, unit)
+        set piece to unit
+        while length(piece) < target
+            set piece to piece + piece
+        end
+        give back text.slice(piece, 0, target)
+    end
+    set valid_prefix to bytes.from_text(repeat_text(1048575, "q"))
+    set tail_invalid to chain(valid_prefix, [256])
+    expect length(tail_invalid) to be 1048576
+    expect F.try_crc8(tail_invalid, 0, 1).error_code to be "work_limit"
+    expect F.try_crc16(tail_invalid, 1048575, 1).error_code to be "work_limit"
+    expect F.decode_utf8_number_at(tail_invalid, 0).error_code to be "work_limit"
+    expect F.try_parse_frame_header(tail_invalid, {offset: 0}).error_code to be "work_limit"
+    expect F.verify_frame_crc16(tail_invalid, 12, 0).error_code to be "work_limit"
+end
+test "high-offset text CRC, parse, and decode reject full-prefix scans"
+    import media_flac_frame to F
+    to repeat_text(target, unit)
+        set piece to unit
+        while length(piece) < target
+            set piece to piece + piece
+        end
+        give back text.slice(piece, 0, target)
+    end
+    set big_text to repeat_text(1048576, "q")
+    expect length(big_text) to be 1048576
+    expect F.try_crc8(big_text, 1048570, 1).error_code to be "work_limit"
+    expect F.try_crc16(big_text, 1048570, 4).error_code to be "work_limit"
+    expect F.decode_utf8_number_at(big_text, 1048570).error_code to be "work_limit"
+    expect F.try_parse_frame_header(big_text, {offset: 1048570}).error_code to be "work_limit"
+    expect F.try_parse_frame_header(big_text, {offset: 131073}).error_code to be "work_limit"
+    // The equivalent list window is over the work budget and fails closed.
+    set big_list to bytes.from_text(big_text)
+    set list_crc to F.try_crc8(big_list, 1048570, 1)
+    expect list_crc.ok to be no
+    expect list_crc.error_code to be "work_limit"
+    // Boundedness evidence: offsets near the end of a 200000-byte text would
+    // yield bad_offset (200001), truncated_header (200000), or a successful
+    // decode (199999) if the whole prefix/text were scanned. Each must stop at
+    // the 131072-byte work budget and return work_limit instead.
+    set proof_text to repeat_text(200000, "q")
+    expect F.try_crc8(proof_text, 200001, 0).error_code to be "work_limit"
+    expect F.try_parse_frame_header(proof_text, {offset: 200000}).error_code to be "work_limit"
+    expect F.decode_utf8_number_at(proof_text, 199999).error_code to be "work_limit"
+    expect F.verify_frame_crc16(proof_text, 2, 200000).error_code to be "work_limit"
+    // At the exact budget, windows still work and match known CRC values.
+    set edge_text to repeat_text(131072, "q")
+    expect F.try_crc8(edge_text, 131064, 8).ok to be yes
+    expect F.try_crc8(edge_text, 131064, 8).value to be 183
+    expect F.decode_utf8_number_at(edge_text, 131071).value to be 113
+    expect F.try_crc8(edge_text, 131072, 0).ok to be yes
+    // One byte beyond the budget fails closed even for a one-byte window.
+    set over_edge_text to repeat_text(131073, "q")
+    expect F.try_crc8(over_edge_text, 131072, 1).error_code to be "work_limit"
+end
+test "record fields are UTF-8 validated only once and mixed arguments avoid scanning"
+    import media_flac_frame to F
+    to repeat_text(target, unit)
+        set piece to unit
+        while length(piece) < target
+            set piece to piece + piece
+        end
+        give back text.slice(piece, 0, target)
+    end
+    set text_value to repeat_text(131072, "q")
+    expect length(text_value) to be 131072
+
+    // The bounded record probe validates each field exactly once. With the
+    // budget-shrinking chunk schedule this 131072-byte field is 44 chunks; a
+    // redundant _mff_try_text_encoding rescan would push the count far higher.
+    F.reset_text_chunk_validation_count()
+    set direct_result to F.try_frame_sample_count({block_size: text_value})
+    expect direct_result.error_code to be "bad_block_size"
+    expect F.text_chunk_validation_count() to be 44
+
+    F.reset_text_chunk_validation_count()
+    set alias_result to F.try_frame_sample_count({code: text_value})
+    expect alias_result.error_code to be "bad_block_size_code"
+    expect F.text_chunk_validation_count() to be 44
+
+    // Record + positional extra is rejected structurally before scanning the
+    // attacker-controlled positional text value.
+    F.reset_text_chunk_validation_count()
+    set mixed_result to F.try_frame_sample_count({code: 6}, text_value)
+    expect mixed_result.ok to be no
+    expect mixed_result.error_code to be "mixed_block_size_arguments"
+    expect F.text_chunk_validation_count() to be 0
+
+    // Positional-only text still receives full UTF-8 validation.
+    F.reset_text_chunk_validation_count()
+    set positional_result to F.try_frame_sample_count(6, text_value)
+    expect positional_result.ok to be no
+    expect positional_result.error_code to be "bad_block_size"
+    expect F.text_chunk_validation_count() > 0 to be yes
+    expect F.try_frame_sample_count({code: 7, extra: 4095}).value to be 4096
+end

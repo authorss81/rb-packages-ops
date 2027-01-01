@@ -1,0 +1,1068 @@
+// net_resp_codec — Redis RESP2 wire protocol frame parser and encoder.
+//
+// A frame is returned as a record with these fields:
+//   kind      simple, error, integer, bulk or array
+//   marker    the RESP type byte as text: +, -, :, $ or *
+//   value     the decoded value (text, number, decimal for int64 outside the
+//             exact IEEE-754 range, list, or nothing for null)
+//   count     the bulk length or array element count (-1 for null)
+//   is_null   yes for a null bulk string or null array, otherwise no
+//   items     child frame records for an array, empty for every other kind
+//   raw       the exact frame text (or byte list when not valid UTF-8)
+//   rest      the bytes after the top-level frame, for pipelined input
+//   next      the byte offset just past the frame
+//
+// parse_frame accepts either text or a byte list. Binary payloads and frames
+// are handled natively as bytes; bulk payloads that are not valid UTF-8 are
+// returned as byte lists and can be re-encoded byte-for-byte.
+//
+// All parsing is bounded by hard input limits (line length, bulk length, array
+// count, total frame bytes, and nesting depth). Limits are configurable per
+// call with parse_frame(input, limits), but may only lower the hard caps.
+
+module net_resp_codec
+    constant CR to "\r"
+    constant LF to "\n"
+    constant CRLF to "\r\n"
+    constant MAX_SAFE_INTEGER to 9007199254740991
+    constant MAX_EXACT_INTEGER to 9007199254740992
+    constant MAX_LINE_LENGTH to 4096
+    constant MAX_BULK_LENGTH to 1048576
+    constant MAX_ARRAY_LENGTH to 65536
+    constant MAX_FRAME_BYTES to 2097152
+    constant MAX_NESTING_DEPTH to 512
+
+    set _nrc_max_i64_digits to bytes.from_text("9223372036854775807")
+    set _nrc_max_neg_i64_digits to bytes.from_text("9223372036854775808")
+    set _nrc_safe_digits to bytes.from_text("9007199254740991")
+
+
+
+    to _nrc_fail(reason)
+        assert(no, "net_resp_codec: " + reason)
+        give back nothing
+    end
+
+
+
+    to _nrc_is_finite_number(value)
+        if not is_number(value) then
+            give back no
+        end
+        try
+            if value is not value then
+                give back no
+            end
+            if value - value is not 0 then
+                give back no
+            end
+            give back yes
+        catch nrc_problem of Runtime failure
+            give back no
+        end
+    end
+
+    to _nrc_finite_with_probes(value, probe_nan, probe_inf)
+        if not is_number(value) then
+            give back no
+        end
+        if probe_nan is yes then
+            give back no
+        end
+        if probe_inf is yes then
+            give back no
+        end
+        if probe_nan is no and probe_inf is no then
+            give back _nrc_is_finite_number(value)
+        end
+        give back no
+    end
+
+
+
+    to default_limits()
+        give back {
+            max_line_length: MAX_LINE_LENGTH,
+            max_bulk_length: MAX_BULK_LENGTH,
+            max_array_length: MAX_ARRAY_LENGTH,
+            max_frame_bytes: MAX_FRAME_BYTES,
+            max_nesting_depth: MAX_NESTING_DEPTH
+        }
+    end
+
+
+
+    to _nrc_check_limit_probe(value, key, hard_cap, probe_nan, probe_inf)
+        if not _nrc_finite_with_probes(value, probe_nan, probe_inf) then
+            _nrc_fail("invalid limits record: " + key)
+        end
+        if value is not math.floor(value) then
+            _nrc_fail("invalid limits record: " + key)
+        end
+        if value < 1 then
+            _nrc_fail("invalid limits record: " + key)
+        end
+        if value > hard_cap then
+            _nrc_fail("limit exceeds hard maximum: " + key)
+        end
+        give back value
+    end
+
+    to _nrc_check_limit(value, key, hard_cap)
+        give back _nrc_check_limit_probe(value, key, hard_cap, no, no)
+    end
+
+    to _nrc_normalize_limits(limits)
+        if limits is nothing then
+            give back default_limits()
+        end
+        if not is_record(limits) then
+            _nrc_fail("limits must be a record or nothing")
+        end
+        set nrc_nl_line to MAX_LINE_LENGTH
+        set nrc_nl_bulk to MAX_BULK_LENGTH
+        set nrc_nl_array to MAX_ARRAY_LENGTH
+        set nrc_nl_frame to MAX_FRAME_BYTES
+        set nrc_nl_depth to MAX_NESTING_DEPTH
+        set nrc_nl_keys to keys(limits)
+        set nrc_nl_allowed to ["max_line_length", "max_bulk_length", "max_array_length", "max_frame_bytes", "max_nesting_depth"]
+        set nrc_nl_k to 0
+        while nrc_nl_k < length(nrc_nl_keys)
+            if not contains(nrc_nl_allowed, nrc_nl_keys[nrc_nl_k]) then
+                _nrc_fail("unknown limits key: " + nrc_nl_keys[nrc_nl_k])
+            end
+            set nrc_nl_k to nrc_nl_k + 1
+        end
+        if contains(nrc_nl_keys, "max_line_length") then
+            set nrc_nl_line to _nrc_check_limit(limits.max_line_length, "max_line_length", MAX_LINE_LENGTH)
+        end
+        if contains(nrc_nl_keys, "max_bulk_length") then
+            set nrc_nl_bulk to _nrc_check_limit(limits.max_bulk_length, "max_bulk_length", MAX_BULK_LENGTH)
+        end
+        if contains(nrc_nl_keys, "max_array_length") then
+            set nrc_nl_array to _nrc_check_limit(limits.max_array_length, "max_array_length", MAX_ARRAY_LENGTH)
+        end
+        if contains(nrc_nl_keys, "max_frame_bytes") then
+            set nrc_nl_frame to _nrc_check_limit(limits.max_frame_bytes, "max_frame_bytes", MAX_FRAME_BYTES)
+        end
+        if contains(nrc_nl_keys, "max_nesting_depth") then
+            set nrc_nl_depth to _nrc_check_limit(limits.max_nesting_depth, "max_nesting_depth", MAX_NESTING_DEPTH)
+        end
+        give back {
+            max_line_length: nrc_nl_line,
+            max_bulk_length: nrc_nl_bulk,
+            max_array_length: nrc_nl_array,
+            max_frame_bytes: nrc_nl_frame,
+            max_nesting_depth: nrc_nl_depth
+        }
+    end
+
+    to _nrc_text_bytes(value, label)
+        set nrc_tb_bytes to might fail bytes.from_text(value)
+        if nrc_tb_bytes is nothing then
+            _nrc_fail(label + " is not valid Unicode text")
+        end
+        if not is_list(nrc_tb_bytes) then
+            _nrc_fail(label + " is not valid Unicode text")
+        end
+        give back nrc_tb_bytes
+    end
+
+
+
+    to _nrc_validate_byte_list(value, label)
+        if not is_list(value) then
+            _nrc_fail(label + " must be a byte list")
+        end
+        set nrc_vb_len to length(value)
+        set nrc_vb_i to 0
+        while nrc_vb_i < nrc_vb_len
+            set nrc_vb_stop to nrc_vb_i + 500000
+            if nrc_vb_stop > nrc_vb_len then
+                set nrc_vb_stop to nrc_vb_len
+            end
+            while nrc_vb_i < nrc_vb_stop
+                set nrc_vb_b to value[nrc_vb_i]
+                if not _nrc_is_finite_number(nrc_vb_b) then
+                    _nrc_fail("invalid byte list element in " + label)
+                end
+                if nrc_vb_b is not math.floor(nrc_vb_b) then
+                    _nrc_fail("invalid byte list element in " + label)
+                end
+                if nrc_vb_b < 0 or nrc_vb_b > 255 then
+                    _nrc_fail("invalid byte list element in " + label)
+                end
+                set nrc_vb_i to nrc_vb_i + 1
+            end
+        end
+        give back value
+    end
+
+
+
+    to _nrc_input_to_bytes(input, limits)
+        if is_text(input) then
+            if length(input) > limits.max_frame_bytes then
+                _nrc_fail("input exceeds maximum frame size")
+            end
+            give back _nrc_text_bytes(input, "input")
+        end
+        if is_list(input) then
+            if length(input) > limits.max_frame_bytes then
+                _nrc_fail("input exceeds maximum frame size")
+            end
+            give back _nrc_validate_byte_list(input, "input")
+        end
+        _nrc_fail("invalid input type")
+        give back []
+    end
+
+
+
+    to _nrc_append_bytes(destination, source)
+        if length(source) is 0 then
+            give back destination
+        end
+        if length(destination) is 0 then
+            give back source
+        end
+        give back chain(destination, source)
+    end
+
+
+
+    to _nrc_finalize_wire(wire_bytes)
+        set nrc_fw_text to might fail bytes.text(wire_bytes)
+        if nrc_fw_text is nothing then
+            give back wire_bytes
+        end
+        if not is_text(nrc_fw_text) then
+            give back wire_bytes
+        end
+        give back nrc_fw_text
+    end
+
+
+
+    to _nrc_has_cr_or_lf(value)
+        if contains(value, CR) then
+            give back yes
+        end
+        if contains(value, LF) then
+            give back yes
+        end
+        give back no
+    end
+
+
+
+    to _nrc_ensure_text(value, label)
+        if not is_text(value) then
+            _nrc_fail(label + " must be text")
+        end
+        give back value
+    end
+
+
+
+    to byte_slice(data, start, stop)
+        set nrc_bs_len to length(data)
+        if start < 0 then
+            set start to 0
+        end
+        if stop > nrc_bs_len then
+            set stop to nrc_bs_len
+        end
+        if stop <= start then
+            give back []
+        end
+        give back take(skip(data, start), stop - start)
+    end
+
+
+
+    to decode_bytes(part)
+        set nrc_decoded to might fail bytes.text(part)
+        if nrc_decoded is nothing then
+            give back part
+        end
+        give back nrc_decoded
+    end
+
+
+
+    to _nrc_read_line(data, start, max_length)
+        if start < 0 then
+            _nrc_fail("unterminated line")
+        end
+        set nrc_rl_len to length(data)
+        if start >= nrc_rl_len then
+            _nrc_fail("unterminated line")
+        end
+        set nrc_rl_i to start
+        while nrc_rl_i < nrc_rl_len
+            set nrc_rl_b to data[nrc_rl_i]
+            if nrc_rl_b is 13 then
+                if nrc_rl_i + 1 >= nrc_rl_len then
+                    _nrc_fail("unterminated line")
+                end
+                if data[nrc_rl_i + 1] is not 10 then
+                    _nrc_fail("bare CR in line")
+                end
+                give back {stop: nrc_rl_i, next: nrc_rl_i + 2}
+            end
+            if nrc_rl_b is 10 then
+                _nrc_fail("bare LF in line")
+            end
+            if nrc_rl_i - start >= max_length then
+                _nrc_fail("line exceeds maximum length")
+            end
+            set nrc_rl_i to nrc_rl_i + 1
+        end
+        _nrc_fail("unterminated line")
+        give back {stop: start, next: start}
+    end
+
+
+
+    to _nrc_scan_signed(data, start, stop, allow_plus, allow_leading_zero, invalid_message, range_message)
+        set nrc_ss_len to stop - start
+        if nrc_ss_len <= 0 then
+            _nrc_fail(invalid_message)
+        end
+        set nrc_ss_i to start
+        set nrc_ss_negative to no
+        set nrc_ss_first to data[nrc_ss_i]
+        if nrc_ss_first is 43 then
+            if not allow_plus then
+                _nrc_fail(invalid_message)
+            end
+            set nrc_ss_i to nrc_ss_i + 1
+        else
+            if nrc_ss_first is 45 then
+                set nrc_ss_negative to yes
+                set nrc_ss_i to nrc_ss_i + 1
+            end
+        end
+        if nrc_ss_i >= stop then
+            _nrc_fail(invalid_message)
+        end
+        set nrc_ss_digit_start to nrc_ss_i
+        while nrc_ss_i < stop
+            set nrc_ss_b to data[nrc_ss_i]
+            if nrc_ss_b < 48 or nrc_ss_b > 57 then
+                _nrc_fail(invalid_message)
+            end
+            set nrc_ss_i to nrc_ss_i + 1
+        end
+        set nrc_ss_dstart to nrc_ss_digit_start
+        if allow_leading_zero then
+            while nrc_ss_dstart < stop - 1
+                if data[nrc_ss_dstart] is not 48 then
+                    break
+                end
+                set nrc_ss_dstart to nrc_ss_dstart + 1
+            end
+        else
+            if stop - nrc_ss_dstart > 1 and data[nrc_ss_dstart] is 48 then
+                _nrc_fail(invalid_message)
+            end
+        end
+        set nrc_ss_dlen to stop - nrc_ss_dstart
+        if nrc_ss_dlen > 19 then
+            _nrc_fail(range_message)
+        end
+        if nrc_ss_dlen is 19 then
+            set nrc_ss_bound to _nrc_max_i64_digits
+            if nrc_ss_negative then
+                set nrc_ss_bound to _nrc_max_neg_i64_digits
+            end
+            set nrc_ss_k to 0
+            while nrc_ss_k < 19
+                set nrc_ss_digit to data[nrc_ss_dstart + nrc_ss_k]
+                if nrc_ss_digit > nrc_ss_bound[nrc_ss_k] then
+                    _nrc_fail(range_message)
+                end
+                if nrc_ss_digit < nrc_ss_bound[nrc_ss_k] then
+                    break
+                end
+                set nrc_ss_k to nrc_ss_k + 1
+            end
+        end
+        set nrc_ss_digits to bytes.text(byte_slice(data, nrc_ss_dstart, stop))
+        set nrc_ss_zero to no
+        if nrc_ss_digits is "0" then
+            set nrc_ss_zero to yes
+        end
+        set nrc_ss_text to nrc_ss_digits
+        if nrc_ss_negative and not nrc_ss_zero then
+            set nrc_ss_text to "-" + nrc_ss_digits
+        end
+        give back {
+            text: nrc_ss_text,
+            digits: nrc_ss_digits,
+            negative: nrc_ss_negative,
+            zero: nrc_ss_zero,
+            digit_start: nrc_ss_dstart,
+            digit_stop: stop,
+            digit_length: nrc_ss_dlen
+        }
+    end
+
+
+
+    to _nrc_parse_length(data, start, stop, cap, label)
+        if stop - start is 2 then
+            if data[start] is 45 and data[start + 1] is 49 then
+                give back -1
+            end
+        end
+        set nrc_pl_scan to _nrc_scan_signed(data, start, stop, no, no, "invalid length token", "length out of range")
+        if nrc_pl_scan.negative then
+            _nrc_fail("invalid length token")
+        end
+        set nrc_pl_value to 0
+        set nrc_pl_i to nrc_pl_scan.digit_start
+        while nrc_pl_i < nrc_pl_scan.digit_stop
+            set nrc_pl_value to nrc_pl_value * 10 + (data[nrc_pl_i] - 48)
+            if nrc_pl_value > cap then
+                _nrc_fail(label + " exceeds maximum")
+            end
+            set nrc_pl_i to nrc_pl_i + 1
+        end
+        give back nrc_pl_value
+    end
+
+
+
+    to _nrc_digits_at_most(data, start, stop, bound)
+        set nrc_da_len to stop - start
+        if nrc_da_len < length(bound) then
+            give back yes
+        end
+        if nrc_da_len > length(bound) then
+            give back no
+        end
+        set nrc_da_i to 0
+        while nrc_da_i < nrc_da_len
+            set nrc_da_digit to data[start + nrc_da_i]
+            if nrc_da_digit < bound[nrc_da_i] then
+                give back yes
+            end
+            if nrc_da_digit > bound[nrc_da_i] then
+                give back no
+            end
+            set nrc_da_i to nrc_da_i + 1
+        end
+        give back yes
+    end
+
+
+
+    to _nrc_parse_integer(data, start, stop)
+        set nrc_pi_scan to _nrc_scan_signed(data, start, stop, yes, no, "invalid integer token", "integer out of int64 range")
+        if nrc_pi_scan.zero then
+            give back 0
+        end
+        if _nrc_digits_at_most(data, nrc_pi_scan.digit_start, nrc_pi_scan.digit_stop, _nrc_safe_digits) then
+            set nrc_pi_number to might fail decimal.to_number(decimal.from_text(nrc_pi_scan.text))
+            if _nrc_is_finite_number(nrc_pi_number) then
+                if nrc_pi_number is math.floor(nrc_pi_number) then
+                    give back nrc_pi_number
+                end
+            end
+        end
+        give back decimal.from_text(nrc_pi_scan.text)
+    end
+
+
+
+    to parse_number(value)
+        if not is_text(value) then
+            _nrc_fail("integer token must be text")
+        end
+        if length(value) > MAX_LINE_LENGTH then
+            _nrc_fail("line exceeds maximum length")
+        end
+        set nrc_pn_data to _nrc_text_bytes(value, "integer token")
+        if length(nrc_pn_data) is 0 then
+            _nrc_fail("invalid integer token")
+        end
+        give back _nrc_parse_integer(nrc_pn_data, 0, length(nrc_pn_data))
+    end
+
+
+
+    to make_frame(kind, marker, value, count, is_null, items, data, start, stop, is_root)
+        set nrc_raw to decode_bytes(byte_slice(data, start, stop))
+        set nrc_rest to ""
+        if is_root then
+            if stop < length(data) then
+                set nrc_rest to decode_bytes(byte_slice(data, stop, length(data)))
+            end
+        end
+        set nrc_failed to no
+        if kind is "error" then
+            set nrc_failed to yes
+        end
+        give back {
+            kind: kind,
+            type: kind,
+            marker: marker,
+            value: value,
+            data: value,
+            count: count,
+            length: count,
+            is_null: is_null,
+            error: nrc_failed,
+            ok: not nrc_failed,
+            items: items,
+            raw: nrc_raw,
+            rest: nrc_rest,
+            remaining: nrc_rest,
+            next: stop
+        }
+    end
+
+
+
+    to _nrc_parse_entry(data, start, limits, is_root)
+        if start < 0 then
+            _nrc_fail("unexpected end of frame")
+        end
+        if start >= length(data) then
+            _nrc_fail("unexpected end of frame")
+        end
+        set nrc_pe_marker to data[start]
+        set nrc_pe_line to _nrc_read_line(data, start + 1, limits.max_line_length)
+        set nrc_pe_line_stop to nrc_pe_line.stop
+        set nrc_pe_after_line to nrc_pe_line.next
+
+        if nrc_pe_marker is 43 then
+            set nrc_pe_value to decode_bytes(byte_slice(data, start + 1, nrc_pe_line_stop))
+            give back {kind: "frame", frame: make_frame("simple", "+", nrc_pe_value, 0, no, [], data, start, nrc_pe_after_line, is_root), next: nrc_pe_after_line}
+        end
+
+        if nrc_pe_marker is 45 then
+            set nrc_pe_value to decode_bytes(byte_slice(data, start + 1, nrc_pe_line_stop))
+            give back {kind: "frame", frame: make_frame("error", "-", nrc_pe_value, 0, no, [], data, start, nrc_pe_after_line, is_root), next: nrc_pe_after_line}
+        end
+
+        if nrc_pe_marker is 58 then
+            set nrc_pe_value to _nrc_parse_integer(data, start + 1, nrc_pe_line_stop)
+            give back {kind: "frame", frame: make_frame("integer", ":", nrc_pe_value, 0, no, [], data, start, nrc_pe_after_line, is_root), next: nrc_pe_after_line}
+        end
+
+        if nrc_pe_marker is 36 then
+            set nrc_pe_count to _nrc_parse_length(data, start + 1, nrc_pe_line_stop, limits.max_bulk_length, "bulk length")
+            if nrc_pe_count is -1 then
+                give back {kind: "frame", frame: make_frame("bulk", "$", nothing, -1, yes, [], data, start, nrc_pe_after_line, is_root), next: nrc_pe_after_line}
+            end
+            set nrc_pe_data_start to nrc_pe_after_line
+            if nrc_pe_count > length(data) - nrc_pe_data_start then
+                _nrc_fail("truncated bulk payload")
+            end
+            set nrc_pe_data_stop to nrc_pe_data_start + nrc_pe_count
+            if nrc_pe_data_stop + 2 > length(data) then
+                _nrc_fail("truncated bulk payload")
+            end
+            if data[nrc_pe_data_stop] is not 13 then
+                _nrc_fail("invalid bulk terminator")
+            end
+            if data[nrc_pe_data_stop + 1] is not 10 then
+                _nrc_fail("invalid bulk terminator")
+            end
+            set nrc_pe_value to decode_bytes(byte_slice(data, nrc_pe_data_start, nrc_pe_data_stop))
+            give back {kind: "frame", frame: make_frame("bulk", "$", nrc_pe_value, nrc_pe_count, no, [], data, start, nrc_pe_data_stop + 2, is_root), next: nrc_pe_data_stop + 2}
+        end
+
+        if nrc_pe_marker is 42 then
+            set nrc_pe_count to _nrc_parse_length(data, start + 1, nrc_pe_line_stop, limits.max_array_length, "array count")
+            if nrc_pe_count is -1 then
+                give back {kind: "frame", frame: make_frame("array", "*", nothing, -1, yes, [], data, start, nrc_pe_after_line, is_root), next: nrc_pe_after_line}
+            end
+            if nrc_pe_count is 0 then
+                give back {kind: "frame", frame: make_frame("array", "*", [], 0, no, [], data, start, nrc_pe_after_line, is_root), next: nrc_pe_after_line}
+            end
+            give back {kind: "array_open", start: start, count: nrc_pe_count, next: nrc_pe_after_line}
+        end
+
+        _nrc_fail("unknown frame marker")
+        give back {kind: "frame", frame: nothing, next: start}
+    end
+
+    to parse_frame(input, limits)
+        set nrc_norm_limits to _nrc_normalize_limits(limits)
+        set nrc_data to _nrc_input_to_bytes(input, nrc_norm_limits)
+        if length(nrc_data) is 0 then
+            _nrc_fail("empty input")
+        end
+        if length(nrc_data) > nrc_norm_limits.max_frame_bytes then
+            _nrc_fail("input exceeds maximum frame size")
+        end
+        set nrc_stack to []
+        set nrc_cursor to 0
+        set nrc_done to no
+        set nrc_root_frame to nothing
+        set nrc_raw_used to 0
+        set nrc_raw_budget to nrc_norm_limits.max_frame_bytes * 4
+        if nrc_raw_budget > MAX_FRAME_BYTES * 4 then
+            set nrc_raw_budget to MAX_FRAME_BYTES * 4
+        end
+        set nrc_max_elements to nrc_norm_limits.max_array_length
+        set nrc_frame_share to nrc_norm_limits.max_frame_bytes / 8
+        if nrc_frame_share < 16 then
+            set nrc_frame_share to 16
+        end
+        if nrc_frame_share < nrc_max_elements then
+            set nrc_max_elements to nrc_frame_share
+        end
+        set nrc_max_nodes to nrc_max_elements + 1
+        set nrc_nodes_used to 0
+        set nrc_elements_declared to 0
+        while nrc_done is no
+            set nrc_nodes_used to nrc_nodes_used + 1
+            if nrc_nodes_used > nrc_max_nodes then
+                _nrc_fail("frame node budget exceeded")
+            end
+            set nrc_is_root to no
+            if length(nrc_stack) is 0 then
+                set nrc_is_root to yes
+            end
+            set nrc_entry_start to nrc_cursor
+            set nrc_entry to _nrc_parse_entry(nrc_data, nrc_cursor, nrc_norm_limits, nrc_is_root)
+            set nrc_completed to nothing
+            if nrc_entry.kind is "array_open" then
+                if nrc_elements_declared + nrc_entry.count > nrc_max_elements then
+                    _nrc_fail("frame element budget exceeded")
+                end
+                set nrc_elements_declared to nrc_elements_declared + nrc_entry.count
+                if length(nrc_stack) + 1 > nrc_norm_limits.max_nesting_depth then
+                    _nrc_fail("nesting depth exceeds maximum")
+                end
+                set nrc_stack to push(nrc_stack, {
+                    start: nrc_entry.start,
+                    count: nrc_entry.count,
+                    index: 0,
+                    values: [],
+                    frames: [],
+                    root: nrc_is_root
+                })
+                set nrc_cursor to nrc_entry.next
+            else
+                set nrc_completed to nrc_entry.frame
+                set nrc_raw_used to nrc_raw_used + (nrc_entry.next - nrc_entry_start)
+                set nrc_cursor to nrc_entry.next
+            end
+            set nrc_unwinding to yes
+            if nrc_completed is nothing then
+                set nrc_unwinding to no
+            end
+            while nrc_unwinding is yes
+                if length(nrc_stack) is 0 then
+                    set nrc_root_frame to nrc_completed
+                    set nrc_done to yes
+                    set nrc_unwinding to no
+                else
+                    set nrc_ctx to nrc_stack[length(nrc_stack) - 1]
+                    set nrc_ctx.values to push(nrc_ctx.values, nrc_completed.value)
+                    set nrc_ctx.frames to push(nrc_ctx.frames, nrc_completed)
+                    set nrc_ctx.index to nrc_ctx.index + 1
+                    if nrc_ctx.index < nrc_ctx.count then
+                        set nrc_stack to push(take(nrc_stack, length(nrc_stack) - 1), nrc_ctx)
+                        set nrc_cursor to nrc_completed.next
+                        set nrc_unwinding to no
+                    else
+                        set nrc_arr_raw_len to nrc_completed.next - nrc_ctx.start
+                        if nrc_raw_used + nrc_arr_raw_len > nrc_raw_budget then
+                            _nrc_fail("frame raw copy budget exceeded")
+                        end
+                        set nrc_raw_used to nrc_raw_used + nrc_arr_raw_len
+                        set nrc_closed to make_frame("array", "*", nrc_ctx.values, nrc_ctx.count, no, nrc_ctx.frames, nrc_data, nrc_ctx.start, nrc_completed.next, nrc_ctx.root)
+                        set nrc_stack to take(nrc_stack, length(nrc_stack) - 1)
+                        set nrc_completed to nrc_closed
+                    end
+                end
+            end
+        end
+        give back nrc_root_frame
+    end
+
+    to encode_simple(value)
+        set nrc_es_text to _nrc_ensure_text(value, "simple string")
+        if length(nrc_es_text) > MAX_LINE_LENGTH then
+            _nrc_fail("simple string exceeds maximum line length")
+        end
+        if _nrc_has_cr_or_lf(nrc_es_text) then
+            _nrc_fail("simple string must not contain CR or LF")
+        end
+        if length(_nrc_text_bytes(nrc_es_text, "simple string")) > MAX_LINE_LENGTH then
+            _nrc_fail("simple string exceeds maximum line length")
+        end
+        give back "+" + nrc_es_text + CRLF
+    end
+
+
+
+    to encode_error(value)
+        set nrc_ee_text to _nrc_ensure_text(value, "error string")
+        if length(nrc_ee_text) > MAX_LINE_LENGTH then
+            _nrc_fail("error string exceeds maximum line length")
+        end
+        if _nrc_has_cr_or_lf(nrc_ee_text) then
+            _nrc_fail("error string must not contain CR or LF")
+        end
+        if length(_nrc_text_bytes(nrc_ee_text, "error string")) > MAX_LINE_LENGTH then
+            _nrc_fail("error string exceeds maximum line length")
+        end
+        give back "-" + nrc_ee_text + CRLF
+    end
+
+
+
+    to encode_null_bulk()
+        give back "$-1" + CRLF
+    end
+
+
+
+    to encode_null_array()
+        give back "*-1" + CRLF
+    end
+
+
+
+    to _nrc_encode_integer_probe(value, probe_nan, probe_inf)
+        if is_number(value) then
+            if not _nrc_finite_with_probes(value, probe_nan, probe_inf) then
+                _nrc_fail("integer must be a finite number")
+            end
+            if value is not math.floor(value) then
+                _nrc_fail("integer must be a whole number")
+            end
+            if value is 0 then
+                give back ":0" + CRLF
+            end
+            if math.abs(value) > MAX_SAFE_INTEGER then
+                _nrc_fail("integer number is not exact; use a decimal for values beyond 2^53")
+            end
+            set nrc_ei_bytes to bytes.from_text(to_text(value))
+            set nrc_ei_scan to _nrc_scan_signed(nrc_ei_bytes, 0, length(nrc_ei_bytes), no, no, "invalid integer representation", "integer out of int64 range")
+            give back ":" + nrc_ei_scan.text + CRLF
+        end
+        if type_of(value) is "decimal" then
+            set nrc_ei_dec_text to might fail decimal.to_text(value)
+            if nrc_ei_dec_text is nothing then
+                _nrc_fail("integer decimal is invalid")
+            end
+            if not is_text(nrc_ei_dec_text) then
+                _nrc_fail("integer decimal is invalid")
+            end
+            set nrc_ei_dec_bytes to _nrc_text_bytes(nrc_ei_dec_text, "integer decimal")
+            set nrc_ei_dec_scan to _nrc_scan_signed(nrc_ei_dec_bytes, 0, length(nrc_ei_dec_bytes), no, no, "integer decimal is not canonical", "integer out of int64 range")
+            give back ":" + nrc_ei_dec_scan.text + CRLF
+        end
+        _nrc_fail("integer must be a number or decimal")
+        give back ""
+    end
+
+    to _nrc_encode_integer_text(value)
+        give back _nrc_encode_integer_probe(value, no, no)
+    end
+
+
+
+    to encode_integer(value)
+        give back _nrc_encode_integer_text(value)
+    end
+
+
+
+    to _nrc_encode_bulk_bytes(value)
+        if value is nothing then
+            give back bytes.from_text("$-1" + CRLF)
+        end
+        set nrc_eb_payload to []
+        if is_text(value) then
+            if length(value) > MAX_BULK_LENGTH then
+                _nrc_fail("bulk length exceeds maximum")
+            end
+            set nrc_eb_payload to _nrc_text_bytes(value, "bulk payload")
+        else
+            if is_list(value) then
+                if length(value) > MAX_BULK_LENGTH then
+                    _nrc_fail("bulk length exceeds maximum")
+                end
+                set nrc_eb_payload to _nrc_validate_byte_list(value, "bulk payload")
+            else
+                _nrc_fail("bulk payload must be text, byte list, or nothing")
+            end
+        end
+        if length(nrc_eb_payload) > MAX_BULK_LENGTH then
+            _nrc_fail("bulk length exceeds maximum")
+        end
+        set nrc_eb_out to bytes.from_text("$" + to_text(length(nrc_eb_payload)) + CRLF)
+        set nrc_eb_out to _nrc_append_bytes(nrc_eb_out, nrc_eb_payload)
+        set nrc_eb_out to _nrc_append_bytes(nrc_eb_out, bytes.from_text(CRLF))
+        give back nrc_eb_out
+    end
+
+
+
+    to encode_bulk(value)
+        give back _nrc_finalize_wire(_nrc_encode_bulk_bytes(value))
+    end
+
+
+
+    to _nrc_validate_count_probe(value, probe_nan, probe_inf)
+        if is_number(value) then
+            if not _nrc_finite_with_probes(value, probe_nan, probe_inf) then
+                _nrc_fail("array count must be a finite number")
+            end
+            if value is not math.floor(value) then
+                _nrc_fail("array count must be a whole number")
+            end
+            if value < -1 then
+                _nrc_fail("array count must be at least -1")
+            end
+            if value is not -1 and value > MAX_ARRAY_LENGTH then
+                _nrc_fail("array count exceeds maximum")
+            end
+            if value is -1 then
+                give back -1
+            end
+            if value > MAX_SAFE_INTEGER then
+                _nrc_fail("array count number is not exact")
+            end
+            if value is 0 then
+                give back 0
+            end
+            give back value
+        end
+        if type_of(value) is "decimal" then
+            set nrc_vc_text to might fail decimal.to_text(value)
+            if nrc_vc_text is nothing then
+                _nrc_fail("array count decimal is invalid")
+            end
+            set nrc_vc_bytes to _nrc_text_bytes(nrc_vc_text, "array count decimal")
+            set nrc_vc_scan to _nrc_scan_signed(nrc_vc_bytes, 0, length(nrc_vc_bytes), no, no, "array count decimal is not canonical", "array count out of range")
+            set nrc_vc_number to 0
+            set nrc_vc_i to nrc_vc_scan.digit_start
+            while nrc_vc_i < nrc_vc_scan.digit_stop
+                set nrc_vc_number to nrc_vc_number * 10 + (nrc_vc_bytes[nrc_vc_i] - 48)
+                if nrc_vc_number > MAX_SAFE_INTEGER then
+                    _nrc_fail("array count exceeds maximum")
+                end
+                set nrc_vc_i to nrc_vc_i + 1
+            end
+            if nrc_vc_scan.zero then
+                give back 0
+            end
+            if nrc_vc_scan.negative then
+                if nrc_vc_number is 1 then
+                    give back -1
+                end
+                _nrc_fail("array count must be at least -1")
+            end
+            if nrc_vc_number > MAX_ARRAY_LENGTH then
+                _nrc_fail("array count exceeds maximum")
+            end
+            give back nrc_vc_number
+        end
+        _nrc_fail("array count must be a number or decimal")
+        give back 0
+    end
+
+    to _nrc_validate_count(value)
+        give back _nrc_validate_count_probe(value, no, no)
+    end
+
+
+
+    to encode_raw(value)
+        set nrc_er_limits to default_limits()
+        set nrc_er_data to _nrc_input_to_bytes(value, nrc_er_limits)
+        if length(nrc_er_data) is 0 then
+            _nrc_fail("empty input")
+        end
+        set nrc_er_frame to parse_frame(value, nrc_er_limits)
+        if nrc_er_frame.rest is not "" then
+            _nrc_fail("raw frame must contain exactly one frame")
+        end
+        give back {
+            kind: "raw",
+            type: "raw",
+            marker: "raw",
+            value: value,
+            data: value,
+            count: 0,
+            length: 0,
+            is_null: no,
+            error: no,
+            ok: yes,
+            items: [],
+            raw: value,
+            rest: "",
+            remaining: "",
+            next: nrc_er_frame.next
+        }
+    end
+
+
+
+    to _nrc_raw_token_bytes(value, limits)
+        if not contains(keys(value), "raw") then
+            _nrc_fail("raw frame token is missing raw field")
+        end
+        set nrc_rt_data to _nrc_input_to_bytes(value.raw, limits)
+        if length(nrc_rt_data) is 0 then
+            _nrc_fail("empty input")
+        end
+        set nrc_rt_frame to parse_frame(value.raw, limits)
+        if nrc_rt_frame.rest is not "" then
+            _nrc_fail("raw frame must contain exactly one frame")
+        end
+        give back nrc_rt_data
+    end
+
+
+
+    to _nrc_encode_scalar_bytes(value, limits)
+        if is_record(value) then
+            if contains(keys(value), "kind") and value.kind is "raw" then
+                give back _nrc_raw_token_bytes(value, limits)
+            end
+            _nrc_fail("unsupported record value for encoding")
+        end
+        if is_text(value) then
+            give back _nrc_encode_bulk_bytes(value)
+        end
+        if is_number(value) then
+            give back bytes.from_text(_nrc_encode_integer_text(value))
+        end
+        if type_of(value) is "decimal" then
+            give back bytes.from_text(_nrc_encode_integer_text(value))
+        end
+        if value is yes then
+            give back bytes.from_text(_nrc_encode_integer_text(1))
+        end
+        if value is no then
+            give back bytes.from_text(_nrc_encode_integer_text(0))
+        end
+        if value is nothing then
+            give back _nrc_encode_bulk_bytes(nothing)
+        end
+        _nrc_fail("unsupported value type for encoding")
+        give back []
+    end
+
+    to _nrc_encode_value_bytes(value, limits)
+        set nrc_ev_out to []
+        set nrc_ev_frames to [{items: [value], index: 0, count: 1, depth: 0}]
+        while length(nrc_ev_frames) > 0
+            set nrc_ev_top to nrc_ev_frames[length(nrc_ev_frames) - 1]
+            if nrc_ev_top.index >= nrc_ev_top.count then
+                set nrc_ev_frames to take(nrc_ev_frames, length(nrc_ev_frames) - 1)
+            else
+                set nrc_ev_current to nrc_ev_top.items[nrc_ev_top.index]
+                set nrc_ev_top.index to nrc_ev_top.index + 1
+                set nrc_ev_frames to push(take(nrc_ev_frames, length(nrc_ev_frames) - 1), nrc_ev_top)
+                if is_list(nrc_ev_current) then
+                    set nrc_ev_new_depth to nrc_ev_top.depth + 1
+                    if nrc_ev_new_depth > limits.max_nesting_depth then
+                        _nrc_fail("nesting depth exceeds maximum")
+                    end
+                    if length(nrc_ev_current) > limits.max_array_length then
+                        _nrc_fail("array count exceeds maximum")
+                    end
+                    set nrc_ev_header to bytes.from_text("*" + to_text(length(nrc_ev_current)) + CRLF)
+                    if length(nrc_ev_out) + length(nrc_ev_header) > limits.max_frame_bytes then
+                        _nrc_fail("encoded frame exceeds maximum frame size")
+                    end
+                    set nrc_ev_out to _nrc_append_bytes(nrc_ev_out, nrc_ev_header)
+                    if length(nrc_ev_current) > 0 then
+                        set nrc_ev_frames to push(nrc_ev_frames, {items: nrc_ev_current, index: 0, count: length(nrc_ev_current), depth: nrc_ev_new_depth})
+                    end
+                else
+                    set nrc_ev_part to _nrc_encode_scalar_bytes(nrc_ev_current, limits)
+                    if length(nrc_ev_out) + length(nrc_ev_part) > limits.max_frame_bytes then
+                        _nrc_fail("encoded frame exceeds maximum frame size")
+                    end
+                    set nrc_ev_out to _nrc_append_bytes(nrc_ev_out, nrc_ev_part)
+                end
+            end
+        end
+        give back nrc_ev_out
+    end
+
+    to encode_value(value)
+        give back _nrc_finalize_wire(_nrc_encode_value_bytes(value, default_limits()))
+    end
+
+    to encode_array(items)
+        if is_number(items) or type_of(items) is "decimal" then
+            set nrc_ea_count to _nrc_validate_count(items)
+            if nrc_ea_count is -1 then
+                give back encode_null_array()
+            end
+            give back "*" + to_text(nrc_ea_count) + CRLF
+        end
+        if not is_list(items) then
+            _nrc_fail("array items must be a list or count")
+        end
+        if length(items) > MAX_ARRAY_LENGTH then
+            _nrc_fail("array count exceeds maximum")
+        end
+        set nrc_ea_limits to default_limits()
+        give back _nrc_finalize_wire(_nrc_encode_value_bytes(items, nrc_ea_limits))
+    end
+
+    to is_error(frame)
+        if frame is nothing then
+            give back no
+        end
+        if is_text(frame) then
+            set nrc_ie_value to trim(frame)
+            if length(nrc_ie_value) is 0 then
+                give back no
+            end
+            if starts_with(nrc_ie_value, "-") then
+                give back yes
+            end
+            give back no
+        end
+        if is_record(frame) then
+            if contains(keys(frame), "kind") and frame.kind is "error" then
+                give back yes
+            end
+            if contains(keys(frame), "type") and frame.type is "error" then
+                give back yes
+            end
+            if contains(keys(frame), "marker") and frame.marker is "-" then
+                give back yes
+            end
+            if contains(keys(frame), "error") and frame.error is yes then
+                give back yes
+            end
+            give back no
+        end
+        give back no
+    end
+
+
+
+    to is_null(frame)
+        if not is_record(frame) then
+            give back no
+        end
+        if contains(keys(frame), "is_null") and frame.is_null is yes then
+            give back yes
+        end
+        give back no
+    end
+
+
+
+    export default_limits, encode_simple, encode_error, encode_null_bulk, encode_null_array, encode_integer, encode_bulk, encode_value, encode_array, encode_raw, parse_frame, is_error, is_null, _nrc_finite_with_probes, _nrc_check_limit_probe, _nrc_validate_count_probe, _nrc_encode_integer_probe
+end

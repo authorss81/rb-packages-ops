@@ -1,0 +1,165 @@
+// Review-slice hardening tests for media_mp4_box.
+//
+// Covers fail-closed iteration-context authentication and source/data
+// provenance binding, constant-time internal capability rejection, and
+// Decimal magnitude caps applied before modulo/to_text conversion.
+
+test "slice: forged and revoked iteration contexts never fall back to caller bytes"
+    import media_mp4_box to M
+    set canonical to [0, 0, 0, 8, 102, 114, 101, 101, 0, 0, 0, 8, 115, 107, 105, 112]
+    set attacker to [0, 0, 0, 8, 109, 100, 97, 116, 0, 0, 0, 8, 102, 114, 101, 101]
+    set context to M.create_iter_context(canonical, 0, length(canonical))
+    // Wrong secret: must not fall back to the supplied attacker buffer, even
+    // though the record still carries the live context id.
+    set wrong_secret to context
+    set wrong_secret.context_token to "cts-wrong"
+    set wrong_secret.data to attacker
+    set wrong_secret.limit to length(attacker)
+    set secret_caught to no
+    set secret_message to ""
+    try
+        M.iter_boxes_page(wrong_secret, nothing, nothing, nothing, 10)
+    catch error of Runtime failure
+        set secret_caught to yes
+        set secret_message to failure.message
+    end
+    expect secret_caught to be yes
+    expect text.index_of(secret_message, "stale or unknown") is not nothing to be yes
+    // Incomplete credentials (id without secret) fail closed as well.
+    set missing_secret to {kind: "iter_context", validated: yes, reused: yes, context_id: context.context_id, data: attacker, start: 0, limit: length(attacker)}
+    set incomplete_caught to no
+    try
+        M.iter_boxes_page(missing_secret, nothing, nothing, nothing, 10)
+    catch error of Runtime failure
+        set incomplete_caught to yes
+    end
+    expect incomplete_caught to be yes
+    // A copied live record with edited data and a foreign handle still uses
+    // the registered canonical buffer and token, never attacker geometry.
+    set edited to context
+    set edited.data to attacker
+    set edited.limit to length(attacker)
+    set edited.source_handle to "foreign-handle"
+    set page to M.iter_boxes_page(edited, nothing, nothing, nothing, 10)
+    expect page.count to be 2
+    expect page.boxes[0].type to be "free"
+    expect page.boxes[1].type to be "skip"
+    // Releasing tombstones the context; a replay of the old record with a
+    // different data buffer must be reported as released, not revalidated.
+    expect M.release_iter_context(context) to be yes
+    set replay to context
+    set replay.data to attacker
+    set replay.limit to length(attacker)
+    set replay_caught to no
+    set replay_message to ""
+    try
+        M.iter_boxes_page(replay, nothing, nothing, nothing, 10)
+    catch error of Runtime failure
+        set replay_caught to yes
+        set replay_message to failure.message
+    end
+    expect replay_caught to be yes
+    expect text.index_of(replay_message, "released") is not nothing to be yes
+    expect text.index_of(replay_message, "stale or unknown") is not nothing to be yes
+end
+
+test "slice: unregistered context-shaped records bind source handle to their data"
+    import media_mp4_box to M
+    set data_a to [0, 0, 0, 8, 102, 114, 101, 101, 0, 0, 0, 8, 115, 107, 105, 112]
+    set data_b to [0, 0, 0, 8, 109, 100, 97, 116, 0, 0, 0, 8, 102, 114, 101, 101]
+    set box_a to M.parse_box_header(data_a)
+    // A legacy record cannot borrow a valid handle from another buffer and
+    // pair it with attacker bytes; the handle/data provenance check rejects.
+    set forged to {kind: "iter_context", source_handle: box_a.source_handle, data: data_b, start: 0, limit: length(data_b)}
+    set caught to no
+    set message to ""
+    try
+        M.iter_boxes_page(forged, nothing, nothing, nothing, 10)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect text.index_of(message, "does not match its source buffer") is not nothing to be yes
+    // The matching provenance record still iterates normally.
+    set honest to {kind: "iter_context", source_handle: box_a.source_handle, data: data_a, start: 0, limit: length(data_a)}
+    set page to M.iter_boxes_page(honest, nothing, nothing, nothing, 10)
+    expect page.count to be 2
+    expect page.boxes[0].type to be "free"
+    expect M.release_source_handle(box_a.source_handle) to be yes
+end
+
+test "slice: oversized Decimal magnitudes are rejected before modulo or to_text"
+    import media_mp4_box to M
+    set data to [0, 0, 0, 8, 102, 114, 101, 101]
+    set box to M.parse_box_header(data)
+    // The largest constructible Decimal coefficient is far above the u64
+    // bound; it must fail fast instead of expanding through to_text.
+    set huge to decimal.from_text("100000000000000000000000000000000000000")
+    set huge_offset_caught to no
+    try
+        M.parse_box_header(data, huge)
+    catch error of Runtime failure
+        set huge_offset_caught to yes
+    end
+    expect huge_offset_caught to be yes
+    set huge_page_caught to no
+    try
+        M.iter_boxes_page(M.create_iter_context(data, 0, length(data)), nothing, nothing, nothing, huge)
+    catch error of Runtime failure
+        set huge_page_caught to yes
+    end
+    expect huge_page_caught to be yes
+    set huge_slice_caught to no
+    try
+        M.payload_slice(box, huge, 4)
+    catch error of Runtime failure
+        set huge_slice_caught to yes
+    end
+    expect huge_slice_caught to be yes
+    // Just above the u64 maximum and tiny fractional magnitudes also fail
+    // closed without reaching host formatting.
+    expect M.validate_box_size(decimal.from_text("18446744073709551616"), 8) to be no
+    expect M.validate_box_size(decimal.from_text("0.000000000000000001"), 8) to be no
+    expect M.validate_box_size(decimal.from_text("-0.000000000000000001"), 8) to be no
+    // The u64 maximum itself remains accepted as a parent boundary.
+    expect M.validate_box_size(decimal.from_text("18446744073709551615"), 8) to be yes
+    expect M.release_source_handle(box.source_handle) to be yes
+end
+
+test "slice: internal capability rejection is uniform for every guess shape"
+    import media_mp4_box to M
+    set guesses to ["", "a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "internal-signing-capability", "mmb-owner-capability-token-v1"]
+    set expected_message to nothing
+    for each guess in guesses
+        set caught to no
+        set message to ""
+        try
+            M._mmb_require_internal_capability(guess)
+        catch error of Runtime failure
+            set caught to yes
+            set message to failure.message
+        end
+        expect caught to be yes
+        expect text.index_of(message, "internal signing capability required") is not nothing to be yes
+        if expected_message is nothing then
+            set expected_message to message
+        else
+            expect message to be expected_message
+        end
+    end
+    // Non-text and over-cap guesses take the same error path and message.
+    set long_cap to "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    for each bad in [123, nothing, long_cap]
+        set bad_caught to no
+        set bad_message to ""
+        try
+            M._mmb_require_internal_capability(bad)
+        catch error of Runtime failure
+            set bad_caught to yes
+            set bad_message to failure.message
+        end
+        expect bad_caught to be yes
+        expect bad_message to be expected_message
+    end
+end

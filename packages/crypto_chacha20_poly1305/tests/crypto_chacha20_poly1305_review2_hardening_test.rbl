@@ -1,0 +1,217 @@
+// Second review hardening tests.
+//
+// Closes the exported-helper edge cases reported by review: finite/type
+// validation for the branch-free negative indicator, rejection of lossy limb
+// normalization widths, rejection of zero-length block slices, and a
+// machine-checkable non-production security boundary.
+
+test "branch-free negative indicator rejects non-whole and out-of-range inputs"
+    import crypto_chacha20_poly1305 to C
+    set bad_values to ["x", yes, nothing, [1], {a: 1}, 1.5, -1.5, 1e308, -1e308]
+    set index to 0
+    while index < length(bad_values)
+        set cn_result to C._cp_ct_negative(bad_values[index])
+        expect is_record(cn_result) to be yes
+        expect cn_result.ok to be no
+        expect cn_result.error_code to be "invalid_input"
+        set index to index + 1
+    end
+    // Ordinary whole values, including the documented bound, still classify.
+    expect C._cp_ct_negative(-0) to be 0
+    expect C._cp_ct_negative(0) to be 0
+    expect C._cp_ct_negative(1099511627776) to be 0
+    expect C._cp_ct_negative(-1) to be 1
+    expect C._cp_ct_negative(-1099511627776) to be 1
+end
+
+test "limb normalization rejects widths that would truncate input limbs"
+    import crypto_chacha20_poly1305 to C
+    set truncating_cases to [
+        {values: [1], width: 0},
+        {values: [1, 2], width: 1},
+        {values: [1, 2, 3], width: 2}
+    ]
+    set index to 0
+    while index < length(truncating_cases)
+        set current to truncating_cases[index]
+        set norm_result to C._cp_bn_normalize(current.values, current.width)
+        expect is_record(norm_result) to be yes
+        expect norm_result.ok to be no
+        expect norm_result.error_code to be "invalid_input"
+        set index to index + 1
+    end
+    // Exact and wider widths still normalize normally; empty input at width 0
+    // remains the valid zero-width empty case.
+    expect C._cp_bn_normalize([], 0) to be []
+    expect C._cp_bn_normalize([1, 2], 2) to be [1, 2]
+    expect C._cp_bn_normalize([8192, 1], 3) to be [0, 2, 0]
+end
+
+test "block builder rejects zero-length slices and zero markers"
+    import crypto_chacha20_poly1305 to C
+    set bad_blocks to [
+        {data: [], offset: 0, count: 0, one_at: 0},
+        {data: [1], offset: 0, count: 0, one_at: 1},
+        {data: [1], offset: 0, count: 1, one_at: 0}
+    ]
+    set index to 0
+    while index < length(bad_blocks)
+        set current to bad_blocks[index]
+        set block_result to C._cp_bn_from_block(current.data, current.offset, current.count, current.one_at)
+        expect is_record(block_result) to be yes
+        expect block_result.ok to be no
+        expect block_result.error_code to be "invalid_input"
+        set index to index + 1
+    end
+    // The smallest valid one-byte block still emits the marker bit at byte 0.
+    set valid_block to C._cp_bn_from_block([1], 0, 1, 1)
+    expect length(valid_block) to be 11
+    expect valid_block[0] to be 257
+    expect valid_block[1] to be 0
+end
+
+test "security boundary is machine-checkable and non-production"
+    import crypto_chacha20_poly1305 to C
+    expect C.chacha20_poly1305_production_secret_use_allowed() to be no
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.production_ready to be no
+    expect profile.production_secret_use_allowed to be no
+    expect profile.constant_time_guarantee to be no
+    expect profile.memory_zeroization_guarantee to be no
+    expect profile.nonce_reuse_safe to be no
+    expect profile.backend to be "pure-redblue-interpreted"
+    expect profile.requires_hardened_backend_for_production to be yes
+    // The package remains functional for its documented non-production uses.
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set sealed to C.chacha20_poly1305_encrypt(key, nonce, "profile", "aad", C.chacha20_poly1305_non_production_acknowledgment())
+    expect C.chacha20_poly1305_decrypt(key, nonce, sealed.ciphertext, sealed.tag, "aad", C.chacha20_poly1305_non_production_acknowledgment()) to be bytes.from_text("profile")
+end
+
+test "limb normalization rejects carry-out-of-width instead of truncating"
+    import crypto_chacha20_poly1305 to C
+    set max_limb to 1099511627776
+    set carry_cases to [
+        {values: [8192], width: 1},
+        {values: [max_limb], width: 1},
+        {values: [max_limb], width: 2},
+        {values: [max_limb], width: 3},
+        {values: [8192, 8191], width: 2},
+        {values: [0, max_limb], width: 2},
+        {values: [max_limb, max_limb], width: 4}
+    ]
+    set index to 0
+    while index < length(carry_cases)
+        set current to carry_cases[index]
+        set carry_result to C._cp_bn_normalize(current.values, current.width)
+        expect is_record(carry_result) to be yes
+        expect carry_result.ok to be no
+        expect carry_result.error_code to be "invalid_input"
+        set index to index + 1
+    end
+    // Widths that cover the carry produce the exact non-truncating digits.
+    expect C._cp_bn_normalize([8192], 2) to be [0, 1]
+    expect C._cp_bn_normalize([8192, 8191], 3) to be [0, 0, 1]
+    expect C._cp_bn_normalize([max_limb], 4) to be [0, 0, 0, 2]
+    expect C._cp_bn_normalize([0, max_limb], 5) to be [0, 0, 0, 0, 2]
+end
+
+test "decrypt defers tag byte-value validation until after work budget"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set over_work_ct to []
+    set index to 0
+    while index < 4097
+        set over_work_ct to push(over_work_ct, index % 256)
+        set index to index + 1
+    end
+    set bad_tag to []
+    set index to 0
+    while index < 16
+        if index is 0 then
+            set bad_tag to push(bad_tag, 300)
+        else
+            set bad_tag to push(bad_tag, index)
+        end
+        set index to index + 1
+    end
+    // Over-budget ciphertext beats malformed tag byte values, matching the
+    // documented precedence and the encrypt/open classification.
+    set combined to C.chacha20_poly1305_decrypt_result(key, nonce, over_work_ct, bad_tag, [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect combined.ok to be no
+    expect combined.error_code to be "work_limit"
+    expect combined.plaintext to be []
+    set combined_open to C.chacha20_poly1305_open_result(key, nonce, chain(over_work_ct, bad_tag), [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect combined_open.ok to be no
+    expect combined_open.error_code to be "work_limit"
+    expect combined_open.plaintext to be []
+    // Over-budget ciphertext with malformed ciphertext byte is also work_limit.
+    set bad_ct_over to []
+    set index to 0
+    while index < 4097
+        set bad_ct_over to push(bad_ct_over, 300)
+        set index to index + 1
+    end
+    expect C.chacha20_poly1305_decrypt_result(key, nonce, bad_ct_over, bad_tag, [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "work_limit"
+    // Tag framing (wrong type/length) still precedes the work budget.
+    expect C.chacha20_poly1305_decrypt_result(key, nonce, over_work_ct, "bad", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tag"
+    expect C.chacha20_poly1305_decrypt_result(key, nonce, over_work_ct, 7, [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tag"
+    // At the exact 4096-byte budget malformed tag bytes surface as invalid_tag.
+    set at_budget_ct to []
+    set index to 0
+    while index < 4096
+        set at_budget_ct to push(at_budget_ct, index % 256)
+        set index to index + 1
+    end
+    set at_budget to C.chacha20_poly1305_decrypt_result(key, nonce, at_budget_ct, bad_tag, [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect at_budget.ok to be no
+    expect at_budget.error_code to be "invalid_tag"
+    expect at_budget.plaintext to be []
+end
+
+test "chacha20_xor and result enforce max-counter boundary for 1, 64, 65 bytes"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set max_counter to 4294967295
+    set sizes to [1, 64]
+    set index to 0
+    while index < length(sizes)
+        set data to []
+        set byte_index to 0
+        while byte_index < sizes[index]
+            set data to push(data, byte_index % 256)
+            set byte_index to byte_index + 1
+        end
+        set direct to C.chacha20_xor(key, max_counter, nonce, data, C.chacha20_poly1305_non_production_acknowledgment())
+        expect length(direct) to be sizes[index]
+        set wrapped to C.chacha20_xor_result(key, max_counter, nonce, data, C.chacha20_poly1305_non_production_acknowledgment())
+        expect wrapped.ok to be yes
+        expect wrapped.error_code to be ""
+        expect wrapped.bytes to be direct
+        set index to index + 1
+    end
+    set sixty_five to []
+    set index to 0
+    while index < 65
+        set sixty_five to push(sixty_five, index % 256)
+        set index to index + 1
+    end
+    set wrapped_overflow to C.chacha20_xor_result(key, max_counter, nonce, sixty_five, C.chacha20_poly1305_non_production_acknowledgment())
+    expect wrapped_overflow.ok to be no
+    expect wrapped_overflow.error_code to be "counter_overflow"
+    expect wrapped_overflow.bytes to be []
+    set caught to no
+    try
+        C.chacha20_xor(key, max_counter, nonce, sixty_five, C.chacha20_poly1305_non_production_acknowledgment())
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_chacha20_poly1305: counter_overflow:") to be yes
+        set caught to yes
+    end
+    expect caught to be yes
+    // One below the maximum still permits two blocks (64 bytes each).
+    set two_blocks_low to C.chacha20_xor_result(key, max_counter - 1, nonce, sixty_five, C.chacha20_poly1305_non_production_acknowledgment())
+    expect two_blocks_low.ok to be yes
+    expect length(two_blocks_low.bytes) to be 65
+end

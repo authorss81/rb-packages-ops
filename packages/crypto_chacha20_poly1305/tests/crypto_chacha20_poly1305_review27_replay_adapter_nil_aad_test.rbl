@@ -1,0 +1,210 @@
+// Review slice 27 regression tests:
+// - replay identity is key+nonce only (fresh tracker cannot reset replay)
+// - capacity/rotation never evicts consumed identities (fail closed)
+// - enforced trusted-store APIs require a real CAS/monotonic adapter
+// - stale/failing adapter CAS fails closed
+// - _cp_tag treats nil AAD exactly like public AEAD APIs
+
+test "fresh tracker with same key and nonce is rejected by shared adapter state"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set legacy to C.chacha20_poly1305_trusted_store_contract()
+    set store_state to {version: 0, entries: []}
+    set adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-review27",
+        capabilities: legacy.capabilities,
+        identity: to ()
+            give back "test-store-review27:v1"
+        end,
+        read: to ()
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end,
+        cas: to (request)
+            if request.expected_version is not store_state.version then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            if request.expected_entries is not store_state.entries then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            set store_state to {version: store_state.version + 1, entries: push(store_state.entries, request.pair)}
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end
+    }
+    set contract to C.chacha20_poly1305_trusted_store_contract_with_adapter(adapter)
+    set tracker0 to C.chacha20_poly1305_nonce_tracker()
+    set first to C.chacha20_poly1305_enforced_tracked_seal(tracker0, key, nonce, "first", [], ack, contract)
+    expect first.ok to be yes
+    // Minting a brand-new tracker must not reset replay protection for the
+    // same key+nonce pair.
+    set tracker1 to C.chacha20_poly1305_nonce_tracker()
+    expect tracker1.secret is not tracker0.secret to be yes
+    set replay to C.chacha20_poly1305_enforced_tracked_seal(tracker1, key, nonce, "replay", [], ack, contract)
+    expect replay.ok to be no
+    expect replay.error_code to be "nonce_reuse"
+    // Pair identity itself is key+nonce only and ignores tracker/contract.
+    set key_id to C._cp_tracker_key_id(key, ack)
+    set pair0 to C._cp_trusted_store_pair(contract, tracker0, key_id, hex.encode(nonce))
+    set pair1 to C._cp_trusted_store_pair(contract, tracker1, key_id, hex.encode(nonce))
+    expect pair0 to be pair1
+    expect contains(pair0, tracker0.secret) to be no
+    expect contains(pair0, contract.contract_id) to be no
+    // A different nonce under the fresh tracker remains accepted.
+    set nonce2 to hex.decode("1112131415161718191a1b1c")
+    set fresh to C.chacha20_poly1305_enforced_tracked_seal(tracker1, key, nonce2, "fresh", [], ack, contract)
+    expect fresh.ok to be yes
+    expect store_state.version to be 2
+    expect length(store_state.entries) to be 2
+end
+
+test "legacy self-minted contract without durable adapter fails closed"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set legacy to C.chacha20_poly1305_trusted_store_contract()
+    expect legacy.adapter_bound to be no
+    set tracker0 to C.chacha20_poly1305_nonce_tracker()
+    expect C.chacha20_poly1305_enforced_tracked_seal(tracker0, key, nonce, "x", [], ack, legacy).error_code to be "trusted_store_contract_required"
+    expect C.chacha20_poly1305_enforced_tracked_encrypt(tracker0, key, nonce, "x", [], ack, legacy).error_code to be "trusted_store_contract_required"
+    // Malformed adapter inputs are rejected at contract minting time.
+    set bad_adapters to [nothing, {kind: "bad"}, {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "bad-caps",
+        capabilities: ["atomic_compare_and_swap"],
+        identity: to ()
+            give back "bad"
+        end,
+        read: to ()
+            give back {ok: yes, version: 0, entries: []}
+        end,
+        cas: to (request)
+            give back {ok: yes, version: 1, entries: [request.pair]}
+        end
+    }]
+    set bad_i to 0
+    while bad_i < length(bad_adapters)
+        set caught_bad to no
+        try
+            C.chacha20_poly1305_trusted_store_contract_with_adapter(bad_adapters[bad_i])
+        catch error of Runtime bad_problem
+            expect contains(bad_problem.message, "trusted_store_adapter_required") to be yes
+            set caught_bad to yes
+        end
+        expect caught_bad to be yes
+        set bad_i to bad_i + 1
+    end
+end
+
+test "stale or lying adapter CAS fails closed without evicting entries"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set legacy to C.chacha20_poly1305_trusted_store_contract()
+    // Adapter reports success but keeps a stale version number / drops old
+    // entries; package must reject the CAS response.
+    set stale_adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-stale",
+        capabilities: legacy.capabilities,
+        identity: to ()
+            give back "test-store-stale:v1"
+        end,
+        read: to ()
+            give back {ok: yes, version: 7, entries: ["key:old"]}
+        end,
+        cas: to (request)
+            give back {ok: yes, version: 7, entries: [request.pair]}
+        end
+    }
+    set stale_contract to C.chacha20_poly1305_trusted_store_contract_with_adapter(stale_adapter)
+    set tracker0 to C.chacha20_poly1305_nonce_tracker()
+    set stale_result to C.chacha20_poly1305_enforced_tracked_seal(tracker0, key, nonce, "x", [], ack, stale_contract)
+    expect stale_result.ok to be no
+    expect stale_result.error_code to be "trusted_store_conflict"
+    // Read failure after contract minting also fails closed at guard time.
+    set flip to {broken: no}
+    set flaky_adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-flaky",
+        capabilities: legacy.capabilities,
+        identity: to ()
+            give back "test-store-flaky:v1"
+        end,
+        read: to ()
+            if flip.broken is yes then
+                give back {ok: no, version: 0, entries: []}
+            end
+            give back {ok: yes, version: 0, entries: []}
+        end,
+        cas: to (request)
+            if flip.broken is yes then
+                give back {ok: no, version: 0, entries: []}
+            end
+            give back {ok: yes, version: 1, entries: [request.pair]}
+        end
+    }
+    set flaky_contract to C.chacha20_poly1305_trusted_store_contract_with_adapter(flaky_adapter)
+    set flip to {broken: yes}
+    set flaky_result to C.chacha20_poly1305_enforced_tracked_seal(tracker0, key, nonce, "x", [], ack, flaky_contract)
+    expect flaky_result.ok to be no
+    expect flaky_result.error_code is not "" to be yes
+end
+
+test "ledger full state rejects new pair and retains all consumed identities"
+    import crypto_chacha20_poly1305 to C
+    set cid to "00000000-0000-4000-8000-426614174000"
+    set entries to []
+    set i to 0
+    while i < 4096
+        set entries to push(entries, {pair: "old-" + to_text(i), contract_id: cid})
+        set i to i + 1
+    end
+    set full_ledger to {initialized: yes, entries: entries, contracts: [{id: cid, count: 4096}], rotations: 0, evicted: 0}
+    // Replaying any old consumed identity is nonce_reuse.
+    set replay_plan to C._cp_trusted_store_ledger_insert_plan(full_ledger, "old-0", cid, yes)
+    expect replay_plan.ok to be no
+    expect replay_plan.error_code to be "nonce_reuse"
+    expect C._cp_trusted_store_ledger_entry_contains(replay_plan.ledger.entries, "old-0") to be yes
+    // New identity fails closed with tracker_limit and leaves every old entry.
+    set new_plan to C._cp_trusted_store_ledger_insert_plan(full_ledger, "new", cid, yes)
+    expect new_plan.ok to be no
+    expect new_plan.error_code to be "tracker_limit"
+    expect length(new_plan.ledger.entries) to be 4096
+    expect C._cp_trusted_store_ledger_entry_contains(new_plan.ledger.entries, "old-0") to be yes
+    expect C._cp_trusted_store_ledger_entry_contains(new_plan.ledger.entries, "old-4095") to be yes
+    expect new_plan.ledger.rotations to be 0
+    expect new_plan.ledger.evicted to be 0
+    // Contract increment accounting also fails closed at cap.
+    set increment_plan to C._cp_trusted_store_contract_increment_plan(full_ledger, cid)
+    expect increment_plan.ok to be no
+    expect increment_plan.error_code to be "tracker_limit"
+    expect C._cp_trusted_store_contract_count_in(increment_plan.ledger.contracts, cid) to be 4096
+end
+
+test "_cp_tag nil AAD matches public seal and open with nil or empty AAD"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set sealed to C.chacha20_poly1305_seal_result(key, nonce, "nil aad parity", nothing, ack)
+    expect sealed.ok to be yes
+    set nil_tag to C._cp_tag(key, nonce, nothing, sealed.ciphertext, ack)
+    set empty_tag to C._cp_tag(key, nonce, [], sealed.ciphertext, ack)
+    expect is_list(nil_tag) to be yes
+    expect nil_tag to be empty_tag
+    expect nil_tag to be sealed.tag
+    set opened_nil to C.chacha20_poly1305_open_result(key, nonce, sealed.sealed, nothing, ack)
+    expect opened_nil.ok to be yes
+    expect opened_nil.plaintext to be bytes.from_text("nil aad parity")
+    set opened_empty to C.chacha20_poly1305_open_result(key, nonce, sealed.sealed, [], ack)
+    expect opened_empty.ok to be yes
+    expect opened_empty.plaintext to be bytes.from_text("nil aad parity")
+end

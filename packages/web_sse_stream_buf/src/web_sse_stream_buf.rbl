@@ -1,0 +1,1017 @@
+// web_sse_stream_buf - Incremental chunked Server-Sent Events (SSE) parser & serializer.
+//
+// Implements the WHATWG HTML Living Standard (Section 9.2 Server-Sent Events):
+//   - Incremental chunked line parsing across arbitrary split boundaries
+//   - Handles \r\n, \n, and \r line endings including \r | \n split across chunks
+//   - Multi-line data: buffering (strips single leading space after ':')
+//   - event:, id: (persists Last-Event-ID, rejects NUL), retry: (ASCII digits only)
+//   - : comment lines (keepalive heartbeats)
+//   - Last-Event-ID reconnect request builder & exponential backoff delay
+
+module web_sse_stream_buf
+    constant SSE_DIGITS to "0123456789"
+    constant SSE_DEFAULT_RETRY_MS to 3000
+
+    // ---- Internal Helpers ----
+
+    to _sse_is_finite_num(val)
+        if val is yes or val is no then
+            give back no
+        end
+        if not is_number(val) then
+            give back no
+        end
+        if val is not val then
+            give back no
+        end
+        if val - val is not 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _sse_parse_uint(s)
+        if not is_text(s) then
+            give back -1
+        end
+        set _spu_n to length(s)
+        if _spu_n is 0 then
+            give back -1
+        end
+        set _spu_acc to 0
+        set _spu_i to 0
+        while _spu_i < _spu_n
+            set _spu_d to text.index_of(SSE_DIGITS, text.slice(s, _spu_i, 1))
+            if _spu_d is nothing then
+                give back -1
+            end
+            set _spu_acc to (_spu_acc * 10) + _spu_d
+            set _spu_i to _spu_i + 1
+        end
+        give back _spu_acc
+    end
+
+    to _sse_is_valid_parser(p)
+        if not is_record(p) then
+            give back no
+        end
+        set _ivp_ks to keys(p)
+        if not contains(_ivp_ks, "line_buf") then
+            give back no
+        end
+        if not contains(_ivp_ks, "data_buf") then
+            give back no
+        end
+        if not contains(_ivp_ks, "has_data") then
+            give back no
+        end
+        if not contains(_ivp_ks, "event_type") then
+            give back no
+        end
+        if not contains(_ivp_ks, "last_event_id") then
+            give back no
+        end
+        if not contains(_ivp_ks, "retry_ms") then
+            give back no
+        end
+        if not contains(_ivp_ks, "pending_cr") then
+            give back no
+        end
+        if not contains(_ivp_ks, "events_dispatched") then
+            give back no
+        end
+        if not contains(_ivp_ks, "bytes_processed") then
+            give back no
+        end
+        if not contains(_ivp_ks, "comments_seen") then
+            give back no
+        end
+        give back yes
+    end
+
+    // Process a single complete line (without trailing CR/LF) in the SSE state machine
+    to _sse_process_line(p, line)
+        set _spl_data to p.data_buf
+        set _spl_has_data to p.has_data
+        set _spl_ev_type to p.event_type
+        set _spl_last_id to p.last_event_id
+        set _spl_retry to p.retry_ms
+        set _spl_count to p.events_dispatched
+        set _spl_comments to p.comments_seen
+        set _spl_emitted to nothing
+
+        set _spl_n to length(line)
+        if _spl_n is 0 then
+            // Empty line: dispatch event if data buffer is non-empty
+            if _spl_has_data then
+                set _spl_payload to _spl_data
+                set _spl_dn to length(_spl_payload)
+                if _spl_dn > 0 then
+                    if text.slice(_spl_payload, _spl_dn - 1, 1) is "\n" then
+                        set _spl_payload to text.slice(_spl_payload, 0, _spl_dn - 1)
+                    end
+                end
+                set _spl_etype to _spl_ev_type
+                if length(_spl_etype) is 0 then
+                    set _spl_etype to "message"
+                end
+                set _spl_emitted to {
+                    event: _spl_etype,
+                    data: _spl_payload,
+                    id: _spl_last_id,
+                    retry: _spl_retry
+                }
+                set _spl_count to _spl_count + 1
+            end
+            set _spl_data to ""
+            set _spl_has_data to no
+            set _spl_ev_type to ""
+        else
+            if text.slice(line, 0, 1) is ":" then
+                // Comment line (keepalive or annotation)
+                set _spl_comments to _spl_comments + 1
+            else
+                set _spl_colon to text.index_of(line, ":")
+                set _spl_field to line
+                set _spl_val to ""
+                if _spl_colon is not nothing then
+                    set _spl_field to text.slice(line, 0, _spl_colon)
+                    set _spl_rest_len to _spl_n - (_spl_colon + 1)
+                    if _spl_rest_len > 0 then
+                        set _spl_val to text.slice(line, _spl_colon + 1, _spl_rest_len)
+                        if text.slice(_spl_val, 0, 1) is " " then
+                            set _spl_val to text.slice(_spl_val, 1, length(_spl_val) - 1)
+                        end
+                    end
+                end
+
+                if _spl_field is "event" then
+                    set _spl_ev_type to _spl_val
+                else
+                    if _spl_field is "data" then
+                        set _spl_data to _spl_data + _spl_val + "\n"
+                        set _spl_has_data to yes
+                    else
+                        if _spl_field is "id" then
+                            // WHATWG: ignore id if it contains U+0000 NULL
+                            if text.index_of(_spl_val, "\u0000") is nothing then
+                                set _spl_last_id to _spl_val
+                            end
+                        else
+                            if _spl_field is "retry" then
+                                set _spl_parsed_retry to _sse_parse_uint(_spl_val)
+                                if _spl_parsed_retry >= 0 then
+                                    set _spl_retry to _spl_parsed_retry
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        give back {
+            emitted: _spl_emitted,
+            parser: {
+                line_buf: p.line_buf,
+                data_buf: _spl_data,
+                has_data: _spl_has_data,
+                event_type: _spl_ev_type,
+                last_event_id: _spl_last_id,
+                retry_ms: _spl_retry,
+                pending_cr: p.pending_cr,
+                events_dispatched: _spl_count,
+                bytes_processed: p.bytes_processed,
+                comments_seen: _spl_comments,
+                started: p.started
+            }
+        }
+    end
+
+    // ---- Public Parser Construction & Streaming API ----
+
+    to parser_create()
+        give back {
+            ok: yes,
+            parser: {
+                line_buf: "",
+                data_buf: "",
+                has_data: no,
+                event_type: "",
+                last_event_id: "",
+                retry_ms: SSE_DEFAULT_RETRY_MS,
+                pending_cr: no,
+                events_dispatched: 0,
+                bytes_processed: 0,
+                comments_seen: 0,
+                started: no
+            }
+        }
+    end
+
+    to parser_create_with_last_id(last_id, retry_ms)
+        if not is_text(last_id) then
+            give back {ok: no, error: "last_id must be text"}
+        end
+        if not _sse_is_finite_num(retry_ms) or retry_ms < 0 then
+            give back {ok: no, error: "retry_ms must be a non-negative finite number"}
+        end
+        give back {
+            ok: yes,
+            parser: {
+                line_buf: "",
+                data_buf: "",
+                has_data: no,
+                event_type: "",
+                last_event_id: last_id,
+                retry_ms: floor(retry_ms),
+                pending_cr: no,
+                events_dispatched: 0,
+                bytes_processed: 0,
+                comments_seen: 0,
+                started: no
+            }
+        }
+    end
+
+    to parser_feed(p, chunk)
+        if not _sse_is_valid_parser(p) then
+            give back {ok: no, error: "invalid SSE parser"}
+        end
+        if not is_text(chunk) then
+            give back {ok: no, error: "chunk must be text"}
+        end
+        set _pf_cur to p
+        set _pf_work to chunk
+        set _pf_chunk_len to length(_pf_work)
+        // Strip optional UTF-8 BOM at stream start
+        if not _pf_cur.started and _pf_chunk_len >= 1 then
+            if text.slice(_pf_work, 0, 1) is "\uFEFF" then
+                set _pf_work to text.slice(_pf_work, 1, _pf_chunk_len - 1)
+            end
+        end
+
+        set _pf_events to []
+        set _pf_line_buf to _pf_cur.line_buf
+        set _pf_pending_cr to _pf_cur.pending_cr
+        set _pf_bytes to _pf_cur.bytes_processed + _pf_chunk_len
+        set _pf_n to length(_pf_work)
+        set _pf_i to 0
+
+        while _pf_i < _pf_n
+            set _pf_ch to text.slice(_pf_work, _pf_i, 1)
+            if _pf_pending_cr then
+                set _pf_pending_cr to no
+                if _pf_ch is "\n" then
+                    // Complete \r\n sequence split across chunks; \r already flushed the line
+                    set _pf_i to _pf_i + 1
+                else
+                    if _pf_ch is "\r" then
+                        // Consecutive \r -> flush empty line
+                        set _pf_step to _sse_process_line({
+                            line_buf: "",
+                            data_buf: _pf_cur.data_buf,
+                            has_data: _pf_cur.has_data,
+                            event_type: _pf_cur.event_type,
+                            last_event_id: _pf_cur.last_event_id,
+                            retry_ms: _pf_cur.retry_ms,
+                            pending_cr: no,
+                            events_dispatched: _pf_cur.events_dispatched,
+                            bytes_processed: _pf_bytes,
+                            comments_seen: _pf_cur.comments_seen,
+                            started: yes
+                        }, _pf_line_buf)
+                        set _pf_cur to _pf_step.parser
+                        if _pf_step.emitted is not nothing then
+                            append("_pf_events", _pf_step.emitted)
+                        end
+                        set _pf_line_buf to ""
+                        set _pf_pending_cr to yes
+                        set _pf_i to _pf_i + 1
+                    else
+                        set _pf_line_buf to _pf_line_buf + _pf_ch
+                        set _pf_i to _pf_i + 1
+                    end
+                end
+            else
+                if _pf_ch is "\n" then
+                    set _pf_step to _sse_process_line({
+                        line_buf: "",
+                        data_buf: _pf_cur.data_buf,
+                        has_data: _pf_cur.has_data,
+                        event_type: _pf_cur.event_type,
+                        last_event_id: _pf_cur.last_event_id,
+                        retry_ms: _pf_cur.retry_ms,
+                        pending_cr: no,
+                        events_dispatched: _pf_cur.events_dispatched,
+                        bytes_processed: _pf_bytes,
+                        comments_seen: _pf_cur.comments_seen,
+                        started: yes
+                    }, _pf_line_buf)
+                    set _pf_cur to _pf_step.parser
+                    if _pf_step.emitted is not nothing then
+                        append("_pf_events", _pf_step.emitted)
+                    end
+                    set _pf_line_buf to ""
+                    set _pf_i to _pf_i + 1
+                else
+                    if _pf_ch is "\r" then
+                        set _pf_step to _sse_process_line({
+                            line_buf: "",
+                            data_buf: _pf_cur.data_buf,
+                            has_data: _pf_cur.has_data,
+                            event_type: _pf_cur.event_type,
+                            last_event_id: _pf_cur.last_event_id,
+                            retry_ms: _pf_cur.retry_ms,
+                            pending_cr: yes,
+                            events_dispatched: _pf_cur.events_dispatched,
+                            bytes_processed: _pf_bytes,
+                            comments_seen: _pf_cur.comments_seen,
+                            started: yes
+                        }, _pf_line_buf)
+                        set _pf_cur to _pf_step.parser
+                        if _pf_step.emitted is not nothing then
+                            append("_pf_events", _pf_step.emitted)
+                        end
+                        set _pf_line_buf to ""
+                        set _pf_pending_cr to yes
+                        set _pf_i to _pf_i + 1
+                    else
+                        set _pf_line_buf to _pf_line_buf + _pf_ch
+                        set _pf_i to _pf_i + 1
+                    end
+                end
+            end
+        end
+
+        give back {
+            ok: yes,
+            events: _pf_events,
+            parser: {
+                line_buf: _pf_line_buf,
+                data_buf: _pf_cur.data_buf,
+                has_data: _pf_cur.has_data,
+                event_type: _pf_cur.event_type,
+                last_event_id: _pf_cur.last_event_id,
+                retry_ms: _pf_cur.retry_ms,
+                pending_cr: _pf_pending_cr,
+                events_dispatched: _pf_cur.events_dispatched,
+                bytes_processed: _pf_bytes,
+                comments_seen: _pf_cur.comments_seen,
+                started: yes
+            }
+        }
+    end
+
+    // Flush any remaining buffered line/event at EOF
+    to parser_flush(p)
+        if not _sse_is_valid_parser(p) then
+            give back {ok: no, error: "invalid SSE parser"}
+        end
+        set _pfl_cur to p
+        set _pfl_events to []
+        if length(_pfl_cur.line_buf) > 0 then
+            set _pfl_step1 to _sse_process_line(_pfl_cur, _pfl_cur.line_buf)
+            set _pfl_cur to _pfl_step1.parser
+            if _pfl_step1.emitted is not nothing then
+                append("_pfl_events", _pfl_step1.emitted)
+            end
+        end
+        if _pfl_cur.has_data then
+            set _pfl_step2 to _sse_process_line(_pfl_cur, "")
+            set _pfl_cur to _pfl_step2.parser
+            if _pfl_step2.emitted is not nothing then
+                append("_pfl_events", _pfl_step2.emitted)
+            end
+        end
+        give back {
+            ok: yes,
+            events: _pfl_events,
+            parser: {
+                line_buf: "",
+                data_buf: "",
+                has_data: no,
+                event_type: "",
+                last_event_id: _pfl_cur.last_event_id,
+                retry_ms: _pfl_cur.retry_ms,
+                pending_cr: no,
+                events_dispatched: _pfl_cur.events_dispatched,
+                bytes_processed: _pfl_cur.bytes_processed,
+                comments_seen: _pfl_cur.comments_seen,
+                started: yes
+            }
+        }
+    end
+
+    to parser_feed_all(p, chunks)
+        if not _sse_is_valid_parser(p) then
+            give back {ok: no, error: "invalid SSE parser"}
+        end
+        if not is_list(chunks) then
+            give back {ok: no, error: "chunks must be a list of text strings"}
+        end
+        set _pfa_cur to p
+        set _pfa_all to []
+        set _pfa_i to 0
+        while _pfa_i < length(chunks)
+            set _pfa_r to parser_feed(_pfa_cur, chunks[_pfa_i])
+            if not _pfa_r.ok then
+                give back _pfa_r
+            end
+            set _pfa_cur to _pfa_r.parser
+            set _pfa_j to 0
+            while _pfa_j < length(_pfa_r.events)
+                append("_pfa_all", _pfa_r.events[_pfa_j])
+                set _pfa_j to _pfa_j + 1
+            end
+            set _pfa_i to _pfa_i + 1
+        end
+        give back {ok: yes, events: _pfa_all, parser: _pfa_cur}
+    end
+
+    to parse_all(raw_stream)
+        set _pa_init to parser_create()
+        set _pa_feed to parser_feed(_pa_init.parser, raw_stream)
+        if not _pa_feed.ok then
+            give back _pa_feed
+        end
+        give back {ok: yes, events: _pa_feed.events, parser: _pa_feed.parser}
+    end
+
+    to parser_state(p)
+        if not _sse_is_valid_parser(p) then
+            give back {ok: no, error: "invalid SSE parser"}
+        end
+        give back {
+            ok: yes,
+            last_event_id: p.last_event_id,
+            retry_ms: p.retry_ms,
+            events_dispatched: p.events_dispatched,
+            bytes_processed: p.bytes_processed,
+            comments_seen: p.comments_seen,
+            pending_line_len: length(p.line_buf),
+            has_pending_data: p.has_data
+        }
+    end
+
+    // ---- Reconnect & Backoff Helpers ----
+
+    to parser_reconnect_headers(p)
+        if not _sse_is_valid_parser(p) then
+            give back {ok: no, error: "invalid SSE parser"}
+        end
+        set _prh_hdrs to [
+            {name: "Accept", value: "text/event-stream"},
+            {name: "Cache-Control", value: "no-cache"}
+        ]
+        if length(p.last_event_id) > 0 then
+            append("_prh_hdrs", {name: "Last-Event-ID", value: p.last_event_id})
+        end
+        give back {
+            ok: yes,
+            headers: _prh_hdrs,
+            last_event_id: p.last_event_id,
+            retry_ms: p.retry_ms
+        }
+    end
+
+    to build_reconnect_request(url_str, p)
+        if not is_text(url_str) then
+            give back {ok: no, error: "url must be text"}
+        end
+        set _brr_hdrs to parser_reconnect_headers(p)
+        if not _brr_hdrs.ok then
+            give back _brr_hdrs
+        end
+        give back {
+            ok: yes,
+            method: "GET",
+            url: url_str,
+            headers: _brr_hdrs.headers,
+            last_event_id: _brr_hdrs.last_event_id,
+            retry_ms: _brr_hdrs.retry_ms
+        }
+    end
+
+    to backoff_next_delay(base_retry_ms, attempt, max_delay_ms)
+        if not _sse_is_finite_num(base_retry_ms) or not _sse_is_finite_num(attempt) or not _sse_is_finite_num(max_delay_ms) then
+            give back {ok: no, error: "backoff arguments must be finite numbers"}
+        end
+        set _bnd_base to floor(base_retry_ms)
+        set _bnd_att to floor(attempt)
+        set _bnd_max to floor(max_delay_ms)
+        if _bnd_base < 0 or _bnd_att < 0 or _bnd_max < _bnd_base then
+            give back {ok: no, error: "invalid backoff bounds"}
+        end
+        set _bnd_delay to _bnd_base
+        set _bnd_i to 0
+        while _bnd_i < _bnd_att and _bnd_delay < _bnd_max
+            set _bnd_delay to _bnd_delay * 2
+            set _bnd_i to _bnd_i + 1
+        end
+        if _bnd_delay > _bnd_max then
+            set _bnd_delay to _bnd_max
+        end
+        give back {ok: yes, delay_ms: _bnd_delay}
+    end
+
+    // ---- SSE Serializer API ----
+
+    to _sse_split_lines(s)
+        set _ssl_norm to text.replace(s, "\r\n", "\n")
+        set _ssl_norm to text.replace(_ssl_norm, "\r", "\n")
+        give back text.split(_ssl_norm, "\n")
+    end
+
+    to _sse_has_newline(s)
+        if text.index_of(s, "\n") is not nothing then
+            give back yes
+        end
+        if text.index_of(s, "\r") is not nothing then
+            give back yes
+        end
+        give back no
+    end
+
+    // Serialize a single SSE event record:
+    //   {data (required text), event (optional), id (optional), retry (optional)}
+    to serialize_event(ev)
+        if not is_record(ev) then
+            give back {ok: no, error: "event must be a record"}
+        end
+        set _se_ks to keys(ev)
+        if not contains(_se_ks, "data") then
+            give back {ok: no, error: "event record must contain 'data'"}
+        end
+        if not is_text(ev.data) then
+            give back {ok: no, error: "event data must be text"}
+        end
+
+        set _se_out to ""
+        if contains(_se_ks, "id") then
+            if is_text(ev.id) then
+                if _sse_has_newline(ev.id) then
+                    give back {ok: no, error: "event id cannot contain CR or LF"}
+                end
+                if length(ev.id) > 0 then
+                    set _se_out to _se_out + "id: " + ev.id + "\n"
+                end
+            end
+        end
+
+        if contains(_se_ks, "event") then
+            if is_text(ev.event) then
+                if _sse_has_newline(ev.event) then
+                    give back {ok: no, error: "event type cannot contain CR or LF"}
+                end
+                if length(ev.event) > 0 and ev.event is not "message" then
+                    set _se_out to _se_out + "event: " + ev.event + "\n"
+                end
+            end
+        end
+
+        if contains(_se_ks, "retry") then
+            if _sse_is_finite_num(ev.retry) then
+                if ev.retry >= 0 then
+                    set _se_out to _se_out + "retry: " + to_text(floor(ev.retry)) + "\n"
+                end
+            end
+        end
+
+        set _se_lines to _sse_split_lines(ev.data)
+        set _se_i to 0
+        while _se_i < length(_se_lines)
+            set _se_out to _se_out + "data: " + _se_lines[_se_i] + "\n"
+            set _se_i to _se_i + 1
+        end
+        set _se_out to _se_out + "\n"
+        give back {ok: yes, text: _se_out}
+    end
+
+    to serialize_comment(comment_text)
+        if not is_text(comment_text) then
+            give back {ok: no, error: "comment must be text"}
+        end
+        set _sc_lines to _sse_split_lines(comment_text)
+        set _sc_out to ""
+        set _sc_i to 0
+        while _sc_i < length(_sc_lines)
+            set _sc_out to _sc_out + ": " + _sc_lines[_sc_i] + "\n"
+            set _sc_i to _sc_i + 1
+        end
+        give back {ok: yes, text: _sc_out}
+    end
+
+    to serialize_retry(retry_ms)
+        if not _sse_is_finite_num(retry_ms) or retry_ms < 0 then
+            give back {ok: no, error: "retry_ms must be a non-negative finite number"}
+        end
+        give back {ok: yes, text: "retry: " + to_text(floor(retry_ms)) + "\n\n"}
+    end
+
+    to serialize_batch(events)
+        if not is_list(events) then
+            give back {ok: no, error: "events must be a list"}
+        end
+        set _sb_out to ""
+        set _sb_i to 0
+        while _sb_i < length(events)
+            set _sb_r to serialize_event(events[_sb_i])
+            if not _sb_r.ok then
+                give back _sb_r
+            end
+            set _sb_out to _sb_out + _sb_r.text
+            set _sb_i to _sb_i + 1
+        end
+        give back {ok: yes, text: _sb_out}
+    end
+
+    // Filter parsed events by event type
+    to filter_events_by_type(events, event_type)
+        if not is_list(events) or not is_text(event_type) then
+            give back {ok: no, error: "events must be a list and event_type must be text"}
+        end
+        set _feb_out to []
+        set _feb_i to 0
+        while _feb_i < length(events)
+            if events[_feb_i].event is event_type then
+                append("_feb_out", events[_feb_i])
+            end
+            set _feb_i to _feb_i + 1
+        end
+        give back {ok: yes, events: _feb_out, count: length(_feb_out)}
+    end
+
+    // ---- Server-Side Last-Event-ID Replay Buffer & Stream Utilities ----
+
+    to _sse_is_valid_history(h)
+        if not is_record(h) then
+            give back no
+        end
+        set _ivh_ks to keys(h)
+        if not contains(_ivh_ks, "capacity") then
+            give back no
+        end
+        if not contains(_ivh_ks, "events") then
+            give back no
+        end
+        if not contains(_ivh_ks, "evicted_count") then
+            give back no
+        end
+        if not is_list(h.events) then
+            give back no
+        end
+        give back yes
+    end
+
+    to history_create(capacity)
+        if not _sse_is_finite_num(capacity) or capacity < 1 then
+            give back {ok: no, error: "capacity must be a positive integer"}
+        end
+        give back {
+            ok: yes,
+            history: {
+                capacity: floor(capacity),
+                events: [],
+                evicted_count: 0
+            }
+        }
+    end
+
+    to history_push(h, ev)
+        if not _sse_is_valid_history(h) then
+            give back {ok: no, error: "invalid SSE history buffer"}
+        end
+        if not is_record(ev) then
+            give back {ok: no, error: "event must be a record"}
+        end
+        set _hp_ks to keys(ev)
+        if not contains(_hp_ks, "data") then
+            give back {ok: no, error: "event must have text 'data'"}
+        end
+        if not is_text(ev.data) then
+            give back {ok: no, error: "event must have text 'data'"}
+        end
+        set _hp_id to ""
+        if contains(_hp_ks, "id") then
+            if is_text(ev.id) then
+                set _hp_id to ev.id
+            end
+        end
+        set _hp_type to "message"
+        if contains(_hp_ks, "event") then
+            if is_text(ev.event) then
+                if length(ev.event) > 0 then
+                    set _hp_type to ev.event
+                end
+            end
+        end
+        set _hp_norm to {event: _hp_type, data: ev.data, id: _hp_id}
+        set _hp_list to h.events
+        append("_hp_list", _hp_norm)
+        set _hp_evicted to h.evicted_count
+        if length(_hp_list) > h.capacity then
+            set _hp_trimmed to []
+            set _hp_i to length(_hp_list) - h.capacity
+            while _hp_i < length(_hp_list)
+                append("_hp_trimmed", _hp_list[_hp_i])
+                set _hp_i to _hp_i + 1
+            end
+            set _hp_evicted to _hp_evicted + (length(_hp_list) - h.capacity)
+            set _hp_list to _hp_trimmed
+        end
+        give back {
+            ok: yes,
+            history: {
+                capacity: h.capacity,
+                events: _hp_list,
+                evicted_count: _hp_evicted
+            }
+        }
+    end
+
+    // Replay all events strictly after `last_event_id`.
+    // If `last_event_id` is empty, replays all buffered events.
+    // If `last_event_id` is non-empty and not found, sets `gap_detected: yes`.
+    to history_replay_since(h, last_event_id)
+        if not _sse_is_valid_history(h) then
+            give back {ok: no, error: "invalid SSE history buffer"}
+        end
+        if not is_text(last_event_id) then
+            give back {ok: no, error: "last_event_id must be text"}
+        end
+        if length(last_event_id) is 0 then
+            give back {
+                ok: yes,
+                found: yes,
+                gap_detected: h.evicted_count > 0,
+                events: h.events
+            }
+        end
+        set _hrs_idx to -1
+        set _hrs_i to length(h.events) - 1
+        while _hrs_i >= 0 and _hrs_idx < 0
+            if h.events[_hrs_i].id is last_event_id then
+                set _hrs_idx to _hrs_i
+            end
+            set _hrs_i to _hrs_i - 1
+        end
+        if _hrs_idx < 0 then
+            give back {
+                ok: yes,
+                found: no,
+                gap_detected: yes,
+                events: []
+            }
+        end
+        set _hrs_out to []
+        set _hrs_j to _hrs_idx + 1
+        while _hrs_j < length(h.events)
+            append("_hrs_out", h.events[_hrs_j])
+            set _hrs_j to _hrs_j + 1
+        end
+        give back {
+            ok: yes,
+            found: yes,
+            gap_detected: no,
+            events: _hrs_out
+        }
+    end
+
+    to format_sse_response_headers(cors_origin)
+        set _fsr_hdrs to [
+            {name: "Content-Type", value: "text/event-stream; charset=utf-8"},
+            {name: "Cache-Control", value: "no-cache, no-transform"},
+            {name: "Connection", value: "keep-alive"},
+            {name: "X-Accel-Buffering", value: "no"}
+        ]
+        if is_text(cors_origin) then
+            if length(text.trim(cors_origin)) > 0 then
+                append("_fsr_hdrs", {name: "Access-Control-Allow-Origin", value: text.trim(cors_origin)})
+            end
+        end
+        give back {ok: yes, status: 200, headers: _fsr_hdrs}
+    end
+
+    to chunk_encode_sse(sse_text, max_chunk_size)
+        if not is_text(sse_text) then
+            give back {ok: no, error: "sse_text must be text"}
+        end
+        if not _sse_is_finite_num(max_chunk_size) or max_chunk_size < 1 then
+            give back {ok: no, error: "max_chunk_size must be a positive integer"}
+        end
+        set _ces_sz to floor(max_chunk_size)
+        set _ces_n to length(sse_text)
+        set _ces_chunks to []
+        set _ces_pos to 0
+        while _ces_pos < _ces_n
+            set _ces_take to _ces_sz
+            if (_ces_pos + _ces_take) > _ces_n then
+                set _ces_take to _ces_n - _ces_pos
+            end
+            append("_ces_chunks", text.slice(sse_text, _ces_pos, _ces_take))
+            set _ces_pos to _ces_pos + _ces_take
+        end
+        give back {ok: yes, chunks: _ces_chunks, count: length(_ces_chunks)}
+    end
+
+    to stream_stats_summary(events)
+        if not is_list(events) then
+            give back {ok: no, error: "events must be a list"}
+        end
+        set _sss_types to []
+        set _sss_counts to []
+        set _sss_data_bytes to 0
+        set _sss_last_id to ""
+        set _sss_i to 0
+        while _sss_i < length(events)
+            set _sss_ev to events[_sss_i]
+            set _sss_data_bytes to _sss_data_bytes + length(_sss_ev.data)
+            if length(_sss_ev.id) > 0 then
+                set _sss_last_id to _sss_ev.id
+            end
+            set _sss_t to _sss_ev.event
+            set _sss_found to -1
+            set _sss_j to 0
+            while _sss_j < length(_sss_types) and _sss_found < 0
+                if _sss_types[_sss_j] is _sss_t then
+                    set _sss_found to _sss_j
+                end
+                set _sss_j to _sss_j + 1
+            end
+            if _sss_found < 0 then
+                append("_sss_types", _sss_t)
+                append("_sss_counts", 1)
+            else
+                set _sss_new_counts to []
+                set _sss_k to 0
+                while _sss_k < length(_sss_counts)
+                    if _sss_k is _sss_found then
+                        append("_sss_new_counts", _sss_counts[_sss_k] + 1)
+                    else
+                        append("_sss_new_counts", _sss_counts[_sss_k])
+                    end
+                    set _sss_k to _sss_k + 1
+                end
+                set _sss_counts to _sss_new_counts
+            end
+            set _sss_i to _sss_i + 1
+        end
+        set _sss_by_type to []
+        set _sss_m to 0
+        while _sss_m < length(_sss_types)
+            append("_sss_by_type", {event: _sss_types[_sss_m], count: _sss_counts[_sss_m]})
+            set _sss_m to _sss_m + 1
+        end
+        give back {
+            ok: yes,
+            total_events: length(events),
+            total_data_bytes: _sss_data_bytes,
+            last_event_id: _sss_last_id,
+            by_type: _sss_by_type
+        }
+    end
+
+    to serialize_keep_alive(label, timestamp_ms)
+        set _ska_lbl to "keep-alive"
+        if is_text(label) then
+            set _ska_t to text.trim(label)
+            if length(_ska_t) > 0 then
+                set _ska_lbl to _ska_t
+            end
+        end
+        set _ska_ts to ""
+        if _sse_is_finite_num(timestamp_ms) then
+            set _ska_ts to " " + to_text(floor(timestamp_ms))
+        end
+        give back serialize_comment(_ska_lbl + _ska_ts)
+    end
+
+    to split_sse_frames(raw_stream)
+        if not is_text(raw_stream) then
+            give back {ok: no, error: "raw_stream must be text"}
+        end
+        set _ssf_norm to text.replace(raw_stream, "\r\n", "\n")
+        set _ssf_norm to text.replace(_ssf_norm, "\r", "\n")
+        set _ssf_parts to text.split(_ssf_norm, "\n\n")
+        set _ssf_frames to []
+        set _ssf_i to 0
+        while _ssf_i < length(_ssf_parts)
+            set _ssf_p to _ssf_parts[_ssf_i]
+            if length(text.trim(_ssf_p)) > 0 then
+                append("_ssf_frames", _ssf_p + "\n\n")
+            end
+            set _ssf_i to _ssf_i + 1
+        end
+        give back {ok: yes, frames: _ssf_frames, count: length(_ssf_frames)}
+    end
+
+    to filter_events_since_id(events, last_id)
+        if not is_list(events) then
+            give back {ok: no, error: "events must be a list"}
+        end
+        if not is_text(last_id) or length(last_id) is 0 then
+            give back {ok: yes, found: no, events: events}
+        end
+        set _fesi_idx to -1
+        set _fesi_i to 0
+        while _fesi_i < length(events)
+            if events[_fesi_i].id is last_id then
+                set _fesi_idx to _fesi_i
+            end
+            set _fesi_i to _fesi_i + 1
+        end
+        if _fesi_idx < 0 then
+            give back {ok: yes, found: no, events: []}
+        end
+        set _fesi_out to []
+        set _fesi_j to _fesi_idx + 1
+        while _fesi_j < length(events)
+            append("_fesi_out", events[_fesi_j])
+            set _fesi_j to _fesi_j + 1
+        end
+        give back {ok: yes, found: yes, events: _fesi_out}
+    end
+
+    to estimate_stream_bandwidth(events, elapsed_ms)
+        if not is_list(events) then
+            give back {ok: no, error: "events must be a list"}
+        end
+        if not _sse_is_finite_num(elapsed_ms) or elapsed_ms <= 0 then
+            give back {ok: no, error: "elapsed_ms must be positive"}
+        end
+        set _esb_bytes to 0
+        set _esb_i to 0
+        while _esb_i < length(events)
+            set _esb_ser to serialize_event(events[_esb_i])
+            if _esb_ser.ok then
+                set _esb_bytes to _esb_bytes + length(_esb_ser.text)
+            end
+            set _esb_i to _esb_i + 1
+        end
+        set _esb_sec to elapsed_ms / 1000.0
+        give back {
+            ok: yes,
+            total_bytes: _esb_bytes,
+            event_count: length(events),
+            bytes_per_sec: _esb_bytes / _esb_sec,
+            events_per_sec: length(events) / _esb_sec
+        }
+    end
+
+    to paginate_history(h, offset, limit)
+        if not _sse_is_valid_history(h) then
+            give back {ok: no, error: "invalid history buffer"}
+        end
+        if not _sse_is_finite_num(offset) or offset < 0 then
+            give back {ok: no, error: "offset must be non-negative"}
+        end
+        if not _sse_is_finite_num(limit) or limit < 0 then
+            give back {ok: no, error: "limit must be non-negative"}
+        end
+        set _ph_start to floor(offset)
+        set _ph_lim to floor(limit)
+        set _ph_n to length(h.events)
+        set _ph_out to []
+        set _ph_i to _ph_start
+        while _ph_i < _ph_n and length(_ph_out) < _ph_lim
+            append("_ph_out", h.events[_ph_i])
+            set _ph_i to _ph_i + 1
+        end
+        give back {
+            ok: yes,
+            events: _ph_out,
+            total: _ph_n,
+            has_more: (_ph_start + length(_ph_out)) < _ph_n
+        }
+    end
+
+    to format_sse_error_event(code, message, retry_ms)
+        set _fsee_payload to "code=" + to_text(code) + "; message=" + to_text(message)
+        set _fsee_ev to {event: "error", data: _fsee_payload}
+        if retry_ms is not nothing then
+            if _sse_is_finite_num(retry_ms) and retry_ms >= 0 then
+                set _fsee_ev to {event: "error", data: _fsee_payload, retry: floor(retry_ms)}
+            end
+        end
+        give back serialize_event(_fsee_ev)
+    end
+
+    to build_heartbeat_batch(count, label, start_ms, interval_ms)
+        if not _sse_is_finite_num(count) or count < 0 then
+            give back {ok: no, error: "count must be non-negative"}
+        end
+        set _bhb_n to floor(count)
+        set _bhb_out to ""
+        set _bhb_i to 0
+        while _bhb_i < _bhb_n
+            set _bhb_ts to start_ms + (_bhb_i * interval_ms)
+            set _bhb_ka to serialize_keep_alive(label, _bhb_ts)
+            if _bhb_ka.ok then
+                set _bhb_out to _bhb_out + _bhb_ka.text
+            end
+            set _bhb_i to _bhb_i + 1
+        end
+        give back {ok: yes, text: _bhb_out, count: _bhb_n}
+    end
+end

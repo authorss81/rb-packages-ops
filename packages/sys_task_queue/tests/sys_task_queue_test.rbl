@@ -1,0 +1,251 @@
+// Comprehensive test suite for sys_task_queue
+
+test "Priority scheduling dequeues highest priority job first"
+    import sys_task_queue as tq
+    set q to tq.create_queue("emails", 5000, 1000, 30000, 3)
+    set q to tq.enqueue(q, "low", "a", 100, {priority: 1}).queue
+    set q to tq.enqueue(q, "high", "b", 100, {priority: 10}).queue
+    set q to tq.enqueue(q, "mid", "c", 100, {priority: 5}).queue
+
+    set d1 to tq.dequeue(q, "w1", 200, nothing)
+    expect d1.ok to be yes
+    expect d1.job.task_type to be "high"
+    set d2 to tq.dequeue(d1.queue, "w1", 200, nothing)
+    expect d2.job.task_type to be "mid"
+    set d3 to tq.dequeue(d2.queue, "w1", 200, nothing)
+    expect d3.job.task_type to be "low"
+end
+
+test "Delayed visibility hides jobs until visible_at"
+    import sys_task_queue as tq
+    set q to tq.create_queue("jobs", 5000, 1000, 30000, 3)
+    set q to tq.enqueue(q, "later", "x", 1000, {delay_ms: 5000}).queue
+
+    expect tq.dequeue(q, "w1", 3000, nothing).ok to be no
+    set d to tq.dequeue(q, "w1", 6000, nothing)
+    expect d.ok to be yes
+    expect d.job.task_type to be "later"
+end
+
+test "ack completes job and increments worker acked stats"
+    import sys_task_queue as tq
+    set q to tq.create_queue("jobs", 5000, 1000, 30000, 3)
+    set q to tq.enqueue(q, "resize", "img1", 0, nothing).queue
+    set d to tq.dequeue(q, "w1", 100, nothing)
+    set q to d.queue
+    set a to tq.ack(q, d.job.id, "w1", d.job.lease_token)
+    expect a.ok to be yes
+    set q to a.queue
+    expect length(q.jobs) to be 0
+    expect q.completed_count to be 1
+    expect q.workers[0].acked to be 1
+end
+
+test "ack rejects wrong worker or stale lease token"
+    import sys_task_queue as tq
+    set q to tq.create_queue("jobs", 5000, 1000, 30000, 3)
+    set q to tq.enqueue(q, "t", "p", 0, nothing).queue
+    set d to tq.dequeue(q, "w1", 100, nothing)
+    set q to d.queue
+    expect tq.ack(q, d.job.id, "w2", d.job.lease_token).ok to be no
+    expect tq.ack(q, d.job.id, "w1", 999).ok to be no
+end
+
+test "nack applies exponential backoff retry and eventually moves to DLQ"
+    import sys_task_queue as tq
+    set q to tq.create_queue("retry", 5000, 1000, 10000, 3)
+    set q to tq.enqueue(q, "webhook", "u1", 0, nothing).queue
+
+    // Attempt 1 -> nack -> delay 1000ms (visible_at = 1100)
+    set d1 to tq.dequeue(q, "w1", 100, nothing)
+    set n1 to tq.nack(d1.queue, d1.job.id, "w1", d1.job.lease_token, 100, "timeout")
+    expect n1.ok to be yes
+    expect n1.dead_lettered to be no
+    expect n1.retry_at to be 1100
+
+    // Attempt 2 -> nack -> delay 2000ms (visible_at = 3100)
+    set d2 to tq.dequeue(n1.queue, "w1", 1100, nothing)
+    set n2 to tq.nack(d2.queue, d2.job.id, "w1", d2.job.lease_token, 1100, "502")
+    expect n2.dead_lettered to be no
+    expect n2.retry_at to be 3100
+
+    // Attempt 3 -> nack -> max_attempts=3 -> DLQ
+    set d3 to tq.dequeue(n2.queue, "w1", 3100, nothing)
+    set n3 to tq.nack(d3.queue, d3.job.id, "w1", d3.job.lease_token, 3100, "503")
+    expect n3.dead_lettered to be yes
+    expect length(n3.queue.jobs) to be 0
+    expect length(n3.queue.dlq) to be 1
+    expect n3.queue.dlq[0].last_error to be "503"
+end
+
+test "extend_lease prolongs lease_expires_at"
+    import sys_task_queue as tq
+    set q to tq.create_queue("long", 1000, 500, 5000, 3)
+    set q to tq.enqueue(q, "video", "v1", 0, nothing).queue
+    set d to tq.dequeue(q, "w1", 100, 1000)
+    set ex to tq.extend_lease(d.queue, d.job.id, "w1", d.job.lease_token, 500, 2000)
+    expect ex.ok to be yes
+    expect ex.job.lease_expires_at to be 2500
+end
+
+test "reclaim_expired returns timed-out leased jobs to ready"
+    import sys_task_queue as tq
+    set q to tq.create_queue("exp", 1000, 500, 5000, 3)
+    set q to tq.enqueue(q, "t1", "a", 0, nothing).queue
+    set d to tq.dequeue(q, "w1", 100, 1000)
+    set rec to tq.reclaim_expired(d.queue, 1100)
+    expect rec.reclaimed_count to be 1
+    set d2 to tq.dequeue(rec.queue, "w2", 1100, 1000)
+    expect d2.ok to be yes
+    expect d2.job.lease_token to be 2
+end
+
+test "reclaim_expired moves job to DLQ if already at max_attempts"
+    import sys_task_queue as tq
+    set q to tq.create_queue("expdlq", 1000, 500, 5000, 1)
+    set q to tq.enqueue(q, "t1", "a", 0, nothing).queue
+    set d to tq.dequeue(q, "w1", 100, 1000)
+    set rec to tq.reclaim_expired(d.queue, 2000)
+    expect rec.reclaimed_count to be 1
+    expect length(rec.queue.jobs) to be 0
+    expect length(rec.queue.dlq) to be 1
+end
+
+test "requeue_dlq moves dead-lettered job back to ready with reset attempts"
+    import sys_task_queue as tq
+    set q to tq.create_queue("rq", 1000, 500, 5000, 1)
+    set q to tq.enqueue(q, "t1", "a", 0, nothing).queue
+    set d to tq.dequeue(q, "w1", 100, 1000)
+    set q to tq.nack(d.queue, d.job.id, "w1", d.job.lease_token, 200, "err").queue
+    expect length(q.dlq) to be 1
+
+    set rq to tq.requeue_dlq(q, "job-1", 500)
+    expect rq.ok to be yes
+    expect length(rq.queue.dlq) to be 0
+    expect length(rq.queue.jobs) to be 1
+    expect rq.queue.jobs[0].attempts to be 0
+end
+
+test "queue_stats reports ready, delayed, leased, dlq, and completed counts"
+    import sys_task_queue as tq
+    set q to tq.create_queue("st", 1000, 500, 5000, 3)
+    set q to tq.enqueue(q, "a", "1", 0, nothing).queue
+    set q to tq.enqueue(q, "b", "2", 0, {delay_ms: 5000}).queue
+    set d to tq.dequeue(q, "w1", 100, 1000)
+    set st to tq.queue_stats(d.queue, 100)
+    expect st.ready to be 0
+    expect st.delayed to be 1
+    expect st.leased to be 1
+end
+
+test "Empty queue dequeue returns ok no"
+    import sys_task_queue as tq
+    set q to tq.create_queue("empty", 1000, 500, 5000, 3)
+    expect tq.dequeue(q, "w1", 0, nothing).ok to be no
+end
+
+test "Exponential retry delay caps at max_retry_ms"
+    import sys_task_queue as tq
+    set q to tq.create_queue("cap", 1000, 1000, 3000, 10)
+    set q to tq.enqueue(q, "t", "p", 0, nothing).queue
+    set d1 to tq.dequeue(q, "w1", 0, nothing)
+    set q to tq.nack(d1.queue, d1.job.id, "w1", d1.job.lease_token, 0, "e").queue
+    set d2 to tq.dequeue(q, "w1", 2000, nothing)
+    set q to tq.nack(d2.queue, d2.job.id, "w1", d2.job.lease_token, 2000, "e").queue
+    set d3 to tq.dequeue(q, "w1", 5000, nothing)
+    set n3 to tq.nack(d3.queue, d3.job.id, "w1", d3.job.lease_token, 5000, "e")
+    // 1000 * 2^2 = 4000, capped at 3000 -> 5000 + 3000 = 8000
+    expect n3.retry_at to be 8000
+end
+
+test "enqueue_unique deduplicates active jobs with matching dedup_key"
+    import sys_task_queue as tq
+    set q to tq.create_queue("uniq", 5000, 1000, 10000, 3)
+    set r1 to tq.enqueue_unique(q, "order-42", "bill", "p1", 100, nothing)
+    expect r1.deduplicated to be no
+    set r2 to tq.enqueue_unique(r1.queue, "order-42", "bill", "p1", 200, nothing)
+    expect r2.deduplicated to be yes
+    expect length(r2.queue.jobs) to be 1
+end
+
+test "dequeue_with_limit enforces per-task-type concurrency cap"
+    import sys_task_queue as tq
+    set q to tq.create_queue("lim", 5000, 1000, 10000, 3)
+    set q to tq.enqueue(q, "ocr", "f1", 0, nothing).queue
+    set q to tq.enqueue(q, "ocr", "f2", 0, nothing).queue
+
+    set d1 to tq.dequeue_with_limit(q, "w1", 10, nothing, "ocr", 1)
+    expect d1.ok to be yes
+    set d2 to tq.dequeue_with_limit(d1.queue, "w2", 20, nothing, "ocr", 1)
+    expect d2.ok to be no
+end
+
+test "DAG dependency gate blocks child until all parents complete"
+    import sys_task_queue as tq
+    set dag to tq.create_dag()
+    set dag to tq.add_dependency(dag, "job-3", "job-1")
+    set dag to tq.add_dependency(dag, "job-3", "job-2")
+    expect tq.is_job_unblocked(dag, "job-3") to be no
+    set dag to tq.mark_parent_completed(dag, "job-1")
+    expect tq.is_job_unblocked(dag, "job-3") to be no
+    set dag to tq.mark_parent_completed(dag, "job-2")
+    expect tq.is_job_unblocked(dag, "job-3") to be yes
+end
+
+test "export_snapshot, restore_snapshot, and purge_dlq work cleanly"
+    import sys_task_queue as tq
+    set q to tq.create_queue("snap", 5000, 1000, 10000, 1)
+    set q to tq.enqueue(q, "t", "p", 0, nothing).queue
+    set d to tq.dequeue(q, "w1", 0, nothing)
+    set q to tq.nack(d.queue, d.job.id, "w1", d.job.lease_token, 10, "boom").queue
+
+    set s to tq.export_snapshot(q)
+    set res to tq.restore_snapshot(s)
+    expect res.ok to be yes
+    expect length(res.queue.dlq) to be 1
+    set pq to tq.purge_dlq(res.queue)
+    expect pq.purged to be 1
+    expect length(pq.queue.dlq) to be 0
+end
+
+test "get_job, cancel_job, extend_lease, reclaim_expired_leases, and requeue_dlq"
+    import sys_task_queue as tq
+    set q to tq.create_queue("ops", 1000, 500, 5000, 2)
+    set e1 to tq.enqueue(q, "email", "u1", 0, nothing)
+    set e2 to tq.enqueue(e1.queue, "email", "u2", 0, nothing)
+    set q to e2.queue
+
+    expect tq.get_job(q, e1.job.id).payload to be "u1"
+    expect length(tq.jobs_by_type(q, "email")) to be 2
+
+    set c1 to tq.cancel_job(q, e2.job.id)
+    expect c1.ok to be yes
+    set q to c1.queue
+    expect length(q.jobs) to be 1
+
+    set d to tq.dequeue(q, "w1", 100, nothing)
+    set q to d.queue
+    set ext to tq.extend_lease(q, d.job.id, "w1", d.job.lease_token, 500, 2000)
+    expect ext.ok to be yes
+    set q to ext.queue
+
+    set sum to tq.queue_depth_summary(q, 500)
+    expect sum.leased to be 1
+    expect sum.ready to be 0
+
+    // Expire at 4000 (past 1100 + 2000 = 3100)
+    set rec to tq.reclaim_expired_leases(q, 4000)
+    expect rec.reclaimed to be 1
+    set q to rec.queue
+    expect length(tq.jobs_by_status(q, "ready")) to be 1
+
+    // Exhaust attempts to DLQ then requeue
+    set d2 to tq.dequeue(q, "w1", 4000, nothing)
+    set q to tq.nack(d2.queue, d2.job.id, "w1", d2.job.lease_token, 4100, "fail").queue
+    expect length(q.dlq) to be 1
+    expect tq.get_dlq_job(q, d2.job.id).id to be d2.job.id
+    set rq to tq.requeue_dlq_job(q, d2.job.id, 4200)
+    expect rq.ok to be yes
+    expect length(rq.queue.dlq) to be 0
+    expect length(rq.queue.jobs) to be 1
+end

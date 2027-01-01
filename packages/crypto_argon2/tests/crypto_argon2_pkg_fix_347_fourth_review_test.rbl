@@ -1,0 +1,198 @@
+// Fourth-review hardening coverage for pkg-fix-347:
+// - Production profile and source path strictly pin Argon2id in both hash and
+//   verify, rejecting Argon2d/Argon2i from production entry points.
+// - Bridge trust is no longer a bare public identity string: the facade
+//   requires a structured attestation and routes opens through the dedicated
+//   fd-anchored entry point; the shipped production bridge reports no
+//   capability and therefore fails closed for all native access.
+// - Native hex export retains caller ownership via copy-semantics
+//   ASN1_STRING_set, so all hostile set/probe throw scenarios balance their
+//   allocations with zero leaks and zero double frees.
+// - Native transport byte equality has no per-byte data-dependent branch.
+
+test "production hash and verify strictly pin argon2id without legacy fallthrough"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    set profile to F.argon2_security_profile()
+    expect profile.production_profile.type to be "argon2id"
+    expect profile.production_profile.type_strict to be yes
+    expect profile.production_profile.allowed_types to be ["argon2id"]
+    expect profile.production_profile.legacy_variants_allowed to be no
+    expect profile.production_profile.legacy_variant_namespace to be "crypto_argon2_non_production"
+    set requirement to F.argon2_hardened_backend_requirement()
+    expect requirement.production_type to be "argon2id"
+    expect requirement.production_type_strict to be yes
+    expect requirement.production_allowed_types to be ["argon2id"]
+    expect requirement.production_legacy_variants_allowed to be no
+    expect requirement.production_legacy_variant_namespace to be "crypto_argon2_non_production"
+    expect requirement.bridge_attestation_contract to be "crypto_argon2_ffi_bridge:attestation:v6:fd-anchored"
+    expect requirement.bridge_binding_is_security_boundary to be no
+
+    // Production named entry points remain fail-closed before native work.
+    set raised to 0
+    try
+        set ignored to F.argon2_production_hash("password", "saltsalt", "argon2id", 19456, 2, 1, 32, nothing, nothing, "raw")
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_argon2: non_production:") to be yes
+        set raised to raised + 1
+    end
+    expect raised to be 1
+    set raised to 0
+    try
+        set ignored to F.argon2_production_verify("password", "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$+oMPEIU1KxM8sbBZuz4VsA", nothing, nothing, nothing, nothing, nothing, nothing, "argon2i", nothing)
+    catch error of Runtime problem
+        expect contains(problem.message, "crypto_argon2: non_production:") to be yes
+        set raised to raised + 1
+    end
+    expect raised to be 1
+end
+
+test "bridge attestation and fd-anchored capability gate fail closed without identity-only trust"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    import crypto_argon2_ffi_bridge to B
+    import crypto_argon2_production_bridge to P
+    import crypto_argon2_non_production to A
+    import files
+
+    set facade_source to files.read("src/crypto_argon2.rbl")
+    set bridge_source to files.read("src/crypto_argon2_ffi_bridge.rbl")
+    set module_bridge_source to files.read("modules/crypto_argon2_ffi_bridge.rbl")
+    expect module_bridge_source to be bridge_source
+    set requirement to F.argon2_hardened_backend_requirement()
+    expect requirement.bridge_binding_is_security_boundary to be no
+
+    // Deployed production bridge runtime behavior: identity isn't enough; its
+    // structured attestation refuses capability and both open entry points
+    // fail closed.
+    set prod_att to P.bridge_attestation()
+    expect P.bridge_identity() to be "crypto_argon2_ffi_bridge:production:v5:host-native"
+    expect prod_att.ok to be no
+    expect prod_att.contract to be "crypto_argon2_ffi_bridge:attestation:v6:fd-anchored"
+    expect prod_att.identity to be "crypto_argon2_ffi_bridge:production:v5:host-native"
+    expect prod_att.binding_kind to be "host-provided-fd-anchored-capability-required"
+    expect prod_att.pathname_open_allowed to be no
+    expect prod_att.fd_anchored_loader to be no
+    expect prod_att.audited_fd_anchored_loader to be no
+    expect prod_att.production_native_invocation to be no
+    expect P.loader_path_anchored() to be no
+    expect P.probe_authorized({}) to be no
+    set prod_fd_res to P.fd_anchored_open("/usr/lib/x86_64-linux-gnu/libargon2.so.1", "crypto_argon2_ffi_bridge:production:v5:host-native")
+    expect prod_fd_res.ok to be no
+    expect prod_fd_res.lib to be nothing
+    expect contains(prod_fd_res.reason, "pathname open is disabled") to be yes
+    set pathname_rejected to 0
+    try
+        set ignored to P.open("/usr/lib/x86_64-linux-gnu/libargon2.so.1")
+    catch error of Runtime problem
+        expect contains(problem.message, "pathname ffi.open is disabled") to be yes
+        set pathname_rejected to pathname_rejected + 1
+    end
+    expect pathname_rejected to be 1
+
+    set cap to A.argon2_non_production_opt_in("non-production-test-vector-only")
+    set candidate to "/usr/lib/x86_64-linux-gnu/libargon2.so.1"
+    set kat_encoded to "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$+oMPEIU1KxM8sbBZuz4VsA"
+    try
+        set selected to B.test_set_scenario("kat")
+        expect selected to be yes
+        set default_att to B.bridge_attestation()
+        expect default_att.ok to be yes
+        expect default_att.contract to be "crypto_argon2_ffi_bridge:attestation:v6:fd-anchored"
+        expect default_att.identity to be "crypto_argon2_ffi_bridge:production:v5:host-native"
+        expect default_att.binding_kind to be "host-provided-fd-anchored-capability-required"
+        expect default_att.pathname_open_allowed to be no
+
+        // Identity string still matches, but structured attestation refuses
+        // capability: all path/probe/open operations must fail closed.
+        for each bad_att in [
+            {ok: no, contract: "crypto_argon2_ffi_bridge:attestation:v6:fd-anchored", identity: "crypto_argon2_ffi_bridge:production:v5:host-native", binding_kind: "host-provided-fd-anchored-capability-required", pathname_open_allowed: no},
+            {ok: yes, contract: "wrong-contract", identity: "crypto_argon2_ffi_bridge:production:v5:host-native", binding_kind: "host-provided-fd-anchored-capability-required", pathname_open_allowed: no},
+            {ok: yes, contract: "crypto_argon2_ffi_bridge:attestation:v6:fd-anchored", identity: "wrong-identity", binding_kind: "host-provided-fd-anchored-capability-required", pathname_open_allowed: no},
+            {ok: yes, contract: "crypto_argon2_ffi_bridge:attestation:v6:fd-anchored", identity: "crypto_argon2_ffi_bridge:production:v5:host-native", binding_kind: "wrong-binding", pathname_open_allowed: no},
+            {ok: yes, contract: "crypto_argon2_ffi_bridge:attestation:v6:fd-anchored", identity: "crypto_argon2_ffi_bridge:production:v5:host-native", binding_kind: "host-provided-fd-anchored-capability-required", pathname_open_allowed: yes},
+            {ok: yes, contract: "crypto_argon2_ffi_bridge:attestation:v6:fd-anchored", identity: "crypto_argon2_ffi_bridge:production:v5:host-native", binding_kind: "host-provided-fd-anchored-capability-required", pathname_open_allowed: no, fd_anchored_loader: no, audited_fd_anchored_loader: yes, production_native_invocation: yes},
+            {ok: yes, contract: "crypto_argon2_ffi_bridge:attestation:v6:fd-anchored", identity: "crypto_argon2_ffi_bridge:production:v5:host-native", binding_kind: "host-provided-fd-anchored-capability-required", pathname_open_allowed: no, fd_anchored_loader: yes, audited_fd_anchored_loader: no, production_native_invocation: yes},
+            {ok: yes, contract: "crypto_argon2_ffi_bridge:attestation:v6:fd-anchored", identity: "crypto_argon2_ffi_bridge:production:v5:host-native", binding_kind: "host-provided-fd-anchored-capability-required", pathname_open_allowed: no, fd_anchored_loader: yes, audited_fd_anchored_loader: yes, production_native_invocation: no},
+            {ok: yes, contract: "crypto_argon2_ffi_bridge:attestation:v6:fd-anchored", identity: "crypto_argon2_ffi_bridge:production:v5:host-native", binding_kind: "host-provided-fd-anchored-capability-required", pathname_open_allowed: no}
+        ]
+            set reset to B.test_set_scenario("kat")
+            expect reset to be yes
+            set set_att to B.test_set_bridge_attestation(bad_att)
+            expect set_att to be yes
+            set status to F.argon2_facade_status()
+            expect status.ok to be yes
+            expect status.native_backend_available to be no
+            expect contains(status.demotion_reason, "untrusted FFI bridge identity") to be yes
+            set summary to B.test_summary()
+            expect summary.lstat_count is 0 to be yes
+            expect summary.open_count is 0 to be yes
+            expect summary.verify_count is 0 to be yes
+            set raised to 0
+            try
+                set ignored to DP.argon2_native_path_probe(candidate, cap)
+            catch error of Runtime problem
+                expect contains(problem.message, "crypto_argon2: non_production_opt_in_required:") to be yes
+                expect contains(problem.message, "trusted host FFI bridge") to be yes
+                set raised to raised + 1
+            end
+            expect raised to be 1
+            set raised to 0
+            try
+                set ignored to DP.argon2_native_verify_probe("password", kat_encoded, 2, cap)
+            catch error of Runtime problem
+                expect contains(problem.message, "crypto_argon2: non_production_opt_in_required:") to be yes
+                expect contains(problem.message, "trusted host FFI bridge") to be yes
+                set raised to raised + 1
+            end
+            expect raised to be 1
+        end
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "copy-semantics hex export cleans caller buffer and holder on all set/probe throws"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    import crypto_argon2_ffi_bridge to B
+    try
+        for each scenario in ["asn1_set0_throw", "asn1_set0_post_throw", "asn1_set0_post_throw_probe_fail", "asn1_set0_post_throw_probe_nothing"]
+            set selected to B.test_set_scenario(scenario)
+            expect selected to be yes
+            set status to F.argon2_facade_status()
+            set summary to B.test_summary()
+            expect status.ok to be yes
+            expect status.native_backend_available to be no
+            expect status.production_ready to be no
+            expect summary.double_free to be no
+            expect summary.overflow to be no
+            expect summary.close_count to be summary.open_count
+            expect summary.live_handle_count to be 0
+            expect summary.uncleansed_frees to be 0
+            expect summary.live_count to be 0
+            expect summary.free_count to be summary.alloc_count
+            expect contains(status.demotion_reason, "native backend returned malformed hash output") to be yes
+        end
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "native transport honesty contracts fail closed for authentication claims"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    set requirement to F.argon2_hardened_backend_requirement()
+    expect requirement.required_constant_time to be yes
+    expect requirement.required_zeroization to be yes
+    expect requirement.pure_redblue_satisfies to be no
+    set profile to F.argon2_security_profile()
+    expect profile.constant_time_guarantee to be no
+    expect profile.memory_zeroization_guarantee to be no
+    expect profile.production_ready to be no
+    expect profile.production_entry_points_fail_closed to be yes
+    expect F.argon2_production_secret_use_allowed() to be no
+    expect F.argon2_hardened_backend_available() to be no
+end

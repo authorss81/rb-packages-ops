@@ -1,0 +1,153 @@
+// web_httparse - round-17 hardening: resumable framing-state aggregate
+// budgets and reuse, Unicode compatibility-delimiter rejection, character
+// offset reporting for multibyte decode-size errors, and offset alias
+// conflict fail-closed behaviour.
+
+test "resumable framing state enforces aggregate byte, weight, and schema caps"
+    import web_httparse to H
+    set value256k to "1"
+    while length(value256k) < 262144
+        set value256k to value256k + value256k
+    end
+    set value256k to text.slice(value256k, 0, 262144)
+    set huge_bytes to bytes.from_text(value256k)
+    set framing_entry to {name: "Content-Length", value_bytes: huge_bytes}
+    // 17 * 256 KiB exceeds MAX_TOTAL_VALUE_BYTES (4 MiB); rejected in the
+    // aggregate pass before any value byte list is decoded or copied.
+    set framing_list to []
+    set fi to 0
+    while fi < 17
+        append("framing_list", framing_entry)
+        set fi to fi + 1
+    end
+    expect H.parse_headers("Host: x\r\n\r\n", {state: {headers_seen: 0, framing_headers: framing_list}}).error_code to be "invalid_budget_state"
+    // Non-framing names are structurally inconsistent with framing state.
+    expect H.parse_headers("Host: x\r\n\r\n", {state: {headers_seen: 0, framing_headers: [{name: "Host", value: "x"}]}}).error_code to be "invalid_budget_state"
+    // Too many tiny entries exceed the aggregate weight budget.
+    set many_list to [{name: "Content-Length", value_bytes: [49]}]
+    while length(many_list) < 32768
+        set many_list to chain(many_list, many_list)
+    end
+    expect H.parse_headers("Host: x\r\n\r\n", {state: {headers_seen: 0, framing_headers: many_list}}).error_code to be "invalid_budget_state"
+    // Combining a near-cap text state with a fresh framing header fails closed.
+    set near_list to []
+    set ne to {name: "Content-Length", value: value256k}
+    set ni to 0
+    while ni < 16
+        append("near_list", ne)
+        set ni to ni + 1
+    end
+    set near_state to {headers_seen: 0, framing_headers: near_list}
+    expect H.parse_headers("Content-Length: 5\r\n\r\n", {state: near_state}).error_code to be "header_budget_exceeded"
+end
+
+test "repeated partial resumes keep framing state bounded and deduplicated"
+    import web_httparse to H
+    set source to ""
+    set hi to 0
+    while hi < 64
+        set source to source + "Content-Length: 5\r\n"
+        set hi to hi + 1
+    end
+    set source to source + "Host: pending"
+    set first to H.parse_headers(source)
+    expect first.status to be "partial"
+    expect first.count to be 63
+    expect length(first.budget.framing_headers) to be 63
+    set state to first.budget
+    set ci to 0
+    while ci < 100
+        set resumed to H.parse_headers("X", {state: state})
+        expect resumed.status to be "partial"
+        expect length(resumed.budget.framing_headers) to be 63
+        set state to resumed.budget
+        set ci to ci + 1
+    end
+end
+
+test "Unicode compatibility delimiters cannot bypass target segmentation"
+    import web_httparse to H
+    set raw_targets to [
+        "/a\uFF05b",
+        "/a\uFF1Fb",
+        "/a\uFF1Bb",
+        "/a\uFE6Ab",
+        "/a\uFF0Fb",
+        "/a\uFF0Eb",
+        "/a\uFE68b",
+        "/a\uFF03b",
+        "/a\u2024b",
+        "/a\u3002b"
+    ]
+    for each target in raw_targets
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n", {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n", {permissive: yes}).error_code to be "invalid_target"
+        expect H.parse_request_line("GET " + target + " HTTP/1.1\r\n", {compat: yes}).error_code to be "invalid_target"
+        expect H.parse_request_line("GET http://example.test" + target + " HTTP/1.1\r\n", {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+    end
+    for each encoded in [
+        "/%EF%BC%85",
+        "/%EF%BC%852e2e",
+        "/%EF%BC%9F",
+        "/%EF%BC%9B",
+        "/%EF%BC%8F",
+        "/%EF%BC%8E",
+        "/%EF%BC%83",
+        "/%EF%B9%AA",
+        "/%EF%B9%A0",
+        "/%E2%80%A4",
+        "/%EF%BC%8F..%2Fetc",
+        "/a%EF%BC%85b%EF%BC%9Fc"
+    ]
+        expect H.parse_request_line("GET " + encoded + " HTTP/1.1\r\n", {allow_non_ascii_target: yes}).error_code to be "invalid_target"
+        expect H.parse_request_line("GET " + encoded + " HTTP/1.1\r\n", {permissive: yes}).error_code to be "invalid_target"
+        expect H.parse_request_line("GET " + encoded + " HTTP/1.1\r\n", {strict_target_canonical: yes}).error_code to be "invalid_target"
+    end
+    // Ordinary non-ASCII letters and punctuation remain valid under opt-in.
+    expect H.parse_request_line("GET /\u00E9 HTTP/1.1\r\n", {allow_non_ascii_target: yes}).status to be "complete"
+    expect H.parse_request_line("GET /%C2%A1 HTTP/1.1\r\n", {allow_non_ascii_target: yes}).status to be "complete"
+end
+
+test "multibyte text over byte cap reports in-range character offsets"
+    import web_httparse to H
+    set text_in to "😀"
+    set rounds to 0
+    while rounds < 23
+        set text_in to text_in + text_in
+        set rounds to rounds + 1
+    end
+    set char_len to length(text_in)
+    expect char_len <= 16777216 to be yes
+    expect char_len * 4 > 16777216 to be yes
+    for each res in [
+        H.parse_request_line(text_in),
+        H.parse_status_line(text_in),
+        H.parse_headers(text_in),
+        H.parse_message_headers(text_in)
+    ]
+        expect res.error_code to be "input_too_large"
+        expect res.position <= char_len to be yes
+        expect res.consumed <= char_len to be yes
+        expect res.error.position <= char_len to be yes
+        expect res.position_bytes > 16777216 to be yes
+        expect res.consumed_bytes > 16777216 to be yes
+    end
+end
+
+test "conflicting offset and offset_bytes fail closed in both orders"
+    import web_httparse to H
+    set block to "Host: x\r\n\r\n"
+    for each opts in [
+        {offset: 0, offset_bytes: 0},
+        {offset: 9, offset_bytes: 0},
+        {offset_bytes: 0, offset: 0},
+        {offset_bytes: 9, offset: 0}
+    ]
+        expect H.parse_headers(block, opts).error_code to be "option_conflict"
+        expect H.parse_headers_only(block, opts).error_code to be "option_conflict"
+        expect H.parse_headers_strict(block, opts).error_code to be "option_conflict"
+        expect H.parse_message_headers(block, opts).error_code to be "option_conflict"
+    end
+    expect H.parse_headers(block, {offset: 0}).status to be "complete"
+    expect H.parse_headers(block, {offset_bytes: 0}).status to be "complete"
+end

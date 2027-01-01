@@ -1,0 +1,153 @@
+// Review round 19 hardening for sys_os_release (pkg-sys-249):
+// bounded record-provenance cache, native mixed-ending scan near input limits,
+// growth between stat and read hooks, and over-budget single-line rejection.
+test "round19: provenance cache stays bounded under repeated parsing"
+    import sys_os_release as O
+    set osr_first to O.parse_os_release("ID=first\nNAME=keep\n")
+    expect O.ordered_keys(osr_first) to be ["ID", "NAME"]
+    set osr_i to 0
+    while osr_i < 1200
+        set osr_rec to O.parse_os_release("K" + to_text(osr_i) + "=v\n")
+        expect O.ordered_keys(osr_rec) to be ["K" + to_text(osr_i)]
+        set osr_i to osr_i + 1
+    end
+    expect O._osr_provenance_cache_size() <= 512 to be yes
+    expect O._osr_provenance_cache_size() > 0 to be yes
+    expect O._osr_provenance_total_fields() <= 8192 to be yes
+    // Earlier valid records stay valid across parse history: validation is
+    // stable (not an evicting snapshot ledger), while retained snapshots stay
+    // bounded by fixed entry/field caps.
+    expect O.ordered_keys(osr_first) to be ["ID", "NAME"]
+    // A recent record remains valid and actionable.
+    set osr_recent to O.parse_os_release("ID=recent\n")
+    expect O.ordered_keys(osr_recent) to be ["ID"]
+    // A single maximum-key record cannot leave the retained field budget
+    // unbounded; the next large record evicts it.
+    set osr_keys_src to []
+    set osr_i to 0
+    while osr_i < 9000
+        append("osr_keys_src", "K" + to_text(osr_i) + "=v\n")
+        set osr_i to osr_i + 1
+    end
+    set osr_big_src to join(osr_keys_src, "")
+    set osr_big1 to O.parse_os_release(osr_big_src)
+    set osr_big_src2 to osr_big_src + "EXTRA=v\n"
+    set osr_big2 to O.parse_os_release(osr_big_src2)
+    expect O._osr_provenance_cache_size() <= 512 to be yes
+    expect O._osr_provenance_total_fields() <= 9001 to be yes
+    expect O.ordered_keys(osr_big2)[0] to be "K0"
+    expect O.ordered_keys(osr_big1)[0] to be "K0"
+end
+
+test "round19: mixed-ending detection is native and handles exact layouts"
+    import sys_os_release as O
+    expect O._osr_raw_has_mixed_line_endings("a\nb\n") to be no
+    expect O._osr_raw_has_mixed_line_endings("a\r\nb\r\n") to be no
+    expect O._osr_raw_has_mixed_line_endings("a\rb\r") to be no
+    expect O._osr_raw_has_mixed_line_endings("a\r\nb\n") to be yes
+    expect O._osr_raw_has_mixed_line_endings("a\nb\r\n") to be yes
+    expect O._osr_raw_has_mixed_line_endings("\r\r\n") to be no
+    expect O._osr_raw_has_mixed_line_endings("\r\n\n") to be yes
+    expect O._osr_raw_has_mixed_line_endings(nothing) to be yes
+end
+
+test "round19: near-MAX_INPUT_BYTES valid LF file parses within budget"
+    import sys_os_release as O
+to osr_r19_repeat(character, count)
+    set osr_r19_piece to character
+    while length(osr_r19_piece) < count
+        set osr_r19_piece to osr_r19_piece + osr_r19_piece
+    end
+    give back text.slice(osr_r19_piece, 0, count)
+end
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_path to osr_root + "/sys_os_release_r19_near_limit_" + to_text(random_number()) + ".txt"
+    set osr_pad to osr_r19_repeat("a", 900000)
+    set osr_lines to []
+    set osr_i to 0
+    while osr_i < 9
+        append("osr_lines", "K" + to_text(osr_i) + "=" + osr_pad)
+        set osr_i to osr_i + 1
+    end
+    set osr_content to join(osr_lines, "\n") + "\n"
+    expect length(osr_content) > 8000000 to be yes
+    expect length(osr_content) <= 8388608 to be yes
+    try
+        files_write(osr_path, osr_content)
+        set osr_parsed to O.parse_file_trusted(osr_path, osr_root)
+        expect length(O.ordered_keys(osr_parsed)) to be 9
+        expect O.get_value(osr_parsed, "K0") to be osr_pad
+        expect O.get_value(osr_parsed, "K8") to be osr_pad
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+end
+
+test "round19: growth between stat and read and over-budget lines fail closed"
+    import sys_os_release as O
+    import path
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_suffix to to_text(random_number())
+    set osr_path to osr_root + "/sys_os_release_r19_growth_" + osr_suffix + ".txt"
+    set osr_long_path to osr_root + "/sys_os_release_r19_long_" + osr_suffix + ".txt"
+    set osr_content to "ID=a\nNAME=b\n"
+    try
+        files_write(osr_path, osr_content)
+        set osr_abs to to_text(path.realpath(osr_path))
+        to osr_grow_before_read()
+            files_append(osr_path, "EXTRA=1\n")
+        end
+        set osr_pin to O._osr_open_pinned_file(osr_abs)
+        expect O._osr_bounded_raw_fd_snapshot_with_hooks(osr_pin.fd_name, length(osr_content), osr_grow_before_read, nothing) to be nothing
+        O._osr_close_handle_quietly(osr_pin.handle)
+        files_write(osr_path, osr_content)
+        set osr_pin2 to O._osr_open_pinned_file(osr_abs)
+        expect O._osr_stream_fd_lines_bounded_with_hooks(osr_pin2.fd_name, length(osr_content), osr_grow_before_read) to be nothing
+        O._osr_close_handle_quietly(osr_pin2.handle)
+        files_write(osr_path, osr_content)
+        // Exact in-bounds snapshot still succeeds without any hook.
+        set osr_pin3 to O._osr_open_pinned_file(osr_abs)
+        expect O._osr_bounded_raw_fd_snapshot(osr_pin3.fd_name, length(osr_content), nothing) to be osr_content
+        O._osr_close_handle_quietly(osr_pin3.handle)
+
+        // A single line larger than MAX_LINE_BYTES but smaller than
+        // MAX_INPUT_BYTES is rejected cleanly and the reader is closed.
+        to osr_r19_repeat(character, count)
+            set osr_r19_piece to character
+            while length(osr_r19_piece) < count
+                set osr_r19_piece to osr_r19_piece + osr_r19_piece
+            end
+            give back text.slice(osr_r19_piece, 0, count)
+        end
+        set osr_long to "ID=" + osr_r19_repeat("a", 1048576) + "\n"
+        expect length(osr_long) > 1048576 to be yes
+        expect length(osr_long) < 8388608 to be yes
+        files_write(osr_long_path, osr_long)
+        set osr_parse_msg to ""
+        try
+            O.parse_file_trusted(osr_long_path, osr_root)
+        catch error of Runtime failure
+            set osr_parse_msg to failure.message
+        end
+        expect contains(osr_parse_msg, "sys_os_release:") to be yes
+        expect contains(osr_parse_msg, "line must be at most") to be yes
+        set osr_long_abs to to_text(path.realpath(osr_long_path))
+        set osr_pin_long to O._osr_open_pinned_file(osr_long_abs)
+        expect O._osr_stream_fd_lines_bounded(osr_pin_long.fd_name, length(osr_long)) to be nothing
+        O._osr_close_handle_quietly(osr_pin_long.handle)
+    finally
+        for each osr_leftover in [osr_path, osr_long_path]
+            if files_exists(osr_leftover) then
+                files_delete(osr_leftover)
+            end
+        end
+    end
+end

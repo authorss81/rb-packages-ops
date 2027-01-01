@@ -1,0 +1,255 @@
+test "sliding log enforces exact limit and slides across boundary"
+    import web_rate_sliding_log as rl
+    set lim to rl.create_log_limiter(3, 1000, 0)
+    set r1 to rl.hit(lim, "u1", 100)
+    expect r1.allowed to be yes
+    expect r1.decision.remaining to be 2
+    set lim to r1.limiter
+
+    set r2 to rl.hit(lim, "u1", 400)
+    expect r2.allowed to be yes
+    set lim to r2.limiter
+
+    set r3 to rl.hit(lim, "u1", 800)
+    expect r3.allowed to be yes
+    expect r3.decision.remaining to be 0
+    set lim to r3.limiter
+
+    set r4 to rl.hit(lim, "u1", 900)
+    expect r4.allowed to be no
+    expect r4.decision.retry_after_ms to be 200
+    set lim to r4.limiter
+
+    // At t=1100, ts=100 is evicted (cutoff = 100, strictly > 100)
+    set r5 to rl.hit(lim, "u1", 1100)
+    expect r5.allowed to be yes
+    expect r5.decision.remaining to be 0
+end
+
+test "sliding log burst capacity allows temporary spike"
+    import web_rate_sliding_log as rl
+    set lim to rl.create_log_limiter(2, 1000, 2)
+    set lim to rl.hit(lim, "ip1", 10).limiter
+    set lim to rl.hit(lim, "ip1", 20).limiter
+    set lim to rl.hit(lim, "ip1", 30).limiter
+    set r4 to rl.hit(lim, "ip1", 40)
+    expect r4.allowed to be yes
+    expect r4.decision.limit to be 4
+    expect r4.decision.remaining to be 0
+    set r5 to rl.hit(r4.limiter, "ip1", 50)
+    expect r5.allowed to be no
+end
+
+test "sliding log weighted cost consumes multiple tokens"
+    import web_rate_sliding_log as rl
+    set lim to rl.create_log_limiter(10, 5000, 0)
+    set r1 to rl.consume(lim, "batch", 7, 1000)
+    expect r1.allowed to be yes
+    expect r1.decision.remaining to be 3
+    set r2 to rl.consume(r1.limiter, "batch", 4, 1500)
+    expect r2.allowed to be no
+    expect r2.decision.retry_after_ms to be 4500
+end
+
+test "sliding log peek inspects without consuming quota"
+    import web_rate_sliding_log as rl
+    set lim to rl.create_log_limiter(3, 1000, 0)
+    set lim to rl.hit(lim, "k", 500).limiter
+    set p to rl.log_peek(lim, "k", 600)
+    expect p.remaining to be 2
+    expect p.used to be 1
+end
+
+test "sliding counter weights previous window by overlap ratio"
+    import web_rate_sliding_log as rl
+    set lim to rl.create_counter_limiter(10, 1000, 0)
+    // Window 0 [0..999]: 8 hits
+    set i to 0
+    while i < 8
+        set lim to rl.hit(lim, "c1", 100 + i).limiter
+        set i to i + 1
+    end
+    // Window 1 at t=1250: 75% overlap with window 0 -> 8 * 0.75 = 6.0 weighted
+    set r1 to rl.consume(lim, "c1", 4, 1250)
+    expect r1.allowed to be yes
+    expect r1.decision.remaining to be 0
+
+    // Next hit in same window should be rejected
+    set r2 to rl.hit(r1.limiter, "c1", 1260)
+    expect r2.allowed to be no
+    expect r2.decision.retry_after_ms > 0 to be yes
+end
+
+test "keys are isolated and reset_key clears single client"
+    import web_rate_sliding_log as rl
+    set lim to rl.create_log_limiter(1, 1000, 0)
+    set lim to rl.hit(lim, "a", 100).limiter
+    set rb to rl.hit(lim, "b", 100)
+    expect rb.allowed to be yes
+    set lim to rb.limiter
+
+    set blocked to rl.hit(lim, "a", 200)
+    expect blocked.allowed to be no
+
+    set lim to rl.reset_key(blocked.limiter, "a")
+    set unblocked to rl.hit(lim, "a", 200)
+    expect unblocked.allowed to be yes
+end
+
+test "prune_expired removes stale buckets and preserves active ones"
+    import web_rate_sliding_log as rl
+    set lim to rl.create_log_limiter(5, 1000, 0)
+    set lim to rl.hit(lim, "old", 100).limiter
+    set lim to rl.hit(lim, "fresh", 1500).limiter
+    set pr to rl.prune_expired(lim, 2000)
+    expect pr.removed to be 1
+    expect length(pr.limiter.buckets) to be 1
+    expect pr.limiter.buckets[0].key to be "fresh"
+end
+
+test "build_ratelimit_headers emits X-RateLimit and Retry-After on reject"
+    import web_rate_sliding_log as rl
+    set lim to rl.create_log_limiter(1, 5000, 0)
+    set r1 to rl.hit(lim, "h", 10000)
+    set h1 to rl.build_ratelimit_headers(r1.decision)
+    expect rl.get_header_val(h1, "X-RateLimit-Limit") to be "1"
+    expect rl.get_header_val(h1, "X-RateLimit-Remaining") to be "0"
+    expect rl.get_header_val(h1, "Retry-After") to be nothing
+
+    set r2 to rl.hit(r1.limiter, "h", 11200)
+    set h2 to rl.build_ratelimit_headers(r2.decision)
+    expect rl.get_header_val(h2, "Retry-After") to be "4"
+    expect rl.get_header_val(h2, "RateLimit-Limit") to be "1"
+end
+
+test "per-route quota router selects most specific route and method"
+    import web_rate_sliding_log as rl
+    set rt to rl.create_quota_router(100, 60000, 0, "sliding_log")
+    set rt to rl.add_route_quota(rt, "api_wild", "*", "/api/*", 10, 1000, 0, "sliding_log")
+    set rt to rl.add_route_quota(rt, "login_post", "POST", "/api/login", 2, 1000, 0, "sliding_log")
+
+    set c1 to rl.check_request(rt, "POST", "/api/login", "u1", 1, 100)
+    expect c1.route_id to be "login_post"
+    expect c1.allowed to be yes
+    set rt to c1.router
+
+    set c2 to rl.check_request(rt, "GET", "/api/login", "u1", 1, 110)
+    expect c2.route_id to be "api_wild"
+    expect c2.allowed to be yes
+    set rt to c2.router
+
+    set c3 to rl.check_request(rt, "GET", "/health", "u1", 1, 120)
+    expect c3.route_id to be "default"
+    expect c3.allowed to be yes
+end
+
+test "per-route quota router enforces login limit without affecting other routes"
+    import web_rate_sliding_log as rl
+    set rt to rl.create_quota_router(50, 60000, 0, "sliding_counter")
+    set rt to rl.add_route_quota(rt, "login", "POST", "/login", 1, 5000, 0, "sliding_log")
+    set rt to rl.add_route_quota(rt, "search", "GET", "/search/*", 5, 5000, 0, "sliding_counter")
+
+    set r1 to rl.check_request(rt, "POST", "/login", "alice", 1, 1000)
+    expect r1.allowed to be yes
+    set r2 to rl.check_request(r1.router, "POST", "/login", "alice", 1, 1100)
+    expect r2.allowed to be no
+    expect rl.get_header_val(r2.headers, "Retry-After") is not nothing to be yes
+
+    set r3 to rl.check_request(r2.router, "GET", "/search/docs", "alice", 1, 1200)
+    expect r3.allowed to be yes
+end
+
+test "get_key_stats tracks total hits and rejections"
+    import web_rate_sliding_log as rl
+    set lim to rl.create_log_limiter(2, 1000, 0)
+    set lim to rl.hit(lim, "stat", 10).limiter
+    set lim to rl.hit(lim, "stat", 20).limiter
+    set lim to rl.hit(lim, "stat", 30).limiter
+    set st to rl.get_key_stats(lim, "stat")
+    expect st.found to be yes
+    expect st.total_hits to be 2
+    expect st.total_rejected to be 1
+end
+
+test "prune_expired on sliding_counter keeps current and previous windows only"
+    import web_rate_sliding_log as rl
+    set lim to rl.create_counter_limiter(5, 1000, 0)
+    set lim to rl.hit(lim, "old", 500).limiter
+    set lim to rl.hit(lim, "cur", 4500).limiter
+    set pr to rl.prune_expired(lim, 4500)
+    expect pr.removed to be 1
+    expect length(pr.limiter.buckets) to be 1
+    expect pr.limiter.buckets[0].key to be "cur"
+end
+
+test "dual limiter enforces both short burst and long sustained windows"
+    import web_rate_sliding_log as rl
+    set d to rl.create_dual_limiter(2, 1000, 4, 10000)
+    set d to rl.dual_consume(d, "k", 1, 100).dual
+    set d to rl.dual_consume(d, "k", 1, 200).dual
+    set blk_short to rl.dual_consume(d, "k", 1, 300)
+    expect blk_short.allowed to be no
+    expect blk_short.blocked_by to be "short_window"
+
+    set d to rl.dual_consume(blk_short.dual, "k", 1, 2000).dual
+    set d to rl.dual_consume(d, "k", 1, 2100).dual
+    set blk_long to rl.dual_consume(d, "k", 1, 4000)
+    expect blk_long.allowed to be no
+    expect blk_long.blocked_by to be "long_window"
+end
+
+test "composite keys, tier policy, metrics, top offenders, and header roundtrip"
+    import web_rate_sliding_log as rl
+    set ck to rl.build_composite_key("1.2.3.4", "u9", "login", "pro")
+    expect ck to be "tier=pro|route=login|user=u9|ip=1.2.3.4"
+
+    set pol to rl.create_tier_policy([{ name: "pro", multiplier: 3, extra_burst: 5 }])
+    set q to rl.resolve_tier_quota(pol, "pro", 10, 2)
+    expect q.limit to be 30
+    expect q.burst to be 7
+
+    set lim to rl.create_log_limiter(1, 1000, 0)
+    set lim to rl.hit(lim, "bad1", 10).limiter
+    set lim to rl.hit(lim, "bad1", 20).limiter
+    set lim to rl.hit(lim, "bad1", 30).limiter
+    set lim to rl.hit(lim, "bad2", 10).limiter
+    set r_rej to rl.hit(lim, "bad2", 20)
+    set lim to r_rej.limiter
+    set m to rl.export_limiter_metrics(lim)
+    expect m.total_hits to be 2
+    expect m.total_rejected to be 3
+    set top to rl.top_offenders(lim, 1)
+    expect length(top) to be 1
+    expect top[0].key to be "bad1"
+
+    set hdrs to rl.build_ratelimit_headers(r_rej.decision)
+    set parsed to rl.parse_ratelimit_headers(hdrs)
+    expect parsed.limit to be 1
+    expect parsed.retry_after_sec to be 1
+end
+
+test "token bucket limiter, burst headroom, Retry-After formatting, and limiter merge"
+    import web_rate_sliding_log as rl
+    set tb to rl.create_token_bucket_limiter(5, 2)
+    set r1 to rl.token_bucket_consume(tb, "api", 3, 1000)
+    expect r1.allowed to be yes
+    expect r1.decision.remaining to be 2
+
+    set r2 to rl.token_bucket_consume(r1.limiter, "api", 4, 1000)
+    expect r2.allowed to be no
+    expect r2.decision.retry_after_ms to be 1000
+    expect rl.format_retry_after_http(r2.decision.retry_after_ms) to be "1"
+
+    set r3 to rl.token_bucket_consume(r2.limiter, "api", 4, 2000)
+    expect r3.allowed to be yes
+
+    set la to rl.create_log_limiter(3, 1000, 2)
+    set la to rl.hit(la, "u1", 100).limiter
+    set lb to rl.create_log_limiter(3, 1000, 2)
+    set lb to rl.hit(lb, "u1", 200).limiter
+    set lb to rl.hit(lb, "u2", 250).limiter
+    set merged to rl.merge_log_limiters(la, lb, 300)
+    set head to rl.evaluate_burst_headroom(merged, "u1", 300)
+    expect head.used to be 2
+    expect head.burst_remaining to be 3
+end

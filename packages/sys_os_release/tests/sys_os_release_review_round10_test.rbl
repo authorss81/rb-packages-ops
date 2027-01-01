@@ -1,0 +1,274 @@
+// Review round 10 hardening for sys_os_release (pkg-sys-249):
+// implicit denied-root enforcement in parse_file_trusted, pinned same-size
+// same-path inode replacement detection, strict expected_size validation on
+// streaming helpers, and stable diagnostics for text merge line labels.
+test "round10: implicit denied roots reject trusted_root and targets"
+    import sys_os_release as O
+    to osr_r10_trusted_error(file_path, root)
+        try
+            O.parse_file_trusted(file_path, root)
+        catch error of Runtime failure
+            give back failure.message
+        end
+        give back ""
+    end
+    set osr_fixture to "tests/fixtures/ubuntu_22_04_os-release"
+    if not files_exists(osr_fixture) then
+        set osr_fixture to "packages/sys_os_release/tests/fixtures/ubuntu_22_04_os-release"
+    end
+    for each osr_root in ["/etc", "/usr", "/usr/lib", "/var", "/var/lib", "/bin", "/sbin", "/lib", "/boot", "/root"]
+        expect O._osr_is_denied_trusted_root(osr_root) to be yes
+        set osr_root_msg to osr_r10_trusted_error(osr_fixture, osr_root)
+        expect contains(osr_root_msg, "sys_os_release:") to be yes
+        expect contains(osr_root_msg, "world-writable") to be yes
+        expect contains(osr_root_msg, "ubuntu_22_04") to be no
+    end
+    expect O._osr_is_denied_trusted_root("/etc/os-release") to be yes
+    expect O._osr_is_denied_trusted_root("/usr/lib/os-release") to be yes
+    expect O._osr_is_denied_trusted_root("/var/lib/dpkg/status") to be yes
+    expect O._osr_is_denied_trusted_root("/bin/sh") to be yes
+    expect O._osr_is_denied_trusted_root("/root/.bashrc") to be yes
+    for each osr_target in ["/etc/os-release", "/usr/lib/os-release", "/var/lib/dpkg/status", "/bin/sh", "/boot/vmlinuz", "/root/.bashrc"]
+        set osr_target_msg to ""
+        try
+            set osr_rejected to O._osr_reject_denied_trusted_target(osr_target)
+            expect osr_rejected to be no
+        catch error of Runtime failure
+            set osr_target_msg to failure.message
+        end
+        expect contains(osr_target_msg, "not an allowed regular file location") to be yes
+    end
+    // The private fixture tree remains accepted.
+    set osr_ok to O.parse_file_trusted(osr_fixture, ".")
+    expect O.get_value(osr_ok, "ID") to be "ubuntu"
+end
+
+test "round10: same-size same-path inode replacement fails pinned identity checks"
+    import sys_os_release as O
+    import path
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_suffix to to_text(random_number())
+    set osr_path to osr_root + "/sys_os_release_r10_swap_" + osr_suffix + ".txt"
+    set osr_other to osr_root + "/sys_os_release_r10_other_" + osr_suffix + ".txt"
+    set osr_old to osr_path + ".old"
+    set osr_a to "ID=aaaa\nNAME=a\n"
+    set osr_b to "ID=bbbb\nNAME=b\n"
+    try
+        files_write(osr_path, osr_a)
+        files_write(osr_other, osr_b)
+        expect length(osr_a) to be length(osr_b)
+        set osr_abs to path.realpath(osr_path)
+        set osr_pin to O._osr_open_pinned_file(osr_abs)
+        expect is_record(osr_pin) to be yes
+        expect O._osr_pinned_entry_still_matches(osr_pin, osr_abs) to be yes
+        // Atomically replace the pathname with a different inode of the exact
+        // same size while the initial anchor handle remains pinned.
+        files_rename(osr_path, osr_old)
+        files_rename(osr_other, osr_path)
+        expect O._osr_pinned_entry_still_matches(osr_pin, osr_abs) to be no
+        set osr_verify_msg to ""
+        try
+            O._osr_verify_pinned_open(osr_pin, osr_abs, osr_abs, length(osr_a))
+        catch error of Runtime failure
+            set osr_verify_msg to failure.message
+        end
+        expect contains(osr_verify_msg, "sys_os_release:") to be yes
+        expect contains(osr_verify_msg, "path changed during read") to be yes
+        O._osr_close_handle_quietly(osr_pin.handle)
+        // A fresh read pins the current inode and returns its content.
+        set osr_new to O.parse_file_trusted(osr_path, osr_root)
+        expect O.get_value(osr_new, "ID") to be "bbbb"
+    finally
+        for each osr_leftover in [osr_path, osr_other, osr_old]
+            if files_exists(osr_leftover) then
+                files_delete(osr_leftover)
+            end
+        end
+    end
+end
+
+test "round10: streaming helpers reject malformed expected_size fail-closed"
+    import sys_os_release as O
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_path to osr_root + "/sys_os_release_r10_size_" + to_text(random_number()) + ".txt"
+    try
+        files_write(osr_path, "ID=a\r\nNAME=b")
+        set osr_handle to files_open_lines(osr_path)
+        set osr_bad_sizes to [nothing, "12", "NaN", [12], {size: 12}, -1, 1.5, 8388609]
+        for each osr_bad in osr_bad_sizes
+            set osr_msg to ""
+            try
+                O._osr_stream_reader_lines(osr_handle, osr_bad)
+            catch error of Runtime failure
+                set osr_msg to failure.message
+            end
+            expect contains(osr_msg, "sys_os_release:") to be yes
+            expect contains(osr_msg, "expected_size must be a nonnegative integer") to be yes
+        end
+        // Valid boundary values still work while the handle is untouched.
+        expect O._osr_stream_reader_lines(osr_handle, 12) to be "ID=a\r\nNAME=b"
+        files_close(osr_handle)
+        // Direct exact-raw helper validates the same contract.
+        set osr_h2 to files_open_lines(osr_path)
+        for each osr_bad in [nothing, "12", -1, 1.5, 8388609]
+            set osr_msg2 to ""
+            try
+                O._osr_stream_exact_raw_content(osr_h2, ["ID=a", "NAME=b"], osr_bad, "3", nothing)
+            catch error of Runtime failure
+                set osr_msg2 to failure.message
+            end
+            // Invalid expected_size returns nothing without reading raw bytes.
+            expect osr_msg2 to be ""
+        end
+        files_close(osr_h2)
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+end
+
+test "round10: merge overflow diagnostics format text line labels safely"
+    import sys_os_release as O
+    set osr_keys to []
+    set osr_vals to []
+    set osr_lines to []
+    set osr_i to 0
+    while osr_i < 100001
+        append("osr_keys", "K" + to_text(osr_i))
+        append("osr_vals", "v" + to_text(osr_i))
+        append("osr_lines", "label-" + to_text(osr_i + 1))
+        set osr_i to osr_i + 1
+    end
+    set osr_msg to ""
+    try
+        O._osr_merge_duplicate_records(osr_keys, osr_vals, osr_lines)
+    catch error of Runtime failure
+        set osr_msg to failure.message
+    end
+    expect contains(osr_msg, "sys_os_release:") to be yes
+    expect contains(osr_msg, "too many keys") to be yes
+    expect contains(osr_msg, "maximum 100000") to be yes
+    expect contains(osr_msg, "line label-100001") to be yes
+    expect contains(osr_msg, "line_number") to be no
+end
+
+test "round10: fixture authorization is unconditional and revalidated"
+    import sys_os_release as O
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_suffix to to_text(random_number())
+    set osr_env to ".sys_os_release_r10_env_" + osr_suffix
+    try
+        files_write(osr_env, "SECRET=1\n")
+        set osr_msg to ""
+        try
+            O.parse_file_trusted(osr_env, ".")
+        catch error of Runtime failure
+            set osr_msg to failure.message
+        end
+        expect contains(osr_msg, "sys_os_release:") to be yes
+        expect contains(osr_msg, "not an allowed regular file location") to be yes
+        // A missing fixture-looking path still gets the shared missing-file
+        // diagnostic only after passing fixture path/name authorization.
+        set osr_missing to osr_root + "/sys_os_release_r10_missing_" + osr_suffix + ".txt"
+        set osr_missing_msg to ""
+        try
+            O.parse_file_trusted(osr_missing, osr_root)
+        catch error of Runtime failure
+            set osr_missing_msg to failure.message
+        end
+        expect contains(osr_missing_msg, "sys_os_release:") to be yes
+        expect contains(osr_missing_msg, "cannot read file") to be yes
+        set osr_cwd to to_text(path.realpath("."))
+        set osr_reval_msg to ""
+        try
+            O._osr_revalidate_trusted_fixture(osr_cwd + "/" + osr_env, osr_cwd + "/" + osr_env, osr_cwd, osr_cwd)
+        catch error of Runtime failure
+            set osr_reval_msg to failure.message
+        end
+        expect contains(osr_reval_msg, "not an allowed regular file location") to be yes
+        set osr_fixture_abs to osr_cwd + "/" + osr_root + "/ubuntu_22_04_os-release"
+        expect O._osr_revalidate_trusted_fixture(osr_fixture_abs, osr_fixture_abs, osr_cwd, osr_cwd) to be yes
+    finally
+        if files_exists(osr_env) then
+            files_delete(osr_env)
+        end
+    end
+end
+
+test "round10: oversized streaming raw reads fail closed before allocation"
+    import sys_os_release as O
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_path to osr_root + "/sys_os_release_r10_big_" + to_text(random_number()) + ".txt"
+    try
+        set osr_big to "0123456789abcdef"
+        while length(osr_big) <= 8388609
+            set osr_big to osr_big + osr_big
+        end
+        set osr_big to text.slice(osr_big, 0, 8388609)
+        files_write(osr_path, osr_big)
+        set osr_parse_msg to ""
+        try
+            O.parse_file_trusted(osr_path, osr_root)
+        catch error of Runtime failure
+            set osr_parse_msg to failure.message
+        end
+        expect contains(osr_parse_msg, "content must be at most 8388608 bytes") to be yes
+        set osr_pin to O._osr_open_pinned_file(osr_path)
+        expect is_record(osr_pin) to be yes
+        expect O._osr_bounded_raw_fd_read(osr_pin.fd_name, 8388608) to be nothing
+        expect O._osr_stream_exact_raw_content(osr_pin.handle, ["x"], 8388608, osr_pin.fd_name, nothing) to be nothing
+        O._osr_close_handle_quietly(osr_pin.handle)
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+end
+
+test "round10: fallback stream reconstruction enforces exact expected_size"
+    import sys_os_release as O
+    set osr_root to "tests/fixtures"
+    if not files_exists("tests/fixtures/ubuntu_22_04_os-release") then
+        set osr_root to "packages/sys_os_release/tests/fixtures"
+    end
+    set osr_path to osr_root + "/sys_os_release_r10_torn_" + to_text(random_number()) + ".txt"
+    try
+        set osr_content to "ID=a\r\nNAME=b\nVER=c\r\n"
+        files_write(osr_path, osr_content)
+        set osr_handle to files_open_lines(osr_path)
+        // Bogus pinned fd forces the bounded reconstruction fallback instead
+        // of the exact raw descriptor helper. expected_size larger than the
+        // actual/join-reconstructable bytes must fail closed as a torn read.
+        set osr_msg to ""
+        try
+            O._osr_stream_reader_lines_pinned(osr_handle, length(osr_content) + 2, "999999")
+        catch error of Runtime failure
+            set osr_msg to failure.message
+        end
+        expect contains(osr_msg, "sys_os_release:") to be yes
+        expect contains(osr_msg, "path changed during read") to be yes
+        files_close(osr_handle)
+        // The same file still reconstructs successfully when expected_size
+        // matches the exact raw descriptor read.
+        set osr_handle2 to files_open_lines(osr_path)
+        expect O._osr_stream_reader_lines(osr_handle2, length(osr_content)) to be osr_content
+        files_close(osr_handle2)
+    finally
+        if files_exists(osr_path) then
+            files_delete(osr_path)
+        end
+    end
+end

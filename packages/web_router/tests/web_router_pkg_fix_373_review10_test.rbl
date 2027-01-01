@@ -1,0 +1,342 @@
+// Review-10 hardening for web_router (pkg-fix-373):
+// unsupported payload value types, reserved-key ordering, JSON expansion
+// budgets, over-half-budget validation precedence, per-candidate byte work,
+// linear many-route registration, and snapshot retention above 16 MiB for
+// max-config routers.
+
+test "web_router pkg-fix-373 review10: unsupported payload value types are rejected"
+    import web_router as R
+    import collections as C
+    set router to R.new_router({max_routes: 64, max_total_payload_bytes: 65536})
+    set mutable to C.deque([1, 2])
+    set closure_value to to()
+        give back 1
+    end
+    set bad_handlers to [
+        mutable,
+        closure_value,
+        [1, mutable],
+        [1, closure_value],
+        collections.namedtuple(["nested"], [mutable]),
+        collections.namedtuple(["nested"], [closure_value])
+    ]
+    for each bad in bad_handlers
+        set message to ""
+        try
+            R.add_route(router, "GET", "/bad-handler", bad)
+        catch error of Runtime failure
+            set message to failure.message
+        end
+        expect text.contains(message, "web_router:") to be yes
+        expect text.contains(message, "unsupported value type") to be yes
+        set name_message to ""
+        try
+            R.add_route(router, "GET", "/bad-name", "ok", bad)
+        catch error of Runtime failure
+            set name_message to failure.message
+        end
+        expect text.contains(name_message, "web_router:") to be yes
+        expect text.contains(name_message, "unsupported value type") to be yes
+    end
+    expect R.route_count(router) to be 0
+    set good to R.add_route(router, "GET", "/good", collections.namedtuple(["items"], [[1, yes, no, nothing, 2.5]]), "name")
+    expect R.match_route(good, "GET", "/good").handler.items[0] to be 1
+    expect R.match_route(good, "GET", "/good").handler.items[3] to be nothing
+end
+
+test "web_router pkg-fix-373 review10: oversized keys fail before reserved lowercasing"
+    import web_router as R
+    import collections as C
+    set huge_key to "__reserved" + "a"
+    while length(huge_key) < 100000
+        set huge_key to huge_key + huge_key
+    end
+    set huge_key to text.slice(huge_key, 0, 100000)
+    set huge_record to C.namedtuple([huge_key], [1])
+    set router to R.new_router({max_total_payload_bytes: 65536})
+    for each bad in [huge_record, [huge_record], C.namedtuple(["outer"], [huge_record])]
+        set message to ""
+        try
+            R.add_route(router, "GET", "/huge", bad)
+        catch error of Runtime failure
+            set message to failure.message
+        end
+        expect text.contains(message, "web_router:") to be yes
+        expect text.contains(message, "too deeply nested or too large") to be yes
+        expect text.contains(message, "reserved field name") to be no
+    end
+    // Exercise the bounded verification walk on a stale live handle by
+    // replacing a route handler with the oversized-key record.
+    set live to R.new_router({max_routes: 16})
+    set live to R.add_route(live, "GET", "/tail", "tail")
+    set stale to live
+    set live to R.add_route(live, "GET", "/next", "next")
+    set tampered_route to stale.routes[0]
+    set tampered_route.handler to huge_record
+    set tampered to stale
+    set tampered.routes to [tampered_route]
+    set verify_message to ""
+    try
+        R.match_route(tampered, "GET", "/tail")
+    catch error of Runtime failure
+        set verify_message to failure.message
+    end
+    expect text.contains(verify_message, "web_router:") to be yes
+    expect text.contains(verify_message, "routes were modified") to be yes
+    expect text.contains(verify_message, "reserved field name") to be no
+    expect R.match_route(live, "GET", "/next").handler to be "next"
+end
+
+test "web_router pkg-fix-373 review10: control-heavy payload verification budgets JSON escaping"
+    import web_router as R
+    set control_unit to bytes.text([1])
+    set chunk to ""
+    set index to 0
+    while index < 65536
+        set chunk to chunk + control_unit
+        set index to index + 1
+    end
+    set handler to []
+    set index to 0
+    while index < 16
+        append("handler", chunk)
+        set index to index + 1
+    end
+    // Ten 1 MiB raw control-heavy handlers expand to ~60 MiB of escaped JSON.
+    // Configured payload max just above 10 MiB and a small metadata budget so
+    // the old 4x live verification budget (~56 MiB) undercounts serialization.
+    set router to R.new_router({
+        max_routes: 16,
+        max_total_payload_bytes: 10486784,
+        max_total_payload_nodes: 1000000,
+        max_total_metadata_bytes: 4096
+    })
+    set index to 0
+    while index < 10
+        set router to R.add_route(router, "GET", "/c" + to_text(index), handler)
+        set index to index + 1
+    end
+    set stale to router
+    set router to R.add_route(router, "GET", "/next", "next")
+    // Stale handle verification recomputes the cumulative fingerprint over all
+    // ten control-heavy routes with worst-case escaped JSON byte charging.
+    expect R.match_route(stale, "GET", "/c0").handler is handler to be yes
+    expect R.match_route(stale, "GET", "/c9").handler is handler to be yes
+    expect R.match_route(router, "GET", "/next").handler to be "next"
+end
+
+test "web_router pkg-fix-373 review10: malformed over-half-budget targets fail validation before 413"
+    import web_router as R
+    set router to R.new_router({max_path_length: 1048576, max_pattern_length: 1048576, max_segments: 16384})
+    set router to R.add_route(router, "GET", "/:v", "param")
+    set filler to "a"
+    while length(filler) < 1048576
+        set filler to filler + filler
+    end
+    set filler to text.slice(filler, 0, 1048576)
+    set tail to text.slice(filler, 0, 1000000)
+    set near to text.slice(filler, 0, 999999)
+    set cases to [
+        "/" + tail + "/../x",
+        "/" + tail + "/%2e%2e",
+        "/" + tail + "//x",
+        "/" + tail + "/",
+        "/" + near + "%C0",
+        "/" + near + "%E0%A0",
+        "/" + near + "%01",
+        "/" + near + "%C2%A0",
+        "/" + near + "%EF%BC%85",
+        "/" + tail + bytes.text([92])
+    ]
+    for each target in cases
+        expect length(target) >= 1000001 to be yes
+        expect length(target) <= 1048576 to be yes
+        set message to ""
+        try
+            R.match_route(router, "GET", target)
+        catch error of Runtime failure
+            set message to failure.message
+        end
+        expect text.contains(message, "web_router:") to be yes
+        expect text.contains(message, "key byte budget") to be no
+    end
+    set valid_target to "/" + text.slice(filler, 0, 1048575)
+    set capped to R.match_route(router, "GET", valid_target)
+    expect capped.status to be 413
+    expect capped.budget_exceeded to be yes
+    expect text.contains(capped.reason, "key byte budget") to be yes
+end
+
+test "web_router pkg-fix-373 review10: overlapping candidates charge per-candidate byte work"
+    import web_router as R
+    set router to R.new_router({max_routes: 128, max_total_payload_bytes: 1048576, max_total_metadata_bytes: 1048576})
+    set router to R.add_route(router, "GET", "/p/:v", "base")
+    set index to 0
+    while index < 48
+        set router to R.add_route(router, "GET", "/p/:v", "duplicate-" + to_text(index))
+        set index to index + 1
+    end
+    set segment to "s"
+    while length(segment) < 100000
+        set segment to segment + segment
+    end
+    set segment to text.slice(segment, 0, 100000)
+    set result to R.match_route(router, "GET", "/p/" + segment)
+    expect result.matched to be no
+    expect result.status to be 413
+    expect result.budget_exceeded to be yes
+    expect text.contains(result.reason, "byte work budget") to be yes
+    // A single candidate of the same length remains within the byte budget.
+    set single to R.add_route(R.new_router({max_path_length: 1048576}), "GET", "/p/:v", "single")
+    set matched to R.match_route(single, "GET", "/p/" + segment)
+    expect matched.matched to be yes
+    expect matched.handler to be "single"
+end
+
+test "web_router pkg-fix-373 review10: many-route registration stays linear and immutable"
+    import web_router as R
+    set router to R.new_router({max_routes: 65536})
+    set base to router
+    set index to 0
+    while index < 1000
+        set router to R.add_route(router, "GET", "/r" + to_text(index), "h" + to_text(index))
+        set index to index + 1
+    end
+    expect is_list(router.routes) to be yes
+    expect R.route_count(router) to be 1000
+    expect length(router.routes) to be 1000
+    expect router.routes[0].pattern to be "/r0"
+    expect router.routes[999].pattern to be "/r999"
+    // The original handle record keeps its prior exported route list while
+    // the registry intentionally resolves the latest state by capability.
+    expect length(base.routes) to be 0
+    expect R.route_count(base) to be 1000
+    expect R.match_route(router, "GET", "/r0").handler to be "h0"
+    expect R.match_route(router, "GET", "/r999").handler to be "h999"
+end
+
+test "web_router pkg-fix-373 review10: max-config snapshot footprint above global budget is releasable"
+    import web_router as R
+    set chunk to "0123456789abcdef"
+    while length(chunk) < 65536
+        set chunk to chunk + chunk
+    end
+    set chunk to text.slice(chunk, 0, 65536)
+    set handler to []
+    set index to 0
+    while index < 16
+        append("handler", chunk)
+        set index to index + 1
+    end
+    // 18 routes x 1 MiB payload produces a ~18 MiB snapshot footprint, larger
+    // than the global 16 MiB retention budget while remaining valid under the
+    // advertised router maxima (including max_total_segments = 1,048,576).
+    set router to R.new_router({
+        max_pattern_length: 1048576,
+        max_path_length: 1048576,
+        max_segments: 16384,
+        max_params: 4096,
+        max_routes: 64,
+        max_total_segments: 1048576,
+        max_methods: 4096,
+        max_method_length: 1048576,
+        max_total_payload_bytes: 67108864,
+        max_total_payload_nodes: 1000000,
+        max_total_metadata_bytes: 268435456
+    })
+    set index to 0
+    while index < 18
+        set router to R.add_route(router, "GET", "/big" + to_text(index), handler)
+        set index to index + 1
+    end
+    set released to R.release_router(router)
+    expect R.match_route(released, "GET", "/big0").handler is handler to be yes
+    expect R.match_route(released, "GET", "/big17").handler is handler to be yes
+end
+
+test "web_router pkg-fix-373 review10: partial percent-encoding dot chains reject"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/safe/:id", "safe")
+    set filler to "a"
+    while length(filler) < 6000
+        set filler to filler + filler
+    end
+    set filler to text.slice(filler, 0, 5000)
+    set targets to [
+        "/safe/%2%65%2%65",
+        "/safe/%2%65%2%66",
+        "/safe/%2%45%2%45",
+        "/safe/%2%46%2%45%2%45",
+        "/safe/" + filler + "%2%66%2%65%2%65",
+        "/safe/" + filler + "%2%46%2%45%2%45"
+    ]
+    for each target in targets
+        set match_message to ""
+        try
+            R.match_route(router, "GET", target)
+        catch error of Runtime failure
+            set match_message to failure.message
+        end
+        expect text.contains(match_message, "web_router:") to be yes
+        expect text.contains(match_message, "dot segments") to be yes
+        set split_message to ""
+        try
+            R.split_segments(target)
+        catch error of Runtime failure
+            set split_message to failure.message
+        end
+        expect text.contains(split_message, "web_router:") to be yes
+        expect text.contains(split_message, "dot segments") to be yes
+    end
+    expect R.match_route(router, "GET", "/safe/ok").handler to be "safe"
+end
+
+test "web_router pkg-fix-373 review10: method-heavy candidates charge method work budget"
+    import web_router as R
+    set methods to ["GET"]
+    set index to 0
+    while index < 511
+        append("methods", "M" + to_text(index))
+        set index to index + 1
+    end
+    set under to R.new_router({
+        max_routes: 64,
+        max_methods: 512,
+        max_total_metadata_bytes: 1048576
+    })
+    set index to 0
+    while index < 8
+        set under to R.add_route(under, methods, "/", "under-" + to_text(index))
+        set index to index + 1
+    end
+    set allowed to R.match_route(under, "GET", "/")
+    expect allowed.matched to be yes
+    expect allowed.status to be 200
+    expect allowed.budget_exceeded to be no
+    set blocked to R.match_route(under, "POST", "/")
+    expect blocked.matched to be no
+    expect blocked.status to be 405
+    expect blocked.method_allowed to be no
+    expect blocked.budget_exceeded to be no
+    expect text.contains(blocked.allowed_methods, "GET") to be yes
+    expect text.contains(blocked.allowed_methods, "HEAD") to be yes
+
+    set over to R.new_router({
+        max_routes: 64,
+        max_methods: 512,
+        max_total_metadata_bytes: 1048576
+    })
+    set index to 0
+    while index < 32
+        set over to R.add_route(over, methods, "/", "over-" + to_text(index))
+        set index to index + 1
+    end
+    for each request_method in ["GET", "POST"]
+        set capped to R.match_route(over, request_method, "/")
+        expect capped.matched to be no
+        expect capped.status to be 413
+        expect capped.budget_exceeded to be yes
+        expect text.contains(capped.reason, "method work budget") to be yes
+    end
+end

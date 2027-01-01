@@ -1,0 +1,1064 @@
+// sys_task_queue - Persistent-style work queue with priorities, delayed visibility, exponential retry, DLQ, and worker stats.
+import math
+import json
+
+module sys_task_queue
+    // --- Internal Helpers ---
+    to _copy_list(arr)
+        set _cl_out to []
+        if arr is nothing then
+            give back _cl_out
+        end
+        set _cl_i to 0
+        while _cl_i < length(arr)
+            append("_cl_out", arr[_cl_i])
+            set _cl_i to _cl_i + 1
+        end
+        give back _cl_out
+    end
+
+    to _replace_at(arr, idx, val)
+        set _ra_out to []
+        set _ra_i to 0
+        while _ra_i < length(arr)
+            if _ra_i is idx then
+                append("_ra_out", val)
+            else
+                append("_ra_out", arr[_ra_i])
+            end
+            set _ra_i to _ra_i + 1
+        end
+        give back _ra_out
+    end
+
+    to _remove_at(arr, idx)
+        set _rma_out to []
+        set _rma_i to 0
+        while _rma_i < length(arr)
+            if _rma_i is not idx then
+                append("_rma_out", arr[_rma_i])
+            end
+            set _rma_i to _rma_i + 1
+        end
+        give back _rma_out
+    end
+
+    to _find_job_idx(jobs, job_id)
+        set _fji_i to 0
+        while _fji_i < length(jobs)
+            if jobs[_fji_i].id is job_id then
+                give back _fji_i
+            end
+            set _fji_i to _fji_i + 1
+        end
+        give back -1
+    end
+
+    to _find_worker_idx(workers, worker_id)
+        set _fwi_i to 0
+        while _fwi_i < length(workers)
+            if workers[_fwi_i].worker_id is worker_id then
+                give back _fwi_i
+            end
+            set _fwi_i to _fwi_i + 1
+        end
+        give back -1
+    end
+
+    to _bump_worker(workers, worker_id, field_name)
+        if worker_id is nothing then
+            give back workers
+        end
+        set _bw_wid to to_text(worker_id)
+        set _bw_idx to _find_worker_idx(workers, _bw_wid)
+        set _bw_rec to {worker_id: _bw_wid, leased: 0, acked: 0, nacked: 0, dead_lettered: 0, expired: 0}
+        if _bw_idx >= 0 then
+            set _bw_rec to workers[_bw_idx]
+        end
+        set _bw_next to _bw_rec
+        if field_name is "leased" then
+            set _bw_next to {worker_id: _bw_wid, leased: _bw_rec.leased + 1, acked: _bw_rec.acked, nacked: _bw_rec.nacked, dead_lettered: _bw_rec.dead_lettered, expired: _bw_rec.expired}
+        end
+        if field_name is "acked" then
+            set _bw_next to {worker_id: _bw_wid, leased: _bw_rec.leased, acked: _bw_rec.acked + 1, nacked: _bw_rec.nacked, dead_lettered: _bw_rec.dead_lettered, expired: _bw_rec.expired}
+        end
+        if field_name is "nacked" then
+            set _bw_next to {worker_id: _bw_wid, leased: _bw_rec.leased, acked: _bw_rec.acked, nacked: _bw_rec.nacked + 1, dead_lettered: _bw_rec.dead_lettered, expired: _bw_rec.expired}
+        end
+        if field_name is "dead_lettered" then
+            set _bw_next to {worker_id: _bw_wid, leased: _bw_rec.leased, acked: _bw_rec.acked, nacked: _bw_rec.nacked, dead_lettered: _bw_rec.dead_lettered + 1, expired: _bw_rec.expired}
+        end
+        if field_name is "expired" then
+            set _bw_next to {worker_id: _bw_wid, leased: _bw_rec.leased, acked: _bw_rec.acked, nacked: _bw_rec.nacked, dead_lettered: _bw_rec.dead_lettered, expired: _bw_rec.expired + 1}
+        end
+        if _bw_idx >= 0 then
+            give back _replace_at(workers, _bw_idx, _bw_next)
+        end
+        set _bw_out to _copy_list(workers)
+        append("_bw_out", _bw_next)
+        give back _bw_out
+    end
+
+    to _retry_delay_ms(q, attempts)
+        set _rd_exp to attempts - 1
+        if _rd_exp < 0 then
+            set _rd_exp to 0
+        end
+        if _rd_exp > 16 then
+            set _rd_exp to 16
+        end
+        set _rd_mult to 1
+        set _rd_i to 0
+        while _rd_i < _rd_exp
+            set _rd_mult to _rd_mult * 2
+            set _rd_i to _rd_i + 1
+        end
+        set _rd_delay to q.base_retry_ms * _rd_mult
+        if _rd_delay > q.max_retry_ms then
+            set _rd_delay to q.max_retry_ms
+        end
+        give back _rd_delay
+    end
+
+    // --- Queue Construction ---
+    to create_queue(name, default_lease_ms, base_retry_ms, max_retry_ms, default_max_attempts)
+        set _cq_name to "default"
+        if name is not nothing then
+            set _cq_name to to_text(name)
+        end
+        set _cq_lease to 30000
+        if default_lease_ms is not nothing then
+            if default_lease_ms > 0 then
+                set _cq_lease to default_lease_ms
+            end
+        end
+        set _cq_base to 1000
+        if base_retry_ms is not nothing then
+            if base_retry_ms > 0 then
+                set _cq_base to base_retry_ms
+            end
+        end
+        set _cq_maxr to 60000
+        if max_retry_ms is not nothing then
+            if max_retry_ms >= _cq_base then
+                set _cq_maxr to max_retry_ms
+            end
+        end
+        set _cq_maxa to 3
+        if default_max_attempts is not nothing then
+            if default_max_attempts > 0 then
+                set _cq_maxa to math.floor(default_max_attempts)
+            end
+        end
+        give back {
+            name: _cq_name,
+            default_lease_ms: _cq_lease,
+            base_retry_ms: _cq_base,
+            max_retry_ms: _cq_maxr,
+            default_max_attempts: _cq_maxa,
+            next_id: 1,
+            jobs: [],
+            dlq: [],
+            completed_count: 0,
+            workers: []
+        }
+    end
+
+    // --- Enqueue ---
+    to enqueue(q, task_type, payload, now_ms, opts)
+        set _eq_prio to 0
+        set _eq_delay to 0
+        set _eq_maxa to q.default_max_attempts
+        if opts is not nothing then
+            if opts.priority is not nothing then
+                set _eq_prio to opts.priority
+            end
+            if opts.delay_ms is not nothing then
+                if opts.delay_ms > 0 then
+                    set _eq_delay to opts.delay_ms
+                end
+            end
+            if opts.max_attempts is not nothing then
+                if opts.max_attempts > 0 then
+                    set _eq_maxa to math.floor(opts.max_attempts)
+                end
+            end
+        end
+        set _eq_id to "job-" + to_text(q.next_id)
+        set _eq_job to {
+            id: _eq_id,
+            task_type: to_text(task_type),
+            payload: payload,
+            priority: _eq_prio,
+            max_attempts: _eq_maxa,
+            attempts: 0,
+            status: "ready",
+            visible_at: now_ms + _eq_delay,
+            created_at: now_ms,
+            leased_by: nothing,
+            lease_expires_at: 0,
+            lease_token: 0,
+            last_error: ""
+        }
+        set _eq_jobs to _copy_list(q.jobs)
+        append("_eq_jobs", _eq_job)
+        set _eq_nq to {
+            name: q.name,
+            default_lease_ms: q.default_lease_ms,
+            base_retry_ms: q.base_retry_ms,
+            max_retry_ms: q.max_retry_ms,
+            default_max_attempts: q.default_max_attempts,
+            next_id: q.next_id + 1,
+            jobs: _eq_jobs,
+            dlq: q.dlq,
+            completed_count: q.completed_count,
+            workers: q.workers
+        }
+        give back {ok: yes, job: _eq_job, queue: _eq_nq}
+    end
+
+    // --- Dequeue / Lease ---
+    to dequeue(q, worker_id, now_ms, lease_ms)
+        set _dq_wid to to_text(worker_id)
+        set _dq_lt to q.default_lease_ms
+        if lease_ms is not nothing then
+            if lease_ms > 0 then
+                set _dq_lt to lease_ms
+            end
+        end
+
+        // Select highest priority ready job whose visible_at <= now_ms (FIFO tie-break)
+        set _dq_best_idx to -1
+        set _dq_i to 0
+        while _dq_i < length(q.jobs)
+            set _dq_j to q.jobs[_dq_i]
+            set _dq_eligible to no
+            if _dq_j.status is "ready" then
+                if _dq_j.visible_at <= now_ms then
+                    set _dq_eligible to yes
+                end
+            end
+            if _dq_eligible is yes then
+                if _dq_best_idx < 0 then
+                    set _dq_best_idx to _dq_i
+                else
+                    set _dq_cur_best to q.jobs[_dq_best_idx]
+                    if _dq_j.priority > _dq_cur_best.priority then
+                        set _dq_best_idx to _dq_i
+                    end
+                end
+            end
+            set _dq_i to _dq_i + 1
+        end
+
+        if _dq_best_idx < 0 then
+            give back {ok: no, job: nothing, queue: q}
+        end
+
+        set _dq_sel to q.jobs[_dq_best_idx]
+        set _dq_leased to {
+            id: _dq_sel.id,
+            task_type: _dq_sel.task_type,
+            payload: _dq_sel.payload,
+            priority: _dq_sel.priority,
+            max_attempts: _dq_sel.max_attempts,
+            attempts: _dq_sel.attempts + 1,
+            status: "leased",
+            visible_at: _dq_sel.visible_at,
+            created_at: _dq_sel.created_at,
+            leased_by: _dq_wid,
+            lease_expires_at: now_ms + _dq_lt,
+            lease_token: _dq_sel.lease_token + 1,
+            last_error: _dq_sel.last_error
+        }
+        set _dq_jobs to _replace_at(q.jobs, _dq_best_idx, _dq_leased)
+        set _dq_workers to _bump_worker(q.workers, _dq_wid, "leased")
+        set _dq_nq to {
+            name: q.name,
+            default_lease_ms: q.default_lease_ms,
+            base_retry_ms: q.base_retry_ms,
+            max_retry_ms: q.max_retry_ms,
+            default_max_attempts: q.default_max_attempts,
+            next_id: q.next_id,
+            jobs: _dq_jobs,
+            dlq: q.dlq,
+            completed_count: q.completed_count,
+            workers: _dq_workers
+        }
+        give back {ok: yes, job: _dq_leased, queue: _dq_nq}
+    end
+
+    to extend_lease(q, job_id, worker_id, lease_token, now_ms, extra_ms)
+        set _el_idx to _find_job_idx(q.jobs, to_text(job_id))
+        if _el_idx < 0 then
+            give back {ok: no, err: "job not found", queue: q}
+        end
+        set _el_j to q.jobs[_el_idx]
+        if _el_j.status is not "leased" then
+            give back {ok: no, err: "job is not leased", queue: q}
+        end
+        if _el_j.leased_by is not to_text(worker_id) then
+            give back {ok: no, err: "worker mismatch", queue: q}
+        end
+        if _el_j.lease_token is not lease_token then
+            give back {ok: no, err: "stale lease token", queue: q}
+        end
+        set _el_ext to q.default_lease_ms
+        if extra_ms is not nothing then
+            if extra_ms > 0 then
+                set _el_ext to extra_ms
+            end
+        end
+        set _el_upd to {
+            id: _el_j.id,
+            task_type: _el_j.task_type,
+            payload: _el_j.payload,
+            priority: _el_j.priority,
+            max_attempts: _el_j.max_attempts,
+            attempts: _el_j.attempts,
+            status: "leased",
+            visible_at: _el_j.visible_at,
+            created_at: _el_j.created_at,
+            leased_by: _el_j.leased_by,
+            lease_expires_at: now_ms + _el_ext,
+            lease_token: _el_j.lease_token,
+            last_error: _el_j.last_error
+        }
+        set _el_jobs to _replace_at(q.jobs, _el_idx, _el_upd)
+        give back {ok: yes, err: "", job: _el_upd, queue: {
+            name: q.name,
+            default_lease_ms: q.default_lease_ms,
+            base_retry_ms: q.base_retry_ms,
+            max_retry_ms: q.max_retry_ms,
+            default_max_attempts: q.default_max_attempts,
+            next_id: q.next_id,
+            jobs: _el_jobs,
+            dlq: q.dlq,
+            completed_count: q.completed_count,
+            workers: q.workers
+        }}
+    end
+
+    // --- Ack / Nack / Dead-Letter Queue ---
+    to ack(q, job_id, worker_id, lease_token)
+        set _ak_idx to _find_job_idx(q.jobs, to_text(job_id))
+        if _ak_idx < 0 then
+            give back {ok: no, err: "job not found", queue: q}
+        end
+        set _ak_j to q.jobs[_ak_idx]
+        if _ak_j.status is not "leased" then
+            give back {ok: no, err: "job is not leased", queue: q}
+        end
+        if _ak_j.leased_by is not to_text(worker_id) then
+            give back {ok: no, err: "worker mismatch", queue: q}
+        end
+        if lease_token is not nothing then
+            if _ak_j.lease_token is not lease_token then
+                give back {ok: no, err: "stale lease token", queue: q}
+            end
+        end
+        set _ak_jobs to _remove_at(q.jobs, _ak_idx)
+        set _ak_workers to _bump_worker(q.workers, worker_id, "acked")
+        give back {ok: yes, err: "", queue: {
+            name: q.name,
+            default_lease_ms: q.default_lease_ms,
+            base_retry_ms: q.base_retry_ms,
+            max_retry_ms: q.max_retry_ms,
+            default_max_attempts: q.default_max_attempts,
+            next_id: q.next_id,
+            jobs: _ak_jobs,
+            dlq: q.dlq,
+            completed_count: q.completed_count + 1,
+            workers: _ak_workers
+        }}
+    end
+
+    to nack(q, job_id, worker_id, lease_token, now_ms, err_msg)
+        set _nk_idx to _find_job_idx(q.jobs, to_text(job_id))
+        if _nk_idx < 0 then
+            give back {ok: no, err: "job not found", dead_lettered: no, queue: q}
+        end
+        set _nk_j to q.jobs[_nk_idx]
+        if _nk_j.status is not "leased" then
+            give back {ok: no, err: "job is not leased", dead_lettered: no, queue: q}
+        end
+        if _nk_j.leased_by is not to_text(worker_id) then
+            give back {ok: no, err: "worker mismatch", dead_lettered: no, queue: q}
+        end
+        if lease_token is not nothing then
+            if _nk_j.lease_token is not lease_token then
+                give back {ok: no, err: "stale lease token", dead_lettered: no, queue: q}
+            end
+        end
+        set _nk_err to ""
+        if err_msg is not nothing then
+            set _nk_err to to_text(err_msg)
+        end
+        set _nk_workers to _bump_worker(q.workers, worker_id, "nacked")
+
+        if _nk_j.attempts >= _nk_j.max_attempts then
+            set _nk_dead to {
+                id: _nk_j.id,
+                task_type: _nk_j.task_type,
+                payload: _nk_j.payload,
+                priority: _nk_j.priority,
+                max_attempts: _nk_j.max_attempts,
+                attempts: _nk_j.attempts,
+                status: "dead_letter",
+                visible_at: now_ms,
+                created_at: _nk_j.created_at,
+                leased_by: nothing,
+                lease_expires_at: 0,
+                lease_token: _nk_j.lease_token,
+                last_error: _nk_err
+            }
+            set _nk_jobs to _remove_at(q.jobs, _nk_idx)
+            set _nk_dlq to _copy_list(q.dlq)
+            append("_nk_dlq", _nk_dead)
+            set _nk_workers to _bump_worker(_nk_workers, worker_id, "dead_lettered")
+            give back {ok: yes, err: "", dead_lettered: yes, retry_at: 0, queue: {
+                name: q.name,
+                default_lease_ms: q.default_lease_ms,
+                base_retry_ms: q.base_retry_ms,
+                max_retry_ms: q.max_retry_ms,
+                default_max_attempts: q.default_max_attempts,
+                next_id: q.next_id,
+                jobs: _nk_jobs,
+                dlq: _nk_dlq,
+                completed_count: q.completed_count,
+                workers: _nk_workers
+            }}
+        end
+
+        set _nk_delay to _retry_delay_ms(q, _nk_j.attempts)
+        set _nk_retry_at to now_ms + _nk_delay
+        set _nk_requeued to {
+            id: _nk_j.id,
+            task_type: _nk_j.task_type,
+            payload: _nk_j.payload,
+            priority: _nk_j.priority,
+            max_attempts: _nk_j.max_attempts,
+            attempts: _nk_j.attempts,
+            status: "ready",
+            visible_at: _nk_retry_at,
+            created_at: _nk_j.created_at,
+            leased_by: nothing,
+            lease_expires_at: 0,
+            lease_token: _nk_j.lease_token,
+            last_error: _nk_err
+        }
+        set _nk_jobs2 to _replace_at(q.jobs, _nk_idx, _nk_requeued)
+        give back {ok: yes, err: "", dead_lettered: no, retry_at: _nk_retry_at, queue: {
+            name: q.name,
+            default_lease_ms: q.default_lease_ms,
+            base_retry_ms: q.base_retry_ms,
+            max_retry_ms: q.max_retry_ms,
+            default_max_attempts: q.default_max_attempts,
+            next_id: q.next_id,
+            jobs: _nk_jobs2,
+            dlq: q.dlq,
+            completed_count: q.completed_count,
+            workers: _nk_workers
+        }}
+    end
+
+    to reclaim_expired(q, now_ms)
+        set _re_jobs to []
+        set _re_dlq to _copy_list(q.dlq)
+        set _re_workers to _copy_list(q.workers)
+        set _re_count to 0
+        set _re_i to 0
+        while _re_i < length(q.jobs)
+            set _re_j to q.jobs[_re_i]
+            set _re_expired to no
+            if _re_j.status is "leased" then
+                if _re_j.lease_expires_at <= now_ms then
+                    set _re_expired to yes
+                end
+            end
+            if _re_expired is yes then
+                set _re_count to _re_count + 1
+                set _re_workers to _bump_worker(_re_workers, _re_j.leased_by, "expired")
+                if _re_j.attempts >= _re_j.max_attempts then
+                    append("_re_dlq", {
+                        id: _re_j.id,
+                        task_type: _re_j.task_type,
+                        payload: _re_j.payload,
+                        priority: _re_j.priority,
+                        max_attempts: _re_j.max_attempts,
+                        attempts: _re_j.attempts,
+                        status: "dead_letter",
+                        visible_at: now_ms,
+                        created_at: _re_j.created_at,
+                        leased_by: nothing,
+                        lease_expires_at: 0,
+                        lease_token: _re_j.lease_token,
+                        last_error: "lease expired at max_attempts"
+                    })
+                else
+                    append("_re_jobs", {
+                        id: _re_j.id,
+                        task_type: _re_j.task_type,
+                        payload: _re_j.payload,
+                        priority: _re_j.priority,
+                        max_attempts: _re_j.max_attempts,
+                        attempts: _re_j.attempts,
+                        status: "ready",
+                        visible_at: now_ms,
+                        created_at: _re_j.created_at,
+                        leased_by: nothing,
+                        lease_expires_at: 0,
+                        lease_token: _re_j.lease_token,
+                        last_error: "lease expired"
+                    })
+                end
+            else
+                append("_re_jobs", _re_j)
+            end
+            set _re_i to _re_i + 1
+        end
+        give back {reclaimed_count: _re_count, queue: {
+            name: q.name,
+            default_lease_ms: q.default_lease_ms,
+            base_retry_ms: q.base_retry_ms,
+            max_retry_ms: q.max_retry_ms,
+            default_max_attempts: q.default_max_attempts,
+            next_id: q.next_id,
+            jobs: _re_jobs,
+            dlq: _re_dlq,
+            completed_count: q.completed_count,
+            workers: _re_workers
+        }}
+    end
+
+    to requeue_dlq(q, job_id, now_ms)
+        set _rq_idx to _find_job_idx(q.dlq, to_text(job_id))
+        if _rq_idx < 0 then
+            give back {ok: no, err: "job not found in DLQ", queue: q}
+        end
+        set _rq_j to q.dlq[_rq_idx]
+        set _rq_dlq to _remove_at(q.dlq, _rq_idx)
+        set _rq_jobs to _copy_list(q.jobs)
+        append("_rq_jobs", {
+            id: _rq_j.id,
+            task_type: _rq_j.task_type,
+            payload: _rq_j.payload,
+            priority: _rq_j.priority,
+            max_attempts: _rq_j.max_attempts,
+            attempts: 0,
+            status: "ready",
+            visible_at: now_ms,
+            created_at: _rq_j.created_at,
+            leased_by: nothing,
+            lease_expires_at: 0,
+            lease_token: _rq_j.lease_token,
+            last_error: ""
+        })
+        give back {ok: yes, err: "", queue: {
+            name: q.name,
+            default_lease_ms: q.default_lease_ms,
+            base_retry_ms: q.base_retry_ms,
+            max_retry_ms: q.max_retry_ms,
+            default_max_attempts: q.default_max_attempts,
+            next_id: q.next_id,
+            jobs: _rq_jobs,
+            dlq: _rq_dlq,
+            completed_count: q.completed_count,
+            workers: q.workers
+        }}
+    end
+
+    to queue_stats(q, now_ms)
+        set _qs_ready to 0
+        set _qs_delayed to 0
+        set _qs_leased to 0
+        set _qs_i to 0
+        while _qs_i < length(q.jobs)
+            set _qs_j to q.jobs[_qs_i]
+            if _qs_j.status is "leased" then
+                set _qs_leased to _qs_leased + 1
+            else
+                if _qs_j.visible_at > now_ms then
+                    set _qs_delayed to _qs_delayed + 1
+                else
+                    set _qs_ready to _qs_ready + 1
+                end
+            end
+            set _qs_i to _qs_i + 1
+        end
+        give back {
+            name: q.name,
+            ready: _qs_ready,
+            delayed: _qs_delayed,
+            leased: _qs_leased,
+            dlq: length(q.dlq),
+            completed: q.completed_count,
+            workers: q.workers
+        }
+    end
+
+    // --- Idempotency / Deduplication & Job Inspection ---
+    to enqueue_unique(q, dedup_key, task_type, payload, now_ms, opts)
+        set _eu_key to to_text(dedup_key)
+        set _eu_i to 0
+        while _eu_i < length(q.jobs)
+            set _eu_j to q.jobs[_eu_i]
+            if _eu_j.dedup_key is _eu_key then
+                give back {ok: yes, deduplicated: yes, job: _eu_j, queue: q}
+            end
+            set _eu_i to _eu_i + 1
+        end
+        set _eu_res to enqueue(q, task_type, payload, now_ms, opts)
+        set _eu_job to _eu_res.job
+        set _eu_tagged to {
+            id: _eu_job.id,
+            task_type: _eu_job.task_type,
+            payload: _eu_job.payload,
+            priority: _eu_job.priority,
+            max_attempts: _eu_job.max_attempts,
+            attempts: _eu_job.attempts,
+            status: _eu_job.status,
+            visible_at: _eu_job.visible_at,
+            created_at: _eu_job.created_at,
+            leased_by: _eu_job.leased_by,
+            lease_expires_at: _eu_job.lease_expires_at,
+            lease_token: _eu_job.lease_token,
+            last_error: _eu_job.last_error,
+            dedup_key: _eu_key
+        }
+        set _eu_nq to _eu_res.queue
+        set _eu_jobs to _replace_at(_eu_nq.jobs, length(_eu_nq.jobs) - 1, _eu_tagged)
+        give back {ok: yes, deduplicated: no, job: _eu_tagged, queue: {
+            name: _eu_nq.name,
+            default_lease_ms: _eu_nq.default_lease_ms,
+            base_retry_ms: _eu_nq.base_retry_ms,
+            max_retry_ms: _eu_nq.max_retry_ms,
+            default_max_attempts: _eu_nq.default_max_attempts,
+            next_id: _eu_nq.next_id,
+            jobs: _eu_jobs,
+            dlq: _eu_nq.dlq,
+            completed_count: _eu_nq.completed_count,
+            workers: _eu_nq.workers
+        }}
+    end
+
+    // --- Concurrency-Limited Dequeue per Task Type ---
+    to active_count_by_type(q, task_type)
+        set _ac_t to to_text(task_type)
+        set _ac_cnt to 0
+        set _ac_i to 0
+        while _ac_i < length(q.jobs)
+            if q.jobs[_ac_i].status is "leased" then
+                if q.jobs[_ac_i].task_type is _ac_t then
+                    set _ac_cnt to _ac_cnt + 1
+                end
+            end
+            set _ac_i to _ac_i + 1
+        end
+        give back _ac_cnt
+    end
+
+    to dequeue_with_limit(q, worker_id, now_ms, lease_ms, task_type, max_concurrent)
+        set _dwl_active to active_count_by_type(q, task_type)
+        if _dwl_active >= max_concurrent then
+            give back {ok: no, reason: "concurrency limit reached", job: nothing, queue: q}
+        end
+        set _dwl_t to to_text(task_type)
+        set _dwl_best_idx to -1
+        set _dwl_i to 0
+        while _dwl_i < length(q.jobs)
+            set _dwl_j to q.jobs[_dwl_i]
+            if _dwl_j.task_type is _dwl_t then
+                if _dwl_j.status is "ready" then
+                    if _dwl_j.visible_at <= now_ms then
+                        if _dwl_best_idx < 0 then
+                            set _dwl_best_idx to _dwl_i
+                        else
+                            if _dwl_j.priority > q.jobs[_dwl_best_idx].priority then
+                                set _dwl_best_idx to _dwl_i
+                            end
+                        end
+                    end
+                end
+            end
+            set _dwl_i to _dwl_i + 1
+        end
+        if _dwl_best_idx < 0 then
+            give back {ok: no, reason: "no eligible job", job: nothing, queue: q}
+        end
+        set _dwl_lt to q.default_lease_ms
+        if lease_ms is not nothing then
+            if lease_ms > 0 then
+                set _dwl_lt to lease_ms
+            end
+        end
+        set _dwl_sel to q.jobs[_dwl_best_idx]
+        set _dwl_leased to {
+            id: _dwl_sel.id,
+            task_type: _dwl_sel.task_type,
+            payload: _dwl_sel.payload,
+            priority: _dwl_sel.priority,
+            max_attempts: _dwl_sel.max_attempts,
+            attempts: _dwl_sel.attempts + 1,
+            status: "leased",
+            visible_at: _dwl_sel.visible_at,
+            created_at: _dwl_sel.created_at,
+            leased_by: to_text(worker_id),
+            lease_expires_at: now_ms + _dwl_lt,
+            lease_token: _dwl_sel.lease_token + 1,
+            last_error: _dwl_sel.last_error
+        }
+        set _dwl_jobs to _replace_at(q.jobs, _dwl_best_idx, _dwl_leased)
+        set _dwl_workers to _bump_worker(q.workers, worker_id, "leased")
+        give back {ok: yes, reason: "", job: _dwl_leased, queue: {
+            name: q.name,
+            default_lease_ms: q.default_lease_ms,
+            base_retry_ms: q.base_retry_ms,
+            max_retry_ms: q.max_retry_ms,
+            default_max_attempts: q.default_max_attempts,
+            next_id: q.next_id,
+            jobs: _dwl_jobs,
+            dlq: q.dlq,
+            completed_count: q.completed_count,
+            workers: _dwl_workers
+        }}
+    end
+
+    // --- DAG / Dependency Gate Manager ---
+    to create_dag()
+        give back {edges: [], completed_ids: []}
+    end
+
+    to add_dependency(dag, child_job_id, parent_job_id)
+        set _ad_edges to _copy_list(dag.edges)
+        append("_ad_edges", {child: to_text(child_job_id), parent: to_text(parent_job_id)})
+        give back {edges: _ad_edges, completed_ids: dag.completed_ids}
+    end
+
+    to mark_parent_completed(dag, parent_job_id)
+        set _mpc_pid to to_text(parent_job_id)
+        set _mpc_done to _copy_list(dag.completed_ids)
+        append("_mpc_done", _mpc_pid)
+        give back {edges: dag.edges, completed_ids: _mpc_done}
+    end
+
+    to is_job_unblocked(dag, job_id)
+        set _iju_jid to to_text(job_id)
+        set _iju_i to 0
+        while _iju_i < length(dag.edges)
+            set _iju_e to dag.edges[_iju_i]
+            if _iju_e.child is _iju_jid then
+                set _iju_found to no
+                set _iju_j to 0
+                while _iju_j < length(dag.completed_ids)
+                    if dag.completed_ids[_iju_j] is _iju_e.parent then
+                        set _iju_found to yes
+                    end
+                    set _iju_j to _iju_j + 1
+                end
+                if _iju_found is no then
+                    give back no
+                end
+            end
+            set _iju_i to _iju_i + 1
+        end
+        give back yes
+    end
+
+    // --- Snapshot / Restore & Purge ---
+    to export_snapshot(q)
+        give back json.stringify(q)
+    end
+
+    to restore_snapshot(snap_text)
+        set _rs_obj to json.parse(snap_text)
+        if _rs_obj is nothing then
+            give back {ok: no, err: "invalid snapshot JSON", queue: nothing}
+        end
+        give back {ok: yes, err: "", queue: _rs_obj}
+    end
+
+    to purge_dlq(q)
+        set _pd_cnt to length(q.dlq)
+        give back {purged: _pd_cnt, queue: {
+            name: q.name,
+            default_lease_ms: q.default_lease_ms,
+            base_retry_ms: q.base_retry_ms,
+            max_retry_ms: q.max_retry_ms,
+            default_max_attempts: q.default_max_attempts,
+            next_id: q.next_id,
+            jobs: q.jobs,
+            dlq: [],
+            completed_count: q.completed_count,
+            workers: q.workers
+        }}
+    end
+
+    to get_job(q, job_id)
+        set _gj_id to to_text(job_id)
+        set _gj_i to 0
+        while _gj_i < length(q.jobs)
+            if to_text(q.jobs[_gj_i].id) is _gj_id then
+                give back q.jobs[_gj_i]
+            end
+            set _gj_i to _gj_i + 1
+        end
+        give back nothing
+    end
+
+    to get_dlq_job(q, job_id)
+        set _gdj_id to to_text(job_id)
+        set _gdj_i to 0
+        while _gdj_i < length(q.dlq)
+            if to_text(q.dlq[_gdj_i].id) is _gdj_id then
+                give back q.dlq[_gdj_i]
+            end
+            set _gdj_i to _gdj_i + 1
+        end
+        give back nothing
+    end
+
+    to cancel_job(q, job_id)
+        set _cj_id to to_text(job_id)
+        set _cj_kept to []
+        set _cj_found to no
+        set _cj_i to 0
+        while _cj_i < length(q.jobs)
+            set _cj_j to q.jobs[_cj_i]
+            if to_text(_cj_j.id) is _cj_id then
+                if _cj_j.status is "leased" then
+                    give back {ok: no, reason: "cannot cancel leased job", queue: q}
+                end
+                set _cj_found to yes
+            else
+                append("_cj_kept", _cj_j)
+            end
+            set _cj_i to _cj_i + 1
+        end
+        if _cj_found is no then
+            give back {ok: no, reason: "job not found", queue: q}
+        end
+        give back {ok: yes, reason: "", queue: {
+            name: q.name,
+            default_lease_ms: q.default_lease_ms,
+            base_retry_ms: q.base_retry_ms,
+            max_retry_ms: q.max_retry_ms,
+            default_max_attempts: q.default_max_attempts,
+            next_id: q.next_id,
+            jobs: _cj_kept,
+            dlq: q.dlq,
+            completed_count: q.completed_count,
+            workers: q.workers
+        }}
+    end
+
+    to requeue_dlq_job(q, job_id, now_ms)
+        set _rdj_id to to_text(job_id)
+        set _rdj_dlq to []
+        set _rdj_jobs to _copy_list(q.jobs)
+        set _rdj_found to no
+        set _rdj_i to 0
+        while _rdj_i < length(q.dlq)
+            set _rdj_j to q.dlq[_rdj_i]
+            if to_text(_rdj_j.id) is _rdj_id then
+                set _rdj_found to yes
+                append("_rdj_jobs", {
+                    id: _rdj_j.id,
+                    task_type: _rdj_j.task_type,
+                    payload: _rdj_j.payload,
+                    priority: _rdj_j.priority,
+                    max_attempts: _rdj_j.max_attempts,
+                    attempts: 0,
+                    status: "ready",
+                    visible_at: now_ms,
+                    created_at: _rdj_j.created_at,
+                    leased_by: nothing,
+                    lease_expires_at: 0,
+                    lease_token: _rdj_j.lease_token,
+                    last_error: ""
+                })
+            else
+                append("_rdj_dlq", _rdj_j)
+            end
+            set _rdj_i to _rdj_i + 1
+        end
+        if _rdj_found is no then
+            give back {ok: no, reason: "job not found in dlq", queue: q}
+        end
+        give back {ok: yes, reason: "", queue: {
+            name: q.name,
+            default_lease_ms: q.default_lease_ms,
+            base_retry_ms: q.base_retry_ms,
+            max_retry_ms: q.max_retry_ms,
+            default_max_attempts: q.default_max_attempts,
+            next_id: q.next_id,
+            jobs: _rdj_jobs,
+            dlq: _rdj_dlq,
+            completed_count: q.completed_count,
+            workers: q.workers
+        }}
+    end
+
+    to requeue_all_dlq(q, now_ms)
+        set _rad_cnt to length(q.dlq)
+        set _rad_jobs to _copy_list(q.jobs)
+        set _rad_i to 0
+        while _rad_i < _rad_cnt
+            set _rad_j to q.dlq[_rad_i]
+            append("_rad_jobs", {
+                id: _rad_j.id,
+                task_type: _rad_j.task_type,
+                payload: _rad_j.payload,
+                priority: _rad_j.priority,
+                max_attempts: _rad_j.max_attempts,
+                attempts: 0,
+                status: "ready",
+                visible_at: now_ms,
+                created_at: _rad_j.created_at,
+                leased_by: nothing,
+                lease_expires_at: 0,
+                lease_token: _rad_j.lease_token,
+                last_error: ""
+            })
+            set _rad_i to _rad_i + 1
+        end
+        give back {requeued: _rad_cnt, queue: {
+            name: q.name,
+            default_lease_ms: q.default_lease_ms,
+            base_retry_ms: q.base_retry_ms,
+            max_retry_ms: q.max_retry_ms,
+            default_max_attempts: q.default_max_attempts,
+            next_id: q.next_id,
+            jobs: _rad_jobs,
+            dlq: [],
+            completed_count: q.completed_count,
+            workers: q.workers
+        }}
+    end
+
+    to reclaim_expired_leases(q, now_ms)
+        set _rel_jobs to []
+        set _rel_dlq to _copy_list(q.dlq)
+        set _rel_reclaimed to 0
+        set _rel_dead to 0
+        set _rel_i to 0
+        while _rel_i < length(q.jobs)
+            set _rel_j to q.jobs[_rel_i]
+            set _rel_expired to no
+            if _rel_j.status is "leased" then
+                if _rel_j.lease_expires_at <= now_ms then
+                    set _rel_expired to yes
+                end
+            end
+            if _rel_expired is yes then
+                if _rel_j.attempts >= _rel_j.max_attempts then
+                    set _rel_dead to _rel_dead + 1
+                    append("_rel_dlq", {
+                        id: _rel_j.id,
+                        task_type: _rel_j.task_type,
+                        payload: _rel_j.payload,
+                        priority: _rel_j.priority,
+                        max_attempts: _rel_j.max_attempts,
+                        attempts: _rel_j.attempts,
+                        status: "dead_letter",
+                        visible_at: _rel_j.visible_at,
+                        created_at: _rel_j.created_at,
+                        leased_by: nothing,
+                        lease_expires_at: 0,
+                        lease_token: _rel_j.lease_token,
+                        last_error: "lease expired"
+                    })
+                else
+                    set _rel_reclaimed to _rel_reclaimed + 1
+                    append("_rel_jobs", {
+                        id: _rel_j.id,
+                        task_type: _rel_j.task_type,
+                        payload: _rel_j.payload,
+                        priority: _rel_j.priority,
+                        max_attempts: _rel_j.max_attempts,
+                        attempts: _rel_j.attempts,
+                        status: "ready",
+                        visible_at: now_ms,
+                        created_at: _rel_j.created_at,
+                        leased_by: nothing,
+                        lease_expires_at: 0,
+                        lease_token: _rel_j.lease_token,
+                        last_error: "lease expired"
+                    })
+                end
+            else
+                append("_rel_jobs", _rel_j)
+            end
+            set _rel_i to _rel_i + 1
+        end
+        give back {reclaimed: _rel_reclaimed, dead_lettered: _rel_dead, queue: {
+            name: q.name,
+            default_lease_ms: q.default_lease_ms,
+            base_retry_ms: q.base_retry_ms,
+            max_retry_ms: q.max_retry_ms,
+            default_max_attempts: q.default_max_attempts,
+            next_id: q.next_id,
+            jobs: _rel_jobs,
+            dlq: _rel_dlq,
+            completed_count: q.completed_count,
+            workers: q.workers
+        }}
+    end
+
+    to jobs_by_status(q, status)
+        set _jbs_out to []
+        set _jbs_i to 0
+        while _jbs_i < length(q.jobs)
+            if q.jobs[_jbs_i].status is status then
+                append("_jbs_out", q.jobs[_jbs_i])
+            end
+            set _jbs_i to _jbs_i + 1
+        end
+        give back _jbs_out
+    end
+
+    to jobs_by_type(q, task_type)
+        set _jbt_t to to_text(task_type)
+        set _jbt_out to []
+        set _jbt_i to 0
+        while _jbt_i < length(q.jobs)
+            if q.jobs[_jbt_i].task_type is _jbt_t then
+                append("_jbt_out", q.jobs[_jbt_i])
+            end
+            set _jbt_i to _jbt_i + 1
+        end
+        give back _jbt_out
+    end
+
+    to queue_depth_summary(q, now_ms)
+        set _qds_ready to 0
+        set _qds_delayed to 0
+        set _qds_leased to 0
+        set _qds_i to 0
+        while _qds_i < length(q.jobs)
+            set _qds_j to q.jobs[_qds_i]
+            if _qds_j.status is "leased" then
+                set _qds_leased to _qds_leased + 1
+            else
+                if _qds_j.visible_at <= now_ms then
+                    set _qds_ready to _qds_ready + 1
+                else
+                    set _qds_delayed to _qds_delayed + 1
+                end
+            end
+            set _qds_i to _qds_i + 1
+        end
+        give back {
+            ready: _qds_ready,
+            delayed: _qds_delayed,
+            leased: _qds_leased,
+            dlq: length(q.dlq),
+            completed: q.completed_count,
+            total_active: length(q.jobs)
+        }
+    end
+
+    to worker_stats(q)
+        give back q.workers
+    end
+end

@@ -1,0 +1,434 @@
+// ai_minhash - pure Redblue MinHash near-duplicate sketches.
+//
+// Signatures use independent seeded affine permutations over 32-bit FNV-1a
+// token hashes. Position i is read only by permutation i, so element-wise
+// minimum merging is both associative and symmetric. All arithmetic stays in
+// the exact integer range below 2^33 by splitting 32-bit products into 16-bit
+// halves; no native shims or unsafe word operations are required.
+
+module ai_minhash
+    constant AMH_U32 to 4294967296
+    constant AMH_U16 to 65536
+    constant AMH_U31 to 2147483648
+    constant AMH_EMPTY to 4294967296
+    constant AMH_FNV_OFFSET to 2166136261
+    constant AMH_FNV_PRIME to 16777619
+    constant AMH_SPLIT_PATTERN to "[^\\pL\\pN\\pM]+"
+    constant AMH_DEFAULT_PERM to 128
+    constant AMH_DEFAULT_SHINGLE to 3
+    constant AMH_DEFAULT_SEED to 42
+    constant AMH_MAX_TEXT_CHARS to 200000
+    constant AMH_MAX_TOKEN_CHARS to 4096
+    constant AMH_MAX_TOKENS to 20000
+    constant AMH_MAX_SHINGLES to 200000
+    constant AMH_MAX_SHINGLE_SIZE to 1024
+    constant AMH_MAX_PERM to 65536
+    constant AMH_MAX_SIGNATURE to 65536
+    constant AMH_MAX_SEED to 4294967295
+    constant AMH_MAX_WORK to 4000000
+
+    to _amh_fail(reason)
+        assert(no, "ai_minhash: " + reason)
+        give back nothing
+    end
+
+    to _amh_is_whole(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not value then
+            give back no
+        end
+        if value - value is not 0 then
+            give back no
+        end
+        if value is not math.floor(value) then
+            give back no
+        end
+        give back yes
+    end
+
+    to _amh_whole(value, label)
+        if not _amh_is_whole(value) then
+            _amh_fail(label + " must be a whole number")
+        end
+        give back value
+    end
+
+    to _amh_options(value)
+        if value is nothing then
+            give back {}
+        end
+        if not is_record(value) then
+            _amh_fail("options must be a record when provided")
+        end
+        give back value
+    end
+
+    to _amh_option(options, names, fallback)
+        if is_record(options) then
+            for each amh_o_name in names
+                if amh_o_name is in keys(options) then
+                    set amh_o_value to collections.field(options, amh_o_name)
+                    if amh_o_value is not nothing then
+                        give back amh_o_value
+                    end
+                end
+            end
+        end
+        give back fallback
+    end
+
+    to _amh_yes_no(value, label)
+        if value is yes then
+            give back yes
+        end
+        if value is no then
+            give back no
+        end
+        _amh_fail(label + " must be yes or no")
+        give back no
+    end
+
+    to _amh_lower(options)
+        give back _amh_yes_no(_amh_option(options, ["lowercase", "lower"], yes), "lowercase")
+    end
+
+    to _amh_mode(options)
+        set amh_m_value to _amh_option(options, ["mode", "by"], "word")
+        if not is_text(amh_m_value) then
+            _amh_fail("mode must be text")
+        end
+        set amh_m_mode to lowercase(amh_m_value)
+        if amh_m_mode is "char" or amh_m_mode is "chars" or amh_m_mode is "character" or amh_m_mode is "characters" then
+            give back "char"
+        end
+        if amh_m_mode is "word" or amh_m_mode is "words" or amh_m_mode is "token" or amh_m_mode is "tokens" or amh_m_mode is "shingle" or amh_m_mode is "shingles" then
+            give back "word"
+        end
+        _amh_fail("mode must be word or char")
+        give back "word"
+    end
+
+    to _amh_separator(options)
+        set amh_s_value to _amh_option(options, ["separator", "joiner"], " ")
+        if not is_text(amh_s_value) then
+            _amh_fail("separator must be text")
+        end
+        give back amh_s_value
+    end
+
+    to _amh_shingle_size(value)
+        set amh_ss_value to value
+        if amh_ss_value is nothing then
+            set amh_ss_value to AMH_DEFAULT_SHINGLE
+        end
+        set amh_ss_size to _amh_whole(amh_ss_value, "shingle size")
+        if amh_ss_size < 1 then
+            _amh_fail("shingle size must be at least 1")
+        end
+        if amh_ss_size > AMH_MAX_SHINGLE_SIZE then
+            _amh_fail("shingle size must be at most " + to_text(AMH_MAX_SHINGLE_SIZE))
+        end
+        give back amh_ss_size
+    end
+
+    to _amh_perm_count(value)
+        set amh_pc_value to value
+        if amh_pc_value is nothing then
+            set amh_pc_value to AMH_DEFAULT_PERM
+        end
+        set amh_pc_count to _amh_whole(amh_pc_value, "num_perm")
+        if amh_pc_count < 1 then
+            _amh_fail("num_perm must be at least 1")
+        end
+        if amh_pc_count > AMH_MAX_PERM then
+            _amh_fail("num_perm must be at most " + to_text(AMH_MAX_PERM))
+        end
+        give back amh_pc_count
+    end
+
+    to _amh_seed(options)
+        set amh_se_value to _amh_option(options, ["seed", "salt"], AMH_DEFAULT_SEED)
+        set amh_se_seed to _amh_whole(amh_se_value, "seed")
+        if amh_se_seed < 0 then
+            _amh_fail("seed must not be negative")
+        end
+        if amh_se_seed > AMH_MAX_SEED then
+            _amh_fail("seed must be at most " + to_text(AMH_MAX_SEED))
+        end
+        give back amh_se_seed
+    end
+
+    to _amh_guard_text(value, label)
+        if length(value) > AMH_MAX_TEXT_CHARS then
+            _amh_fail(label + " must contain at most " + to_text(AMH_MAX_TEXT_CHARS) + " characters")
+        end
+        give back nothing
+    end
+
+    to _amh_tokens(value, options)
+        if is_text(value) then
+            _amh_guard_text(value, "text")
+            set amh_t_raw to regex.split(value, AMH_SPLIT_PATTERN)
+            if length(amh_t_raw) > AMH_MAX_TOKENS then
+                _amh_fail("text must contain at most " + to_text(AMH_MAX_TOKENS) + " tokens")
+            end
+            set amh_t_out to []
+            set amh_t_lower to _amh_lower(options)
+            for each amh_t_item in amh_t_raw
+                set amh_t_token to text.trim(amh_t_item)
+                if amh_t_lower then
+                    set amh_t_token to lowercase(amh_t_token)
+                end
+                if amh_t_token is not "" then
+                    if length(amh_t_token) > AMH_MAX_TOKEN_CHARS then
+                        _amh_fail("token must contain at most " + to_text(AMH_MAX_TOKEN_CHARS) + " characters")
+                    end
+                    append("amh_t_out", amh_t_token)
+                end
+            end
+            give back amh_t_out
+        end
+        if is_list(value) then
+            if length(value) > AMH_MAX_TOKENS then
+                _amh_fail("tokens must contain at most " + to_text(AMH_MAX_TOKENS) + " tokens")
+            end
+            set amh_t_list_out to []
+            set amh_t_list_lower to _amh_lower(options)
+            for each amh_t_list_item in value
+                if not is_text(amh_t_list_item) then
+                    _amh_fail("tokens must be text or a list of text tokens")
+                end
+                if length(amh_t_list_item) > AMH_MAX_TOKEN_CHARS then
+                    _amh_fail("token must contain at most " + to_text(AMH_MAX_TOKEN_CHARS) + " characters")
+                end
+                set amh_t_list_token to text.trim(amh_t_list_item)
+                if amh_t_list_lower then
+                    set amh_t_list_token to lowercase(amh_t_list_token)
+                end
+                if amh_t_list_token is not "" then
+                    append("amh_t_list_out", amh_t_list_token)
+                end
+            end
+            give back amh_t_list_out
+        end
+        _amh_fail("value must be text or a list of text tokens")
+        give back []
+    end
+
+    to _amh_word_shingles(tokens, size, separator)
+        set amh_ws_out to []
+        set amh_ws_total to length(tokens)
+        if size > amh_ws_total then
+            give back amh_ws_out
+        end
+        set amh_ws_index to 0
+        while amh_ws_index + size <= amh_ws_total
+            set amh_ws_parts to []
+            set amh_ws_offset to 0
+            while amh_ws_offset < size
+                append("amh_ws_parts", tokens[amh_ws_index + amh_ws_offset])
+                set amh_ws_offset to amh_ws_offset + 1
+            end
+            append("amh_ws_out", join(amh_ws_parts, separator))
+            set amh_ws_index to amh_ws_index + 1
+        end
+        give back amh_ws_out
+    end
+
+    to _amh_char_shingles(value, size, options)
+        set amh_cs_text to value
+        if _amh_lower(options) then
+            set amh_cs_text to lowercase(amh_cs_text)
+        end
+        _amh_guard_text(amh_cs_text, "text")
+        set amh_cs_out to []
+        set amh_cs_total to length(amh_cs_text)
+        if size > amh_cs_total then
+            give back amh_cs_out
+        end
+        set amh_cs_index to 0
+        while amh_cs_index + size <= amh_cs_total
+            if length(amh_cs_out) >= AMH_MAX_SHINGLES then
+                _amh_fail("text must produce at most " + to_text(AMH_MAX_SHINGLES) + " shingles")
+            end
+            append("amh_cs_out", text.slice(amh_cs_text, amh_cs_index, size))
+            set amh_cs_index to amh_cs_index + 1
+        end
+        give back amh_cs_out
+    end
+
+    to shingle_text(value, size, options)
+        if not is_text(value) then
+            _amh_fail("shingle_text value must be text")
+        end
+        set amh_st_opts to _amh_options(options)
+        set amh_st_size to _amh_shingle_size(size)
+        if _amh_mode(amh_st_opts) is "char" then
+            give back _amh_char_shingles(value, amh_st_size, amh_st_opts)
+        end
+        set amh_st_tokens to _amh_tokens(value, amh_st_opts)
+        set amh_st_out to _amh_word_shingles(amh_st_tokens, amh_st_size, _amh_separator(amh_st_opts))
+        if length(amh_st_out) > AMH_MAX_SHINGLES then
+            _amh_fail("text must produce at most " + to_text(AMH_MAX_SHINGLES) + " shingles")
+        end
+        give back amh_st_out
+    end
+
+    to _amh_mul32(left, right)
+        set amh_m_low to left % AMH_U16
+        set amh_m_high to math.floor(left / AMH_U16)
+        set amh_m_rlow to right % AMH_U16
+        set amh_m_rhigh to math.floor(right / AMH_U16)
+        set amh_m_ll to amh_m_low * amh_m_rlow
+        set amh_m_cross to (amh_m_low * amh_m_rhigh + amh_m_high * amh_m_rlow) % AMH_U16
+        give back (amh_m_ll + amh_m_cross * AMH_U16) % AMH_U32
+    end
+
+    to _amh_hash_text(value)
+        set amh_h_bytes to bytes.from_text(value)
+        set amh_h_hash to AMH_FNV_OFFSET
+        set amh_h_index to 0
+        while amh_h_index < length(amh_h_bytes)
+            set amh_h_hash to (_amh_mul32(amh_h_hash, AMH_FNV_PRIME) + amh_h_bytes[amh_h_index]) % AMH_U32
+            set amh_h_index to amh_h_index + 1
+        end
+        give back amh_h_hash
+    end
+
+    to _amh_coefficients(seed, count)
+        set amh_c_a to []
+        set amh_c_b to []
+        set amh_c_index to 0
+        while amh_c_index < count
+            set amh_c_ah to _amh_hash_text("a:" + to_text(seed) + ":" + to_text(amh_c_index))
+            set amh_c_bh to _amh_hash_text("b:" + to_text(seed) + ":" + to_text(amh_c_index))
+            append("amh_c_a", (amh_c_ah % AMH_U31) * 2 + 1)
+            append("amh_c_b", amh_c_bh % AMH_U32)
+            set amh_c_index to amh_c_index + 1
+        end
+        give back {a: amh_c_a, b: amh_c_b}
+    end
+
+    to _amh_permute(a, b, value)
+        give back (_amh_mul32(a, value) + b) % AMH_U32
+    end
+
+    to _amh_signature_tokens(value, options)
+        if is_text(value) then
+            set amh_sg_size to _amh_shingle_size(_amh_option(options, ["shingle_size", "shingle", "k", "n"], AMH_DEFAULT_SHINGLE))
+            set amh_sg_shingles to shingle_text(value, amh_sg_size, options)
+            if length(amh_sg_shingles) > 0 then
+                give back amh_sg_shingles
+            end
+            give back _amh_tokens(value, options)
+        end
+        give back _amh_tokens(value, options)
+    end
+
+    to minhash_signature(value, num_perm, options)
+        set amh_ms_opts to _amh_options(options)
+        set amh_ms_count to _amh_perm_count(num_perm)
+        set amh_ms_seed to _amh_seed(amh_ms_opts)
+        set amh_ms_tokens to _amh_signature_tokens(value, amh_ms_opts)
+        if length(amh_ms_tokens) > 0 then
+            if length(amh_ms_tokens) * amh_ms_count > AMH_MAX_WORK then
+                _amh_fail("tokens and num_perm require more than " + to_text(AMH_MAX_WORK) + " hash operations")
+            end
+        end
+        set amh_ms_hashes to []
+        for each amh_ms_token in amh_ms_tokens
+            append("amh_ms_hashes", _amh_hash_text(amh_ms_token))
+        end
+        set amh_ms_coeffs to _amh_coefficients(amh_ms_seed, amh_ms_count)
+        set amh_ms_out to []
+        set amh_ms_index to 0
+        while amh_ms_index < amh_ms_count
+            set amh_ms_best to AMH_EMPTY
+            set amh_ms_a to amh_ms_coeffs.a[amh_ms_index]
+            set amh_ms_b to amh_ms_coeffs.b[amh_ms_index]
+            for each amh_ms_hash in amh_ms_hashes
+                set amh_ms_candidate to _amh_permute(amh_ms_a, amh_ms_b, amh_ms_hash)
+                if amh_ms_candidate < amh_ms_best then
+                    set amh_ms_best to amh_ms_candidate
+                end
+            end
+            append("amh_ms_out", amh_ms_best)
+            set amh_ms_index to amh_ms_index + 1
+        end
+        give back amh_ms_out
+    end
+
+    to _amh_signature(value, label)
+        if not is_list(value) then
+            _amh_fail(label + " must be a MinHash signature list")
+        end
+        if length(value) > AMH_MAX_SIGNATURE then
+            _amh_fail(label + " must contain at most " + to_text(AMH_MAX_SIGNATURE) + " entries")
+        end
+        set amh_sv_index to 0
+        while amh_sv_index < length(value)
+            set amh_sv_value to value[amh_sv_index]
+            if not _amh_is_whole(amh_sv_value) then
+                _amh_fail(label + " entries must be whole numbers")
+            end
+            if amh_sv_value < 0 or amh_sv_value > AMH_EMPTY then
+                _amh_fail(label + " entries must be between 0 and " + to_text(AMH_EMPTY))
+            end
+            set amh_sv_index to amh_sv_index + 1
+        end
+        give back value
+    end
+
+    to jaccard_estimate(left, right)
+        set amh_j_left to _amh_signature(left, "left signature")
+        set amh_j_right to _amh_signature(right, "right signature")
+        if length(amh_j_left) is 0 then
+            _amh_fail("left signature must not be empty")
+        end
+        if length(amh_j_left) is not length(amh_j_right) then
+            _amh_fail("signatures must have the same length")
+        end
+        set amh_j_matches to 0
+        set amh_j_index to 0
+        while amh_j_index < length(amh_j_left)
+            if amh_j_left[amh_j_index] is amh_j_right[amh_j_index] then
+                set amh_j_matches to amh_j_matches + 1
+            end
+            set amh_j_index to amh_j_index + 1
+        end
+        give back amh_j_matches / length(amh_j_left)
+    end
+
+    to merge_signatures(left, right)
+        set amh_mg_left to _amh_signature(left, "left signature")
+        set amh_mg_right to _amh_signature(right, "right signature")
+        if length(amh_mg_left) is 0 then
+            _amh_fail("left signature must not be empty")
+        end
+        if length(amh_mg_left) is not length(amh_mg_right) then
+            _amh_fail("signatures must have the same length")
+        end
+        set amh_mg_out to []
+        set amh_mg_index to 0
+        while amh_mg_index < length(amh_mg_left)
+            set amh_mg_lvalue to amh_mg_left[amh_mg_index]
+            set amh_mg_rvalue to amh_mg_right[amh_mg_index]
+            if amh_mg_lvalue <= amh_mg_rvalue then
+                append("amh_mg_out", amh_mg_lvalue)
+            else
+                append("amh_mg_out", amh_mg_rvalue)
+            end
+            set amh_mg_index to amh_mg_index + 1
+        end
+        give back amh_mg_out
+    end
+
+    to signature_length(signature)
+        set amh_sl_valid to _amh_signature(signature, "signature")
+        give back length(amh_sl_valid)
+    end
+
+    export all
+end

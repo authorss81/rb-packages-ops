@@ -1,0 +1,288 @@
+// Slice 7 review hardening tests for web_cookie_parse.
+//
+// Covers SameSite=None Secure normalisation on cookie_attributes, unified
+// last-valid duplicate lookup semantics, post-merge cookie-prefix invariants,
+// fail-closed input budgets, container coercion rejection, canonical lookup
+// trimming, and junk-list scan caps.
+
+test "slice7 review: cookie_attributes normalises SameSite=None to Secure everywhere"
+    import web_cookie_parse to W
+    set text_attrs to W.cookie_attributes("Set-Cookie: a=b; Path=/; SameSite=None")
+    expect text_attrs.same_site to be "None"
+    expect text_attrs.secure to be yes
+    set labeled to W.cookie_attributes("Set-Cookie: a=b; SameSite=None")
+    expect labeled.same_site to be "None"
+    expect labeled.secure to be yes
+    set listed to W.cookie_attributes(["Set-Cookie: a=b; SameSite=None", "Set-Cookie: sid=1; Domain=e.com"])
+    expect listed.same_site to be "None"
+    expect listed.secure to be yes
+    expect listed.domain to be "e.com"
+    set direct to W.cookie_attributes({same_site: "none", priority: "low"})
+    expect direct.same_site to be "None"
+    expect direct.secure to be yes
+    expect keys(direct) to be ["same_site", "priority", "secure"]
+    set nested to W.cookie_attributes({attributes: "Set-Cookie: Path=/n; SameSite=None"})
+    expect nested.same_site to be "None"
+    expect nested.secure to be yes
+    set attrs_too to W.cookie_attributes({attributes: {same_site: "None", secure: "off"}})
+    expect attrs_too.secure to be yes
+    set recorded to W.parse_set_cookie({name: "a", value: "b", same_site: "none", secure: no})
+    expect recorded.same_site to be "None"
+    expect recorded.secure to be yes
+    expect recorded.attributes.secure to be yes
+end
+
+test "slice7 review: SameSite=None normalisation preserves the attribute count cap"
+    import web_cookie_parse to W
+    set attrs to [["SameSite", "None"]]
+    set index to 0
+    while index < 1023
+        set attrs to push(attrs, ["X-" + to_text(index), to_text(index)])
+        set index to index + 1
+    end
+    set full to W.cookie_attributes(attrs)
+    expect full.same_site to be "None"
+    expect full.secure to be yes
+    expect length(keys(full)) to be 1024
+    set parsed to W.parse_set_cookie("a=b; SameSite=None; " + "X-0=0; ")
+    expect parsed.same_site to be "None"
+    expect parsed.secure to be yes
+end
+
+test "slice7 review: duplicate lookup semantics match header parsing"
+    import web_cookie_parse to W
+    expect W.parse_cookie_header("a=1; a=2").a to be "2"
+    expect W.get_cookie_value({pairs: [["a", "1"], ["a", "2"]]}, "a") to be "2"
+    expect W.get_cookie_value({pairs: [["a", "1"], {name: "a", value: "2"}]}, "a") to be "2"
+    expect W.get_cookie_value([["a", "1"], ["a", "2"]], "a") to be "2"
+    expect W.get_cookie_value({pairs: [["a", "1"], ["a", "bad\u0000"]]}, "a") to be "1"
+    expect W.parse_cookie_header("a=1; a=bad\u0000").a to be "1"
+    expect W.get_cookie_value({pairs: [["a", nothing], ["a", "2"]]}, "a") to be "2"
+    expect W.get_cookie_value({pairs: [["a", "2"], ["a", nothing]]}, "a") to be "2"
+end
+
+test "slice7 review: direct and nested lookups reject malformed and oversized values"
+    import web_cookie_parse to W
+    expect W.get_cookie_value({a: "bad\u0000"}, "a") is nothing to be yes
+    expect W.get_cookie_value({cookies: {a: "bad\u0000"}}, "a") is nothing to be yes
+    set oversized to text.pad("", 65537, "x")
+    expect W.get_cookie_value({a: oversized}, "a") is nothing to be yes
+    expect W.get_cookie_value({cookies: {a: oversized}}, "a") is nothing to be yes
+    expect W.get_cookie_value({a: ["x"]}, "a") is nothing to be yes
+    expect W.get_cookie_value({cookies: {a: {x: "y"}}}, "a") is nothing to be yes
+    expect W.get_cookie_value({a: 7}, "a") to be 7
+    expect W.get_cookie_value({a: yes}, "a") to be yes
+    expect W.get_cookie_value({a: ""}, "a") to be ""
+    expect W.get_cookie_value({a: "ok"}, "a") to be "ok"
+end
+
+test "slice7 review: wide records use bounded linear dedupe"
+    import web_cookie_parse to W
+    set names to []
+    set values to []
+    set index to 0
+    while index < 4096
+        set names to push(names, "k" + to_text(index))
+        set values to push(values, "v" + to_text(index))
+        set index to index + 1
+    end
+    set wide to collections.namedtuple(names, values)
+    set parsed to W.parse_cookie_header(wide)
+    expect length(keys(parsed)) to be 4096
+    expect parsed.k0 to be "v0"
+    expect parsed.k4095 to be "v4095"
+    set wide_attrs to W.cookie_attributes(wide)
+    expect length(keys(wide_attrs)) to be 1024
+    expect wide_attrs.k1023 to be "v1023"
+    set dup_wide to collections.namedtuple([" a", "a ", "ok"], ["first", "second", "yes"])
+    set dup_parsed to W.parse_cookie_header(dup_wide)
+    expect keys(dup_parsed) to be ["a", "ok"]
+    expect dup_parsed.a to be "second"
+end
+
+test "slice7 review: cookie prefixes are enforced after all attributes merge"
+    import web_cookie_parse to W
+    expect W.serialize_cookie("__Host-id", "v", {path: "/", secure: yes, attributes: ["Domain=evil.com"]}) to be ""
+    expect W.serialize_cookie("__Host-id", "v", {secure: yes, attributes: ["Path=/"]}) to be "__Host-id=v; Secure; Path=/"
+    expect W.serialize_cookie("__Host-id", "v", {path: "/", secure: yes, attributes: ["Path=/sub"]}) to be "__Host-id=v; Path=/; Secure"
+    expect W.serialize_cookie("__Host-id", "v", {secure: yes, attributes: ["Path=/sub"]}) to be ""
+    expect W.serialize_cookie("__Secure-id", "v", {}) to be ""
+    expect W.serialize_cookie("__Secure-id", "v", {attributes: ["Secure"]}) to be "__Secure-id=v; Secure"
+    expect W.serialize_cookie("__Host-id", "v", {path: "/", attributes: ["SameSite=None"]}) to be "__Host-id=v; Path=/; SameSite=None; Secure"
+    set bad_parse to W.parse_set_cookie("__Host-id=v; Secure")
+    expect bad_parse.name to be ""
+    expect length(keys(bad_parse.attributes)) to be 0
+    set domain_parse to W.parse_set_cookie("__Host-id=v; Path=/; Domain=evil.com; Secure")
+    expect domain_parse.name to be ""
+    set path_parse to W.parse_set_cookie("__Host-id=v; Path=/; Path=/sub; Secure")
+    expect path_parse.name to be "__Host-id"
+    expect path_parse.path to be "/"
+    set bad_path_parse to W.parse_set_cookie("__Host-id=v; Path=/sub; Path=/; Secure")
+    expect bad_path_parse.name to be ""
+    set secure_parse to W.parse_set_cookie("__Secure-id=v")
+    expect secure_parse.name to be ""
+    set secure_ok to W.parse_set_cookie("__Secure-id=v; Secure")
+    expect secure_ok.name to be "__Secure-id"
+end
+
+test "slice7 review: input byte budgets fail closed across list and record shapes"
+    import web_cookie_parse to W
+    set value to text.pad("", 8192, "x")
+    set extras to []
+    set extra_index to 0
+    while extra_index < 140
+        set extras to push(extras, ["X-" + to_text(extra_index), value])
+        set extra_index to extra_index + 1
+    end
+    expect W.serialize_cookie("a", "b", {attributes: extras}) to be "a=b"
+    set oversized_text to value
+    set text_index to 0
+    while text_index < 2
+        set oversized_text to oversized_text + value
+        set text_index to text_index + 1
+    end
+    expect length(oversized_text) to be 24576
+    expect W.serialize_cookie("a", "b", {attributes: ["X-Big=" + oversized_text]}) to be "a=b"
+    set heavy_record to {name: "a", value: "b", x_big: oversized_text}
+    set record_parsed to W.parse_set_cookie(heavy_record)
+    expect record_parsed.name to be "a"
+    expect record_parsed.attributes.x_big is nothing to be yes
+end
+
+test "slice7 review: junk list entries hit scan caps without unbounded walking"
+    import web_cookie_parse to W
+    set junk_headers to []
+    set index to 0
+    while index < 5000
+        set junk_headers to push(junk_headers, [])
+        set index to index + 1
+    end
+    expect length(keys(W.parse_cookie_header(junk_headers))) to be 0
+    set junk_set to []
+    set index to 0
+    while index < 5000
+        set junk_set to push(junk_set, "junk")
+        set index to index + 1
+    end
+    expect length(W.parse_set_cookie(junk_set)) to be 0
+    set junk_attrs to []
+    set index to 0
+    while index < 5000
+        set junk_attrs to push(junk_attrs, "=bad")
+        set index to index + 1
+    end
+    expect length(keys(W.cookie_attributes(junk_attrs))) to be 0
+    set junk_pairs to []
+    set index to 0
+    while index < 5000
+        set junk_pairs to push(junk_pairs, [])
+        set index to index + 1
+    end
+    expect W.get_cookie_value({pairs: junk_pairs}, "a") is nothing to be yes
+end
+
+test "slice7 review: containers are rejected instead of coerced and lookups trim names"
+    import web_cookie_parse to W
+    expect W.serialize_cookie({name: "a", value: ["v"]}) to be ""
+    expect W.serialize_cookie("a", {x: 1}, {}) to be ""
+    expect W.serialize_cookie(42, 7, {}) to be "42=7"
+    set parsed_container to W.parse_set_cookie({name: "a", value: {x: "y"}})
+    expect parsed_container.name to be ""
+    expect parsed_container.value to be ""
+    set record_container_key to W.parse_set_cookie({name: "a", value: "b", x_bad: ["v"], x_ok: "1"})
+    expect record_container_key.name to be "a"
+    expect keys(record_container_key.attributes) to be ["x_ok"]
+    set headers to W.parse_cookie_header({ok: ["x"], good: "2"})
+    expect keys(headers) to be ["good"]
+    expect headers.good to be "2"
+    set attrs to W.cookie_attributes({path: ["/"], secure: yes})
+    expect keys(attrs) to be ["secure"]
+    expect W.get_cookie_value({a: "1"}, " a ") to be "1"
+    expect W.get_cookie_value("a=1", " a ") to be "1"
+    expect W.get_cookie_value({pairs: [["a", "1"]]}, " a ") to be "1"
+    expect W.get_cookie_value({cookies: {a: "2"}}, " a ") to be "2"
+end
+
+test "slice7 review: malformed structured attribute keys are rejected"
+    import web_cookie_parse to W
+    set bad_attrs to collections.namedtuple(["name", "value", "x;Secure", "bad key", "x:y", "q\"r"], ["a", "b", yes, "v", "v", "v"])
+    set attrs to W.cookie_attributes(bad_attrs)
+    expect keys(attrs) to be []
+    set bad_cookie to collections.namedtuple(["name", "value", "x;Secure", "bad key", "path"], ["a", "b", yes, "v", "/p"])
+    set parsed to W.parse_set_cookie(bad_cookie)
+    expect keys(parsed.attributes) to be ["path"]
+    set listed to W.cookie_attributes([["x;Secure", yes], ["bad key", "v"], ["x:y", "v"], ["q\"r", "v"], ["Good", "1"]])
+    expect keys(listed) to be ["good"]
+    set listed_cookie to W.parse_set_cookie({name: "a", value: "b", attributes: [["x;Secure", yes], ["bad key", "v"], ["Good", "1"]]})
+    expect keys(listed_cookie.attributes) to be ["good"]
+    set headers to W.parse_cookie_header([{name: "a b", value: "1"}, {name: "a;b", value: "2"}, {name: "ok", value: "3"}])
+    expect keys(headers) to be ["ok"]
+    set bad_name to W.parse_set_cookie({name: "a:b", value: "v"})
+    expect bad_name.name to be ""
+    set spaced_name to W.parse_set_cookie("a b=v; Path=/")
+    expect spaced_name.name to be ""
+    expect spaced_name.path is nothing to be yes
+end
+
+test "slice7 review: SameSite=None rolls back when Secure cannot fit the byte cap"
+    import web_cookie_parse to W
+    set big to text.pad("", 16384, "x")
+    set fillers to []
+    set index to 0
+    while index < 7
+        set fillers to push(fillers, ["F" + to_text(index), big])
+        set index to index + 1
+    end
+    set tail to text.pad("", 16319, "y")
+    set fillers to push(fillers, ["F7", tail])
+    set extras to push(fillers, ["SameSite=None"])
+    set rolled_back to W.serialize_cookie("a", "b", {attributes: extras})
+    expect contains(rolled_back, "SameSite") to be no
+    expect contains(rolled_back, "Secure") to be no
+    set option_fillers to []
+    for each option_filler in fillers
+        set option_fillers to push(option_fillers, option_filler)
+    end
+    set option_fillers to push(option_fillers, ["SameSite=None"])
+    set option_header to W.serialize_cookie("a", "b", {path: "/", attributes: option_fillers})
+    expect contains(option_header, "SameSite") to be no
+    expect contains(option_header, "Secure") to be no
+    set filled to W.serialize_cookie("a", "b", {attributes: fillers})
+    expect length(filled) to be 131050
+end
+
+test "slice7 review: non-finite structured numbers fail closed"
+    import web_cookie_parse to W
+    set nan_ready to no
+    set nan_value to 0
+    try
+        set nan_value to 0.0 / 0.0
+        set nan_ready to yes
+    catch problem
+        set nan_ready to no
+    end
+    if nan_ready then
+        set cookie to W.parse_set_cookie({name: "a", value: "b", secure: nan_value, http_only: nan_value, partitioned: nan_value})
+        expect cookie.secure to be no
+        expect cookie.http_only to be no
+        expect cookie.partitioned to be no
+        expect W.serialize_cookie("a", "b", {secure: nan_value, http_only: nan_value, partitioned: nan_value}) to be ""
+        expect W.get_cookie_value({a: nan_value}, "a") is nothing to be yes
+    end
+    set inf_ready to no
+    set inf_value to 0
+    try
+        set inf_value to 1.0 / 0.0
+        set inf_ready to yes
+    catch problem
+        set inf_ready to no
+    end
+    if inf_ready then
+        set cookie to W.parse_set_cookie({name: "a", value: "b", secure: inf_value, max_age: inf_value})
+        expect cookie.secure to be no
+        expect cookie.max_age is nothing to be yes
+        expect W.serialize_cookie("a", "b", {max_age: inf_value}) to be ""
+    end
+    expect W.serialize_cookie("a", "b", {max_age: 9007199254740991}) to be "a=b; Max-Age=9007199254740991"
+    expect W.parse_set_cookie({name: "a", value: "b", secure: 2}).secure to be yes
+end

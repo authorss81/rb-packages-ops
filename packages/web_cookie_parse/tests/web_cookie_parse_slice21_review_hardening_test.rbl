@@ -1,0 +1,214 @@
+// Slice 21 review hardening for web_cookie_parse.
+//
+// Covers raw CR/LF normalization at header/segment edges, fail-closed
+// serializer rollback overflow for mandatory Secure/Partitioned companions,
+// unified safe-number enforcement across record/lookup/extra paths, and
+// work-budgeted alias merging.
+
+test "slice21 parse paths reject raw CR/LF at trimmed header and segment edges"
+    import web_cookie_parse to W
+    set injected to W.parse_set_cookie("a=b\r\n; Domain=evil")
+    expect injected.name to be ""
+    expect injected.value to be ""
+    expect injected.domain is nothing to be yes
+    expect length(keys(injected.attributes)) to be 0
+    expect W.parse_set_cookie("\r\na=b; Path=/").name to be ""
+    expect W.parse_set_cookie("a=b; Path=/\r\n").name to be ""
+    expect W.parse_set_cookie("Set-Cookie:\r\na=b; Path=/").name to be ""
+    expect length(keys(W.parse_cookie_header("a=1\r\n; b=2"))) to be 0
+    expect length(keys(W.parse_cookie_header("\r\na=1"))) to be 0
+    expect length(keys(W.cookie_attributes("Set-Cookie: a=b; Path=/\r\n; Domain=evil"))) to be 0
+    expect length(keys(W.cookie_attributes("Secure\r\n; HttpOnly"))) to be 0
+    // Embedded controls inside a non-cookie segment still drop just that
+    // segment without losing an otherwise clean cookie pair.
+    set embedded to W.parse_set_cookie("a=b; Path=/\r\nSet-Cookie: evil=1")
+    expect embedded.name to be "a"
+    expect embedded.value to be "b"
+    expect embedded.path is nothing to be yes
+    // CR/LF after "=" is not OWS and cannot open a quoted value hider.
+    set quoted to W.parse_set_cookie("a=\r\n\"x; Domain=evil\"")
+    expect quoted.name to be ""
+    expect quoted.domain is nothing to be yes
+end
+
+test "slice21 serialize_cookie rollback keeps fail-closed overflow state"
+    import web_cookie_parse to W
+    // Fill to 131056 bytes so SameSite=None fits (15) but its mandatory
+    // Secure companion (8) does not; rollback must still fail closed.
+    set none_parts to []
+    set total to 5
+    set index to 0
+    while total < 131056
+        set name to "X" + to_text(index)
+        set overhead to length(name) + 3
+        set remaining to 131056 - total
+        set vlen to remaining - overhead
+        if vlen > 16000 then
+            set vlen to 16000
+        end
+        if vlen < 1 then
+            break
+        end
+        set none_parts to push(none_parts, [name, text.pad("", vlen, "x")])
+        set total to total + overhead + vlen
+        set index to index + 1
+    end
+    expect total to be 131056
+    expect length(bytes.from_text(W.serialize_cookie("sid", "v", {attributes: none_parts}))) to be 131056
+    set with_none to push(none_parts, ["SameSite", "None"])
+    expect W.serialize_cookie("sid", "v", {attributes: with_none}) to be ""
+    // Fill to 131060 so Secure fits (8) but Partitioned (13) does not; the
+    // rolled-back Partitioned request must not emit a weaker header either.
+    set part_parts to []
+    set total to 5
+    set index to 0
+    while total < 131060
+        set name to "Y" + to_text(index)
+        set overhead to length(name) + 3
+        set remaining to 131060 - total
+        set vlen to remaining - overhead
+        if vlen > 16000 then
+            set vlen to 16000
+        end
+        if vlen < 1 then
+            break
+        end
+        set part_parts to push(part_parts, [name, text.pad("", vlen, "x")])
+        set total to total + overhead + vlen
+        set index to index + 1
+    end
+    expect total to be 131060
+    set with_partitioned to push(part_parts, ["Partitioned", yes])
+    expect W.serialize_cookie("sid", "v", {attributes: with_partitioned}) to be ""
+    // Direct Secure failure for a Partitioned extra (remaining 4) also fails.
+    set tight_parts to []
+    set total to 5
+    set index to 0
+    while total < 131068
+        set name to "Z" + to_text(index)
+        set overhead to length(name) + 3
+        set remaining to 131068 - total
+        set vlen to remaining - overhead
+        if vlen > 16000 then
+            set vlen to 16000
+        end
+        if vlen < 1 then
+            break
+        end
+        set tight_parts to push(tight_parts, [name, text.pad("", vlen, "x")])
+        set total to total + overhead + vlen
+        set index to index + 1
+    end
+    expect total to be 131068
+    set tight_part to push(tight_parts, ["Partitioned", yes])
+    expect W.serialize_cookie("sid", "v", {attributes: tight_part}) to be ""
+end
+
+test "slice21 unsafe and non-finite numbers fail closed on record and extra paths"
+    import web_cookie_parse to W
+    set big to 9007199254740992
+    expect keys(W.parse_cookie_header({a: big, ok: "1"})) to be ["ok"]
+    expect keys(W.parse_cookie_header({a: -big, ok: "2"})) to be ["ok"]
+    expect keys(W.parse_cookie_header({a: 9007199254740991, ok: "3"})) to be ["a", "ok"]
+    expect W.get_cookie_value({a: big}, "a") is nothing to be yes
+    expect W.get_cookie_value({cookies: {a: big}}, "a") is nothing to be yes
+    expect W.get_cookie_value({pairs: [["a", big]]}, "a") is nothing to be yes
+    expect W.get_cookie_value({pairs: [["a", big], ["a", "ok"]]}, "a") to be "ok"
+    expect W.parse_set_cookie({name: "a", value: "b", x_bad: big, x_ok: "1"}).attributes.x_bad is nothing to be yes
+    expect keys(W.parse_set_cookie({name: "a", value: "b", x_bad: big, x_ok: "1"}).attributes) to be ["x_ok"]
+    expect keys(W.cookie_attributes({x_bad: big, x_ok: "1"})) to be ["x_ok"]
+    expect W.parse_set_cookie({name: "a", value: "b", secure: big}).secure to be no
+    expect W.serialize_cookie("a", "b", {attributes: {X: big}}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {attributes: [["X", -big]]}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {attributes: [[big, "v"]]}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {attributes: {X: big, Ok: "1"}}) to be "a=b; Ok=1"
+    expect W.serialize_cookie("a", "b", {attributes: [{name: big, value: "v"}]}) to be "a=b"
+    expect W.serialize_cookie("a", "b", {attributes: [["Ok", "1"], [big, "v"]]}) to be "a=b; Ok=1"
+    expect length(keys(W.parse_set_cookie({name: "a", value: "b", attributes: {X: big, Ok: "1"}}).attributes)) to be 1
+    expect length(keys(W.parse_set_cookie({name: "a", value: "b", attributes: [{name: big, value: "v"}, {name: "Ok", value: "1"}]}).attributes)) to be 1
+    set nested_nan_ready to no
+    set nested_nan to 0
+    try
+        set nested_nan to 0.0 / 0.0
+        set nested_nan_ready to yes
+    catch nested_problem
+        set nested_nan_ready to no
+    end
+    if nested_nan_ready then
+        expect length(keys(W.parse_set_cookie({name: "a", value: "b", attributes: {X: nested_nan, Ok: "1"}}).attributes)) to be 1
+        expect length(keys(W.cookie_attributes([{name: "X", value: nested_nan}, ["Ok", "1"]]))) to be 1
+    end
+    set nan_ready to no
+    set nan_value to 0
+    try
+        set nan_value to 0.0 / 0.0
+        set nan_ready to yes
+    catch nan_problem
+        set nan_ready to no
+    end
+    if nan_ready then
+        expect keys(W.parse_cookie_header({a: nan_value, ok: "1"})) to be ["ok"]
+        expect W.get_cookie_value({a: nan_value}, "a") is nothing to be yes
+        expect W.get_cookie_value({pairs: [["a", nan_value]]}, "a") is nothing to be yes
+        expect W.serialize_cookie("a", "b", {attributes: {X: nan_value}}) to be "a=b"
+        expect keys(W.cookie_attributes({x_bad: nan_value, x_ok: "1"})) to be ["x_ok"]
+    end
+    set inf_ready to no
+    set inf_value to 0
+    try
+        set inf_value to 1.0 / 0.0
+        set inf_ready to yes
+    catch inf_problem
+        set inf_ready to no
+    end
+    if inf_ready then
+        expect keys(W.parse_cookie_header({a: inf_value, ok: "1"})) to be ["ok"]
+        expect W.get_cookie_value({cookies: {a: inf_value}}, "a") is nothing to be yes
+        expect W.serialize_cookie("a", "b", {attributes: [["X", inf_value]]}) to be "a=b"
+        expect W.parse_set_cookie({name: "a", value: "b", x_bad: inf_value, x_ok: "1"}).attributes.x_bad is nothing to be yes
+    end
+end
+
+test "slice21 alias merge is linear and still handles normal aliases"
+    import web_cookie_parse to W
+    expect W.serialize_cookie("a", "b", {PATH: "/p", path: "/p", Path: "/p"}) to be "a=b; Path=/p"
+    expect W.serialize_cookie("a", "b", {PATH: "/p", path: "/q"}) to be ""
+    // 512 spellings of one unknown canonical key in a nested option layer.
+    set base_variants to ["k"]
+    set pos to 0
+    while pos < 9
+        set next_variants to []
+        for each base_variant in base_variants
+            set next_variants to push(next_variants, base_variant + "-a")
+            set next_variants to push(next_variants, base_variant + "_a")
+        end
+        set base_variants to next_variants
+        set pos to pos + 1
+    end
+    set alias_keys to base_variants
+    set alias_values to []
+    set alias_index to 0
+    while alias_index < 512
+        set alias_values to push(alias_values, "same")
+        set alias_index to alias_index + 1
+    end
+    // Confirm the generated spellings are actually distinct.
+    expect length(keys(collections.namedtuple(alias_keys, alias_values))) to be 512
+    set aliases to collections.namedtuple(alias_keys, alias_values)
+    set outer_keys to push(alias_keys, "name")
+    set outer_keys to push(outer_keys, "value")
+    set outer_keys to push(outer_keys, "options")
+    set outer_values to push(alias_values, "a")
+    set outer_values to push(outer_values, "b")
+    set outer_values to push(outer_values, aliases)
+    set outer to collections.namedtuple(outer_keys, outer_values)
+    expect W.format_set_cookie(outer) to be "a=b"
+    // A conflicting value among aliases still fails closed.
+    set conflict_alias_record to collections.namedtuple([alias_keys[0], alias_keys[1]], ["same", "different"])
+    set conflict_keys to ["name", "value", "options"]
+    set conflict_values to ["a", "b", conflict_alias_record]
+    expect W.format_set_cookie(collections.namedtuple(conflict_keys, conflict_values)) to be ""
+    set conflict2_keys to [alias_keys[0], alias_keys[1], "name", "value"]
+    set conflict2_values to ["same", "different", "a", "b"]
+    expect W.format_set_cookie(collections.namedtuple(conflict2_keys, conflict2_values)) to be ""
+end

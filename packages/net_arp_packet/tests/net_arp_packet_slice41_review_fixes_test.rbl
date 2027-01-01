@@ -1,0 +1,127 @@
+// Slice 41 review fixes for net_arp_packet (pkg-fix-331).
+// Covers reserved 1501..1535 auto-mode fail-closed agreement, byte
+// canonicalization of whole floats and negative zero through the private
+// conversion seams and public parse/build paths, and linear-time opaque
+// Ethernet padding-range validation on attacker-sized payloads.
+
+test "slice41 reserved 1501..1535 gap fails closed across auto parsers"
+    import net_arp_packet
+    set ip_s to [10, 0, 0, 2]
+    set ip_t to [10, 0, 0, 1]
+    set gaps to [
+        {name: "1501", mac: [0, 1, 2, 3, 5, 221]},
+        {name: "1535", mac: [0, 1, 2, 3, 5, 255]}
+    ]
+    for each entry in gaps
+        set arp_gap to net_arp_packet.build_arp({opcode: 1, sender_mac: entry.mac, sender_ip: ip_s, target_mac: [6, 7, 8, 9, 10, 11], target_ip: ip_t})
+        expect length(arp_gap) to be 28
+        set caught_parse to no
+        try
+            net_arp_packet.parse_arp(arp_gap)
+        catch e
+            set caught_parse to yes
+        end
+        expect caught_parse to be yes
+        expect net_arp_packet.parse_arp(arp_gap, "bare").sender_mac to be entry.mac
+        expect net_arp_packet.checksum_valid(arp_gap) to be no
+        expect net_arp_packet.checksum_valid(arp_gap, nothing, "bare") to be yes
+        expect net_arp_packet.is_gratuitous_arp(arp_gap) to be no
+        set eth to net_arp_packet.parse_ethernet(arp_gap)
+        expect eth.valid to be no
+        expect eth.payload_valid to be no
+    end
+end
+
+test "slice41 byte seams canonicalize whole floats and negative zero"
+    import net_arp_packet
+    set neg_zero to to_number("-0.0")
+    set zero_math to 0.0 * -1
+
+    set try_out to net_arp_packet._npa_try_bytes([42.0, neg_zero, zero_math, 255.0], "probe")
+    expect try_out is [42, 0, 0, 255] to be yes
+    expect to_text(try_out) to be "[42, 0, 0, 255]"
+    set raw_out to net_arp_packet._npa_bytes([42.0, neg_zero, zero_math, 255.0], "probe")
+    expect raw_out is [42, 0, 0, 255] to be yes
+    expect to_text(raw_out) to be "[42, 0, 0, 255]"
+
+    // Non-integral and out-of-range numeric representations stay rejected.
+    set bad_values to [[42.5], [0.1], [255.5], [256.0], [-1.0], [1e20], [0.0 - 1e20]]
+    for each bad in bad_values
+        expect net_arp_packet._npa_try_bytes(bad, "probe") is nothing to be yes
+        set caught to no
+        try
+            net_arp_packet._npa_bytes(bad, "probe")
+        catch error of Runtime
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+
+    set mac_s_float to [neg_zero, 1.0, 2.0, 3.0, 8.0, 0.0]
+    set mac_t_float to [6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
+    set ip_s_float to [10.0, zero_math, 0.0, 2.0]
+    set ip_t_float to [10.0, 0.0, 0.0, 1.0]
+    set float_arp to net_arp_packet.build_arp({opcode: 1.0, sender_mac: mac_s_float, sender_ip: ip_s_float, target_mac: mac_t_float, target_ip: ip_t_float})
+    set expected_arp to [0, 1, 8, 0, 6, 4, 0, 1, 0, 1, 2, 3, 8, 0, 10, 0, 0, 2, 6, 7, 8, 9, 10, 11, 10, 0, 0, 1]
+    expect length(float_arp) to be 28
+    expect float_arp is expected_arp to be yes
+    expect to_text(float_arp) to be to_text(expected_arp)
+
+    set parsed_float_arp to net_arp_packet.parse_arp(float_arp, "bare")
+    expect parsed_float_arp.raw is expected_arp to be yes
+    expect to_text(parsed_float_arp.raw) to be to_text(expected_arp)
+    expect to_text(parsed_float_arp.sender_mac) to be "[0, 1, 2, 3, 8, 0]"
+    expect net_arp_packet.build_arp(parsed_float_arp) to be expected_arp
+
+    set float_frame to net_arp_packet.build_ethernet({destination_mac: mac_t_float, source_mac: mac_s_float, ethertype: 2054.0, payload: float_arp, min_length: 60.0})
+    expect length(float_frame) to be 60
+    set parsed_float_frame to net_arp_packet.parse_ethernet(float_frame)
+    expect parsed_float_frame.valid to be yes
+    expect parsed_float_frame.raw is float_frame to be yes
+    set expected_padding to [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    expect parsed_float_frame.payload is chain(expected_arp, expected_padding) to be yes
+    expect length(parsed_float_frame.padding) to be 18
+    expect parsed_float_frame.padding is expected_padding to be yes
+    expect to_text(parsed_float_frame.padding) to be "[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]"
+    expect net_arp_packet.build_ethernet(parsed_float_frame) to be float_frame
+end
+
+test "slice41 large opaque Ethernet padding ranges validate in linear time"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set base_payload to [11, 22, 33, 44, 55, 66, 77, 88, 99, 100]
+    set pad_count to 50000
+    set nul_text to "\u0000"
+    set step to 0
+    while step < 16
+        set nul_text to nul_text + nul_text
+        set step to step + 1
+    end
+    expect length(nul_text) to be 65536
+    set zeros to bytes.from_text(text.slice(nul_text, 0, pad_count))
+    expect length(zeros) to be pad_count
+    // The declared padding range (base_len .. base_len + pad_count) is all
+    // zero, while a nonzero tail byte defeats the fast suffix check so the
+    // exact-range scan path is exercised on ~50k bytes.
+    set full_payload to chain(base_payload, chain(zeros, [1]))
+    expect length(full_payload) to be length(base_payload) + pad_count + 1
+    set frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: full_payload})
+    expect length(frame) to be 14 + length(full_payload)
+    set canonical to net_arp_packet.parse_ethernet(frame)
+    expect canonical.valid to be yes
+    set record to {payload: base_payload, padding: pad_count}
+    expect net_arp_packet._npa_eth_meta_value_ok(record, canonical, "padding") to be yes
+
+    // A nonzero byte inside the exact declared range must still be rejected.
+    set half_count to math.floor(pad_count / 2)
+    set first_half to bytes.from_text(text.slice(nul_text, 0, half_count))
+    set second_count to pad_count - half_count - 1
+    set second_half to bytes.from_text(text.slice(nul_text, 0, second_count))
+    set corrupted_payload to chain(base_payload, chain(first_half, chain([7], chain(second_half, [1]))))
+    expect length(corrupted_payload) to be length(full_payload)
+    set corrupted_frame to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: corrupted_payload})
+    set corrupted_canonical to net_arp_packet.parse_ethernet(corrupted_frame)
+    expect corrupted_canonical.valid to be yes
+    expect net_arp_packet._npa_eth_meta_value_ok(record, corrupted_canonical, "padding") to be no
+end
