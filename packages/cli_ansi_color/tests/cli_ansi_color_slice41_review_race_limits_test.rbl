@@ -1,0 +1,142 @@
+// Slice 41 review fixes:
+// - Sensitive profile tokens are denied in every env_file basename branch,
+//   including .env.secret, env.secret, env_snapshot_secret and secret.env.
+// - Caller-supplied CSI SGR sequences are bounded by byte and parameter
+//   budgets in the sanitizer, and oversized CSI bypasses the regex fast path
+//   while strip_ansi still removes it exactly.
+// - Newly opened fd binding requires exactly one changed descriptor so a
+//   concurrent process-internal open cannot mask the validated handle.
+
+test "slice41 sensitive env_file profile tokens fail closed everywhere"
+    import cli_ansi_color as A
+    import files as F
+    set fixture_dir to "tests/fixtures"
+    if not F.exists(fixture_dir) then
+        set fixture_dir to "packages/cli_ansi_color/tests/fixtures"
+    end
+    for each bad in [
+        ".env.secret", ".env.secrets", ".env.secure",
+        "env.secret", "env.secrets", "env.secure",
+        "env_snapshot_secret", "env_snapshot_secrets", "env_snapshot_secure",
+        "app_secret.env", "secret.env", "secrets.env", "secure.env",
+        "something_env_secret", "something_env_secure.snapshot",
+        "x-env-secret.snapshot", "env.secret.snapshot"
+    ]
+        expect A._ac_is_env_basename(bad) to be no
+    end
+    for each good in [
+        ".env", ".env.local", ".env.production", "env.snapshot",
+        "env_local.snapshot", "app.env", "snapshot.env",
+        "app_env_snapshot.snapshot"
+    ]
+        expect A._ac_is_env_basename(good) to be yes
+    end
+    set suffix to to_text(random_number()) + "_" + to_text(random_number())
+    set bad_paths to [
+        fixture_dir + "/.env.secret",
+        fixture_dir + "/env.secret",
+        fixture_dir + "/env_snapshot_secret.snapshot",
+        fixture_dir + "/app_secret.env"
+    ]
+    set good_path to fixture_dir + "/cli_ansi_color_slice41_env_" + suffix + ".snapshot"
+    try
+        for each path in bad_paths
+            F.write(path, "FORCE_COLOR=1\u0000TERM=xterm-256color\u0000")
+            expect A.supports_color({env_file: path, is_tty: yes}) to be no
+            expect A.supports_color({env_file: path, is_tty: no}) to be no
+        end
+        F.write(good_path, "FORCE_COLOR=1\u0000TERM=xterm-256color\u0000")
+        expect A.supports_color({env_file: good_path, is_tty: no}) to be yes
+        expect A.supports_color({env_file: good_path, is_tty: yes}) to be yes
+    finally
+        for each path in bad_paths
+            if F.exists(path) then
+                F.delete(path)
+            end
+        end
+        if F.exists(good_path) then
+            F.delete(good_path)
+        end
+    end
+end
+
+test "slice41 oversized caller CSI is dropped while valid bounded SGR survives"
+    import cli_ansi_color as A
+    set esc to "\u001b"
+    set csi to esc + "["
+    // 257 parameters exceeds CSI_MAX_PARAMS=256 and must be dropped without
+    // swallowing the following caller text.
+    set many_params to csi
+    set i to 0
+    while i < 256
+        set many_params to many_params + "1;"
+        set i to i + 1
+    end
+    set many_params to many_params + "31m"
+    expect A.colorize("a" + many_params + "b", "red") to be esc + "[31mab" + esc + "[0m"
+    expect A.style_bold("a" + many_params + "b") to be esc + "[1mab" + esc + "[0m"
+    expect A.dim("a" + many_params + "b") to be esc + "[2mab" + esc + "[0m"
+    expect A.fg_rgb("a" + many_params + "b", 1, 2, 3) to be esc + "[38;2;1;2;3mab" + esc + "[0m"
+    // Exactly 256 parameters remains allowed.
+    set ok_params to csi
+    set i to 0
+    while i < 255
+        set ok_params to ok_params + "1;"
+        set i to i + 1
+    end
+    set ok_params to ok_params + "31m"
+    expect A.colorize("a" + ok_params + "b", "red") to be esc + "[31ma" + ok_params + "b" + esc + "[0m"
+    // Byte budget: 4096 parameter/final bytes accepted, 4097 bytes rejected.
+    set zeros_ok to ""
+    set i to 0
+    while i < 4095
+        set zeros_ok to zeros_ok + "0"
+        set i to i + 1
+    end
+    set ok_bytes to csi + zeros_ok + "m"
+    expect A.colorize("a" + ok_bytes + "b", "red") to be esc + "[31ma" + ok_bytes + "b" + esc + "[0m"
+    set over_bytes to csi + zeros_ok + "0m"
+    expect A.colorize("a" + over_bytes + "b", "red") to be esc + "[31mab" + esc + "[0m"
+    // C1 introducer forms follow identical bounds.
+    set c1_over to "\u009b" + text.slice(many_params, 2, length(many_params) - 2)
+    expect A.colorize("a" + c1_over + "b", "red") to be esc + "[31mab" + esc + "[0m"
+    // Truncated oversized CSI at EOF is still dropped whole.
+    expect A.colorize("a" + csi + zeros_ok + "0", "red") to be esc + "[31ma" + esc + "[0m"
+end
+
+test "slice41 oversized CSI stripping agrees on short and fast paths"
+    import cli_ansi_color as A
+    set esc to "\u001b"
+    set csi to esc + "["
+    set huge to csi
+    set i to 0
+    while i < 5000
+        set huge to huge + "1"
+        set i to i + 1
+    end
+    set huge to huge + "m"
+    expect A.strip_ansi("x" + huge + "y") to be "xy"
+    set pad to ""
+    set i to 0
+    while i < 600
+        set pad to pad + "p"
+        set i to i + 1
+    end
+    expect A.strip_ansi(pad + "x" + huge + "y") to be pad + "xy"
+    expect A.strip_ansi(pad + "\u009b" + text.slice(huge, 2, length(huge) - 2) + "z") to be pad + "z"
+    expect A.visible_len(pad + huge + "x") to be 601
+end
+
+test "slice41 fd binding rejects missing and ambiguous changed descriptors"
+    import cli_ansi_color as A
+    import files as F
+    set fixture_dir to "tests/fixtures"
+    if not F.exists(fixture_dir) then
+        set fixture_dir to "packages/cli_ansi_color/tests/fixtures"
+    end
+    expect A._ac_fd_find_opened(nothing, [], "tests/fixtures", no) to be nothing
+    expect A._ac_fd_find_opened([], nothing, "tests/fixtures", no) to be nothing
+    expect A._ac_fd_find_opened([], [{name: "99999", target: "/not/the/path"}], "tests/fixtures", no) to be nothing
+    expect A._ac_fd_find_opened([], [{name: "99999", target: "/not/the/path"}], "tests/fixtures", yes) to be nothing
+    expect A.supports_color({env_file: fixture_dir + "/env_file_broken_symlink", is_tty: yes}) to be no
+end

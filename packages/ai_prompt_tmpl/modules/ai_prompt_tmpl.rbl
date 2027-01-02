@@ -1,0 +1,3799 @@
+module ai_prompt_tmpl
+    constant DEFAULT_CHARS_PER_TOKEN to 4
+    constant MAX_TRAVERSAL_DEPTH to 128
+    constant MAX_TRAVERSAL_NODES to 100000
+    constant MAX_VALUE_DEPTH to 64
+    constant MAX_VALUE_NODES to 100000
+    constant MAX_VALUE_CHARS to 1000000
+    constant MAX_RECORD_FIELDS to 4096
+    constant MAX_TEMPLATE_CHARS to 1000000
+    constant MAX_TEMPLATE_TOKENS to 100000
+    constant MAX_OUTPUT_CHARS to 1000000
+    constant MAX_OPTION_CHARS to 1024
+    constant MAX_CHAT_MESSAGES to 100000
+    constant GRAPHEME_MARK_PATTERN to "\\p" + "{" + "M" + "}"
+
+    to _refuse(reason)
+        // Unconditional catchable Runtime failure with a stable message.
+        set apt_refuse_ignored to collections.field({}, "ai_prompt_tmpl: " + reason)
+        give back apt_refuse_ignored
+    end
+
+    to _safe_label(value)
+        // Echo caller-controlled option values in errors without allowing
+        // newlines, ANSI escapes or unbounded payloads into log/error output.
+        // Slice the text prefix before byte conversion so huge values never
+        // force an unbounded byte allocation just to build an error label.
+        if not is_text(value) then
+            give back "?"
+        end
+        set apt_sl_prefix to value
+        set apt_sl_truncated to no
+        if length(value) > 64 then
+            set apt_sl_prefix to text.slice(value, 0, 64)
+            set apt_sl_truncated to yes
+        end
+        set apt_sl_ok to no
+        set apt_sl_bytes to []
+        try
+            set apt_sl_bytes to bytes.from_text(apt_sl_prefix)
+            if is_list(apt_sl_bytes) then
+                set apt_sl_ok to yes
+            end
+        catch error of Runtime failure
+            set apt_sl_ok to no
+        end
+        if not apt_sl_ok then
+            give back "?"
+        end
+        set apt_sl_out to []
+        set apt_sl_index to 0
+        while apt_sl_index < length(apt_sl_bytes) and apt_sl_index < 64
+            set apt_sl_byte to apt_sl_bytes[apt_sl_index]
+            if apt_sl_byte >= 32 and apt_sl_byte <= 126 then
+                append("apt_sl_out", apt_sl_byte)
+            else
+                append("apt_sl_out", 63)
+            end
+            set apt_sl_index to apt_sl_index + 1
+        end
+        set apt_sl_suffix to ""
+        if apt_sl_truncated or length(apt_sl_bytes) > 64 then
+            set apt_sl_suffix to "..."
+        end
+        give back bytes.text(apt_sl_out) + apt_sl_suffix
+    end
+
+    to _is_finite_number(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not value then
+            give back no
+        end
+        if value - value is not 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _refuse_non_finite(value)
+        if is_number(value) and not _is_finite_number(value) then
+            _refuse("value contains a non-finite number")
+        end
+        give back yes
+    end
+
+    to _bounded_option_text(value, label)
+        if length(value) > MAX_OPTION_CHARS then
+            _refuse(label + " option is too large to process safely")
+        end
+        give back value
+    end
+
+    to _validate_option_shape(options, candidates, label)
+        // Bounded fixed-schema admission for caller-supplied option records.
+        // Only allowlisted fields are probed directly; exact-shape comparison
+        // rejects unknown keys and oversized records without enumerating or
+        // materializing the record's full key list.
+        set apt_vos_names to []
+        set apt_vos_values to []
+        set apt_vos_index to 0
+        while apt_vos_index < length(candidates)
+            set apt_vos_name to candidates[apt_vos_index]
+            set apt_vos_found to _record_get(options, apt_vos_name)
+            if apt_vos_found.found then
+                set apt_vos_names to push(apt_vos_names, apt_vos_name)
+                set apt_vos_values to push(apt_vos_values, apt_vos_found.value)
+            end
+            set apt_vos_index to apt_vos_index + 1
+        end
+        set apt_vos_exact to collections.namedtuple(apt_vos_names, apt_vos_values)
+        if options is not apt_vos_exact then
+            _refuse(label + " record contains unsupported fields or too many fields")
+        end
+        give back yes
+    end
+
+    to _record_get(record, key)
+        set apt_rg_found to no
+        set apt_rg_value to nothing
+        try
+            set apt_rg_value to collections.field(record, key)
+            set apt_rg_found to yes
+        catch error of Runtime failure
+            set apt_rg_found to no
+        end
+        give back {found: apt_rg_found, value: apt_rg_value}
+    end
+
+    to _record_keys_bounded(record, max_fields, message)
+        // Materialize a record key list at most once, then enforce the field
+        // cap immediately before any iteration or child expansion. Oversized
+        // records fail closed instead of entering bounded traversals.
+        set apt_rkb_keys to nothing
+        try
+            set apt_rkb_keys to keys(record)
+        catch error of Runtime failure
+            _refuse(message)
+        end
+        if not is_list(apt_rkb_keys) then
+            _refuse(message)
+        end
+        if length(apt_rkb_keys) > max_fields then
+            _refuse(message)
+        end
+        give back apt_rkb_keys
+    end
+
+    to _option(options, key, fallback)
+        if is_record(options) then
+            set apt_option_found to _record_get(options, key)
+            if apt_option_found.found and apt_option_found.value is not nothing then
+                give back apt_option_found.value
+            end
+        end
+        give back fallback
+    end
+
+    to _guarded_to_text(value)
+        set apt_gt_ok to no
+        set apt_gt_text to ""
+        try
+            set apt_gt_text to to_text(value)
+            if is_text(apt_gt_text) then
+                set apt_gt_ok to yes
+            end
+        catch error of Runtime failure
+            set apt_gt_ok to no
+        end
+        if not apt_gt_ok then
+            _refuse("value cannot be converted to text safely")
+        end
+        give back apt_gt_text
+    end
+
+    to _byte_is_space(byte)
+        if byte is 32 or byte is 9 or byte is 10 or byte is 13 or byte is 11 or byte is 12 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _byte_is_name_start(byte)
+        if byte >= 65 and byte <= 90 then
+            give back yes
+        end
+        if byte >= 97 and byte <= 122 then
+            give back yes
+        end
+        if byte is 95 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _byte_is_name_part(byte)
+        if _byte_is_name_start(byte) then
+            give back yes
+        end
+        if byte >= 48 and byte <= 57 then
+            give back yes
+        end
+        if byte is 46 or byte is 45 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _scan_delimited(source, start, open_len, close_first, close_second, total)
+        // Every scan consumes only bytes that are spaces or name-part bytes;
+        // opener bytes are never name-part bytes, so a failed scan stops before
+        // the next opener and the total work across the template stays linear.
+        set apt_sd_index to start + open_len
+        set apt_sd_name to []
+        set apt_sd_started to no
+        set apt_sd_pending_space to no
+        while apt_sd_index < total
+            set apt_sd_byte to source[apt_sd_index]
+            set apt_sd_is_close to no
+            set apt_sd_close_len to 0
+            if close_second is 0 then
+                if apt_sd_byte is close_first then
+                    set apt_sd_is_close to yes
+                    set apt_sd_close_len to 1
+                end
+            else
+                if apt_sd_byte is close_first then
+                    if apt_sd_index + 1 < total then
+                        if source[apt_sd_index + 1] is close_second then
+                            set apt_sd_is_close to yes
+                            set apt_sd_close_len to 2
+                        end
+                    end
+                end
+            end
+            if apt_sd_is_close then
+                if not apt_sd_started then
+                    give back nothing
+                end
+                give back {start: start, stop: apt_sd_index + apt_sd_close_len, name: bytes.text(apt_sd_name)}
+            end
+            if _byte_is_space(apt_sd_byte) then
+                if apt_sd_started then
+                    set apt_sd_pending_space to yes
+                end
+            else if _byte_is_name_part(apt_sd_byte) then
+                if apt_sd_pending_space then
+                    give back nothing
+                end
+                if not apt_sd_started then
+                    if not _byte_is_name_start(apt_sd_byte) then
+                        give back nothing
+                    end
+                    set apt_sd_started to yes
+                end
+                append("apt_sd_name", apt_sd_byte)
+            else
+                give back nothing
+            end
+            set apt_sd_index to apt_sd_index + 1
+        end
+        give back nothing
+    end
+
+    to _scan_var_at(source, start, total)
+        set apt_sp_first to source[start]
+        if apt_sp_first is 60 then
+            if start + 1 < total then
+                if source[start + 1] is 60 then
+                    give back _scan_delimited(source, start, 2, 62, 62, total)
+                end
+            end
+            give back nothing
+        end
+        if apt_sp_first is 36 then
+            if start + 1 < total then
+                if source[start + 1] is 123 then
+                    give back _scan_delimited(source, start, 2, 125, 0, total)
+                end
+            end
+            give back nothing
+        end
+        if apt_sp_first is 123 then
+            if start + 1 < total then
+                if source[start + 1] is 123 then
+                    give back _scan_delimited(source, start, 2, 125, 125, total)
+                end
+            end
+            give back _scan_delimited(source, start, 1, 125, 0, total)
+        end
+        give back nothing
+    end
+
+    to _scan_tokens(template)
+        if length(template) > MAX_TEMPLATE_CHARS then
+            _refuse("template is too large to process safely")
+        end
+        set apt_st_source to bytes.from_text(template)
+        set apt_st_total to length(apt_st_source)
+        set apt_st_tokens to []
+        set apt_st_index to 0
+        while apt_st_index < apt_st_total
+            set apt_st_token to _scan_var_at(apt_st_source, apt_st_index, apt_st_total)
+            if apt_st_token is nothing then
+                set apt_st_index to apt_st_index + 1
+            else
+                if length(apt_st_tokens) >= MAX_TEMPLATE_TOKENS then
+                    _refuse("template contains too many variable tokens to process safely")
+                end
+                append("apt_st_tokens", apt_st_token)
+                set apt_st_index to apt_st_token.stop
+            end
+        end
+        give back {source: apt_st_source, tokens: apt_st_tokens}
+    end
+
+    to _bytes_slice_text(source, start, stop)
+        if stop <= start then
+            give back ""
+        end
+        set apt_bs_bytes to []
+        set apt_bs_index to start
+        while apt_bs_index < stop
+            append("apt_bs_bytes", source[apt_bs_index])
+            set apt_bs_index to apt_bs_index + 1
+        end
+        give back bytes.text(apt_bs_bytes)
+    end
+
+    to extract_vars(template)
+        if not is_text(template) then
+            _refuse("extract_vars expects template text")
+        end
+
+        set apt_ev_scanned to _scan_tokens(template)
+        set apt_vars to []
+        set apt_ev_seen to collections.defaultdict(no)
+        set apt_ev_index to 0
+        while apt_ev_index < length(apt_ev_scanned.tokens)
+            set apt_ev_name to apt_ev_scanned.tokens[apt_ev_index].name
+            if collections.get(apt_ev_seen, apt_ev_name).value is no then
+                set apt_ev_seen to collections.put(apt_ev_seen, apt_ev_name, yes)
+                set apt_vars to push(apt_vars, apt_ev_name)
+            end
+            set apt_ev_index to apt_ev_index + 1
+        end
+        give back apt_vars
+    end
+
+    to _lookup(variables, name)
+        set apt_parts to text.split(name, ".")
+        set apt_current to variables
+        set apt_traversed to yes
+        set apt_prefix_present to no
+        set apt_part_index to 0
+        while apt_part_index < length(apt_parts)
+            if apt_traversed is yes then
+                set apt_part to apt_parts[apt_part_index]
+                if apt_part is "" or not is_record(apt_current) then
+                    set apt_traversed to no
+                else
+                    set apt_part_found to _record_get(apt_current, apt_part)
+                    if apt_part_found.found then
+                        set apt_current to apt_part_found.value
+                        set apt_prefix_present to yes
+                    else
+                        set apt_traversed to no
+                    end
+                end
+            end
+            set apt_part_index to apt_part_index + 1
+        end
+        if apt_traversed is yes then
+            give back {found: yes, value: apt_current}
+        end
+        // Flat dotted keys are only a fallback when no dotted path prefix
+        // matched. Conflicting shapes (for example scalar `a` plus `"a.b"`)
+        // stay missing instead of silently masking misconfiguration.
+        if apt_prefix_present is no then
+            if is_record(variables) then
+                set apt_flat_found to _record_get(variables, name)
+                if apt_flat_found.found then
+                    give back {found: yes, value: apt_flat_found.value}
+                end
+            end
+        end
+        give back {found: no, value: nothing}
+    end
+
+    to _scalar_char_cost(value)
+        if is_text(value) then
+            give back length(value)
+        end
+        if is_number(value) then
+            give back 24
+        end
+        if type_of(value) is "yes/no" then
+            give back 24
+        end
+        give back 0
+    end
+
+    to _validate_bounded_value(value, start_depth, limit_chars, max_depth)
+        set apt_vb_values to [value]
+        set apt_vb_depths to [start_depth]
+        set apt_vb_cursor to 0
+        set apt_vb_pending to 1
+        set apt_vb_nodes to 0
+        set apt_vb_chars to _scalar_char_cost(value)
+        // Account scalar text/numbers when discovered, so character and node
+        // caps are enforced before children are appended to the work lists.
+        if limit_chars is yes and apt_vb_chars > MAX_VALUE_CHARS then
+            _refuse("value is too large to serialize safely")
+        end
+        while apt_vb_cursor < length(apt_vb_values)
+            set apt_vb_item to apt_vb_values[apt_vb_cursor]
+            set apt_vb_depth to apt_vb_depths[apt_vb_cursor]
+            set apt_vb_cursor to apt_vb_cursor + 1
+            set apt_vb_pending to apt_vb_pending - 1
+            set apt_vb_nodes to apt_vb_nodes + 1
+            if apt_vb_nodes > MAX_VALUE_NODES then
+                _refuse("value contains too many entries to serialize safely")
+            end
+            if apt_vb_depth > max_depth then
+                _refuse("value nesting is too deep or cyclic")
+            end
+            set apt_vb_finite to _refuse_non_finite(apt_vb_item)
+            if is_list(apt_vb_item) then
+                set apt_vb_index to 0
+                while apt_vb_index < length(apt_vb_item)
+                    if apt_vb_nodes + apt_vb_pending >= MAX_VALUE_NODES then
+                        _refuse("value contains too many entries to serialize safely")
+                    end
+                    set apt_vb_child to apt_vb_item[apt_vb_index]
+                    set apt_vb_chars to apt_vb_chars + _scalar_char_cost(apt_vb_child)
+                    if limit_chars is yes and apt_vb_chars > MAX_VALUE_CHARS then
+                        _refuse("value is too large to serialize safely")
+                    end
+                    append("apt_vb_values", apt_vb_child)
+                    append("apt_vb_depths", apt_vb_depth + 1)
+                    set apt_vb_pending to apt_vb_pending + 1
+                    set apt_vb_index to apt_vb_index + 1
+                end
+            else if is_record(apt_vb_item) then
+                set apt_vb_field_limit to MAX_RECORD_FIELDS
+                set apt_vb_remaining_nodes to MAX_VALUE_NODES - apt_vb_nodes - apt_vb_pending
+                if apt_vb_remaining_nodes < apt_vb_field_limit then
+                    set apt_vb_field_limit to apt_vb_remaining_nodes
+                end
+                if apt_vb_field_limit <= 0 then
+                    _refuse("value contains too many entries to serialize safely")
+                end
+                set apt_vb_keys to _record_keys_bounded(apt_vb_item, apt_vb_field_limit, "value contains too many entries to serialize safely")
+                set apt_vb_index to 0
+                while apt_vb_index < length(apt_vb_keys)
+                    set apt_vb_key to apt_vb_keys[apt_vb_index]
+                    set apt_vb_chars to apt_vb_chars + length(apt_vb_key)
+                    if limit_chars is yes and apt_vb_chars > MAX_VALUE_CHARS then
+                        _refuse("value is too large to serialize safely")
+                    end
+                    if apt_vb_nodes + apt_vb_pending >= MAX_VALUE_NODES then
+                        _refuse("value contains too many entries to serialize safely")
+                    end
+                    set apt_vb_child to collections.field(apt_vb_item, apt_vb_key)
+                    set apt_vb_chars to apt_vb_chars + _scalar_char_cost(apt_vb_child)
+                    if limit_chars is yes and apt_vb_chars > MAX_VALUE_CHARS then
+                        _refuse("value is too large to serialize safely")
+                    end
+                    append("apt_vb_values", apt_vb_child)
+                    append("apt_vb_depths", apt_vb_depth + 1)
+                    set apt_vb_pending to apt_vb_pending + 1
+                    set apt_vb_index to apt_vb_index + 1
+                end
+            end
+        end
+        give back {nodes: apt_vb_nodes, chars: apt_vb_chars}
+    end
+
+    to _value_text(value)
+        if value is nothing then
+            give back ""
+        end
+        set apt_vt_finite to _refuse_non_finite(value)
+        if is_text(value) then
+            if length(value) > MAX_VALUE_CHARS then
+                _refuse("value is too large to serialize safely")
+            end
+            give back value
+        end
+        if is_list(value) or is_record(value) then
+            _validate_bounded_value(value, 0, yes, MAX_VALUE_DEPTH)
+            set apt_vt_ok to no
+            set apt_vt_text to ""
+            try
+                set apt_vt_text to json.stringify(value)
+                set apt_vt_ok to yes
+            catch error of Runtime failure
+                set apt_vt_ok to no
+            end
+            if not apt_vt_ok or not is_text(apt_vt_text) then
+                _refuse("value cannot be serialized safely")
+            end
+            if length(apt_vt_text) > MAX_VALUE_CHARS then
+                _refuse("value is too large to serialize safely")
+            end
+            give back apt_vt_text
+        end
+        give back _guarded_to_text(value)
+    end
+
+    to render(template, variables, options)
+        if not is_text(template) then
+            _refuse("render expects template text")
+        end
+        if variables is nothing then
+            set apt_variables to {}
+        else if is_record(variables) then
+            set apt_variables to variables
+        else
+            _refuse("render expects a record of variables")
+        end
+
+        if options is not nothing and not is_text(options) and not is_record(options) then
+            _refuse("render options must be text or a record")
+        end
+        set apt_missing to "keep"
+        if is_text(options) then
+            set apt_missing_direct to _bounded_option_text(options, "missing")
+            set apt_missing to lowercase(trim(apt_missing_direct))
+        else if is_record(options) then
+            set apt_render_schema to _validate_option_shape(options, ["missing"], "render options")
+            set apt_missing_value to _option(options, "missing", "keep")
+            if not is_text(apt_missing_value) then
+                if is_list(apt_missing_value) or is_record(apt_missing_value) then
+                    _validate_bounded_value(apt_missing_value, 0, no, MAX_VALUE_DEPTH)
+                end
+                _refuse("missing option must be text")
+            end
+            set apt_missing_bounded to _bounded_option_text(apt_missing_value, "missing")
+            set apt_missing_text to _value_text(apt_missing_bounded)
+            set apt_missing to lowercase(trim(apt_missing_text))
+        end
+        if apt_missing is not "keep" and apt_missing is not "empty" and apt_missing is not "error" and apt_missing is not "strict" then
+            _refuse("unknown missing mode: " + _safe_label(apt_missing))
+        end
+
+        set apt_scanned to _scan_tokens(template)
+        set apt_source to apt_scanned.source
+        set apt_tokens to apt_scanned.tokens
+        set apt_chunks to []
+        set apt_output_chars to 0
+        set apt_source_total to length(apt_source)
+        set apt_cursor to 0
+        set apt_token_index to 0
+        while apt_token_index < length(apt_tokens)
+            set apt_token to apt_tokens[apt_token_index]
+            if apt_token.start > apt_cursor then
+                set apt_literal to _bytes_slice_text(apt_source, apt_cursor, apt_token.start)
+                set apt_output_chars to apt_output_chars + length(apt_literal)
+                if apt_output_chars > MAX_OUTPUT_CHARS then
+                    _refuse("rendered output is too large to produce safely")
+                end
+                append("apt_chunks", apt_literal)
+            end
+            set apt_found to _lookup(apt_variables, apt_token.name)
+            set apt_strict_nil to no
+            if apt_found.found is yes then
+                if apt_found.value is nothing then
+                    if apt_missing is "error" or apt_missing is "strict" then
+                        set apt_strict_nil to yes
+                    end
+                end
+            end
+            if apt_found.found is yes and apt_strict_nil is no then
+                set apt_rendered to _value_text(apt_found.value)
+                if apt_rendered is not "" then
+                    set apt_output_chars to apt_output_chars + length(apt_rendered)
+                    if apt_output_chars > MAX_OUTPUT_CHARS then
+                        _refuse("rendered output is too large to produce safely")
+                    end
+                    append("apt_chunks", apt_rendered)
+                end
+            else if apt_missing is "error" or apt_missing is "strict" then
+                set apt_missing_name to _safe_label(apt_token.name)
+                _refuse("missing template variable: " + apt_missing_name)
+            else if apt_missing is "empty" then
+                set apt_rendered to ""
+            else
+                set apt_missing_text to _bytes_slice_text(apt_source, apt_token.start, apt_token.stop)
+                set apt_output_chars to apt_output_chars + length(apt_missing_text)
+                if apt_output_chars > MAX_OUTPUT_CHARS then
+                    _refuse("rendered output is too large to produce safely")
+                end
+                append("apt_chunks", apt_missing_text)
+            end
+            set apt_cursor to apt_token.stop
+            set apt_token_index to apt_token_index + 1
+        end
+        if apt_cursor < apt_source_total then
+            set apt_tail to _bytes_slice_text(apt_source, apt_cursor, apt_source_total)
+            set apt_output_chars to apt_output_chars + length(apt_tail)
+            if apt_output_chars > MAX_OUTPUT_CHARS then
+                _refuse("rendered output is too large to produce safely")
+            end
+            append("apt_chunks", apt_tail)
+        end
+        if length(apt_chunks) is 0 then
+            give back ""
+        end
+        give back join(apt_chunks, "")
+    end
+
+    to _chars_per_token(options)
+        if options is nothing then
+            give back DEFAULT_CHARS_PER_TOKEN
+        end
+        if is_record(options) then
+            set apt_cpt_found to _record_get(options, "chars_per_token")
+            if not apt_cpt_found.found or apt_cpt_found.value is nothing then
+                give back DEFAULT_CHARS_PER_TOKEN
+            end
+            set apt_ratio to apt_cpt_found.value
+            if not _is_finite_number(apt_ratio) then
+                _refuse("chars_per_token must be a positive finite number")
+            end
+            if apt_ratio <= 0 then
+                _refuse("chars_per_token must be a positive finite number")
+            end
+            give back apt_ratio
+        end
+        if is_number(options) then
+            if not _is_finite_number(options) then
+                _refuse("chars_per_token must be a positive finite number")
+            end
+            if options <= 0 then
+                _refuse("chars_per_token must be a positive finite number")
+            end
+            give back options
+        end
+        _refuse("chars_per_token options must be a record or number")
+        give back DEFAULT_CHARS_PER_TOKEN
+    end
+
+    to _text_tokens(value, ratio)
+        if value is "" then
+            give back 0
+        end
+        set apt_tt_ok to no
+        set apt_tt_tokens to 0
+        try
+            set apt_tt_tokens to ceil(length(value) / ratio)
+            if _is_finite_number(apt_tt_tokens) then
+                if apt_tt_tokens >= 0 then
+                    if apt_tt_tokens < 1 then
+                        set apt_tt_tokens to 1
+                    end
+                    set apt_tt_ok to yes
+                end
+            end
+        catch error of Runtime failure
+            set apt_tt_ok to no
+        end
+        if not apt_tt_ok then
+            _refuse("chars_per_token is too small for a finite token estimate")
+        end
+        give back apt_tt_tokens
+    end
+
+    to _add_tokens(total, delta)
+        set apt_at_next to total + delta
+        if not _is_finite_number(apt_at_next) or apt_at_next < 0 then
+            _refuse("token estimate is too large to compute safely")
+        end
+        give back apt_at_next
+    end
+
+    to _estimate_tokens(value, options)
+        set apt_ratio to _chars_per_token(options)
+        if value is nothing then
+            give back 0
+        end
+        set apt_et_values to [value]
+        set apt_et_depths to [0]
+        set apt_et_cursor to 0
+        set apt_et_pending to 1
+        set apt_et_nodes to 0
+        set apt_et_tokens to 0
+        set apt_et_chars to _scalar_char_cost(value)
+        if apt_et_chars > MAX_VALUE_CHARS then
+            _refuse("value is too large to estimate safely")
+        end
+        while apt_et_cursor < length(apt_et_values)
+            set apt_et_item to apt_et_values[apt_et_cursor]
+            set apt_et_depth to apt_et_depths[apt_et_cursor]
+            set apt_et_cursor to apt_et_cursor + 1
+            set apt_et_pending to apt_et_pending - 1
+            set apt_et_nodes to apt_et_nodes + 1
+            if apt_et_nodes > MAX_TRAVERSAL_NODES then
+                _refuse("value contains too many entries to estimate safely")
+            end
+            if apt_et_depth > MAX_TRAVERSAL_DEPTH then
+                _refuse("value nesting is too deep or cyclic")
+            end
+            set apt_et_finite to _refuse_non_finite(apt_et_item)
+            if apt_et_item is nothing then
+                set apt_et_skip to 0
+            else if is_text(apt_et_item) then
+                set apt_et_tokens to _add_tokens(apt_et_tokens, _text_tokens(apt_et_item, apt_ratio))
+            else if is_list(apt_et_item) then
+                set apt_et_index to 0
+                while apt_et_index < length(apt_et_item)
+                    if apt_et_nodes + apt_et_pending >= MAX_TRAVERSAL_NODES then
+                        _refuse("value contains too many entries to estimate safely")
+                    end
+                    set apt_et_child to apt_et_item[apt_et_index]
+                    set apt_et_chars to apt_et_chars + _scalar_char_cost(apt_et_child)
+                    if apt_et_chars > MAX_VALUE_CHARS then
+                        _refuse("value is too large to estimate safely")
+                    end
+                    append("apt_et_values", apt_et_child)
+                    append("apt_et_depths", apt_et_depth + 1)
+                    set apt_et_pending to apt_et_pending + 1
+                    set apt_et_index to apt_et_index + 1
+                end
+            else if is_record(apt_et_item) then
+                set apt_et_primary to nothing
+                set apt_et_content to _record_get(apt_et_item, "content")
+                if apt_et_content.found then
+                    set apt_et_primary to "content"
+                    if apt_et_nodes + apt_et_pending >= MAX_TRAVERSAL_NODES then
+                        _refuse("value contains too many entries to estimate safely")
+                    end
+                    set apt_et_chars to apt_et_chars + _scalar_char_cost(apt_et_content.value)
+                    if apt_et_chars > MAX_VALUE_CHARS then
+                        _refuse("value is too large to estimate safely")
+                    end
+                    append("apt_et_values", apt_et_content.value)
+                    append("apt_et_depths", apt_et_depth + 1)
+                    set apt_et_pending to apt_et_pending + 1
+                else
+                    set apt_et_text to _record_get(apt_et_item, "text")
+                    if apt_et_text.found then
+                        set apt_et_primary to "text"
+                        if apt_et_nodes + apt_et_pending >= MAX_TRAVERSAL_NODES then
+                            _refuse("value contains too many entries to estimate safely")
+                        end
+                        set apt_et_chars to apt_et_chars + _scalar_char_cost(apt_et_text.value)
+                        if apt_et_chars > MAX_VALUE_CHARS then
+                            _refuse("value is too large to estimate safely")
+                        end
+                        append("apt_et_values", apt_et_text.value)
+                        append("apt_et_depths", apt_et_depth + 1)
+                        set apt_et_pending to apt_et_pending + 1
+                    else
+                        set apt_et_vb to _validate_bounded_value(apt_et_item, apt_et_depth, no, MAX_TRAVERSAL_DEPTH)
+                        // The record itself was already counted when dequeued.
+                        set apt_et_nodes to apt_et_nodes + apt_et_vb.nodes - 1
+                        if apt_et_nodes > MAX_TRAVERSAL_NODES then
+                            _refuse("value contains too many entries to estimate safely")
+                        end
+                        set apt_et_chars to apt_et_chars + apt_et_vb.chars
+                        if apt_et_chars > MAX_VALUE_CHARS then
+                            _refuse("value is too large to estimate safely")
+                        end
+                        set apt_et_record_text to _guarded_to_text(apt_et_item)
+                        if length(apt_et_record_text) > MAX_VALUE_CHARS then
+                            _refuse("value is too large to estimate safely")
+                        end
+                        set apt_et_tokens to _add_tokens(apt_et_tokens, _text_tokens(apt_et_record_text, apt_ratio))
+                    end
+                end
+                if apt_et_primary is not nothing then
+                    set apt_et_field_limit to MAX_RECORD_FIELDS
+                    set apt_et_remaining_nodes to MAX_TRAVERSAL_NODES - apt_et_nodes - apt_et_pending + 1
+                    if apt_et_remaining_nodes < apt_et_field_limit then
+                        set apt_et_field_limit to apt_et_remaining_nodes
+                    end
+                    if apt_et_field_limit <= 0 then
+                        _refuse("value contains too many entries to estimate safely")
+                    end
+                    set apt_et_keys to _record_keys_bounded(apt_et_item, apt_et_field_limit, "value contains too many entries to estimate safely")
+                    set apt_et_key_index to 0
+                    while apt_et_key_index < length(apt_et_keys)
+                        set apt_et_key to apt_et_keys[apt_et_key_index]
+                        if apt_et_key is not apt_et_primary then
+                            set apt_et_chars to apt_et_chars + length(apt_et_key)
+                            if apt_et_chars > MAX_VALUE_CHARS then
+                                _refuse("value is too large to estimate safely")
+                            end
+                            if apt_et_nodes + apt_et_pending >= MAX_TRAVERSAL_NODES then
+                                _refuse("value contains too many entries to estimate safely")
+                            end
+                            set apt_et_child to collections.field(apt_et_item, apt_et_key)
+                            set apt_et_chars to apt_et_chars + _scalar_char_cost(apt_et_child)
+                            if apt_et_chars > MAX_VALUE_CHARS then
+                                _refuse("value is too large to estimate safely")
+                            end
+                            append("apt_et_values", apt_et_child)
+                            append("apt_et_depths", apt_et_depth + 1)
+                            set apt_et_pending to apt_et_pending + 1
+                        end
+                        set apt_et_key_index to apt_et_key_index + 1
+                    end
+                end
+            else
+                set apt_et_scalar_finite to _refuse_non_finite(apt_et_item)
+                set apt_et_scalar to _guarded_to_text(apt_et_item)
+                if length(apt_et_scalar) > MAX_VALUE_CHARS then
+                    _refuse("value is too large to estimate safely")
+                end
+                set apt_et_tokens to _add_tokens(apt_et_tokens, _text_tokens(apt_et_scalar, apt_ratio))
+            end
+        end
+        give back apt_et_tokens
+    end
+
+    to estimate_tokens(value, options)
+        if is_record(options) then
+            set apt_et_schema to _validate_option_shape(options, ["chars_per_token"], "estimate options")
+        end
+        give back _estimate_tokens(value, options)
+    end
+
+    to _max_tokens(value)
+        if _is_finite_number(value) then
+            give back value
+        end
+        if is_record(value) then
+            set apt_mt_keys to ["tokens", "max_tokens", "budget"]
+            set apt_mt_index to 0
+            while apt_mt_index < length(apt_mt_keys)
+                set apt_mt_key to apt_mt_keys[apt_mt_index]
+                set apt_mt_found to _record_get(value, apt_mt_key)
+                if apt_mt_found.found then
+                    set apt_mt_candidate to apt_mt_found.value
+                    if _is_finite_number(apt_mt_candidate) then
+                        give back apt_mt_candidate
+                    end
+                end
+                set apt_mt_index to apt_mt_index + 1
+            end
+        end
+        give back nothing
+    end
+
+    to _is_regional_indicator(cp)
+        give back cp >= 127462 and cp <= 127487
+    end
+
+    to _is_emoji_modifier(cp)
+        give back cp >= 127995 and cp <= 127999
+    end
+
+    to _is_variation_selector(cp)
+        if cp >= 65024 and cp <= 65039 then
+            give back yes
+        end
+        if cp >= 917760 and cp <= 917999 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _is_tag_char(cp)
+        give back cp >= 917536 and cp <= 917631
+    end
+
+    to _is_control_cp(cp)
+        // Unicode 16 Grapheme_Cluster_Break=Control (CR and LF are handled
+        // as their own break classes by the boundary state machine).
+        if cp < 32 then
+            if cp is 10 or cp is 13 then
+                give back no
+            end
+            give back yes
+        end
+        if cp >= 127 and cp <= 159 then
+            give back yes
+        end
+        if cp is 173 then
+            give back yes
+        end
+        if cp is 1564 then
+            give back yes
+        end
+        if cp is 6158 then
+            give back yes
+        end
+        if cp is 8203 then
+            give back yes
+        end
+        if cp >= 8206 and cp <= 8207 then
+            give back yes
+        end
+        if cp >= 8232 and cp <= 8238 then
+            give back yes
+        end
+        if cp >= 8288 and cp <= 8303 then
+            give back yes
+        end
+        if cp is 65279 then
+            give back yes
+        end
+        if cp >= 65520 and cp <= 65531 then
+            give back yes
+        end
+        if cp >= 78896 and cp <= 78911 then
+            give back yes
+        end
+        if cp >= 113824 and cp <= 113827 then
+            give back yes
+        end
+        if cp >= 119155 and cp <= 119162 then
+            give back yes
+        end
+        if cp >= 917504 and cp <= 917535 then
+            give back yes
+        end
+        if cp >= 917632 and cp <= 917759 then
+            give back yes
+        end
+        if cp >= 918000 and cp <= 921599 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _is_prepend_cp(cp)
+        // Unicode 16 Grapheme_Cluster_Break=Prepend.
+        if cp >= 1536 and cp <= 1541 then
+            give back yes
+        end
+        if cp is 1757 then
+            give back yes
+        end
+        if cp is 1807 then
+            give back yes
+        end
+        if cp >= 2192 and cp <= 2193 then
+            give back yes
+        end
+        if cp is 2274 then
+            give back yes
+        end
+        if cp is 3406 then
+            give back yes
+        end
+        if cp is 69821 or cp is 69837 then
+            give back yes
+        end
+        if cp >= 70082 and cp <= 70083 then
+            give back yes
+        end
+        if cp is 70609 then
+            give back yes
+        end
+        if cp is 71999 or cp is 72001 then
+            give back yes
+        end
+        if cp is 72250 then
+            give back yes
+        end
+        if cp >= 72324 and cp <= 72329 then
+            give back yes
+        end
+        if cp is 73030 or cp is 73474 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _is_combining_mark_cp(cp)
+        // Generated from Unicode 16 General_Category M (Mn, Mc, Me).
+        if cp >= 768 and cp <= 879 then
+            give back yes
+        end
+        if cp >= 1155 and cp <= 1161 then
+            give back yes
+        end
+        if cp >= 1425 and cp <= 1469 then
+            give back yes
+        end
+        if cp is 1471 then
+            give back yes
+        end
+        if cp >= 1473 and cp <= 1474 then
+            give back yes
+        end
+        if cp >= 1476 and cp <= 1477 then
+            give back yes
+        end
+        if cp is 1479 then
+            give back yes
+        end
+        if cp >= 1552 and cp <= 1562 then
+            give back yes
+        end
+        if cp >= 1611 and cp <= 1631 then
+            give back yes
+        end
+        if cp is 1648 then
+            give back yes
+        end
+        if cp >= 1750 and cp <= 1756 then
+            give back yes
+        end
+        if cp >= 1759 and cp <= 1764 then
+            give back yes
+        end
+        if cp >= 1767 and cp <= 1768 then
+            give back yes
+        end
+        if cp >= 1770 and cp <= 1773 then
+            give back yes
+        end
+        if cp is 1809 then
+            give back yes
+        end
+        if cp >= 1840 and cp <= 1866 then
+            give back yes
+        end
+        if cp >= 1958 and cp <= 1968 then
+            give back yes
+        end
+        if cp >= 2027 and cp <= 2035 then
+            give back yes
+        end
+        if cp is 2045 then
+            give back yes
+        end
+        if cp >= 2070 and cp <= 2073 then
+            give back yes
+        end
+        if cp >= 2075 and cp <= 2083 then
+            give back yes
+        end
+        if cp >= 2085 and cp <= 2087 then
+            give back yes
+        end
+        if cp >= 2089 and cp <= 2093 then
+            give back yes
+        end
+        if cp >= 2137 and cp <= 2139 then
+            give back yes
+        end
+        if cp >= 2199 and cp <= 2207 then
+            give back yes
+        end
+        if cp >= 2250 and cp <= 2273 then
+            give back yes
+        end
+        if cp >= 2275 and cp <= 2307 then
+            give back yes
+        end
+        if cp >= 2362 and cp <= 2364 then
+            give back yes
+        end
+        if cp >= 2366 and cp <= 2383 then
+            give back yes
+        end
+        if cp >= 2385 and cp <= 2391 then
+            give back yes
+        end
+        if cp >= 2402 and cp <= 2403 then
+            give back yes
+        end
+        if cp >= 2433 and cp <= 2435 then
+            give back yes
+        end
+        if cp is 2492 then
+            give back yes
+        end
+        if cp >= 2494 and cp <= 2500 then
+            give back yes
+        end
+        if cp >= 2503 and cp <= 2504 then
+            give back yes
+        end
+        if cp >= 2507 and cp <= 2509 then
+            give back yes
+        end
+        if cp is 2519 then
+            give back yes
+        end
+        if cp >= 2530 and cp <= 2531 then
+            give back yes
+        end
+        if cp is 2558 then
+            give back yes
+        end
+        if cp >= 2561 and cp <= 2563 then
+            give back yes
+        end
+        if cp is 2620 then
+            give back yes
+        end
+        if cp >= 2622 and cp <= 2626 then
+            give back yes
+        end
+        if cp >= 2631 and cp <= 2632 then
+            give back yes
+        end
+        if cp >= 2635 and cp <= 2637 then
+            give back yes
+        end
+        if cp is 2641 then
+            give back yes
+        end
+        if cp >= 2672 and cp <= 2673 then
+            give back yes
+        end
+        if cp is 2677 then
+            give back yes
+        end
+        if cp >= 2689 and cp <= 2691 then
+            give back yes
+        end
+        if cp is 2748 then
+            give back yes
+        end
+        if cp >= 2750 and cp <= 2757 then
+            give back yes
+        end
+        if cp >= 2759 and cp <= 2761 then
+            give back yes
+        end
+        if cp >= 2763 and cp <= 2765 then
+            give back yes
+        end
+        if cp >= 2786 and cp <= 2787 then
+            give back yes
+        end
+        if cp >= 2810 and cp <= 2815 then
+            give back yes
+        end
+        if cp >= 2817 and cp <= 2819 then
+            give back yes
+        end
+        if cp is 2876 then
+            give back yes
+        end
+        if cp >= 2878 and cp <= 2884 then
+            give back yes
+        end
+        if cp >= 2887 and cp <= 2888 then
+            give back yes
+        end
+        if cp >= 2891 and cp <= 2893 then
+            give back yes
+        end
+        if cp >= 2901 and cp <= 2903 then
+            give back yes
+        end
+        if cp >= 2914 and cp <= 2915 then
+            give back yes
+        end
+        if cp is 2946 then
+            give back yes
+        end
+        if cp >= 3006 and cp <= 3010 then
+            give back yes
+        end
+        if cp >= 3014 and cp <= 3016 then
+            give back yes
+        end
+        if cp >= 3018 and cp <= 3021 then
+            give back yes
+        end
+        if cp is 3031 then
+            give back yes
+        end
+        if cp >= 3072 and cp <= 3076 then
+            give back yes
+        end
+        if cp is 3132 then
+            give back yes
+        end
+        if cp >= 3134 and cp <= 3140 then
+            give back yes
+        end
+        if cp >= 3142 and cp <= 3144 then
+            give back yes
+        end
+        if cp >= 3146 and cp <= 3149 then
+            give back yes
+        end
+        if cp >= 3157 and cp <= 3158 then
+            give back yes
+        end
+        if cp >= 3170 and cp <= 3171 then
+            give back yes
+        end
+        if cp >= 3201 and cp <= 3203 then
+            give back yes
+        end
+        if cp is 3260 then
+            give back yes
+        end
+        if cp >= 3262 and cp <= 3268 then
+            give back yes
+        end
+        if cp >= 3270 and cp <= 3272 then
+            give back yes
+        end
+        if cp >= 3274 and cp <= 3277 then
+            give back yes
+        end
+        if cp >= 3285 and cp <= 3286 then
+            give back yes
+        end
+        if cp >= 3298 and cp <= 3299 then
+            give back yes
+        end
+        if cp is 3315 then
+            give back yes
+        end
+        if cp >= 3328 and cp <= 3331 then
+            give back yes
+        end
+        if cp >= 3387 and cp <= 3388 then
+            give back yes
+        end
+        if cp >= 3390 and cp <= 3396 then
+            give back yes
+        end
+        if cp >= 3398 and cp <= 3400 then
+            give back yes
+        end
+        if cp >= 3402 and cp <= 3405 then
+            give back yes
+        end
+        if cp is 3415 then
+            give back yes
+        end
+        if cp >= 3426 and cp <= 3427 then
+            give back yes
+        end
+        if cp >= 3457 and cp <= 3459 then
+            give back yes
+        end
+        if cp is 3530 then
+            give back yes
+        end
+        if cp >= 3535 and cp <= 3540 then
+            give back yes
+        end
+        if cp is 3542 then
+            give back yes
+        end
+        if cp >= 3544 and cp <= 3551 then
+            give back yes
+        end
+        if cp >= 3570 and cp <= 3571 then
+            give back yes
+        end
+        if cp is 3633 then
+            give back yes
+        end
+        if cp >= 3636 and cp <= 3642 then
+            give back yes
+        end
+        if cp >= 3655 and cp <= 3662 then
+            give back yes
+        end
+        if cp is 3761 then
+            give back yes
+        end
+        if cp >= 3764 and cp <= 3772 then
+            give back yes
+        end
+        if cp >= 3784 and cp <= 3790 then
+            give back yes
+        end
+        if cp >= 3864 and cp <= 3865 then
+            give back yes
+        end
+        if cp is 3893 then
+            give back yes
+        end
+        if cp is 3895 then
+            give back yes
+        end
+        if cp is 3897 then
+            give back yes
+        end
+        if cp >= 3902 and cp <= 3903 then
+            give back yes
+        end
+        if cp >= 3953 and cp <= 3972 then
+            give back yes
+        end
+        if cp >= 3974 and cp <= 3975 then
+            give back yes
+        end
+        if cp >= 3981 and cp <= 3991 then
+            give back yes
+        end
+        if cp >= 3993 and cp <= 4028 then
+            give back yes
+        end
+        if cp is 4038 then
+            give back yes
+        end
+        if cp >= 4139 and cp <= 4158 then
+            give back yes
+        end
+        if cp >= 4182 and cp <= 4185 then
+            give back yes
+        end
+        if cp >= 4190 and cp <= 4192 then
+            give back yes
+        end
+        if cp >= 4194 and cp <= 4196 then
+            give back yes
+        end
+        if cp >= 4199 and cp <= 4205 then
+            give back yes
+        end
+        if cp >= 4209 and cp <= 4212 then
+            give back yes
+        end
+        if cp >= 4226 and cp <= 4237 then
+            give back yes
+        end
+        if cp is 4239 then
+            give back yes
+        end
+        if cp >= 4250 and cp <= 4253 then
+            give back yes
+        end
+        if cp >= 4957 and cp <= 4959 then
+            give back yes
+        end
+        if cp >= 5906 and cp <= 5909 then
+            give back yes
+        end
+        if cp >= 5938 and cp <= 5940 then
+            give back yes
+        end
+        if cp >= 5970 and cp <= 5971 then
+            give back yes
+        end
+        if cp >= 6002 and cp <= 6003 then
+            give back yes
+        end
+        if cp >= 6068 and cp <= 6099 then
+            give back yes
+        end
+        if cp is 6109 then
+            give back yes
+        end
+        if cp >= 6155 and cp <= 6157 then
+            give back yes
+        end
+        if cp is 6159 then
+            give back yes
+        end
+        if cp >= 6277 and cp <= 6278 then
+            give back yes
+        end
+        if cp is 6313 then
+            give back yes
+        end
+        if cp >= 6432 and cp <= 6443 then
+            give back yes
+        end
+        if cp >= 6448 and cp <= 6459 then
+            give back yes
+        end
+        if cp >= 6679 and cp <= 6683 then
+            give back yes
+        end
+        if cp >= 6741 and cp <= 6750 then
+            give back yes
+        end
+        if cp >= 6752 and cp <= 6780 then
+            give back yes
+        end
+        if cp is 6783 then
+            give back yes
+        end
+        if cp >= 6832 and cp <= 6862 then
+            give back yes
+        end
+        if cp >= 6912 and cp <= 6916 then
+            give back yes
+        end
+        if cp >= 6964 and cp <= 6980 then
+            give back yes
+        end
+        if cp >= 7019 and cp <= 7027 then
+            give back yes
+        end
+        if cp >= 7040 and cp <= 7042 then
+            give back yes
+        end
+        if cp >= 7073 and cp <= 7085 then
+            give back yes
+        end
+        if cp >= 7142 and cp <= 7155 then
+            give back yes
+        end
+        if cp >= 7204 and cp <= 7223 then
+            give back yes
+        end
+        if cp >= 7376 and cp <= 7378 then
+            give back yes
+        end
+        if cp >= 7380 and cp <= 7400 then
+            give back yes
+        end
+        if cp is 7405 then
+            give back yes
+        end
+        if cp is 7412 then
+            give back yes
+        end
+        if cp >= 7415 and cp <= 7417 then
+            give back yes
+        end
+        if cp >= 7616 and cp <= 7679 then
+            give back yes
+        end
+        if cp >= 8400 and cp <= 8432 then
+            give back yes
+        end
+        if cp >= 11503 and cp <= 11505 then
+            give back yes
+        end
+        if cp is 11647 then
+            give back yes
+        end
+        if cp >= 11744 and cp <= 11775 then
+            give back yes
+        end
+        if cp >= 12330 and cp <= 12335 then
+            give back yes
+        end
+        if cp >= 12441 and cp <= 12442 then
+            give back yes
+        end
+        if cp >= 42607 and cp <= 42610 then
+            give back yes
+        end
+        if cp >= 42612 and cp <= 42621 then
+            give back yes
+        end
+        if cp >= 42654 and cp <= 42655 then
+            give back yes
+        end
+        if cp >= 42736 and cp <= 42737 then
+            give back yes
+        end
+        if cp is 43010 then
+            give back yes
+        end
+        if cp is 43014 then
+            give back yes
+        end
+        if cp is 43019 then
+            give back yes
+        end
+        if cp >= 43043 and cp <= 43047 then
+            give back yes
+        end
+        if cp is 43052 then
+            give back yes
+        end
+        if cp >= 43136 and cp <= 43137 then
+            give back yes
+        end
+        if cp >= 43188 and cp <= 43205 then
+            give back yes
+        end
+        if cp >= 43232 and cp <= 43249 then
+            give back yes
+        end
+        if cp is 43263 then
+            give back yes
+        end
+        if cp >= 43302 and cp <= 43309 then
+            give back yes
+        end
+        if cp >= 43335 and cp <= 43347 then
+            give back yes
+        end
+        if cp >= 43392 and cp <= 43395 then
+            give back yes
+        end
+        if cp >= 43443 and cp <= 43456 then
+            give back yes
+        end
+        if cp is 43493 then
+            give back yes
+        end
+        if cp >= 43561 and cp <= 43574 then
+            give back yes
+        end
+        if cp is 43587 then
+            give back yes
+        end
+        if cp >= 43596 and cp <= 43597 then
+            give back yes
+        end
+        if cp >= 43643 and cp <= 43645 then
+            give back yes
+        end
+        if cp is 43696 then
+            give back yes
+        end
+        if cp >= 43698 and cp <= 43700 then
+            give back yes
+        end
+        if cp >= 43703 and cp <= 43704 then
+            give back yes
+        end
+        if cp >= 43710 and cp <= 43711 then
+            give back yes
+        end
+        if cp is 43713 then
+            give back yes
+        end
+        if cp >= 43755 and cp <= 43759 then
+            give back yes
+        end
+        if cp >= 43765 and cp <= 43766 then
+            give back yes
+        end
+        if cp >= 44003 and cp <= 44010 then
+            give back yes
+        end
+        if cp >= 44012 and cp <= 44013 then
+            give back yes
+        end
+        if cp is 64286 then
+            give back yes
+        end
+        if cp >= 65024 and cp <= 65039 then
+            give back yes
+        end
+        if cp >= 65056 and cp <= 65071 then
+            give back yes
+        end
+        if cp is 66045 then
+            give back yes
+        end
+        if cp is 66272 then
+            give back yes
+        end
+        if cp >= 66422 and cp <= 66426 then
+            give back yes
+        end
+        if cp >= 68097 and cp <= 68099 then
+            give back yes
+        end
+        if cp >= 68101 and cp <= 68102 then
+            give back yes
+        end
+        if cp >= 68108 and cp <= 68111 then
+            give back yes
+        end
+        if cp >= 68152 and cp <= 68154 then
+            give back yes
+        end
+        if cp is 68159 then
+            give back yes
+        end
+        if cp >= 68325 and cp <= 68326 then
+            give back yes
+        end
+        if cp >= 68900 and cp <= 68903 then
+            give back yes
+        end
+        if cp >= 68969 and cp <= 68973 then
+            give back yes
+        end
+        if cp >= 69291 and cp <= 69292 then
+            give back yes
+        end
+        if cp >= 69372 and cp <= 69375 then
+            give back yes
+        end
+        if cp >= 69446 and cp <= 69456 then
+            give back yes
+        end
+        if cp >= 69506 and cp <= 69509 then
+            give back yes
+        end
+        if cp >= 69632 and cp <= 69634 then
+            give back yes
+        end
+        if cp >= 69688 and cp <= 69702 then
+            give back yes
+        end
+        if cp is 69744 then
+            give back yes
+        end
+        if cp >= 69747 and cp <= 69748 then
+            give back yes
+        end
+        if cp >= 69759 and cp <= 69762 then
+            give back yes
+        end
+        if cp >= 69808 and cp <= 69818 then
+            give back yes
+        end
+        if cp is 69826 then
+            give back yes
+        end
+        if cp >= 69888 and cp <= 69890 then
+            give back yes
+        end
+        if cp >= 69927 and cp <= 69940 then
+            give back yes
+        end
+        if cp >= 69957 and cp <= 69958 then
+            give back yes
+        end
+        if cp is 70003 then
+            give back yes
+        end
+        if cp >= 70016 and cp <= 70018 then
+            give back yes
+        end
+        if cp >= 70067 and cp <= 70080 then
+            give back yes
+        end
+        if cp >= 70089 and cp <= 70092 then
+            give back yes
+        end
+        if cp >= 70094 and cp <= 70095 then
+            give back yes
+        end
+        if cp >= 70188 and cp <= 70199 then
+            give back yes
+        end
+        if cp is 70206 then
+            give back yes
+        end
+        if cp is 70209 then
+            give back yes
+        end
+        if cp >= 70367 and cp <= 70378 then
+            give back yes
+        end
+        if cp >= 70400 and cp <= 70403 then
+            give back yes
+        end
+        if cp >= 70459 and cp <= 70460 then
+            give back yes
+        end
+        if cp >= 70462 and cp <= 70468 then
+            give back yes
+        end
+        if cp >= 70471 and cp <= 70472 then
+            give back yes
+        end
+        if cp >= 70475 and cp <= 70477 then
+            give back yes
+        end
+        if cp is 70487 then
+            give back yes
+        end
+        if cp >= 70498 and cp <= 70499 then
+            give back yes
+        end
+        if cp >= 70502 and cp <= 70508 then
+            give back yes
+        end
+        if cp >= 70512 and cp <= 70516 then
+            give back yes
+        end
+        if cp >= 70584 and cp <= 70592 then
+            give back yes
+        end
+        if cp is 70594 then
+            give back yes
+        end
+        if cp is 70597 then
+            give back yes
+        end
+        if cp >= 70599 and cp <= 70602 then
+            give back yes
+        end
+        if cp >= 70604 and cp <= 70608 then
+            give back yes
+        end
+        if cp is 70610 then
+            give back yes
+        end
+        if cp >= 70625 and cp <= 70626 then
+            give back yes
+        end
+        if cp >= 70709 and cp <= 70726 then
+            give back yes
+        end
+        if cp is 70750 then
+            give back yes
+        end
+        if cp >= 70832 and cp <= 70851 then
+            give back yes
+        end
+        if cp >= 71087 and cp <= 71093 then
+            give back yes
+        end
+        if cp >= 71096 and cp <= 71104 then
+            give back yes
+        end
+        if cp >= 71132 and cp <= 71133 then
+            give back yes
+        end
+        if cp >= 71216 and cp <= 71232 then
+            give back yes
+        end
+        if cp >= 71339 and cp <= 71351 then
+            give back yes
+        end
+        if cp >= 71453 and cp <= 71467 then
+            give back yes
+        end
+        if cp >= 71724 and cp <= 71738 then
+            give back yes
+        end
+        if cp >= 71984 and cp <= 71989 then
+            give back yes
+        end
+        if cp >= 71991 and cp <= 71992 then
+            give back yes
+        end
+        if cp >= 71995 and cp <= 71998 then
+            give back yes
+        end
+        if cp is 72000 then
+            give back yes
+        end
+        if cp >= 72002 and cp <= 72003 then
+            give back yes
+        end
+        if cp >= 72145 and cp <= 72151 then
+            give back yes
+        end
+        if cp >= 72154 and cp <= 72160 then
+            give back yes
+        end
+        if cp is 72164 then
+            give back yes
+        end
+        if cp >= 72193 and cp <= 72202 then
+            give back yes
+        end
+        if cp >= 72243 and cp <= 72249 then
+            give back yes
+        end
+        if cp >= 72251 and cp <= 72254 then
+            give back yes
+        end
+        if cp is 72263 then
+            give back yes
+        end
+        if cp >= 72273 and cp <= 72283 then
+            give back yes
+        end
+        if cp >= 72330 and cp <= 72345 then
+            give back yes
+        end
+        if cp >= 72751 and cp <= 72758 then
+            give back yes
+        end
+        if cp >= 72760 and cp <= 72767 then
+            give back yes
+        end
+        if cp >= 72850 and cp <= 72871 then
+            give back yes
+        end
+        if cp >= 72873 and cp <= 72886 then
+            give back yes
+        end
+        if cp >= 73009 and cp <= 73014 then
+            give back yes
+        end
+        if cp is 73018 then
+            give back yes
+        end
+        if cp >= 73020 and cp <= 73021 then
+            give back yes
+        end
+        if cp >= 73023 and cp <= 73029 then
+            give back yes
+        end
+        if cp is 73031 then
+            give back yes
+        end
+        if cp >= 73098 and cp <= 73102 then
+            give back yes
+        end
+        if cp >= 73104 and cp <= 73105 then
+            give back yes
+        end
+        if cp >= 73107 and cp <= 73111 then
+            give back yes
+        end
+        if cp >= 73459 and cp <= 73462 then
+            give back yes
+        end
+        if cp >= 73472 and cp <= 73473 then
+            give back yes
+        end
+        if cp is 73475 then
+            give back yes
+        end
+        if cp >= 73524 and cp <= 73530 then
+            give back yes
+        end
+        if cp >= 73534 and cp <= 73538 then
+            give back yes
+        end
+        if cp is 73562 then
+            give back yes
+        end
+        if cp is 78912 then
+            give back yes
+        end
+        if cp >= 78919 and cp <= 78933 then
+            give back yes
+        end
+        if cp >= 90398 and cp <= 90415 then
+            give back yes
+        end
+        if cp >= 92912 and cp <= 92916 then
+            give back yes
+        end
+        if cp >= 92976 and cp <= 92982 then
+            give back yes
+        end
+        if cp is 94031 then
+            give back yes
+        end
+        if cp >= 94033 and cp <= 94087 then
+            give back yes
+        end
+        if cp >= 94095 and cp <= 94098 then
+            give back yes
+        end
+        if cp is 94180 then
+            give back yes
+        end
+        if cp >= 94192 and cp <= 94193 then
+            give back yes
+        end
+        if cp >= 113821 and cp <= 113822 then
+            give back yes
+        end
+        if cp >= 118528 and cp <= 118573 then
+            give back yes
+        end
+        if cp >= 118576 and cp <= 118598 then
+            give back yes
+        end
+        if cp >= 119141 and cp <= 119145 then
+            give back yes
+        end
+        if cp >= 119149 and cp <= 119154 then
+            give back yes
+        end
+        if cp >= 119163 and cp <= 119170 then
+            give back yes
+        end
+        if cp >= 119173 and cp <= 119179 then
+            give back yes
+        end
+        if cp >= 119210 and cp <= 119213 then
+            give back yes
+        end
+        if cp >= 119362 and cp <= 119364 then
+            give back yes
+        end
+        if cp >= 121344 and cp <= 121398 then
+            give back yes
+        end
+        if cp >= 121403 and cp <= 121452 then
+            give back yes
+        end
+        if cp is 121461 then
+            give back yes
+        end
+        if cp is 121476 then
+            give back yes
+        end
+        if cp >= 121499 and cp <= 121503 then
+            give back yes
+        end
+        if cp >= 121505 and cp <= 121519 then
+            give back yes
+        end
+        if cp >= 122880 and cp <= 122886 then
+            give back yes
+        end
+        if cp >= 122888 and cp <= 122904 then
+            give back yes
+        end
+        if cp >= 122907 and cp <= 122913 then
+            give back yes
+        end
+        if cp >= 122915 and cp <= 122916 then
+            give back yes
+        end
+        if cp >= 122918 and cp <= 122922 then
+            give back yes
+        end
+        if cp is 123023 then
+            give back yes
+        end
+        if cp >= 123184 and cp <= 123190 then
+            give back yes
+        end
+        if cp is 123566 then
+            give back yes
+        end
+        if cp >= 123628 and cp <= 123631 then
+            give back yes
+        end
+        if cp >= 124140 and cp <= 124143 then
+            give back yes
+        end
+        if cp >= 124398 and cp <= 124399 then
+            give back yes
+        end
+        if cp >= 125136 and cp <= 125142 then
+            give back yes
+        end
+        if cp >= 125252 and cp <= 125258 then
+            give back yes
+        end
+        if cp >= 917760 and cp <= 917999 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _is_hangul_l(cp)
+        if cp >= 4352 and cp <= 4447 then
+            give back yes
+        end
+        if cp >= 43360 and cp <= 43388 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _is_hangul_v(cp)
+        if cp >= 4448 and cp <= 4519 then
+            give back yes
+        end
+        if cp >= 55216 and cp <= 55238 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _is_hangul_t(cp)
+        if cp >= 4520 and cp <= 4607 then
+            give back yes
+        end
+        if cp >= 55243 and cp <= 55291 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _is_hangul_lv(cp)
+        if cp >= 44032 and cp <= 55203 then
+            if (cp - 44032) % 28 is 0 then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to _is_hangul_lvt(cp)
+        if cp >= 44032 and cp <= 55203 then
+            if (cp - 44032) % 28 is not 0 then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to _is_indic_linker(cp)
+        if cp is 2381 or cp is 2509 or cp is 2765 or cp is 2893 then
+            give back yes
+        end
+        if cp is 3021 or cp is 3149 or cp is 3277 or cp is 3387 then
+            give back yes
+        end
+        if cp is 3388 or cp is 3405 or cp is 3530 or cp is 3642 then
+            give back yes
+        end
+        if cp is 3972 or cp is 4153 or cp is 4154 or cp is 5908 then
+            give back yes
+        end
+        if cp is 5940 or cp is 6098 or cp is 6752 or cp is 6980 then
+            give back yes
+        end
+        if cp is 7082 or cp is 7154 or cp is 7155 or cp is 11647 then
+            give back yes
+        end
+        if cp is 43014 or cp is 43204 or cp is 43347 or cp is 43456 then
+            give back yes
+        end
+        if cp is 43766 or cp is 44013 or cp is 68159 then
+            give back yes
+        end
+        if cp is 69702 or cp is 69744 or cp is 69759 or cp is 69939 then
+            give back yes
+        end
+        if cp is 69940 or cp is 70080 or cp is 70197 or cp is 70378 then
+            give back yes
+        end
+        if cp is 70477 or cp is 70722 or cp is 70726 or cp is 70850 then
+            give back yes
+        end
+        if cp is 71103 or cp is 71231 or cp is 71350 or cp is 71467 then
+            give back yes
+        end
+        if cp is 71737 or cp is 71997 or cp is 71998 or cp is 72160 then
+            give back yes
+        end
+        if cp is 72244 or cp is 72263 or cp is 72345 or cp is 72767 then
+            give back yes
+        end
+        if cp is 73028 or cp is 73029 or cp is 73111 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _is_indic_consonant(cp)
+        if cp is 2325 then
+            give back yes
+        end
+        if cp >= 2325 and cp <= 2361 then
+            give back yes
+        end
+        if cp >= 2392 and cp <= 2399 then
+            give back yes
+        end
+        if cp >= 2424 and cp <= 2431 then
+            give back yes
+        end
+        if cp >= 2453 and cp <= 2489 then
+            give back yes
+        end
+        if cp >= 2524 and cp <= 2527 then
+            give back yes
+        end
+        if cp >= 2544 and cp <= 2545 then
+            give back yes
+        end
+        if cp >= 2581 and cp <= 2617 then
+            give back yes
+        end
+        if cp >= 2649 and cp <= 2654 then
+            give back yes
+        end
+        if cp >= 2674 and cp <= 2676 then
+            give back yes
+        end
+        if cp >= 2709 and cp <= 2745 then
+            give back yes
+        end
+        if cp >= 2809 and cp <= 2809 then
+            give back yes
+        end
+        if cp >= 2837 and cp <= 2873 then
+            give back yes
+        end
+        if cp >= 2908 and cp <= 2909 then
+            give back yes
+        end
+        if cp >= 2911 and cp <= 2911 then
+            give back yes
+        end
+        if cp >= 2929 and cp <= 2929 then
+            give back yes
+        end
+        if cp >= 2965 and cp <= 3001 then
+            give back yes
+        end
+        if cp >= 3093 and cp <= 3129 then
+            give back yes
+        end
+        if cp >= 3160 and cp <= 3162 then
+            give back yes
+        end
+        if cp >= 3165 and cp <= 3165 then
+            give back yes
+        end
+        if cp >= 3221 and cp <= 3257 then
+            give back yes
+        end
+        if cp >= 3293 and cp <= 3294 then
+            give back yes
+        end
+        if cp >= 3349 and cp <= 3386 then
+            give back yes
+        end
+        if cp >= 3412 and cp <= 3414 then
+            give back yes
+        end
+        if cp >= 3423 and cp <= 3425 then
+            give back yes
+        end
+        if cp >= 3482 and cp <= 3526 then
+            give back yes
+        end
+        if cp >= 4096 and cp <= 4129 then
+            give back yes
+        end
+        if cp >= 4176 and cp <= 4181 then
+            give back yes
+        end
+        if cp >= 6016 and cp <= 6050 then
+            give back yes
+        end
+        if cp >= 6400 and cp <= 6430 then
+            give back yes
+        end
+        if cp >= 6480 and cp <= 6509 then
+            give back yes
+        end
+        if cp >= 6688 and cp <= 6740 then
+            give back yes
+        end
+        if cp >= 6917 and cp <= 6963 then
+            give back yes
+        end
+        if cp >= 6981 and cp <= 6987 then
+            give back yes
+        end
+        if cp >= 43396 and cp <= 43442 then
+            give back yes
+        end
+        if cp >= 43616 and cp <= 43638 then
+            give back yes
+        end
+        if cp >= 69651 and cp <= 69685 then
+            give back yes
+        end
+        if cp >= 69763 and cp <= 69807 then
+            give back yes
+        end
+        if cp >= 69891 and cp <= 69926 then
+            give back yes
+        end
+        if cp >= 69956 and cp <= 69956 then
+            give back yes
+        end
+        if cp >= 69968 and cp <= 70002 then
+            give back yes
+        end
+        if cp >= 70019 and cp <= 70066 then
+            give back yes
+        end
+        if cp >= 70081 and cp <= 70081 then
+            give back yes
+        end
+        if cp >= 70144 and cp <= 70187 then
+            give back yes
+        end
+        if cp >= 70272 and cp <= 70312 then
+            give back yes
+        end
+        if cp >= 70320 and cp <= 70366 then
+            give back yes
+        end
+        if cp >= 70405 and cp <= 70460 then
+            give back yes
+        end
+        if cp >= 70528 and cp <= 70581 then
+            give back yes
+        end
+        if cp >= 70656 and cp <= 70708 then
+            give back yes
+        end
+        if cp >= 70785 and cp <= 70831 then
+            give back yes
+        end
+        if cp >= 71040 and cp <= 71086 then
+            give back yes
+        end
+        if cp >= 71168 and cp <= 71214 then
+            give back yes
+        end
+        if cp >= 71296 and cp <= 71338 then
+            give back yes
+        end
+        if cp >= 71424 and cp <= 71449 then
+            give back yes
+        end
+        if cp >= 71680 and cp <= 71723 then
+            give back yes
+        end
+        if cp >= 71936 and cp <= 71979 then
+            give back yes
+        end
+        if cp >= 72096 and cp <= 72130 then
+            give back yes
+        end
+        if cp >= 72203 and cp <= 72242 then
+            give back yes
+        end
+        if cp >= 72284 and cp <= 72323 then
+            give back yes
+        end
+        if cp >= 72416 and cp <= 72440 then
+            give back yes
+        end
+        if cp >= 72704 and cp <= 72750 then
+            give back yes
+        end
+        if cp >= 72960 and cp <= 73008 then
+            give back yes
+        end
+        if cp >= 73056 and cp <= 73097 then
+            give back yes
+        end
+        if cp >= 73440 and cp <= 73458 then
+            give back yes
+        end
+        if cp >= 73476 and cp <= 73488 then
+            give back yes
+        end
+        if cp >= 73490 and cp <= 73523 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _is_extended_pictographic(cp)
+        // Unicode 16 Extended_Pictographic property (emoji/emoji-sequences).
+        // Kept exact so ZWJ (GB11) joins only real pictographs, never
+        // unassigned or unrelated symbol blocks.
+        if cp is 169 then
+            give back yes
+        end
+        if cp is 174 then
+            give back yes
+        end
+        if cp is 8252 then
+            give back yes
+        end
+        if cp is 8265 then
+            give back yes
+        end
+        if cp is 8482 then
+            give back yes
+        end
+        if cp is 8505 then
+            give back yes
+        end
+        if cp >= 8596 and cp <= 8601 then
+            give back yes
+        end
+        if cp >= 8617 and cp <= 8618 then
+            give back yes
+        end
+        if cp >= 8986 and cp <= 8987 then
+            give back yes
+        end
+        if cp is 9000 then
+            give back yes
+        end
+        if cp is 9096 then
+            give back yes
+        end
+        if cp is 9167 then
+            give back yes
+        end
+        if cp >= 9193 and cp <= 9203 then
+            give back yes
+        end
+        if cp >= 9208 and cp <= 9210 then
+            give back yes
+        end
+        if cp is 9410 then
+            give back yes
+        end
+        if cp >= 9642 and cp <= 9643 then
+            give back yes
+        end
+        if cp is 9654 then
+            give back yes
+        end
+        if cp is 9664 then
+            give back yes
+        end
+        if cp >= 9723 and cp <= 9726 then
+            give back yes
+        end
+        if cp >= 9728 and cp <= 9733 then
+            give back yes
+        end
+        if cp >= 9735 and cp <= 9746 then
+            give back yes
+        end
+        if cp >= 9748 and cp <= 9861 then
+            give back yes
+        end
+        if cp >= 9872 and cp <= 9989 then
+            give back yes
+        end
+        if cp >= 9992 and cp <= 10002 then
+            give back yes
+        end
+        if cp is 10004 then
+            give back yes
+        end
+        if cp is 10006 then
+            give back yes
+        end
+        if cp is 10013 then
+            give back yes
+        end
+        if cp is 10017 then
+            give back yes
+        end
+        if cp is 10024 then
+            give back yes
+        end
+        if cp >= 10035 and cp <= 10036 then
+            give back yes
+        end
+        if cp is 10052 then
+            give back yes
+        end
+        if cp is 10055 then
+            give back yes
+        end
+        if cp is 10060 then
+            give back yes
+        end
+        if cp is 10062 then
+            give back yes
+        end
+        if cp >= 10067 and cp <= 10069 then
+            give back yes
+        end
+        if cp is 10071 then
+            give back yes
+        end
+        if cp >= 10083 and cp <= 10087 then
+            give back yes
+        end
+        if cp >= 10133 and cp <= 10135 then
+            give back yes
+        end
+        if cp is 10145 then
+            give back yes
+        end
+        if cp is 10160 then
+            give back yes
+        end
+        if cp is 10175 then
+            give back yes
+        end
+        if cp >= 10548 and cp <= 10549 then
+            give back yes
+        end
+        if cp >= 11013 and cp <= 11015 then
+            give back yes
+        end
+        if cp >= 11035 and cp <= 11036 then
+            give back yes
+        end
+        if cp is 11088 then
+            give back yes
+        end
+        if cp is 11093 then
+            give back yes
+        end
+        if cp is 12336 then
+            give back yes
+        end
+        if cp is 12349 then
+            give back yes
+        end
+        if cp is 12951 then
+            give back yes
+        end
+        if cp is 12953 then
+            give back yes
+        end
+        if cp >= 126976 and cp <= 127231 then
+            give back yes
+        end
+        if cp >= 127245 and cp <= 127247 then
+            give back yes
+        end
+        if cp is 127279 then
+            give back yes
+        end
+        if cp >= 127340 and cp <= 127345 then
+            give back yes
+        end
+        if cp >= 127358 and cp <= 127359 then
+            give back yes
+        end
+        if cp is 127374 then
+            give back yes
+        end
+        if cp >= 127377 and cp <= 127386 then
+            give back yes
+        end
+        if cp >= 127405 and cp <= 127461 then
+            give back yes
+        end
+        if cp >= 127489 and cp <= 127503 then
+            give back yes
+        end
+        if cp is 127514 then
+            give back yes
+        end
+        if cp is 127535 then
+            give back yes
+        end
+        if cp >= 127538 and cp <= 127546 then
+            give back yes
+        end
+        if cp >= 127548 and cp <= 127551 then
+            give back yes
+        end
+        if cp >= 127561 and cp <= 127994 then
+            give back yes
+        end
+        if cp >= 128000 and cp <= 128317 then
+            give back yes
+        end
+        if cp >= 128326 and cp <= 128591 then
+            give back yes
+        end
+        if cp >= 128640 and cp <= 128767 then
+            give back yes
+        end
+        if cp >= 128884 and cp <= 128895 then
+            give back yes
+        end
+        if cp >= 128981 and cp <= 129023 then
+            give back yes
+        end
+        if cp >= 129036 and cp <= 129039 then
+            give back yes
+        end
+        if cp >= 129096 and cp <= 129103 then
+            give back yes
+        end
+        if cp >= 129114 and cp <= 129119 then
+            give back yes
+        end
+        if cp >= 129160 and cp <= 129167 then
+            give back yes
+        end
+        if cp >= 129198 and cp <= 129279 then
+            give back yes
+        end
+        if cp >= 129292 and cp <= 129338 then
+            give back yes
+        end
+        if cp >= 129340 and cp <= 129349 then
+            give back yes
+        end
+        if cp >= 129351 and cp <= 129791 then
+            give back yes
+        end
+        if cp >= 130048 and cp <= 131069 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _ri_run_parity(value, index)
+        // Count consecutive regional indicators before char index using one
+        // byte conversion and a cheap byte scan (O(run bytes), no per-char
+        // slicing across a large string).
+        set apt_rp_bytes to []
+        try
+            set apt_rp_bytes to bytes.from_text(text.slice(value, 0, index))
+        catch error of Runtime failure
+            give back 0
+        end
+        if not is_list(apt_rp_bytes) then
+            give back 0
+        end
+        set apt_rp_pos to length(apt_rp_bytes)
+        set apt_rp_count to 0
+        set apt_rp_scanning to yes
+        while apt_rp_scanning is yes and apt_rp_pos >= 4
+            if apt_rp_bytes[apt_rp_pos - 4] is 240 and apt_rp_bytes[apt_rp_pos - 3] is 159 and apt_rp_bytes[apt_rp_pos - 2] is 135 and apt_rp_bytes[apt_rp_pos - 1] >= 166 and apt_rp_bytes[apt_rp_pos - 1] <= 191 then
+                set apt_rp_count to apt_rp_count + 1
+                set apt_rp_pos to apt_rp_pos - 4
+            else
+                set apt_rp_scanning to no
+            end
+        end
+        give back apt_rp_count % 2
+    end
+
+    to _is_extender_cp(cp, ch)
+        // Kept as a thin compatibility wrapper; both direct and windowed
+        // grapheme boundary paths use the unified classifier.
+        give back _is_extend_cp(cp)
+    end
+
+    to _grapheme_boundary(value, index)
+        // Compatibility entry point: always go through the decoded window/state
+        // path so boundary checks never perform repeated high-index string slicing.
+        set apt_gb_length to length(value)
+        if index <= 0 or index >= apt_gb_length then
+            give back yes
+        end
+        set apt_gb_state to _build_grapheme_state(value, 0, apt_gb_length, yes)
+        give back _grapheme_boundary_state(apt_gb_state, index)
+    end
+
+    to _text_from_code_point(cp)
+        if cp >= 0 and cp <= 127 then
+            give back bytes.text([cp])
+        end
+        if cp >= 128 and cp <= 2047 then
+            give back bytes.text([192 + floor(cp / 64), 128 + cp % 64])
+        end
+        if cp >= 2048 and cp <= 65535 then
+            give back bytes.text([224 + floor(cp / 4096), 128 + floor(cp / 64) % 64, 128 + cp % 64])
+        end
+        if cp >= 65536 and cp <= 1114111 then
+            give back bytes.text([240 + floor(cp / 262144), 128 + floor(cp / 4096) % 64, 128 + floor(cp / 64) % 64, 128 + cp % 64])
+        end
+        give back "\ufffd"
+    end
+
+    to _decode_grapheme_state(value)
+        give back _decode_grapheme_bytes(bytes.from_text(value))
+    end
+
+    to _decode_grapheme_bytes(apt_dg_bytes)
+        // Decode the byte array once into code points so truncation boundary
+        // scans use constant-time indexed access instead of repeatedly slicing
+        // high-index positions of a large string.
+        set apt_dg_cps to []
+        set apt_dg_index to 0
+        set apt_dg_total to length(apt_dg_bytes)
+        while apt_dg_index < apt_dg_total
+            set apt_dg_b0 to apt_dg_bytes[apt_dg_index]
+            set apt_dg_cp to -1
+            set apt_dg_advance to 1
+            if apt_dg_b0 < 128 then
+                set apt_dg_cp to apt_dg_b0
+            else if apt_dg_b0 >= 194 and apt_dg_b0 <= 223 and apt_dg_index + 1 < apt_dg_total then
+                set apt_dg_b1 to apt_dg_bytes[apt_dg_index + 1]
+                if apt_dg_b1 >= 128 and apt_dg_b1 <= 191 then
+                    set apt_dg_cp to (apt_dg_b0 - 192) * 64 + (apt_dg_b1 - 128)
+                    set apt_dg_advance to 2
+                end
+            else if apt_dg_b0 >= 224 and apt_dg_b0 <= 239 and apt_dg_index + 2 < apt_dg_total then
+                set apt_dg_b1 to apt_dg_bytes[apt_dg_index + 1]
+                set apt_dg_b2 to apt_dg_bytes[apt_dg_index + 2]
+                if apt_dg_b1 >= 128 and apt_dg_b1 <= 191 and apt_dg_b2 >= 128 and apt_dg_b2 <= 191 then
+                    set apt_dg_cp to (apt_dg_b0 - 224) * 4096 + (apt_dg_b1 - 128) * 64 + (apt_dg_b2 - 128)
+                    set apt_dg_advance to 3
+                end
+            else if apt_dg_b0 >= 240 and apt_dg_b0 <= 244 and apt_dg_index + 3 < apt_dg_total then
+                set apt_dg_b1 to apt_dg_bytes[apt_dg_index + 1]
+                set apt_dg_b2 to apt_dg_bytes[apt_dg_index + 2]
+                set apt_dg_b3 to apt_dg_bytes[apt_dg_index + 3]
+                if apt_dg_b1 >= 128 and apt_dg_b1 <= 191 and apt_dg_b2 >= 128 and apt_dg_b2 <= 191 and apt_dg_b3 >= 128 and apt_dg_b3 <= 191 then
+                    set apt_dg_cp to (apt_dg_b0 - 240) * 262144 + (apt_dg_b1 - 128) * 4096 + (apt_dg_b2 - 128) * 64 + (apt_dg_b3 - 128)
+                    set apt_dg_advance to 4
+                end
+            end
+            append("apt_dg_cps", apt_dg_cp)
+            set apt_dg_index to apt_dg_index + apt_dg_advance
+        end
+        give back apt_dg_cps
+    end
+
+    to _is_extend_cp(cp)
+        // Unified Extend classifier shared by direct (_grapheme_boundary) and
+        // windowed (_grapheme_boundary_state) paths. The table covers Unicode
+        // General_Category=M plus format/selector extenders; any scalar that
+        // misses the table uses the same codepoint-regex fallback in both
+        // paths, so windowing can never reclassify a mark.
+        if cp is 8204 or cp is 8205 then
+            give back yes
+        end
+        if cp >= 65024 and cp <= 65039 then
+            give back yes
+        end
+        if cp >= 917760 and cp <= 917999 then
+            give back yes
+        end
+        if cp >= 127995 and cp <= 127999 then
+            give back yes
+        end
+        if cp >= 917536 and cp <= 917631 then
+            give back yes
+        end
+        if cp >= 65438 and cp <= 65439 then
+            give back yes
+        end
+        if _is_combining_mark_cp(cp) then
+            give back yes
+        end
+        if cp < 0 or cp > 1114111 then
+            give back no
+        end
+        if regex_is_match(_text_from_code_point(cp), GRAPHEME_MARK_PATTERN) then
+            give back yes
+        end
+        give back no
+    end
+
+    to _is_extend_cp_fast(cp)
+        give back _is_extend_cp(cp)
+    end
+
+    to _is_spacing_mark_cp(cp)
+        // GB9a GCB=SpacingMark code points outside General_Category=M.
+        // Category Mc marks are already covered by _is_combining_mark_cp;
+        // these Lo vowel signs have Grapheme_Cluster_Break=SpacingMark.
+        if cp is 3635 or cp is 3763 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _build_grapheme_state(value, anchor, stop, full)
+        // Decode one bounded window and precompute regional-indicator run parity
+        // at every scalar index in O(window) time. This avoids repeated full-string
+        // or run-start rescans when scanning across long RI runs. Windows without
+        // adjacent regional indicators skip the parity table entirely.
+        set apt_bg_chunk to text.slice(value, anchor, stop - anchor)
+        set apt_bg_bytes to bytes.from_text(apt_bg_chunk)
+        set apt_bg_cps to _decode_grapheme_bytes(apt_bg_bytes)
+        set apt_bg_ri to []
+        // All regional indicators (U+1F1E6..U+1F1FF) are 4-byte sequences
+        // starting with byte 240. Skip the per-codepoint parity pass entirely
+        // for windows without any 4-byte lead byte (e.g. huge extender runs).
+        if contains(apt_bg_bytes, 240) then
+            set apt_bg_parity to 0
+            if full is no then
+                set apt_bg_parity to _ri_run_parity(value, anchor)
+            end
+            set apt_bg_building to no
+            set apt_bg_prev_ri to no
+            set apt_bg_index to 0
+            while apt_bg_index < length(apt_bg_cps)
+                set apt_bg_is_ri to _is_regional_indicator(apt_bg_cps[apt_bg_index])
+                if apt_bg_building is no then
+                    if apt_bg_index > 0 and apt_bg_is_ri and apt_bg_prev_ri then
+                        set apt_bg_building to yes
+                        set apt_bg_j to 0
+                        while apt_bg_j < apt_bg_index
+                            append("apt_bg_ri", 0)
+                            set apt_bg_j to apt_bg_j + 1
+                        end
+                        append("apt_bg_ri", apt_bg_parity)
+                    end
+                else
+                    append("apt_bg_ri", apt_bg_parity)
+                end
+                if apt_bg_is_ri then
+                    set apt_bg_parity to 1 - apt_bg_parity
+                else
+                    set apt_bg_parity to 0
+                end
+                set apt_bg_prev_ri to apt_bg_is_ri
+                set apt_bg_index to apt_bg_index + 1
+            end
+        end
+        give back {cps: apt_bg_cps, full: full, ri_parity: apt_bg_ri}
+    end
+
+    to _grapheme_boundary_state(state, index)
+        set apt_gs_cps to state.cps
+        set apt_gs_length to length(apt_gs_cps)
+        if index <= 0 or index >= apt_gs_length then
+            give back yes
+        end
+        set apt_gs_prev_cp to apt_gs_cps[index - 1]
+        set apt_gs_next_cp to apt_gs_cps[index]
+        if apt_gs_prev_cp is 13 and apt_gs_next_cp is 10 then
+            give back no
+        end
+        if _is_control_cp(apt_gs_prev_cp) or apt_gs_prev_cp is 10 or apt_gs_prev_cp is 13 then
+            give back yes
+        end
+        if _is_control_cp(apt_gs_next_cp) or apt_gs_next_cp is 10 or apt_gs_next_cp is 13 then
+            give back yes
+        end
+        if _is_hangul_l(apt_gs_prev_cp) then
+            if _is_hangul_l(apt_gs_next_cp) or _is_hangul_v(apt_gs_next_cp) or _is_hangul_lv(apt_gs_next_cp) or _is_hangul_lvt(apt_gs_next_cp) then
+                give back no
+            end
+        end
+        if _is_hangul_lv(apt_gs_prev_cp) or _is_hangul_v(apt_gs_prev_cp) then
+            if _is_hangul_v(apt_gs_next_cp) or _is_hangul_t(apt_gs_next_cp) then
+                give back no
+            end
+        end
+        if _is_hangul_lvt(apt_gs_prev_cp) or _is_hangul_t(apt_gs_prev_cp) then
+            if _is_hangul_t(apt_gs_next_cp) then
+                give back no
+            end
+        end
+        if _is_extend_cp(apt_gs_next_cp) or _is_spacing_mark_cp(apt_gs_next_cp) then
+            give back no
+        end
+        if _is_prepend_cp(apt_gs_prev_cp) then
+            give back no
+        end
+        if _is_indic_consonant(apt_gs_next_cp) then
+            set apt_gs_scan to index - 1
+            set apt_gs_saw_linker to no
+            set apt_gs_scanning to yes
+            while apt_gs_scanning is yes and apt_gs_scan >= 0
+                set apt_gs_scan_cp to apt_gs_cps[apt_gs_scan]
+                if _is_extend_cp(apt_gs_scan_cp) then
+                    if _is_indic_linker(apt_gs_scan_cp) then
+                        set apt_gs_saw_linker to yes
+                    end
+                    set apt_gs_scan to apt_gs_scan - 1
+                else
+                    set apt_gs_scanning to no
+                end
+            end
+            if apt_gs_saw_linker is yes and apt_gs_scan >= 0 then
+                if _is_indic_consonant(apt_gs_cps[apt_gs_scan]) then
+                    give back no
+                end
+            else if apt_gs_scan < 0 and state.full is no then
+                // The decoded suffix starts inside a run of extenders; its
+                // base may precede the locally decoded window. Be conservative
+                // and keep the cluster joined instead of splitting it.
+                give back no
+            end
+        end
+        if apt_gs_prev_cp is 8205 and _is_extended_pictographic(apt_gs_next_cp) then
+            set apt_gs_scan to index - 2
+            set apt_gs_scanning to yes
+            while apt_gs_scanning is yes and apt_gs_scan >= 0
+                if _is_extend_cp(apt_gs_cps[apt_gs_scan]) then
+                    set apt_gs_scan to apt_gs_scan - 1
+                else
+                    set apt_gs_scanning to no
+                end
+            end
+            if apt_gs_scan >= 0 and _is_extended_pictographic(apt_gs_cps[apt_gs_scan]) then
+                give back no
+            else if apt_gs_scan < 0 and state.full is no then
+                give back no
+            end
+        end
+        if _is_regional_indicator(apt_gs_prev_cp) and _is_regional_indicator(apt_gs_next_cp) then
+            if state.ri_parity[index] is 1 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to _safe_prefix(value, budget)
+        if budget <= 0 then
+            give back ""
+        end
+        set apt_tr_length to length(value)
+        set apt_tr_cut to budget
+        if apt_tr_cut >= apt_tr_length then
+            give back value
+        end
+        // Always resolve the candidate boundary through a decoded window and
+        // indexed state; never fall back to repeated high-index string slicing.
+        set apt_tr_step to 4096
+        set apt_tr_anchor to apt_tr_cut - apt_tr_step
+        if apt_tr_anchor < 0 then
+            set apt_tr_anchor to 0
+        end
+        set apt_tr_done to no
+        set apt_tr_result to ""
+        while apt_tr_done is no
+            set apt_tr_full to no
+            if apt_tr_anchor is 0 then
+                set apt_tr_full to yes
+            end
+            set apt_tr_state to _build_grapheme_state(value, apt_tr_anchor, apt_tr_cut + 1, apt_tr_full)
+            set apt_tr_local to apt_tr_cut - apt_tr_anchor
+            while apt_tr_local > 0 and not _grapheme_boundary_state(apt_tr_state, apt_tr_local)
+                set apt_tr_local to apt_tr_local - 1
+            end
+            if apt_tr_local > 0 then
+                set apt_tr_result to text.slice(value, 0, apt_tr_anchor + apt_tr_local)
+                set apt_tr_done to yes
+            else if apt_tr_anchor is 0 then
+                set apt_tr_result to ""
+                set apt_tr_done to yes
+            else
+                set apt_tr_anchor to apt_tr_anchor - apt_tr_step
+                if apt_tr_anchor < 0 then
+                    set apt_tr_anchor to 0
+                end
+                set apt_tr_step to apt_tr_step * 2
+            end
+        end
+        give back apt_tr_result
+    end
+
+    to _safe_suffix(value, budget)
+        if budget <= 0 then
+            give back ""
+        end
+        set apt_tr_length to length(value)
+        if budget >= apt_tr_length then
+            give back value
+        end
+        set apt_tr_start to apt_tr_length - budget
+        // Resolve the candidate start through a decoded window/state. A small
+        // forward window is enough for the common boundary-at-start case, so
+        // huge suffixes are never decoded wholesale.
+        set apt_tr_step to 4096
+        set apt_tr_anchor to apt_tr_start - apt_tr_step
+        if apt_tr_anchor < 0 then
+            set apt_tr_anchor to 0
+        end
+        set apt_tr_forward to apt_tr_start + 1
+        if apt_tr_forward > apt_tr_length then
+            set apt_tr_forward to apt_tr_length
+        end
+        set apt_tr_done to no
+        set apt_tr_result to ""
+        set apt_tr_expanded to no
+        while apt_tr_done is no
+            set apt_tr_full to no
+            if apt_tr_anchor is 0 then
+                set apt_tr_full to yes
+            end
+            set apt_tr_state to _build_grapheme_state(value, apt_tr_anchor, apt_tr_forward, apt_tr_full)
+            set apt_tr_cps to apt_tr_state.cps
+            set apt_tr_local to apt_tr_start - apt_tr_anchor
+            set apt_tr_local_end to length(apt_tr_cps)
+            if apt_tr_local < apt_tr_local_end and _grapheme_boundary_state(apt_tr_state, apt_tr_local) then
+                set apt_tr_result to text.slice(value, apt_tr_start, apt_tr_length - apt_tr_start)
+                set apt_tr_done to yes
+            else if apt_tr_expanded is no then
+                // Before scanning forward, expand truncated lookback context
+                // only when a GB9c/GB11 backward rule could have been
+                // conservatively false due to the window start.
+                set apt_tr_risky to no
+                if apt_tr_full is no and apt_tr_local > 0 and apt_tr_local < apt_tr_local_end then
+                    set apt_tr_next_cp to apt_tr_cps[apt_tr_local]
+                    set apt_tr_prev_cp to apt_tr_cps[apt_tr_local - 1]
+                    if _is_indic_consonant(apt_tr_next_cp) then
+                        set apt_tr_risky to yes
+                    else if apt_tr_prev_cp is 8205 and _is_extended_pictographic(apt_tr_next_cp) then
+                        set apt_tr_risky to yes
+                    end
+                end
+                if apt_tr_risky is yes then
+                    set apt_tr_anchor to apt_tr_anchor - apt_tr_step
+                    if apt_tr_anchor < 0 then
+                        set apt_tr_anchor to 0
+                    end
+                    set apt_tr_step to apt_tr_step * 2
+                else
+                    // Extend the forward window enough to find the next
+                    // boundary after the candidate start.
+                    set apt_tr_forward to apt_tr_start + apt_tr_step
+                    if apt_tr_forward > apt_tr_length then
+                        set apt_tr_forward to apt_tr_length
+                    end
+                    set apt_tr_expanded to yes
+                end
+            else
+                // Scan forward through the decoded window for the next safe
+                // boundary; expand the window only if the cluster continues.
+                set apt_tr_local to apt_tr_start - apt_tr_anchor
+                set apt_tr_local_end to length(apt_tr_cps)
+                while apt_tr_local < apt_tr_local_end and not _grapheme_boundary_state(apt_tr_state, apt_tr_local)
+                    set apt_tr_local to apt_tr_local + 1
+                end
+                if apt_tr_local < apt_tr_local_end then
+                    set apt_tr_result to text.slice(value, apt_tr_anchor + apt_tr_local, apt_tr_length - apt_tr_anchor - apt_tr_local)
+                    set apt_tr_done to yes
+                else if apt_tr_forward < apt_tr_length then
+                    set apt_tr_step to apt_tr_step * 2
+                    set apt_tr_forward to apt_tr_forward + apt_tr_step
+                    if apt_tr_forward > apt_tr_length then
+                        set apt_tr_forward to apt_tr_length
+                    end
+                else
+                    set apt_tr_result to ""
+                    set apt_tr_done to yes
+                end
+            end
+        end
+        give back apt_tr_result
+    end
+
+    to _within_token_budget(chars, ratio, limit)
+        if chars <= 0 then
+            give back yes
+        end
+        set apt_wtb_within to no
+        try
+            set apt_wtb_quotient to chars / ratio
+            if _is_finite_number(apt_wtb_quotient) then
+                set apt_wtb_tokens to ceil(apt_wtb_quotient)
+                if apt_wtb_tokens < 1 then
+                    set apt_wtb_tokens to 1
+                end
+                if _is_finite_number(apt_wtb_tokens) then
+                    if apt_wtb_tokens <= limit then
+                        set apt_wtb_within to yes
+                    end
+                end
+            end
+        catch error of Runtime failure
+            set apt_wtb_within to no
+        end
+        give back apt_wtb_within
+    end
+
+    to _max_chars_for_tokens(limit, ratio, max_allowed)
+        if max_allowed <= 0 then
+            give back 0
+        end
+        // A budget below 1 token can never admit any non-empty text because
+        // estimate_tokens floors non-empty text to at least 1 token.
+        if limit < 1 then
+            give back 0
+        end
+        // Compute an initial char bound from the full (possibly fractional)
+        // budget. The true max chars c satisfies ceil(c/ratio) <= limit.
+        set apt_mc_budget to 0
+        set apt_mc_estimated to no
+        try
+            set apt_mc_product to limit * ratio
+            if _is_finite_number(apt_mc_product) then
+                if apt_mc_product <= 0 then
+                    set apt_mc_budget to 0
+                else if apt_mc_product >= max_allowed then
+                    set apt_mc_budget to max_allowed
+                else
+                    set apt_mc_budget to floor(apt_mc_product)
+                end
+                set apt_mc_estimated to yes
+            end
+        catch error of Runtime failure
+            set apt_mc_estimated to no
+        end
+        if apt_mc_estimated is no then
+            set apt_mc_budget to max_allowed
+        end
+        if apt_mc_budget < 0 then
+            set apt_mc_budget to 0
+        end
+        if apt_mc_budget > max_allowed then
+            set apt_mc_budget to max_allowed
+        end
+        // Bounded arithmetic-only reconciliation for float rounding (no text scans).
+        set apt_mc_adjust to 0
+        while apt_mc_budget > 0 and not _within_token_budget(apt_mc_budget, ratio, limit) and apt_mc_adjust < 8
+            set apt_mc_budget to apt_mc_budget - 1
+            set apt_mc_adjust to apt_mc_adjust + 1
+        end
+        set apt_mc_adjust to 0
+        while apt_mc_budget < max_allowed and _within_token_budget(apt_mc_budget + 1, ratio, limit) and apt_mc_adjust < 8
+            set apt_mc_budget to apt_mc_budget + 1
+            set apt_mc_adjust to apt_mc_adjust + 1
+        end
+        // Pathological float/ratio combinations: binary search (O(log n), no rescans).
+        if (apt_mc_budget > 0 and not _within_token_budget(apt_mc_budget, ratio, limit)) or (apt_mc_budget < max_allowed and _within_token_budget(apt_mc_budget + 1, ratio, limit)) then
+            set apt_mc_lo to 0
+            set apt_mc_hi to max_allowed
+            if _within_token_budget(apt_mc_budget, ratio, limit) then
+                set apt_mc_lo to apt_mc_budget
+            else
+                set apt_mc_hi to apt_mc_budget
+            end
+            while apt_mc_lo < apt_mc_hi
+                set apt_mc_mid to floor((apt_mc_lo + apt_mc_hi + 1) / 2)
+                if _within_token_budget(apt_mc_mid, ratio, limit) then
+                    set apt_mc_lo to apt_mc_mid
+                else
+                    set apt_mc_hi to apt_mc_mid - 1
+                end
+            end
+            set apt_mc_budget to apt_mc_lo
+        end
+        give back apt_mc_budget
+    end
+
+    to truncate_budget(value, max_tokens, options)
+        if not is_text(value) then
+            _refuse("truncate_budget expects text")
+        end
+        if length(value) > MAX_VALUE_CHARS then
+            _refuse("value is too large to truncate safely")
+        end
+
+        set apt_limit to _max_tokens(max_tokens)
+        if apt_limit is nothing then
+            _refuse("truncate_budget expects a token budget")
+        end
+
+        // Validate all caller-controlled options before any early return so invalid
+        // keep/suffix values are never silently accepted on short or zero budgets.
+        if options is not nothing and not is_record(options) then
+            _refuse("truncate_budget options must be a record")
+        end
+        if is_record(options) then
+            set apt_truncate_schema to _validate_option_shape(options, ["chars_per_token", "keep", "suffix"], "truncate_budget options")
+        end
+        set apt_keep to "start"
+        if is_record(options) then
+            set apt_keep_value to _option(options, "keep", "start")
+            if not is_text(apt_keep_value) then
+                if is_list(apt_keep_value) or is_record(apt_keep_value) then
+                    _validate_bounded_value(apt_keep_value, 0, no, MAX_VALUE_DEPTH)
+                end
+                _refuse("keep option must be text")
+            end
+            set apt_keep_bounded to _bounded_option_text(apt_keep_value, "keep")
+            set apt_keep_text to _value_text(apt_keep_bounded)
+            set apt_keep to lowercase(trim(apt_keep_text))
+        end
+        if apt_keep is not "start" and apt_keep is not "end" then
+            _refuse("unknown keep mode: " + _safe_label(apt_keep))
+        end
+
+        set apt_suffix to ""
+        if is_record(options) then
+            set apt_suffix_value to _option(options, "suffix", nothing)
+            if apt_suffix_value is not nothing then
+                if not is_text(apt_suffix_value) then
+                    if is_list(apt_suffix_value) or is_record(apt_suffix_value) then
+                        _validate_bounded_value(apt_suffix_value, 0, no, MAX_VALUE_DEPTH)
+                    end
+                    _refuse("suffix option must be text")
+                end
+                set apt_suffix_bounded to _bounded_option_text(apt_suffix_value, "suffix")
+                set apt_suffix to _value_text(apt_suffix_bounded)
+            end
+        end
+
+        // Validate chars_per_token before every early return, including zero or
+        // negative budgets, so malformed ratios are never silently accepted.
+        set apt_ratio to _chars_per_token(options)
+        if length(value) > 0 then
+            // Reject ratios too small to yield a finite estimate for this
+            // input instead of silently underflowing the budget to "".
+            set apt_ratio_probe to _text_tokens(value, apt_ratio)
+        end
+
+        if apt_limit <= 0 then
+            give back ""
+        end
+        set apt_length to length(value)
+        // Compute the maximum safe character count directly from the token
+        // budget using the same ceil/min-1 semantics as estimate_tokens. This
+        // keeps truncation linear even for huge inputs and extreme ratios.
+        set apt_budget to _max_chars_for_tokens(apt_limit, apt_ratio, apt_length)
+        if apt_budget is greater than or equal to apt_length then
+            give back value
+        end
+
+        set apt_take to apt_budget
+        if apt_suffix is not "" then
+            if length(apt_suffix) is greater than or equal to apt_budget then
+                give back _safe_prefix(apt_suffix, apt_budget)
+            end
+            set apt_take to apt_budget - length(apt_suffix)
+        end
+
+        if apt_keep is "end" then
+            give back _safe_suffix(value, apt_take) + apt_suffix
+        end
+        give back _safe_prefix(value, apt_take) + apt_suffix
+    end
+
+    to _is_byte_list(value)
+        if not is_list(value) then
+            give back no
+        end
+        if length(value) is 0 then
+            give back no
+        end
+        // Bound validation work before scanning attacker-controlled entries;
+        // callers must reject oversized lists through the normal value caps.
+        if length(value) > MAX_VALUE_NODES then
+            give back no
+        end
+        set apt_bl_i to 0
+        while apt_bl_i < length(value)
+            set apt_bl_b to value[apt_bl_i]
+            if not _is_finite_number(apt_bl_b) then
+                give back no
+            end
+            if apt_bl_b < 0 or apt_bl_b > 255 or apt_bl_b is not floor(apt_bl_b) then
+                give back no
+            end
+            set apt_bl_i to apt_bl_i + 1
+        end
+        give back yes
+    end
+
+    to _utf8_bytes_to_text(raw)
+        set apt_ut_total to length(raw)
+        if apt_ut_total > MAX_VALUE_CHARS then
+            _refuse("value is too large to serialize safely")
+        end
+        set apt_ut_index to 0
+        while apt_ut_index < apt_ut_total
+            set apt_ut_b to raw[apt_ut_index]
+            set apt_ut_need to 0
+            if apt_ut_b < 128 then
+                set apt_ut_need to 1
+            else if apt_ut_b >= 194 and apt_ut_b <= 223 then
+                set apt_ut_need to 2
+            else if apt_ut_b >= 224 and apt_ut_b <= 239 then
+                set apt_ut_need to 3
+            else if apt_ut_b >= 240 and apt_ut_b <= 244 then
+                set apt_ut_need to 4
+            end
+            if apt_ut_need is 0 or apt_ut_index + apt_ut_need > apt_ut_total then
+                _refuse("invalid UTF-8 in text")
+            end
+            set apt_ut_j to 1
+            while apt_ut_j < apt_ut_need
+                set apt_ut_cont to raw[apt_ut_index + apt_ut_j]
+                if apt_ut_cont < 128 or apt_ut_cont > 191 then
+                    _refuse("invalid UTF-8 in text")
+                end
+                set apt_ut_j to apt_ut_j + 1
+            end
+            if apt_ut_need is 3 then
+                set apt_ut_c1 to raw[apt_ut_index + 1]
+                if apt_ut_b is 224 and apt_ut_c1 < 160 then
+                    _refuse("invalid UTF-8 in text")
+                end
+                if apt_ut_b is 237 and apt_ut_c1 > 159 then
+                    _refuse("invalid UTF-8 in text")
+                end
+            else if apt_ut_need is 4 then
+                set apt_ut_c1 to raw[apt_ut_index + 1]
+                if apt_ut_b is 240 and apt_ut_c1 < 144 then
+                    _refuse("invalid UTF-8 in text")
+                end
+                if apt_ut_b is 244 and apt_ut_c1 > 143 then
+                    _refuse("invalid UTF-8 in text")
+                end
+            end
+            set apt_ut_index to apt_ut_index + apt_ut_need
+        end
+        set apt_ut_text to ""
+        set apt_ut_ok to no
+        try
+            set apt_ut_text to bytes.text(raw)
+            set apt_ut_ok to yes
+        catch error of Runtime failure
+            set apt_ut_ok to no
+        end
+        if not apt_ut_ok or not is_text(apt_ut_text) then
+            _refuse("invalid UTF-8 in text")
+        end
+        give back apt_ut_text
+    end
+
+    to _chat_content(value)
+        if is_text(value) then
+            if length(value) > MAX_VALUE_CHARS then
+                _refuse("value is too large to serialize safely")
+            end
+            give back value
+        end
+        if is_list(value) then
+            if length(value) > MAX_VALUE_NODES then
+                _refuse("value contains too many entries to serialize safely")
+            end
+            if _is_byte_list(value) then
+                give back _utf8_bytes_to_text(value)
+            end
+        end
+        give back _value_text(value)
+    end
+
+    to _message_parts(message)
+        if is_text(message) then
+            give back {role: "user", content: _value_text(message)}
+        end
+        if is_list(message) then
+            if length(message) is less than 2 then
+                _refuse("a chat message pair needs a role and content")
+            end
+            if not is_text(message[0]) then
+                if is_list(message[0]) or is_record(message[0]) then
+                    _validate_bounded_value(message[0], 0, no, MAX_VALUE_DEPTH)
+                end
+                _refuse("invalid chat role; role must be a simple identifier")
+            end
+            set apt_pair_role to _value_text(message[0])
+            if not _valid_role(apt_pair_role) then
+                _refuse("invalid chat role; role must be a simple identifier")
+            end
+            give back {role: apt_pair_role, content: _chat_content(message[1])}
+        end
+        if is_record(message) then
+            // Reject unrelated records instead of silently turning them into
+            // empty user messages; at least one recognized message field must
+            // actually be present (even if its value is nothing).
+            set apt_msg_known to no
+            set apt_msg_keys to ["role", "from", "author", "content", "text", "message"]
+            set apt_msg_key_index to 0
+            while apt_msg_key_index < length(apt_msg_keys)
+                if _record_get(message, apt_msg_keys[apt_msg_key_index]).found then
+                    set apt_msg_known to yes
+                end
+                set apt_msg_key_index to apt_msg_key_index + 1
+            end
+            if apt_msg_known is no then
+                _refuse("a chat message record needs a role or content field")
+            end
+            set apt_role to _option(message, "role", _option(message, "from", _option(message, "author", "user")))
+            set apt_content to _option(message, "content", _option(message, "text", _option(message, "message", "")))
+            if apt_role is nothing then
+                set apt_role to "user"
+            end
+            if not is_text(apt_role) then
+                if is_list(apt_role) or is_record(apt_role) then
+                    _validate_bounded_value(apt_role, 0, no, MAX_VALUE_DEPTH)
+                end
+                _refuse("invalid chat role; role must be a simple identifier")
+            end
+            set apt_role_text to _value_text(apt_role)
+            if not is_text(apt_role_text) or not _valid_role(apt_role_text) then
+                _refuse("invalid chat role; role must be a simple identifier")
+            end
+            give back {role: apt_role_text, content: _chat_content(apt_content)}
+        end
+        _refuse("a chat message must be text, a pair, or a record")
+        give back {role: "user", content: ""}
+    end
+
+    to _message_list(messages)
+        if is_text(messages) then
+            give back [messages]
+        end
+        if is_record(messages) then
+            set apt_inner_found to _record_get(messages, "messages")
+            if apt_inner_found.found then
+                set apt_inner to apt_inner_found.value
+                if is_list(apt_inner) then
+                    give back apt_inner
+                end
+                give back [apt_inner]
+            end
+            give back [messages]
+        end
+        if is_list(messages) then
+            give back messages
+        end
+        _refuse("format_chat expects a list of messages")
+        give back []
+    end
+
+    to _valid_role(role)
+        if not is_text(role) or role is "" then
+            give back no
+        end
+        set apt_vr_bytes to []
+        try
+            set apt_vr_bytes to bytes.from_text(role)
+        catch error of Runtime failure
+            give back no
+        end
+        if not is_list(apt_vr_bytes) or length(apt_vr_bytes) is 0 then
+            give back no
+        end
+        // A simple identifier starts with an ASCII letter or underscore and
+        // continues with ASCII letters, digits, underscore or hyphen.
+        if not _byte_is_name_start(apt_vr_bytes[0]) then
+            give back no
+        end
+        set apt_vr_index to 1
+        while apt_vr_index < length(apt_vr_bytes)
+            set apt_vr_byte to apt_vr_bytes[apt_vr_index]
+            set apt_vr_ok to no
+            if _byte_is_name_start(apt_vr_byte) then
+                set apt_vr_ok to yes
+            else if apt_vr_byte >= 48 and apt_vr_byte <= 57 then
+                set apt_vr_ok to yes
+            else if apt_vr_byte is 45 then
+                set apt_vr_ok to yes
+            end
+            if apt_vr_ok is no then
+                give back no
+            end
+            set apt_vr_index to apt_vr_index + 1
+        end
+        give back yes
+    end
+
+    to _hex_digit(nibble)
+        if nibble < 10 then
+            give back 48 + nibble
+        end
+        give back 87 + nibble
+    end
+
+    to _u_escape_bytes(cp)
+        give back [
+            92,
+            117,
+            _hex_digit(floor(cp / 4096) % 16),
+            _hex_digit(floor(cp / 256) % 16),
+            _hex_digit(floor(cp / 16) % 16),
+            _hex_digit(cp % 16)
+        ]
+    end
+
+    to _u_escape_code_point(cp)
+        if cp <= 65535 then
+            give back _u_escape_bytes(cp)
+        end
+        give back [
+            92,
+            85,
+            _hex_digit(floor(cp / 268435456) % 16),
+            _hex_digit(floor(cp / 16777216) % 16),
+            _hex_digit(floor(cp / 1048576) % 16),
+            _hex_digit(floor(cp / 65536) % 16),
+            _hex_digit(floor(cp / 4096) % 16),
+            _hex_digit(floor(cp / 256) % 16),
+            _hex_digit(floor(cp / 16) % 16),
+            _hex_digit(cp % 16)
+        ]
+    end
+
+    to _is_invisible_format_cp(cp)
+        // C1 controls (control bytes that can hide or reorder terminal output).
+        if cp >= 128 and cp <= 159 then
+            give back yes
+        end
+        // Unicode noncharacters plus object replacement character U+FFFC.
+        if cp >= 65529 and cp <= 65532 then
+            give back yes
+        end
+        // Complete Unicode 16 General_Category=Cf (Format) table.
+        if cp is 173 or cp is 847 or cp is 1564 or cp is 1806 then
+            give back yes
+        end
+        if cp >= 1536 and cp <= 1541 then
+            give back yes
+        end
+        if cp is 1757 or cp is 1807 or cp is 2274 then
+            give back yes
+        end
+        if cp is 2192 or cp is 2193 then
+            give back yes
+        end
+        if cp >= 8203 and cp <= 8207 then
+            give back yes
+        end
+        if cp >= 8234 and cp <= 8238 then
+            give back yes
+        end
+        if cp >= 8288 and cp <= 8303 then
+            give back yes
+        end
+        if cp is 65279 then
+            give back yes
+        end
+        if cp >= 65529 and cp <= 65531 then
+            give back yes
+        end
+        if cp is 69821 or cp is 69837 then
+            give back yes
+        end
+        if cp >= 78896 and cp <= 78943 then
+            give back yes
+        end
+        if cp >= 113824 and cp <= 113827 then
+            give back yes
+        end
+        if cp >= 119155 and cp <= 119162 then
+            give back yes
+        end
+        // Complete Unicode 16 Default_Ignorable_Code_Point table (including
+        // Khmer inherent vowels U+17B4/U+17B5 and Hangul fillers).
+        if cp >= 4447 and cp <= 4448 then
+            give back yes
+        end
+        if cp >= 6068 and cp <= 6069 then
+            give back yes
+        end
+        if cp >= 6155 and cp <= 6159 then
+            give back yes
+        end
+        if cp is 12644 or cp is 65440 then
+            give back yes
+        end
+        if cp >= 65024 and cp <= 65039 then
+            give back yes
+        end
+        if cp >= 917760 and cp <= 917999 then
+            give back yes
+        end
+        // Additional format/invisible controls (interlinear and Kaithi marks).
+        if cp >= 1155 and cp <= 1161 then
+            give back yes
+        end
+        if cp is 43014 then
+            give back yes
+        end
+        // Unicode noncharacters (FDD0-FDEF, FFF0-FFF8, FFFE-FFFF in each plane).
+        if cp >= 64976 and cp <= 65007 then
+            give back yes
+        end
+        if cp >= 65520 and cp <= 65531 then
+            give back yes
+        end
+        if cp >= 65534 and cp <= 65535 then
+            give back yes
+        end
+        if cp >= 65536 and cp % 65536 >= 65534 then
+            give back yes
+        end
+        // Adlam / Mende Kikakui invisible combining format characters.
+        if cp >= 122880 and cp <= 122922 then
+            give back yes
+        end
+        if cp >= 125136 and cp <= 125142 then
+            give back yes
+        end
+        if cp >= 125252 and cp <= 125258 then
+            give back yes
+        end
+        // Tag characters and reserved tag/variation-selector supplement range
+        // (U+E0000..U+E0FFF includes U+E0001 and U+E0020..U+E007F).
+        if cp >= 917504 and cp <= 921599 then
+            give back yes
+        end
+        // Line/paragraph separators are invisible layout controls.
+        if cp >= 8232 and cp <= 8233 then
+            give back yes
+        end
+        give back no
+    end
+
+    to _is_compat_delimiter_cp(cp)
+        // Fullwidth/small forms that can normalize or visually spoof chat delimiters:
+        // < (U+FF1C), > (U+FF1E), | (U+FF5C), small < (U+FE64), small > (U+FE65), small | (U+FE68)
+        if cp is 65124 or cp is 65125 or cp is 65128 then
+            give back yes
+        end
+        if cp is 65308 or cp is 65310 or cp is 65372 then
+            give back yes
+        end
+        // Angle bracket variants used in some spoofing contexts (‹ U+2039, › U+203A, « U+00AB, » U+00BB)
+        // are left as-is (not ASCII delimiter tokens) but invisible format controls are handled separately.
+        give back no
+    end
+
+    to _escape_chat_value(value, max_chars, escape_delimiters)
+        if length(value) > MAX_VALUE_CHARS then
+            _refuse("value is too large to serialize safely")
+        end
+        if length(value) > max_chars then
+            _refuse("formatted chat output is too large to produce safely")
+        end
+        set apt_ec_bytes to []
+        try
+            set apt_ec_bytes to bytes.from_text(value)
+        catch error of Runtime failure
+            _refuse("invalid UTF-8 in text")
+        end
+        if not is_list(apt_ec_bytes) then
+            _refuse("invalid UTF-8 in text")
+        end
+        set apt_ec_out to []
+        set apt_ec_chars to 0
+        set apt_ec_index to 0
+        set apt_ec_total to length(apt_ec_bytes)
+        while apt_ec_index < apt_ec_total
+            set apt_ec_byte to apt_ec_bytes[apt_ec_index]
+            set apt_ec_matched to no
+            if escape_delimiters is yes then
+                if apt_ec_byte is 60 then
+                    if apt_ec_index + 1 < apt_ec_total then
+                        if apt_ec_bytes[apt_ec_index + 1] is 124 then
+                            set apt_ec_matched to yes
+                            if apt_ec_index + 2 < apt_ec_total then
+                                if apt_ec_bytes[apt_ec_index + 2] is 62 then
+                                    append("apt_ec_out", 60)
+                                    append("apt_ec_out", 32)
+                                    append("apt_ec_out", 124)
+                                    append("apt_ec_out", 32)
+                                    append("apt_ec_out", 62)
+                                    set apt_ec_chars to apt_ec_chars + 5
+                                    set apt_ec_index to apt_ec_index + 3
+                                else
+                                    append("apt_ec_out", 60)
+                                    append("apt_ec_out", 32)
+                                    append("apt_ec_out", 124)
+                                    set apt_ec_chars to apt_ec_chars + 3
+                                    set apt_ec_index to apt_ec_index + 2
+                                end
+                            else
+                                append("apt_ec_out", 60)
+                                append("apt_ec_out", 32)
+                                append("apt_ec_out", 124)
+                                set apt_ec_chars to apt_ec_chars + 3
+                                set apt_ec_index to apt_ec_index + 2
+                            end
+                        end
+                    end
+                end
+                if apt_ec_matched is no then
+                    if apt_ec_byte is 124 then
+                        if apt_ec_index + 1 < apt_ec_total then
+                            if apt_ec_bytes[apt_ec_index + 1] is 62 then
+                                set apt_ec_matched to yes
+                                append("apt_ec_out", 124)
+                                append("apt_ec_out", 32)
+                                append("apt_ec_out", 62)
+                                set apt_ec_chars to apt_ec_chars + 3
+                                set apt_ec_index to apt_ec_index + 2
+                            end
+                        end
+                    end
+                end
+            end
+            if apt_ec_matched is no then
+                set apt_ec_advance to 1
+                if apt_ec_byte is 92 then
+                    append("apt_ec_out", 92)
+                    append("apt_ec_out", 92)
+                    set apt_ec_chars to apt_ec_chars + 2
+                else if apt_ec_byte is 13 then
+                    append("apt_ec_out", 92)
+                    append("apt_ec_out", 114)
+                    set apt_ec_chars to apt_ec_chars + 2
+                else if apt_ec_byte is 10 then
+                    append("apt_ec_out", 92)
+                    append("apt_ec_out", 110)
+                    set apt_ec_chars to apt_ec_chars + 2
+                else if apt_ec_byte is 11 then
+                    append("apt_ec_out", 92)
+                    append("apt_ec_out", 118)
+                    set apt_ec_chars to apt_ec_chars + 2
+                else if apt_ec_byte is 12 then
+                    append("apt_ec_out", 92)
+                    append("apt_ec_out", 102)
+                    set apt_ec_chars to apt_ec_chars + 2
+                else if apt_ec_byte < 32 or apt_ec_byte is 127 then
+                    set apt_ec_u to _u_escape_bytes(apt_ec_byte)
+                    set apt_ec_j to 0
+                    while apt_ec_j < length(apt_ec_u)
+                        append("apt_ec_out", apt_ec_u[apt_ec_j])
+                        set apt_ec_j to apt_ec_j + 1
+                    end
+                    set apt_ec_chars to apt_ec_chars + 6
+                else if apt_ec_byte < 128 then
+                    append("apt_ec_out", apt_ec_byte)
+                    set apt_ec_chars to apt_ec_chars + 1
+                else
+                    set apt_ec_need to 0
+                    if apt_ec_byte >= 194 and apt_ec_byte <= 223 then
+                        set apt_ec_need to 2
+                    else if apt_ec_byte >= 224 and apt_ec_byte <= 239 then
+                        set apt_ec_need to 3
+                    else if apt_ec_byte >= 240 and apt_ec_byte <= 244 then
+                        set apt_ec_need to 4
+                    end
+                    set apt_ec_decoded to no
+                    set apt_ec_cp to 0
+                    if apt_ec_need > 0 and apt_ec_index + apt_ec_need <= apt_ec_total then
+                        set apt_ec_valid to yes
+                        set apt_ec_j to 1
+                        while apt_ec_j < apt_ec_need and apt_ec_valid is yes
+                            set apt_ec_cont to apt_ec_bytes[apt_ec_index + apt_ec_j]
+                            if apt_ec_cont < 128 or apt_ec_cont > 191 then
+                                set apt_ec_valid to no
+                            end
+                            set apt_ec_j to apt_ec_j + 1
+                        end
+                        if apt_ec_valid is yes then
+                            // Strict per-lead-byte continuation constraints to reject
+                            // overlongs/surrogates/out-of-range at the byte level.
+                            set apt_ec_c1 to apt_ec_bytes[apt_ec_index + 1]
+                            if apt_ec_need is 3 then
+                                if apt_ec_byte is 224 and apt_ec_c1 < 160 then
+                                    set apt_ec_valid to no
+                                end
+                                if apt_ec_byte is 237 and apt_ec_c1 > 159 then
+                                    set apt_ec_valid to no
+                                end
+                            else if apt_ec_need is 4 then
+                                if apt_ec_byte is 240 and apt_ec_c1 < 144 then
+                                    set apt_ec_valid to no
+                                end
+                                if apt_ec_byte is 244 and apt_ec_c1 > 143 then
+                                    set apt_ec_valid to no
+                                end
+                            end
+                        end
+                        if apt_ec_valid is yes then
+                            set apt_ec_decoded to yes
+                            if apt_ec_need is 2 then
+                                set apt_ec_cp to (apt_ec_byte - 192) * 64 + (apt_ec_bytes[apt_ec_index + 1] - 128)
+                            else if apt_ec_need is 3 then
+                                set apt_ec_cp to (apt_ec_byte - 224) * 4096 + (apt_ec_bytes[apt_ec_index + 1] - 128) * 64 + (apt_ec_bytes[apt_ec_index + 2] - 128)
+                            else
+                                set apt_ec_cp to (apt_ec_byte - 240) * 262144 + (apt_ec_bytes[apt_ec_index + 1] - 128) * 4096 + (apt_ec_bytes[apt_ec_index + 2] - 128) * 64 + (apt_ec_bytes[apt_ec_index + 3] - 128)
+                            end
+                            // Enforce strict UTF-8 scalar validity: reject overlong
+                            // forms, UTF-16 surrogates, and values above U+10FFFF.
+                            if apt_ec_need is 2 then
+                                if apt_ec_cp < 128 then
+                                    set apt_ec_decoded to no
+                                end
+                            else if apt_ec_need is 3 then
+                                if apt_ec_cp < 2048 or (apt_ec_cp >= 55296 and apt_ec_cp <= 57343) then
+                                    set apt_ec_decoded to no
+                                end
+                            else
+                                if apt_ec_cp < 65536 or apt_ec_cp > 1114111 then
+                                    set apt_ec_decoded to no
+                                end
+                            end
+                        end
+                    end
+                    if apt_ec_decoded is yes then
+                        set apt_ec_unsafe to _is_invisible_format_cp(apt_ec_cp)
+                        if escape_delimiters is yes and _is_compat_delimiter_cp(apt_ec_cp) then
+                            set apt_ec_unsafe to yes
+                        end
+                        set apt_ec_advance to apt_ec_need
+                        if apt_ec_unsafe then
+                            set apt_ec_u to _u_escape_code_point(apt_ec_cp)
+                            set apt_ec_j to 0
+                            while apt_ec_j < length(apt_ec_u)
+                                append("apt_ec_out", apt_ec_u[apt_ec_j])
+                                set apt_ec_j to apt_ec_j + 1
+                            end
+                            set apt_ec_chars to apt_ec_chars + length(apt_ec_u)
+                        else
+                            set apt_ec_j to 0
+                            while apt_ec_j < apt_ec_need
+                                append("apt_ec_out", apt_ec_bytes[apt_ec_index + apt_ec_j])
+                                set apt_ec_j to apt_ec_j + 1
+                            end
+                            set apt_ec_chars to apt_ec_chars + 1
+                        end
+                    else
+                        _refuse("invalid UTF-8 in text")
+                    end
+                end
+                set apt_ec_index to apt_ec_index + apt_ec_advance
+            end
+            if apt_ec_chars > max_chars then
+                _refuse("formatted chat output is too large to produce safely")
+            end
+        end
+        give back bytes.text(apt_ec_out)
+    end
+
+    to _escape_chatml(value, max_chars)
+        give back _escape_chat_value(value, max_chars, yes)
+    end
+
+    to _escape_plain(value, max_chars)
+        // All chat styles share the same control-token and compatibility
+        // delimiter escaping so plain/openai/text outputs cannot smuggle raw
+        // special-token strings that a tokenizer may recognize mid-line.
+        give back _escape_chat_value(value, max_chars, yes)
+    end
+
+    to format_chat(messages, options)
+        set apt_messages to _message_list(messages)
+
+        set apt_style to "chatml"
+        if options is not nothing and not is_text(options) and not is_record(options) then
+            _refuse("format_chat options must be text or a record")
+        end
+        if is_text(options) then
+            set apt_style_direct to _bounded_option_text(options, "style")
+            set apt_style to lowercase(trim(apt_style_direct))
+        else if is_record(options) then
+            set apt_chat_schema to _validate_option_shape(options, ["style", "add_generation_prompt"], "format_chat options")
+            set apt_style_value to _option(options, "style", "chatml")
+            if not is_text(apt_style_value) then
+                if is_list(apt_style_value) or is_record(apt_style_value) then
+                    _validate_bounded_value(apt_style_value, 0, no, MAX_VALUE_DEPTH)
+                end
+                _refuse("style option must be text")
+            end
+            set apt_style_bounded to _bounded_option_text(apt_style_value, "style")
+            set apt_style_text to _value_text(apt_style_bounded)
+            set apt_style to lowercase(trim(apt_style_text))
+        end
+        set apt_generation_raw to _option(options, "add_generation_prompt", no)
+        if apt_generation_raw is not yes and apt_generation_raw is not no then
+            _refuse("add_generation_prompt option must be yes or no")
+        end
+        if apt_style is not "chatml" and apt_style is not "plain" and apt_style is not "text" and apt_style is not "openai" then
+            _refuse("unknown chat style: " + _safe_label(apt_style))
+        end
+        if length(apt_messages) > MAX_CHAT_MESSAGES then
+            _refuse("format_chat received too many messages")
+        end
+
+        set apt_chat_chunks to []
+        set apt_lines to []
+        set apt_output_chars to 0
+        set apt_message_index to 0
+        while apt_message_index < length(apt_messages)
+            set apt_parts to _message_parts(apt_messages[apt_message_index])
+            if not _valid_role(apt_parts.role) then
+                _refuse("invalid chat role; role must be a simple identifier")
+            end
+            if apt_style is "chatml" then
+                set apt_overhead to length("<|im_start|>") + length(apt_parts.role) + length("\n") + length("<|im_end|>\n")
+                if apt_output_chars + apt_overhead > MAX_OUTPUT_CHARS then
+                    _refuse("formatted chat output is too large to produce safely")
+                end
+                set apt_remaining to MAX_OUTPUT_CHARS - apt_output_chars - apt_overhead
+                set apt_escaped to _escape_chatml(apt_parts.content, apt_remaining)
+                set apt_chunk to "<|im_start|>" + apt_parts.role + "\n" + apt_escaped + "<|im_end|>\n"
+                set apt_output_chars to apt_output_chars + apt_overhead + length(apt_escaped)
+                if apt_output_chars > MAX_OUTPUT_CHARS then
+                    _refuse("formatted chat output is too large to produce safely")
+                end
+                append("apt_chat_chunks", apt_chunk)
+            else
+                set apt_separator to 0
+                if length(apt_lines) > 0 then
+                    set apt_separator to length("\n")
+                end
+                set apt_overhead to length(apt_parts.role) + length(": ") + apt_separator
+                if apt_output_chars + apt_overhead > MAX_OUTPUT_CHARS then
+                    _refuse("formatted chat output is too large to produce safely")
+                end
+                set apt_remaining to MAX_OUTPUT_CHARS - apt_output_chars - apt_overhead
+                set apt_escaped to _escape_plain(apt_parts.content, apt_remaining)
+                set apt_line to apt_parts.role + ": " + apt_escaped
+                set apt_output_chars to apt_output_chars + apt_overhead + length(apt_escaped)
+                if apt_output_chars > MAX_OUTPUT_CHARS then
+                    _refuse("formatted chat output is too large to produce safely")
+                end
+                set apt_lines to push(apt_lines, apt_line)
+            end
+            set apt_message_index to apt_message_index + 1
+        end
+
+        set apt_generation to apt_generation_raw
+        if apt_style is "chatml" then
+            if apt_generation is yes then
+                set apt_output_chars to apt_output_chars + length("<|im_start|>assistant\n")
+                if apt_output_chars > MAX_OUTPUT_CHARS then
+                    _refuse("formatted chat output is too large to produce safely")
+                end
+                append("apt_chat_chunks", "<|im_start|>assistant\n")
+            end
+            if length(apt_chat_chunks) is 0 then
+                give back ""
+            end
+            give back join(apt_chat_chunks, "")
+        end
+
+        if apt_generation is yes then
+            set apt_generation_chars to length("assistant:")
+            if length(apt_lines) > 0 then
+                set apt_generation_chars to apt_generation_chars + 1
+            end
+            set apt_output_chars to apt_output_chars + apt_generation_chars
+            if apt_output_chars > MAX_OUTPUT_CHARS then
+                _refuse("formatted chat output is too large to produce safely")
+            end
+        end
+        set apt_output to join(apt_lines, "\n")
+        if apt_generation is yes then
+            if apt_output is not "" then
+                set apt_output to apt_output + "\n"
+            end
+            set apt_output to apt_output + "assistant:"
+        end
+        give back apt_output
+    end
+
+    export DEFAULT_CHARS_PER_TOKEN, extract_vars, render, estimate_tokens, truncate_budget, format_chat
+end
