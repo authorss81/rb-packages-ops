@@ -1,0 +1,122 @@
+// Self-contained, order-independent process-isolation coverage. Each test file
+// runs in its own rb OS process under verify.sh; this suite never relies on a
+// sibling file having run first or on a shared /tmp handoff artifact. It uses a
+// unique test-owned handoff file only to verify self-contained fixture
+// serialization and guarantees deletion on every success/failure path.
+
+test "process-bound stream seals reject fabricated foreign state and pending cursors"
+    import media_ogg_page to P
+    import files to F
+    import path
+    import regex
+    import uuid to U
+    import json to J
+    import hash to H
+
+    set pid_text to to_text(path.readlink("/proc/self"))
+    expect is_text(pid_text) to be yes
+    expect regex.is_match(pid_text, "^[0-9]{1,20}$") to be yes
+    set stat_text to F.read("/proc/self/stat")
+    expect is_text(stat_text) to be yes
+    set close_pos to text.last_index_of(stat_text, ")")
+    expect close_pos is not nothing to be yes
+    expect close_pos > 0 to be yes
+    set rest_text to text.slice(stat_text, close_pos + 2, length(stat_text) - close_pos - 2)
+    set fields to text.split(rest_text, " ")
+    expect length(fields) >= 20 to be yes
+    set stat_space to text.index_of(stat_text, " ")
+    expect stat_space is not nothing to be yes
+    expect text.slice(stat_text, 0, stat_space) is pid_text to be yes
+    expect regex.is_match(fields[19], "^[0-9]{1,20}$") to be yes
+    set process_identity to pid_text + ":" + fields[19]
+
+    set artifact_path to "/tmp/media_ogg_page_process_isolation_" + to_text(U.generate()) + ".json"
+    expect F.exists(artifact_path) to be no
+    set failed to no
+    set failure to ""
+    try
+        set page1 to P.build_page({body: [1, 2], segments: [2], serial: 121, sequence: 0, bos: yes, granule_position: 1})
+        set page2 to P.build_page({body: [3, 4], segments: [2], serial: 121, sequence: 1, eos: yes, granule_position: 2})
+        set r1 to P.stream_state_step(P.stream_state_init(), page1, nothing)
+        expect r1.ok to be yes
+        expect length(r1.state.seal) to be 64
+        expect length(r1.pending.seal) to be 64
+
+        // Self-owned handoff round-trips through exclusive creation and is
+        // cleaned up in finally on every path.
+        set artifact to {
+            schema: "media_ogg_page.process_isolation.self_contained.v1",
+            process_identity: process_identity,
+            state: r1.state,
+            pending: r1.pending
+        }
+        expect F.create_exclusive(artifact_path, J.stringify(artifact)) to be yes
+        set parsed_artifact to J.parse(F.read(artifact_path))
+        expect is_record(parsed_artifact) to be yes
+        expect parsed_artifact.process_identity is process_identity to be yes
+        expect parsed_artifact.state.seal is r1.state.seal to be yes
+
+        // Same-process replay is deterministic and genuine continuation works.
+        set replay to P.stream_state_step(P.stream_state_init(), page1, nothing)
+        expect replay.ok to be yes
+        expect replay.state.seal is r1.state.seal to be yes
+        expect replay.pending.seal is r1.pending.seal to be yes
+        set r2 to P.stream_state_step(r1.state, page2, r1.pending)
+        expect r2.ok to be yes
+        expect P.stream_state_finish(r2.state, r2.pending) to be yes
+
+        // A foreign-process seal (any independently derived 64-hex tag) never
+        // authenticates this process's state or pending cursor.
+        set foreign_seal to H.sha256("media_ogg_page|foreign-process|" + process_identity + "|0")
+        expect length(foreign_seal) to be 64
+        expect foreign_seal is not r1.state.seal to be yes
+        set foreign_state to {
+            serials: r1.state.serials,
+            last: r1.state.last,
+            bytes: r1.state.bytes,
+            pages: r1.state.pages,
+            seal: foreign_seal
+        }
+        set rejected_state to no
+        try
+            set ignored to P.stream_state_step(foreign_state, page2, r1.pending)
+        catch error of Runtime
+            set rejected_state to yes
+            expect text.contains(to_text(error), "seal") to be yes
+        end
+        expect rejected_state to be yes
+
+        set rejected_finish to no
+        try
+            set ignored to P.stream_state_finish(foreign_state, nothing)
+        catch error of Runtime
+            set rejected_finish to yes
+        end
+        expect rejected_finish to be yes
+
+        // A foreign-sealed pending cursor cannot be spliced onto authentic
+        // state from this process.
+        set forged_pending to {buf: [], need: 0, seal: foreign_seal}
+        set replay2 to P.stream_state_step(P.stream_state_init(), page1, nothing)
+        set rejected_pending to no
+        try
+            set ignored to P.stream_state_step(replay2.state, page2, forged_pending)
+        catch error of Runtime
+            set rejected_pending to yes
+            set pending_error_text to to_text(error)
+            expect text.contains(pending_error_text, "seal") to be yes
+        end
+        expect rejected_pending to be yes
+    catch error of Runtime
+        set failed to yes
+        set failure to to_text(error)
+    finally
+        if F.exists(artifact_path) then
+            F.delete(artifact_path)
+        end
+    end
+    expect F.exists(artifact_path) to be no
+    if failed is yes then
+        assert(no, failure)
+    end
+end

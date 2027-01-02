@@ -1,0 +1,160 @@
+// Third-review hardening coverage for pkg-fix-347:
+// - post-call FFI allocation throws recover and cleanse allocated buffers
+// - buf2hexstr malformed short/empty output cleanses the full 3*N allocation
+// - identity cache includes mtime/ctime and never caches transient failures
+
+test "post-call allocation throws cleanse and free orphaned native buffers"
+    import crypto_argon2 to F
+    import crypto_argon2_ffi_bridge to B
+    try
+        for each scenario in ["malloc_post_throw", "hexstr2buf_post_throw", "buf2hexstr_post_throw"]
+            set selected to B.test_set_scenario(scenario)
+            expect selected to be yes
+            set status to F.argon2_facade_status()
+            set summary to B.test_summary()
+            expect status.ok to be yes
+            expect status.native_backend_available to be no
+            expect status.native_temporary_cleansing to be no
+            expect contains(status.demotion_reason, "invocation unavailable") to be yes
+            expect summary.alloc_count > 0 to be yes
+            expect summary.cleanse_count > 0 to be yes
+            expect summary.free_count to be summary.alloc_count
+            expect summary.live_count to be 0
+            expect summary.live_handle_count to be 0
+            expect summary.close_count to be summary.open_count
+            expect summary.double_free to be no
+            expect summary.overflow to be no
+            expect summary.uncleansed_frees to be 0
+        end
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "malformed buf2hexstr output always cleanses the full 3*N allocation"
+    import crypto_argon2 to F
+    import crypto_argon2_ffi_bridge to B
+    try
+        for each scenario in ["short_buf2hexstr", "empty_buf2hexstr", "contiguous_hex"]
+            set selected to B.test_set_scenario(scenario)
+            expect selected to be yes
+            set status to F.argon2_facade_status()
+            set summary to B.test_summary()
+            expect status.ok to be yes
+            expect status.native_backend_available to be no
+            expect status.native_temporary_cleansing to be no
+            expect contains(status.demotion_reason, "malformed hash output hex") to be yes
+            expect summary.alloc_count > 0 to be yes
+            expect summary.cleanse_count > 0 to be yes
+            expect summary.free_count to be summary.alloc_count
+            expect summary.live_count to be 0
+            expect summary.live_handle_count to be 0
+            expect summary.close_count to be summary.open_count
+            expect summary.double_free to be no
+            expect summary.overflow to be no
+            expect summary.uncleansed_frees to be 0
+            // The 16-byte KAT hash output makes OPENSSL_buf2hexstr allocate
+            // exactly 3*16 = 48 bytes, and the exact allocation is cleansed.
+            expect summary.last_hex_cap to be 48
+            expect summary.last_hex_cleanse_len to be summary.last_hex_cap
+        end
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "identity cache invalidates on mtime/ctime changes and transient failures are not cached"
+    import crypto_argon2 to F
+    import crypto_argon2_ffi_bridge to B
+    set candidate to "/usr/lib/x86_64-linux-gnu/libargon2.so.1"
+    try
+        set selected to B.test_set_scenario("kat")
+        expect selected to be yes
+        set cleared to B.test_clear_path_overrides_no_token()
+        expect cleared to be yes
+        set token_before to B.cache_token()
+        set first_status to F.argon2_facade_status()
+        expect first_status.native_backend_available to be yes
+        set first_summary to B.test_summary()
+        set opens_before to first_summary.open_count
+
+        // Same-key cache hit for unchanged metadata/token.
+        set cached_status to F.argon2_facade_status()
+        expect cached_status.native_backend_available to be yes
+        set cached_summary to B.test_summary()
+        expect cached_summary.open_count is opens_before to be yes
+
+        // Same dev/inode/size/uid/mode and same bridge token, only mtime
+        // differs: the cache must invalidate and re-probe.
+        set mtime_stat to {kind: "file", is_symlink: no, uid: 0, mode: 420, dev: 1, inode: 111, size: 123, mtime: 1700000001, mtime_ns: 1700000000000, ctime: 1700000000, ctime_ns: 1700000000000}
+        set set_mtime to B.test_set_stat_override_no_token(candidate, mtime_stat)
+        expect set_mtime to be yes
+        set mtime_status to F.argon2_facade_status()
+        expect mtime_status.native_backend_available to be yes
+        set mtime_summary to B.test_summary()
+        expect B.cache_token() is token_before to be yes
+        expect mtime_summary.open_count > opens_before to be yes
+        set opens_after_mtime to mtime_summary.open_count
+
+        // Only ctime changes again under the same token: invalidate again.
+        set ctime_stat to {kind: "file", is_symlink: no, uid: 0, mode: 420, dev: 1, inode: 111, size: 123, mtime: 1700000001, mtime_ns: 1700000000000, ctime: 1700000001, ctime_ns: 1700000001000}
+        set set_ctime to B.test_set_stat_override_no_token(candidate, ctime_stat)
+        expect set_ctime to be yes
+        set ctime_status to F.argon2_facade_status()
+        expect ctime_status.native_backend_available to be yes
+        set ctime_summary to B.test_summary()
+        expect B.cache_token() is token_before to be yes
+        expect ctime_summary.open_count > opens_after_mtime to be yes
+        set opens_after_ctime to ctime_summary.open_count
+
+        // A missing candidate under the same token must invalidate the cached
+        // snapshot (fresh re-probe); with fallback candidates present it may
+        // still be available via another candidate, but never from stale cache.
+        set cleared1 to B.test_clear_path_overrides_no_token()
+        expect cleared1 to be yes
+        set status_default to F.argon2_facade_status()
+        expect status_default.native_backend_available to be yes
+        set opens_before_failure to B.test_summary().open_count
+        set set_missing to B.test_set_stat_missing_no_token(candidate)
+        expect set_missing to be yes
+        set one_missing_status to F.argon2_facade_status()
+        expect one_missing_status.native_backend_available to be yes
+        set one_missing_summary to B.test_summary()
+        expect one_missing_summary.open_count > opens_before_failure to be yes
+        expect one_missing_summary.live_handle_count to be 0
+        expect one_missing_summary.double_free to be no
+
+        // With every candidate missing under the same token the probe fails
+        // closed; repeating the same failing identity re-probes rather than
+        // reviving a cached snapshot, and clearing the overrides recovers.
+        set set_missing_1 to B.test_set_stat_missing_no_token("/usr/lib/aarch64-linux-gnu/libargon2.so.1")
+        set set_missing_2 to B.test_set_stat_missing_no_token("/lib/x86_64-linux-gnu/libargon2.so.1")
+        set set_missing_3 to B.test_set_stat_missing_no_token("/lib/aarch64-linux-gnu/libargon2.so.1")
+        expect set_missing_1 to be yes
+        expect set_missing_2 to be yes
+        expect set_missing_3 to be yes
+        set failed_status to F.argon2_facade_status()
+        expect failed_status.native_backend_available to be no
+        expect failed_status.reason is not "" to be yes
+        set failed_summary to B.test_summary()
+        expect failed_summary.live_handle_count to be 0
+        expect failed_summary.live_count to be 0
+        set failed_again_status to F.argon2_facade_status()
+        expect failed_again_status.native_backend_available to be no
+        expect failed_again_status.reason is not "" to be yes
+        set cleared2 to B.test_clear_path_overrides_no_token()
+        expect cleared2 to be yes
+        set recovered_status to F.argon2_facade_status()
+        expect recovered_status.native_backend_available to be yes
+        set recovered_summary to B.test_summary()
+        expect B.cache_token() is token_before to be yes
+        expect recovered_summary.open_count > opens_before_failure to be yes
+        expect recovered_summary.close_count to be recovered_summary.open_count
+        expect recovered_summary.live_handle_count to be 0
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end

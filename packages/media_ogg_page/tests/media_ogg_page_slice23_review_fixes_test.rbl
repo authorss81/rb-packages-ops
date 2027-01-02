@@ -1,0 +1,215 @@
+// Slice-23 review hardening: atomic first-use module-secret initialization
+// with winner readback, chunk-scoped process identity validation and one
+// final seal HMAC per chunk, and malformed UTF-8 precedence beyond bounded
+// prefix windows on permissive hosts.
+
+test "first-use seal initialization is in-process deterministic and ignores a pre-existing legacy lock file"
+    import media_ogg_page to P
+    import files to F
+    import path to path
+    import hash to H
+
+    to s23_proc_stat(stat_text)
+        set close_pos to text.last_index_of(stat_text, ")")
+        if close_pos is nothing or close_pos < 0 then
+            give back nothing
+        end
+        if close_pos + 2 >= length(stat_text) then
+            give back nothing
+        end
+        set rest_text to text.slice(stat_text, close_pos + 2, length(stat_text) - close_pos - 2)
+        set fields to text.split(rest_text, " ")
+        if length(fields) < 20 then
+            give back nothing
+        end
+        give back {ppid: fields[1], start: fields[19]}
+    end
+
+    set pid_text to to_text(path.readlink("/proc/self"))
+    expect is_text(pid_text) to be yes
+    set parsed to s23_proc_stat(F.read("/proc/self/stat"))
+    expect is_record(parsed) to be yes
+    set identity to pid_text + ":" + parsed.start
+    // The former implementation opened this predictable /tmp path with
+    // create_exclusive/exists/delete. Initialization must now work purely in
+    // process memory and leave a pre-existing file there untouched.
+    set lock_path to "/tmp/media_ogg_page_stream_seal_init_" + H.sha256("media_ogg_page|stream-seal-init-lock|v1|" + identity) + ".lock"
+    if F.exists(lock_path) then
+        F.delete(lock_path)
+    end
+    set sentinel to "pre-existing-unrelated-local-file"
+    expect F.create_exclusive(lock_path, sentinel) to be yes
+    expect F.exists(lock_path) to be yes
+    expect P.stream_seal_source_ready() to be no
+
+    set page_a to P.build_page({body: [1, 2], segments: [2], bos: yes, eos: yes, sequence: 0, serial: 701})
+    set page_b to P.build_page({body: [9], segments: [1], bos: yes, eos: yes, sequence: 0, serial: 702})
+    set first_a to P.stream_state_step(P.stream_state_init(), page_a, nothing)
+    set first_b to P.stream_state_step(P.stream_state_init(), page_b, nothing)
+    expect P.stream_seal_source_ready() to be yes
+    expect first_a.ok to be yes
+    expect first_b.ok to be yes
+    expect length(first_a.state.seal) to be 64
+    expect length(first_a.pending.seal) to be 64
+
+    // Pre-existing unrelated content survives byte-for-byte; the module never
+    // creates, overwrites, or deletes the legacy lock path.
+    expect F.exists(lock_path) to be yes
+    expect F.read(lock_path) is sentinel to be yes
+
+    // Repeated independent first-use streams must all observe the one
+    // published module secret; no competing generation or lock residue.
+    set index to 0
+    while index < 8
+        set again_a to P.stream_state_step(P.stream_state_init(), page_a, nothing)
+        set again_b to P.stream_state_step(P.stream_state_init(), page_b, nothing)
+        expect again_a.ok to be yes
+        expect again_b.ok to be yes
+        expect again_a.state.seal is first_a.state.seal to be yes
+        expect again_a.pending.seal is first_a.pending.seal to be yes
+        expect again_b.state.seal is first_b.state.seal to be yes
+        expect again_b.pending.seal is first_b.pending.seal to be yes
+        set index to index + 1
+    end
+    expect F.read(lock_path) is sentinel to be yes
+    expect P.stream_state_finish(first_a.state, first_a.pending) to be yes
+    F.delete(lock_path)
+    expect F.exists(lock_path) to be no
+end
+
+test "one chunk of many minimal pages seals once at the final state and matches incremental steps"
+    import media_ogg_page to P
+
+    set total_pages to 512
+    set chunk to []
+    set seq to 0
+    while seq < total_pages
+        set page to P.build_page({
+            body: [],
+            segments: [],
+            bos: seq is 0,
+            eos: seq is total_pages - 1,
+            sequence: seq,
+            serial: 703
+        })
+        expect length(page) to be 27
+        for each value in page
+            append("chunk", value)
+        end
+        set seq to seq + 1
+    end
+    expect length(chunk) to be total_pages * 27
+
+    set one_chunk to P.stream_state_step(P.stream_state_init(), chunk, nothing)
+    expect one_chunk.ok to be yes
+    expect one_chunk.state.pages to be total_pages
+    expect one_chunk.state.bytes to be total_pages * 27
+    expect length(one_chunk.state.seal) to be 64
+    expect one_chunk.pending.need to be 0
+    expect P.stream_state_finish(one_chunk.state, one_chunk.pending) to be yes
+
+    // Incremental per-page sealing must converge on the same authenticated
+    // final state as one large chunk (only the procfs/HMAC frequency differs).
+    set state to P.stream_state_init()
+    set pending to nothing
+    set offset to 0
+    while offset < length(chunk)
+        set page_bytes to []
+        set index to 0
+        while index < 27
+            append("page_bytes", chunk[offset + index])
+            set index to index + 1
+        end
+        set stepped to P.stream_state_step(state, page_bytes, pending)
+        expect stepped.ok to be yes
+        set state to stepped.state
+        set pending to stepped.pending
+        set offset to offset + 27
+    end
+    expect state.pages to be total_pages
+    expect state.seal is one_chunk.state.seal to be yes
+    expect P.stream_state_finish(state, pending) to be yes
+end
+
+test "malformed suffix beyond any bounded cap+1 prefix window still classifies bad_encoding"
+    import media_ogg_page to P
+    import bytes to B
+
+    to s23_repeat_text(piece, count)
+        set power to piece
+        set result to ""
+        set remaining to count
+        while remaining > 0
+            if remaining % 2 is 1 then
+                set result to result + power
+            end
+            set remaining to math.floor(remaining / 2)
+            if remaining > 0 then
+                set power to power + power
+            end
+        end
+        give back result
+    end
+
+    set bad_unit to nothing
+    try
+        set bad_unit to B.text([255])
+    catch error of Runtime
+        set bad_unit to nothing
+    end
+    if bad_unit is nothing then
+        set rejected to no
+        try
+            set ignored to B.text([255])
+        catch error of Runtime
+            set rejected to yes
+        end
+        expect rejected to be yes
+    else
+        // Put the malformed scalar just past the old cap+1 prefix window on
+        // every public text path while keeping total length over the cap.
+        set page_prefix to s23_repeat_text("a", 262146)
+        set malformed_page to page_prefix + bad_unit
+        expect length(malformed_page) > 262144 to be yes
+        expect P.parse_page_header(malformed_page).error_code to be "bad_encoding"
+        expect P.parse_page(malformed_page, 0).error_code to be "bad_encoding"
+        expect P.is_ogg_page(malformed_page) to be no
+
+        set crc_prefix to s23_repeat_text("a", 65308)
+        set malformed_crc to crc_prefix + bad_unit
+        expect length(malformed_crc) > 65307 to be yes
+        set crc_caught to no
+        set crc_message to ""
+        try
+            set ignored to P.compute_crc32(malformed_crc, no)
+        catch error of Runtime
+            set crc_caught to yes
+            set crc_message to to_text(error)
+        end
+        expect crc_caught to be yes
+        expect text.contains(crc_message, "UTF-8") to be yes
+        expect text.contains(crc_message, "65307") to be no
+        expect P.validate_crc(malformed_crc) to be no
+
+        set stream_prefix to s23_repeat_text("a", 1048577)
+        set malformed_stream to stream_prefix + bad_unit
+        expect length(malformed_stream) > 1048576 to be yes
+        set stream_caught to no
+        set stream_message to ""
+        try
+            set ignored to P.validate_stream(malformed_stream)
+        catch error of Runtime
+            set stream_caught to yes
+            set stream_message to to_text(error)
+        end
+        expect stream_caught to be yes
+        expect text.contains(stream_message, "UTF-8") to be yes
+        set step_caught to no
+        try
+            set ignored to P.stream_state_step(P.stream_state_init(), malformed_stream, nothing)
+        catch error of Runtime
+            set step_caught to yes
+        end
+        expect step_caught to be yes
+    end
+end
