@@ -1,0 +1,835 @@
+// Slice 45 review hardening: no shared mutable stopword cache, pinned
+// allocation-bounded byte comparisons with shared-prefix budgets, fail-closed
+// host length validation, non-text conversion guards, and regex-free Unicode
+// normalization gates.
+test "slice45: stopword sorting is request-local across interleaved calls and mutations"
+    import ai_bm25_rank to B
+    set stops_a to ["alpha"]
+    set stops_b to ["beta"]
+    // Interleaving distinct stopword sets must never leak one call's sorted
+    // result into the next call through module-global state.
+    expect B.tokenize(["alpha", "beta", "gamma"], {stopwords: stops_a, lowercase: no}) to be ["beta", "gamma"]
+    expect B.tokenize(["alpha", "beta", "gamma"], {stopwords: stops_b, lowercase: no}) to be ["alpha", "gamma"]
+    expect B.tokenize(["alpha", "beta", "gamma"], {stopwords: stops_a, lowercase: no}) to be ["beta", "gamma"]
+    expect B.tokenize("alpha beta gamma", {stopwords: stops_b}) to be ["alpha", "gamma"]
+    // Mutating a caller-owned stopword list between calls is observed by the
+    // next call, and earlier results are not retroactively affected.
+    set mutable_stops to ["cat"]
+    set first to B.tokenize(["cat", "dog"], {stopwords: mutable_stops, lowercase: no})
+    expect first to be ["dog"]
+    set mutable_stops to ["dog"]
+    expect B.tokenize(["cat", "dog"], {stopwords: mutable_stops, lowercase: no}) to be ["cat"]
+    append("mutable_stops", "cat")
+    expect B.tokenize(["cat", "dog"], {stopwords: mutable_stops, lowercase: no}) to be []
+    expect first to be ["dog"]
+    // Repeated mixed-size policies keep returning their own isolated results.
+    set long_stop to "z"
+    while length(long_stop) < 128
+        set long_stop to long_stop + long_stop
+    end
+    set long_stop to text.slice(long_stop, 0, 128)
+    set mixed_a to [long_stop, "red"]
+    set mixed_b to [long_stop, "blue"]
+    expect B.tokenize([long_stop, "red", "blue"], {stopwords: mixed_a, lowercase: no}) to be ["blue"]
+    expect B.tokenize([long_stop, "red", "blue"], {stopwords: mixed_b, lowercase: no}) to be ["red"]
+    expect B.tokenize([long_stop, "red", "blue"], {stopwords: mixed_a, lowercase: no}) to be ["blue"]
+end
+
+test "slice45: long shared-prefix stopword comparisons enforce the byte budget"
+    import ai_bm25_rank to B
+    set prefix to "a"
+    while length(prefix) < 4091
+        set prefix to prefix + prefix
+    end
+    set prefix to text.slice(prefix, 0, 4091)
+    // 40 distinct 4,096-byte stopwords sharing a 4,091-byte prefix. The
+    // stopword set stays inside both its 200,000-character and normalization
+    // budgets and sorting stays below the comparison ceiling.
+    set stops to []
+    set index to 0
+    while index < 40
+        append("stops", prefix + to_text(10000 + index))
+        set index to index + 1
+    end
+    // A near-prefix token traverses the sorted prefix tree under budget and is
+    // retained because it is not one of the stopwords.
+    set near_prefix_token to prefix + "1002a"
+    expect B.tokenize([near_prefix_token], {stopwords: stops, lowercase: no}) to be [near_prefix_token]
+    // Each 4,095-byte token has eight space-delimited pieces sharing the long
+    // prefix. Stopword work is charged from the shared-prefix raw token bound:
+    // 11 lookup cells * (8 checks + 32,768 bytes) = 360,536 per token.
+    set piece to text.slice(prefix, 0, 511)
+    set token to piece
+    set piece_index to 0
+    while piece_index < 7
+        set token to token + " " + piece
+        set piece_index to piece_index + 1
+    end
+    expect length(token) to be 4095
+    set doc_tokens to []
+    set token_index to 0
+    while token_index < 36
+        append("doc_tokens", token)
+        set token_index to token_index + 1
+    end
+    set corpus to []
+    set doc_index to 0
+    while doc_index < 5
+        append("corpus", doc_tokens)
+        set doc_index to doc_index + 1
+    end
+    set caught to no
+    set message to ""
+    try
+        B.rank_corpus("keep", corpus, {stopwords: stops, lowercase: no})
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "stopword filtering requires more than 64000000 byte comparisons") to be yes
+    // The same stopwords remain usable for ordinary short input after the
+    // rejected request, proving no module state was poisoned.
+    expect B.tokenize("keep cat", {stopwords: stops, lowercase: no}) to be ["keep", "cat"]
+end
+
+test "slice45: non-number host length fails closed"
+    import ai_bm25_rank to B
+    set length to to(value)
+        if is_text(value) then
+            if value is "abc" then
+                give back "3"
+            end
+            give back len(value)
+        end
+        if is_list(value) then
+            give back len(value)
+        end
+        give back 1
+    end
+    set caught to no
+    set message to ""
+    try
+        B.tokenize("abc")
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "text must be valid UTF-8") to be yes
+end
+
+test "slice45: fractional host length fails closed"
+    import ai_bm25_rank to B
+    set length to to(value)
+        if is_text(value) then
+            if value is "abc" then
+                give back 1.5
+            end
+            give back len(value)
+        end
+        if is_list(value) then
+            give back len(value)
+        end
+        give back 1
+    end
+    set caught to no
+    set message to ""
+    try
+        B.tokenize("abc")
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "text must be valid UTF-8") to be yes
+end
+
+test "slice45: NaN host length fails closed"
+    import ai_bm25_rank to B
+    set length to to(value)
+        if is_text(value) then
+            if value is "abc" then
+                give back 0.0 / 0.0
+            end
+            give back len(value)
+        end
+        if is_list(value) then
+            give back len(value)
+        end
+        give back 1
+    end
+    set caught to no
+    set message to ""
+    try
+        B.tokenize("abc")
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "text must be valid UTF-8") to be yes
+end
+
+test "slice45: negative and above-bound host lengths fail closed"
+    import ai_bm25_rank to B
+    set length to to(value)
+        if is_text(value) then
+            if value is "abc" then
+                give back -1
+            end
+            give back len(value)
+        end
+        if is_list(value) then
+            give back len(value)
+        end
+        give back 1
+    end
+    set caught to no
+    set message to ""
+    try
+        B.tokenize("abc")
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "text must be valid UTF-8") to be yes
+end
+
+test "slice45: oversized host length fails closed"
+    import ai_bm25_rank to B
+    set length to to(value)
+        if is_text(value) then
+            if value is "abc" then
+                give back 16000001
+            end
+            give back len(value)
+        end
+        if is_list(value) then
+            give back len(value)
+        end
+        give back 1
+    end
+    set caught to no
+    set message to ""
+    try
+        B.tokenize("abc")
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "text must be valid UTF-8") to be yes
+end
+
+test "slice45: non-text values never reach host bytes.from_text coercion"
+    import ai_bm25_rank to B
+    import bytes to HOST
+    set bytes to {
+        from_text: to(value)
+            if is_text(value) then
+                give back HOST.from_text(value)
+            end
+            give back [120]
+        end,
+        text: to(bs)
+            give back HOST.text(bs)
+        end
+    }
+    // Valid text continues to use the guarded converter.
+    expect B.tokenize("Cat") to be ["cat"]
+    // Exercise each public route directly so every non-text entry is rejected
+    // fail-closed before any host coercion point.
+    set rejected to 0
+    try
+        B.tokenize(123)
+    catch error of Runtime problem
+        set rejected to rejected + 1
+    end
+    try
+        B.tokenize(["ok", 123])
+    catch error of Runtime problem
+        set rejected to rejected + 1
+    end
+    try
+        B.term_freq(["ok", 123])
+    catch error of Runtime problem
+        set rejected to rejected + 1
+    end
+    try
+        B.idf(123, ["cat"])
+    catch error of Runtime problem
+        set rejected to rejected + 1
+    end
+    try
+        B.rank_corpus("cat", [123])
+    catch error of Runtime problem
+        set rejected to rejected + 1
+    end
+    try
+        B.tokenize("ok", {stopwords: [123]})
+    catch error of Runtime problem
+        set rejected to rejected + 1
+    end
+    try
+        B.tokenize("ok", {stopwords: 123})
+    catch error of Runtime problem
+        set rejected to rejected + 1
+    end
+    expect rejected to be 7
+    set bytes to HOST
+    expect B.tokenize("Still usable") to be ["still", "usable"]
+end
+
+test "slice45: hostile Unicode normalization inputs use pinned table scans"
+    import ai_bm25_rank to B
+    // Supplementary-plane mathematical letters are in the compatibility fold
+    // table but are not ASCII; pinned table scans handle them without a host
+    // regex engine.
+    set bold_letters to "𝐀𝐁𝐂"
+    expect B.tokenize(bold_letters) to be ["abc"]
+    expect B.tokenize(bold_letters, {lowercase: no}) to be ["ABC"]
+    // Mixed astral compatibility, ligature expansion, decomposed accents, and
+    // regex-significant punctuation all normalize through pinned tables.
+    set hostile to "𝐀Ａﬃ e\u0301 [(x+)+]{1000000} $^\\b"
+    expect B.tokenize(hostile) to be ["aaffi", "é", "x", "1000000", "b"]
+    // Long bounded compatibility input expands exactly through the NFKD table
+    // and is not rejected or slowed by host regex probes.
+    set ligature_run to "ﬃ"
+    set index to 0
+    while index < 511
+        set ligature_run to ligature_run + "ﬃ"
+        set index to index + 1
+    end
+    set expanded to B.tokenize(ligature_run)
+    expect length(expanded) to be 1
+    expect length(expanded[0]) to be 1536
+    // A long combining-mark sequence composes deterministically at the edge of
+    // the normalized token ceiling without host regex or slice backtracking.
+    set marks to "\u0301"
+    set base to "e"
+    set index to 0
+    while index < 4094
+        set base to base + marks
+        set index to index + 1
+    end
+    set composed to B.tokenize(base)
+    expect length(composed) to be 1
+    expect text.starts_with(composed[0], "é") to be yes
+end
+
+test "slice45: host regex is never consulted on public validation and tokenization paths"
+    import ai_bm25_rank to B
+    import regex to HOST_REGEX
+    // Behavioral traps below prove host regex is never consulted: any call
+    // into these entries increments the counter and raises immediately.
+    set regex_calls to 0
+    // Replace the host regex module with traps that fail loudly and count any
+    // invocation. All tokenization, normalization, and count validation must
+    // stay on pinned byte/table implementations.
+    set regex to {
+        is_match: to(value, pattern)
+            set regex_calls to regex_calls + 1
+            give back collections.field({}, "host regex.is_match exploded")
+        end,
+        split: to(value, pattern)
+            set regex_calls to regex_calls + 1
+            give back collections.field({}, "host regex.split exploded")
+        end,
+        find_all: to(value, pattern)
+            set regex_calls to regex_calls + 1
+            give back collections.field({}, "host regex.find_all exploded")
+        end,
+        replace: to(value, pattern, replacement)
+            set regex_calls to regex_calls + 1
+            give back collections.field({}, "host regex.replace exploded")
+        end
+    }
+    expect B.tokenize("Hello, CAFÉ 123! x+y [(z)]") to be ["hello", "café", "123", "x", "y", "z"]
+    expect B.tokenize(["  A B  ", "cat"], {lowercase: no, stopwords: ["A"]}) to be ["B", "cat"]
+    expect B.tokenize("𝐀Ａﬃ e\u0301") to be ["aaffi", "é"]
+    expect collections.field(B.term_freq("cat cat dog"), "cat") to be 2
+    expect B.idf("cat", ["cat", "dog"]) > 0 to be yes
+    expect B.score_doc("cat", "cat dog", ["cat", "dog"]) > 0 to be yes
+    expect length(B.rank_corpus("cat", ["dog", "cat"])) to be 2
+    // Malformed inputs still fail with a catchable Runtime error without any
+    // regex probe on a repair/validation path.
+    set rejected to 0
+    try
+        B.tokenize(["ok", 9])
+    catch error of Runtime problem
+        set rejected to rejected + 1
+    end
+    try
+        B.term_freq(123)
+    catch error of Runtime problem
+        set rejected to rejected + 1
+    end
+    expect rejected to be 2
+    expect regex_calls to be 0
+    set regex to HOST_REGEX
+    expect B.tokenize("Still, fine") to be ["still", "fine"]
+end
+
+test "slice45: hostile text.lowercase is never consulted"
+    import ai_bm25_rank to B
+    import text to HOST_TEXT
+    // Behavioral trap: hostile lowercase must never be invoked. The other
+    // helpers wrap the real host module so any call remains observable.
+    set lowercase_calls to 0
+    // Keep every text operation pinned to the real host module while making
+    // the host lowercase entry fail loudly and count any invocation.
+    set text to {
+        lowercase: to(value)
+            set lowercase_calls to lowercase_calls + 1
+            give back collections.field({}, "host text.lowercase exploded")
+        end,
+        slice: to(value, start, count)
+            give back HOST_TEXT.slice(value, start, count)
+        end,
+        count: to(value, needle)
+            give back HOST_TEXT.count(value, needle)
+        end,
+        join: to(parts, separator)
+            give back HOST_TEXT.join(parts, separator)
+        end,
+        split: to(value, separator)
+            give back HOST_TEXT.split(value, separator)
+        end,
+        starts_with: to(value, prefix)
+            give back HOST_TEXT.starts_with(value, prefix)
+        end
+    }
+    expect B.tokenize("ASCII Mixed CASE") to be ["ascii", "mixed", "case"]
+    expect B.tokenize("Café Straße ΟΣ") to be ["café", "strasse", "οσ"]
+    expect B.tokenize(["CAT", "Dog"], {lowercase: no}) to be ["CAT", "Dog"]
+    expect collections.field(B.term_freq("Cat cat DOG"), "cat") to be 2
+    expect B.idf("CAT", ["cat", "dog"]) > 0 to be yes
+    expect B.score_doc("CAT", "cat dog", ["cat", "dog"]) > 0 to be yes
+    expect length(B.rank_corpus("CAT", ["cat", "dog"])) to be 2
+    expect lowercase_calls to be 0
+    set text to HOST_TEXT
+    expect B.tokenize("Still CAT") to be ["still", "cat"]
+end
+
+test "slice45: malformed bytes.from_text results fail closed for valid text"
+    import ai_bm25_rank to B
+    import bytes to HOST
+    // Every invalid return shape or byte value must surface as a catchable
+    // Runtime UTF-8 error across all public entry points, never as a host
+    // exception or a silently accepted byte list.
+    set bad_results to ["not bytes", 17, [-1], [256], [1.5], ["x"], [97, 256], [0 - 1], [128]]
+    set active_bad to "not bytes"
+    set total_rejected to 0
+    for each bad_result in bad_results
+        set active_bad to bad_result
+        set bytes to {
+            from_text: to(value)
+                give back active_bad
+            end,
+            text: to(bs)
+                give back HOST.text(bs)
+            end
+        }
+        set rejected to 0
+        try
+            B.tokenize("Valid text")
+        catch error of Runtime problem
+            if contains(to_text(problem.message), "text must be valid UTF-8") then
+                set rejected to rejected + 1
+            end
+        end
+        try
+            B.term_freq("Valid text")
+        catch error of Runtime problem
+            if contains(to_text(problem.message), "text must be valid UTF-8") then
+                set rejected to rejected + 1
+            end
+        end
+        try
+            B.idf("Valid", ["Valid text"])
+        catch error of Runtime problem
+            if contains(to_text(problem.message), "text must be valid UTF-8") then
+                set rejected to rejected + 1
+            end
+        end
+        try
+            B.score_doc("Valid", "Valid text", ["Valid text"])
+        catch error of Runtime problem
+            if contains(to_text(problem.message), "text must be valid UTF-8") then
+                set rejected to rejected + 1
+            end
+        end
+        try
+            B.rank_corpus("Valid", ["Valid text"])
+        catch error of Runtime problem
+            if contains(to_text(problem.message), "text must be valid UTF-8") then
+                set rejected to rejected + 1
+            end
+        end
+        expect rejected to be 5
+        set total_rejected to total_rejected + rejected
+    end
+    expect total_rejected to be length(bad_results) * 5
+    set bytes to HOST
+    expect B.tokenize("Recovered text") to be ["recovered", "text"]
+end
+
+test "slice45: hostile host list lengths fail closed across corpus query options and records"
+    import ai_bm25_rank to B
+    // 1. Corpus outer list length underreported.
+    set target_corpus to ["Cat sat", "Dog ran"]
+    set length to to(value)
+        if is_list(value) and value is target_corpus then
+            give back len(value) - 1
+        end
+        give back len(value)
+    end
+    set caught to no
+    try
+        B.rank_corpus("cat", target_corpus)
+    catch error of Runtime problem
+        set caught to yes
+    end
+    expect caught to be yes
+    // 2. Nested corpus document list length overreported.
+    set target_doc to ["Cat", "sat"]
+    set length to to(value)
+        if is_list(value) and value is target_doc then
+            give back len(value) + 1
+        end
+        give back len(value)
+    end
+    set caught to no
+    try
+        B.rank_corpus("cat", [target_doc])
+    catch error of Runtime problem
+        set caught to yes
+    end
+    expect caught to be yes
+    // 3. Query token list length fractional.
+    set target_query to ["cat", "dog"]
+    set length to to(value)
+        if is_list(value) and value is target_query then
+            give back 1.5
+        end
+        give back len(value)
+    end
+    set caught to no
+    try
+        B.rank_corpus(target_query, ["cat", "dog"])
+    catch error of Runtime problem
+        set caught to yes
+    end
+    expect caught to be yes
+    // 4. Stopword option list length negative.
+    set target_stops to ["the", "a"]
+    set length to to(value)
+        if is_list(value) and value is target_stops then
+            give back -3
+        end
+        give back len(value)
+    end
+    set caught to no
+    try
+        B.tokenize("cat", {stopwords: target_stops})
+    catch error of Runtime problem
+        set caught to yes
+    end
+    expect caught to be yes
+    // 5. Option key list length underreported.
+    set target_keys to ["lowercase"]
+    set length to to(value)
+        if is_list(value) and value is target_keys then
+            give back 0
+        end
+        give back len(value)
+    end
+    set caught to no
+    try
+        B.tokenize("Cat", {lowercase: yes})
+    catch error of Runtime problem
+        set caught to yes
+    end
+    expect caught to be yes
+    // 6. NaN list length on the bytes.from_text result.
+    set target_bytes to [65]
+    set length to to(value)
+        if is_list(value) and value is target_bytes then
+            give back 0.0 / 0.0
+        end
+        give back len(value)
+    end
+    set caught to no
+    try
+        B.tokenize("A")
+    catch error of Runtime problem
+        set caught to yes
+    end
+    expect caught to be yes
+    // 7. Oversized list length on the bytes.from_text result.
+    set length to to(value)
+        if is_list(value) and value is target_bytes then
+            give back 16000001
+        end
+        give back len(value)
+    end
+    set caught to no
+    try
+        B.tokenize("A")
+    catch error of Runtime problem
+        set caught to yes
+    end
+    expect caught to be yes
+    // 8. Hostile normalized document terms list length injected during
+    // scoring; this list flows through corpus snapshot, guard_work, and
+    // score_terms cap/loop checks.
+    set target_terms to ["cat", "dog"]
+    set length to to(value)
+        if is_list(value) and value is target_terms then
+            give back 999999
+        end
+        give back len(value)
+    end
+    set caught to no
+    try
+        B.score_doc("cat", "cat dog", ["cat dog"])
+    catch error of Runtime problem
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "slice45: pinned comma stopword split matches host-free comma semantics"
+    import ai_bm25_rank to B
+    // Empty and whitespace-padded comma pieces are normalized individually;
+    // empty pieces still count toward the stopword term cap.
+    expect B.tokenize("a b c d", {stopwords: "a,,b, c"}) to be ["d"]
+    expect B.tokenize("a b", {stopwords: "a,"}) to be ["b"]
+    expect B.tokenize("a b", {stopwords: ","}) to be ["a", "b"]
+    expect B.tokenize("a b c", {stopwords: "a,b,c"}) to be []
+    set commas to ","
+    while length(commas) < 10000
+        set commas to commas + commas
+    end
+    set commas to text.slice(commas, 0, 10000)
+    set caught to no
+    set message to ""
+    try
+        B.tokenize("x", {stopwords: commas})
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "stopwords must contain at most 10000 terms") to be yes
+    // A list with exactly the 10,000-term cap remains accepted.
+    set max_stops to []
+    set stop_index to 0
+    while stop_index < 10000
+        append("max_stops", "s" + to_text(stop_index))
+        set stop_index to stop_index + 1
+    end
+    expect B.tokenize("keep", {stopwords: max_stops}) to be ["keep"]
+end
+
+test "slice45: hostile text length on normalization and field-name routes fails closed"
+    import ai_bm25_rank to B
+    // 1. Normalized stopword word length (post-lowercase) must use the safe
+    // validated length helper instead of a raw host length comparison.
+    set length to to(value)
+        if is_text(value) and value is "abc" then
+            give back 1.5
+        end
+        give back len(value)
+    end
+    set caught to 0
+    try
+        B.tokenize("cat", {stopwords: ["ABC"]})
+    catch error of Runtime problem
+        set caught to caught + 1
+    end
+    expect caught to be 1
+    // 2. Normalized clean-token min_length comparison must fail closed on a
+    // NaN host length instead of silently dropping the token.
+    set length to to(value)
+        if is_text(value) and value is "abcd" then
+            give back 0.0 / 0.0
+        end
+        give back len(value)
+    end
+    set caught to 0
+    try
+        B.tokenize("abcd", {min_length: 5})
+    catch error of Runtime problem
+        set caught to caught + 1
+    end
+    expect caught to be 1
+    // 3. Raw stopword list item length must fail closed before aggregate
+    // budget accounting can be bypassed.
+    set length to to(value)
+        if is_text(value) and value is "stop" then
+            give back -1
+        end
+        give back len(value)
+    end
+    set caught to 0
+    try
+        B.tokenize("cat", {stopwords: ["stop"]})
+    catch error of Runtime problem
+        set caught to caught + 1
+    end
+    expect caught to be 1
+    // 4. Field-name aggregate length for term_freq record construction must
+    // route through the validated end-byte field-name helper.
+    set length to to(value)
+        if is_text(value) and value is "ab" then
+            give back 16000001
+        end
+        give back len(value)
+    end
+    set caught to 0
+    try
+        B.term_freq("ab")
+    catch error of Runtime problem
+        set caught to caught + 1
+    end
+    expect caught to be 1
+    // 5. Text comparison lengths must reject hostile fractional lengths
+    // instead of undercharging or corrupting stopword binary search.
+    set length to to(value)
+        if is_text(value) and value is "zeta" then
+            give back 0.5
+        end
+        give back len(value)
+    end
+    set caught to 0
+    try
+        B.tokenize("zeta target", {stopwords: ["alpha", "zeta"], lowercase: no})
+    catch error of Runtime problem
+        set caught to caught + 1
+    end
+    expect caught to be 1
+    set length to to(value)
+        give back len(value)
+    end
+    // Normal operation resumes after every hostile length injection.
+    expect B.tokenize("cat", {stopwords: ["ABC"]}) to be ["cat"]
+    expect is_record(B.term_freq("ab")) to be yes
+end
+
+test "slice45: hardened length and scan routes reject hostile probes behaviorally"
+    import ai_bm25_rank to B
+    import text to HOST_TEXT
+    // Every length-sensitive attacker route must fail closed when the
+    // request-visible length probe disagrees with the canonical host count.
+    set target_text to "stop"
+    set length to to(value)
+        if is_text(value) and value is target_text then
+            give back -1
+        end
+        give back len(value)
+    end
+    set caught to 0
+    try
+        B.tokenize("cat", {stopwords: ["stop"]})
+    catch error of Runtime problem
+        set caught to caught + 1
+    end
+    expect caught to be 1
+    // Normalized stopword and clean-token comparisons must reject fractional
+    // or NaN lengths instead of bypassing min_length/stopword policy.
+    set length to to(value)
+        if is_text(value) and value is "abc" then
+            give back 1.5
+        end
+        give back len(value)
+    end
+    set caught to 0
+    try
+        B.tokenize("cat", {stopwords: ["ABC"]})
+    catch error of Runtime problem
+        set caught to caught + 1
+    end
+    expect caught to be 1
+    set length to to(value)
+        if is_text(value) and value is "abcd" then
+            give back 0.0 / 0.0
+        end
+        give back len(value)
+    end
+    set caught to 0
+    try
+        B.tokenize("abcd", {min_length: 5})
+    catch error of Runtime problem
+        set caught to caught + 1
+    end
+    expect caught to be 1
+    // Field-name aggregate length and stopword comparator lengths must fail
+    // closed as well.
+    set length to to(value)
+        if is_text(value) and value is "ab" then
+            give back 16000001
+        end
+        give back len(value)
+    end
+    set caught to 0
+    try
+        B.term_freq("ab")
+    catch error of Runtime problem
+        set caught to caught + 1
+    end
+    expect caught to be 1
+    set length to to(value)
+        if is_text(value) and value is "zeta" then
+            give back 0.5
+        end
+        give back len(value)
+    end
+    set caught to 0
+    try
+        B.tokenize("zeta target", {stopwords: ["alpha", "zeta"], lowercase: no})
+    catch error of Runtime problem
+        set caught to caught + 1
+    end
+    expect caught to be 1
+    set length to to(value)
+        give back len(value)
+    end
+    // Count/scan-heavy routes must stay pinned away from ambient regex and
+    // host lowercase/split/count traps under hostile shadows.
+    set scan_calls to 0
+    set lowercase to to(value)
+        set scan_calls to scan_calls + 1
+        give back collections.field({}, "host lowercase exploded")
+    end
+    set split to to(value, separator)
+        set scan_calls to scan_calls + 1
+        give back collections.field({}, "host split exploded")
+    end
+    set count to to(value, needle)
+        set scan_calls to scan_calls + 1
+        give back collections.field({}, "host count exploded")
+    end
+    set regex to {
+        is_match: to(value, pattern)
+            set scan_calls to scan_calls + 1
+            give back collections.field({}, "host regex exploded")
+        end,
+        split: to(value, pattern)
+            set scan_calls to scan_calls + 1
+            give back collections.field({}, "host regex exploded")
+        end
+    }
+    set noisy to ""
+    set index to 0
+    while index < 2048
+        set noisy to noisy + "A, b;c-d_e! "
+        set index to index + 1
+    end
+    expect length(B.tokenize(noisy, {stopwords: "b,d"})) to be 6144
+    expect collections.field(B.term_freq("A, b;c-d_e! " + noisy), "b") to be 2049
+    expect scan_calls to be 0
+    expect B.tokenize("Hello, WORLD") to be ["hello", "world"]
+end

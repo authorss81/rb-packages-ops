@@ -1,0 +1,250 @@
+// Round-3 review regression tests for web_accept_language.
+
+test "rank_languages_status exposes explicit fail-closed error contract"
+    import web_accept_language as L
+    set ok_result to L.rank_languages_status([{tag: "en", q: 500, specificity: 1, order: 0}])
+    expect ok_result.ok to be yes
+    expect ok_result.status to be "ok"
+    expect ok_result.truncated to be no
+    expect ok_result.error to be ""
+    expect length(ok_result.entries) to be 1
+    expect ok_result.entries[0].tag to be "en"
+
+    set bad_input to L.rank_languages_status("nope")
+    expect bad_input.ok to be no
+    expect bad_input.status to be "error"
+    expect bad_input.error to be "invalid_input"
+    expect bad_input.entries to be []
+
+    set many to []
+    set i to 0
+    while i < 257
+        set many to push(many, {tag: "en", q: 500, specificity: 1, order: i})
+        set i to i + 1
+    end
+    set too_many to L.rank_languages_status(many)
+    expect too_many.ok to be no
+    expect too_many.error to be "too_many_entries"
+    expect too_many.entries to be []
+
+    set wide_blob to []
+    set w to 0
+    while w < 4100
+        append("wide_blob", w)
+        set w to w + 1
+    end
+    set budget_fail to L.rank_languages_status([{tag: "en", q: 500, specificity: 1, order: 0, blob: wide_blob}, {tag: "fr", q: 500, specificity: 1, order: 1}])
+    expect budget_fail.ok to be no
+    expect budget_fail.status to be "error"
+    expect budget_fail.error to be "copy_failed"
+    expect budget_fail.truncated to be no
+    expect budget_fail.entries to be []
+    // Legacy wrapper remains fail-closed and drops the whole ranking.
+    expect L.rank_languages([{tag: "en", q: 500, specificity: 1, order: 0, blob: wide_blob}, {tag: "fr", q: 500, specificity: 1, order: 1}]) to be []
+end
+
+test "distinct huge-field and nested-wide records fail fast with capped key metadata"
+    import web_accept_language as L
+    set names to []
+    set i to 0
+    while i < 1500
+        append("names", "z" + to_text(i))
+        set i to i + 1
+    end
+    set wide_records to []
+    set j to 0
+    while j < 12
+        set values to []
+        set k to 0
+        while k < 1500
+            append("values", j * 2000 + k)
+            set k to k + 1
+        end
+        set wide_records to push(wide_records, collections.namedtuple(names, values))
+        set j to j + 1
+    end
+    // The first oversized record ends the call: no per-record rejection memo
+    // and no repeated key-list scan across the other distinct wide records.
+    set copied to L._copy_value_budget(wide_records, 1000000000)
+    expect copied.ok to be no
+    expect copied.key_scans to be 1
+    expect copied.key_fields <= 4352 to be yes
+    expect copied.used <= 4096 to be yes
+
+    set entries to []
+    set n to 0
+    while n < length(wide_records)
+        set entries to push(entries, {tag: "en", q: 500, specificity: 1, order: n, payload: wide_records[n]})
+        set n to n + 1
+    end
+    expect L.rank_languages(entries) to be []
+    set status to L.rank_languages_status(entries)
+    expect status.ok to be no
+    expect status.truncated to be no
+
+    // Nested tree with multiple distinct wide records also stops on the first.
+    set tree to [wide_records[1], wide_records[2], [wide_records[3], wide_records[4]]]
+    set tree_copy to L._copy_value_budget(tree, 1000000000)
+    expect tree_copy.ok to be no
+    expect tree_copy.key_scans to be 1
+    expect tree_copy.key_fields <= 4352 to be yes
+
+    // A fresh call after a failure starts with fresh call-local counters and
+    // does not retain the rejected caller record.
+    set ok_entry to {tag: "ok", q: 700, specificity: 1, order: 0}
+    set after to L._copy_record_budget(ok_entry, 4096)
+    expect after.ok to be yes
+    expect after.key_scans to be 1
+    expect after.key_fields to be 4
+    set second_wide to L._copy_record_budget(wide_records[5], 4096)
+    expect second_wide.ok to be no
+    expect second_wide.key_scans to be 1
+    expect second_wide.key_fields <= 4352 to be yes
+    set ranked_after to L.rank_languages([ok_entry])
+    expect length(ranked_after) to be 1
+    expect ranked_after[0].tag to be "ok"
+end
+
+test "best_match_status distinguishes exhaustion from legitimate no-match"
+    import web_accept_language as L
+    set matched to L.best_match_status("en-US, fr;q=0.5", ["fr", "en-US"])
+    expect matched.status to be "matched"
+    expect matched.tag to be "en-US"
+    expect matched.exhausted to be no
+    expect matched.work > 0 to be yes
+    expect L.best_match("en-US, fr;q=0.5", ["fr", "en-US"]) to be "en-US"
+
+    set none to L.best_match_status("fr", ["de", "es"])
+    expect none.status to be "no_match"
+    expect none.tag to be ""
+    expect none.exhausted to be no
+    expect L.best_match_status("fr", ["frr"]).status to be "no_match"
+    expect L.best_match_status("fr", ["frr"]).work > 0 to be yes
+
+    set zero to L.best_match_status("*;q=0", ["en"])
+    expect zero.status to be "no_match"
+    expect zero.exhausted to be no
+
+    set invalid to L.best_match_status("en", ["en", "fr"])
+    expect invalid.status to be "matched"
+    set over to L.best_match_status("en", "en")
+    expect over.status to be "invalid_input"
+    expect over.tag to be ""
+    expect L.best_match_status("en", nothing).status to be "invalid_input"
+
+    // Validate budget seam helpers directly.
+    expect L._match_work_budget(0) to be 0
+    expect L._match_work_budget(1000000000) to be 4194304
+    expect L._match_work_budget(-1) to be -1
+    expect L._match_work_budget(1.5) to be -1
+    expect L._match_work_budget("10") to be -1
+    expect L._match_work_budget(nothing) to be -1
+
+    // A budget below the first compatible comparison reports exhaustion
+    // explicitly, never as an indistinguishable no-match.
+    set exhausted to L._best_match_status_budget("en", ["en"], 1)
+    expect exhausted.status to be "exhausted"
+    expect exhausted.exhausted to be yes
+    expect exhausted.tag to be ""
+    expect exhausted.work > 1 to be yes
+    set enough to L._best_match_status_budget("en", ["en"], 1000)
+    expect enough.status to be "matched"
+    expect enough.tag to be "en"
+    expect enough.exhausted to be no
+    // Defensive budget errors are rejected as invalid input rather than
+    // silently turning into a match or fallback.
+    expect L._best_match_status_budget("en", ["en"], -1).status to be "invalid_input"
+    expect L._best_match_status_budget("en", ["en"], "big").status to be "invalid_input"
+end
+
+test "repeated interleaved ranking and matching calls retain no module state"
+    import web_accept_language as L
+    set shared to {tag: "en", q: 500, specificity: 1, order: 0, notes: ["a"]}
+    set first to L.rank_languages([shared])
+    expect length(first) to be 1
+    set first_copy to first[0]
+    set first_copy.notes to ["mutated"]
+    expect shared.notes[0] to be "a"
+
+    expect L.best_match("en", ["en", "fr"]) to be "en"
+    expect L.best_match_status("de", ["en", "fr"]).status to be "no_match"
+    set second to L.rank_languages([shared])
+    expect length(second) to be 1
+    expect second[0].notes[0] to be "a"
+    expect second[0].tag to be "en"
+    expect L.best_match("fr", ["en", "fr"]) to be "fr"
+    expect L.rank_languages([]) to be []
+    expect L.rank_languages_status([]).status to be "ok"
+    expect length(L.rank_languages_status([]).entries) to be 0
+end
+
+test "nested wide lists reserve copy budget at enqueue time and fail closed"
+    import web_accept_language as L
+    set row to []
+    set r to 0
+    while r < 400
+        append("row", r)
+        set r to r + 1
+    end
+    set nested to []
+    set n to 0
+    while n < 20
+        set nested to push(nested, row)
+        set n to n + 1
+    end
+    // Nested expansion would previously enqueue thousands of pending clone
+    // tasks while advancing nodes by only a few levels.
+    set nested_entry to {tag: "en", q: 500, specificity: 1, order: 0, payload: nested}
+    set nested_copy to L._copy_record_budget(nested_entry, 4096)
+    expect nested_copy.ok to be no
+    expect nested_copy.used <= 4096 to be yes
+    set status to L.rank_languages_status([nested_entry, {tag: "fr", q: 500, specificity: 1, order: 1}])
+    expect status.ok to be no
+    expect status.status to be "error"
+    expect status.error to be "copy_failed"
+    expect status.truncated to be no
+    expect status.entries to be []
+    expect L.rank_languages([nested_entry]) to be []
+    // A nested wide list just under the node cap still copies cleanly.
+    set small_row to []
+    set sr to 0
+    while sr < 10
+        append("small_row", sr)
+        set sr to sr + 1
+    end
+    set small_nested to [small_row, small_row, small_row]
+    set small_entry to {tag: "ok", q: 500, specificity: 1, order: 0, payload: small_nested}
+    set small_status to L.rank_languages_status([small_entry])
+    expect small_status.ok to be yes
+    expect length(small_status.entries) to be 1
+    expect small_status.entries[0].payload[2][9] to be 9
+end
+
+test "partial tag-only records materialize sanitized defaults fail-closed"
+    import web_accept_language as L
+    set tag_only to {tag: "en"}
+    set status to L.rank_languages_status([tag_only])
+    expect status.ok to be yes
+    expect status.status to be "ok"
+    expect status.truncated to be no
+    expect length(status.entries) to be 1
+    expect status.entries[0].tag to be "en"
+    expect status.entries[0].q to be 0
+    expect status.entries[0].specificity to be 0
+    expect status.entries[0].order to be 1000
+    expect tag_only.q is nothing to be yes
+    expect L.rank_languages([tag_only])[0].tag to be "en"
+
+    // A caller record missing only some numeric fields still ranks with the
+    // documented fallbacks, and missing tag entries are skipped not errored.
+    set partial to [{tag: "EN-us", q: 900}, {tag: "fr"}, {q: 1000}]
+    set ranked to L.rank_languages(partial)
+    expect length(ranked) to be 2
+    expect ranked[0].tag to be "en-us"
+    expect ranked[0].q to be 900
+    expect ranked[0].specificity to be 0
+    expect ranked[0].order to be 1000
+    expect ranked[1].tag to be "fr"
+    expect ranked[1].q to be 0
+    expect partial[0].specificity is nothing to be yes
+end
