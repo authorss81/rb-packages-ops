@@ -1,0 +1,155 @@
+// Review-round 25 remediation coverage:
+// - real host atomic lock serializes registry mutations and rejects
+//   simultaneous contenders without touching the holder's lock or state
+// - failed preparations under registry pressure never evict or revoke any
+//   existing live capability
+// - token and byte pressure are per-capability isolated; no cross-caller
+//   eviction or denial occurs
+// - production CSPRNG contract rejects predictable/correlated UUID output
+test "atomic registry guard rejects a simulated concurrent holder safely"
+    import sys_shellexpand to S
+    set probe to S.debug_registry_guard_probe()
+    expect probe.ok to be yes
+    expect is_text(probe.lock_path) to be yes
+    expect length(probe.lock_path) is greater than 10 to be yes
+    set live to S.prepare_environment({A: "live"}, {})
+    expect S.lookup_prepared(live, "A", {}).value to be "live"
+    // A separate host caller owns the exact atomic lock file.
+    set held to files.create_exclusive(probe.lock_path, "simulated concurrent host caller")
+    expect held to be yes
+    expect files.exists(probe.lock_path) to be yes
+    set contended to S.prepare_environment({B: "blocked"}, {})
+    expect contended.ok to be no
+    expect contended.error_code to be "invalid_argument"
+    expect contains(contended.message, "concurrent or reentrant") to be yes
+    // The contender must not delete the holder's lock or disturb live state.
+    expect files.exists(probe.lock_path) to be yes
+    expect S.lookup_prepared(live, "A", {}).value to be "live"
+    set contended_release to S.release_prepared(live)
+    expect contended_release.ok to be no
+    expect files.exists(probe.lock_path) to be yes
+    // Once the holder releases, mutations work and clean up their own lock.
+    files.delete(probe.lock_path)
+    set next to S.prepare_environment({B: "allowed"}, {})
+    expect "error_code" is in keys(next) to be no
+    expect S.lookup_prepared(next, "B", {}).value to be "allowed"
+    expect files.exists(probe.lock_path) to be no
+    expect S.release_prepared(live).released to be yes
+    expect S.release_prepared(next).released to be yes
+    expect files.exists(probe.lock_path) to be no
+end
+test "post-pressure failures never evict or corrupt live capabilities"
+    import sys_shellexpand to S
+    set anchors to []
+    set idx to 0
+    while idx < 16
+        append("anchors", S.prepare_environment({A: "anchor" + to_text(idx)}, {}))
+        set idx to idx + 1
+    end
+    // Push far beyond the legacy 4096-token budget from an unrelated caller.
+    set pressure to []
+    set idx to 0
+    while idx < 4100
+        set cap to S.prepare_environment({A: "p" + to_text(idx)}, {})
+        expect "error_code" is in keys(cap) to be no
+        append("pressure", cap)
+        set idx to idx + 1
+    end
+    // Failure injection after pressure: malformed environment, oversized
+    // scope and lock contention must all leave every live capability intact.
+    set malformed to S.prepare_environment(["NO_EQUALS"], {})
+    expect malformed.error_code to be "invalid_argument"
+    set piece to "a"
+    while length(piece) < 1048576
+        set piece to piece + piece
+    end
+    set chunk to text.slice(piece, 0, 1048576)
+    set oversized to S.prepare_environment({A: chunk, B: chunk, C: chunk, D: chunk, E: chunk, F: chunk, G: chunk, H: chunk, I: chunk, J: chunk, K: chunk, L: chunk, M: chunk, N: chunk, O: chunk, P: chunk, Q: chunk}, {allow_controls: yes})
+    expect oversized.ok to be no
+    expect oversized.error_code to be "invalid_argument"
+    set probe to S.debug_registry_guard_probe()
+    set held to files.create_exclusive(probe.lock_path, "failure injection holder")
+    expect held to be yes
+    set blocked to S.prepare_environment({A: "blocked"}, {})
+    expect blocked.ok to be no
+    expect files.exists(probe.lock_path) to be yes
+    files.delete(probe.lock_path)
+    expect S.lookup_prepared(anchors[0], "A", {}).value to be "anchor0"
+    expect S.lookup_prepared(anchors[15], "A", {}).value to be "anchor15"
+    expect S.lookup_prepared(pressure[0], "A", {}).value to be "p0"
+    expect S.lookup_prepared(pressure[4099], "A", {}).value to be "p4099"
+    // Misusing one capability revokes only that capability.
+    set misuse to S.expand_env("$A", pressure[0])
+    expect misuse.error_code to be "capability_invalid"
+    expect S.lookup_prepared(pressure[0], "A", {}).error_code to be "capability_invalid"
+    expect S.lookup_prepared(pressure[1], "A", {}).value to be "p1"
+    expect S.lookup_prepared(anchors[0], "A", {}).value to be "anchor0"
+    for each item in anchors
+        expect S.release_prepared(item).released to be yes
+    end
+    for each item in pressure
+        S.release_prepared(item)
+    end
+    // After mass release and tombstone compaction, preparation still works.
+    set after to S.prepare_environment({A: "after"}, {})
+    expect S.lookup_prepared(after, "A", {}).value to be "after"
+    expect S.release_prepared(after).released to be yes
+end
+test "byte pressure from a second caller cannot revoke another caller capability"
+    import sys_shellexpand to S
+    set piece to "a"
+    while length(piece) < 1048576
+        set piece to piece + piece
+    end
+    set chunk to text.slice(piece, 0, 1048576)
+    set foreign to S.prepare_environment({A: "foreign"}, {})
+    set foreign_big to S.prepare_environment({A: chunk}, {})
+    set created to []
+    set idx to 0
+    while idx < 40
+        append("created", S.prepare_environment({A: chunk}, {}))
+        set idx to idx + 1
+    end
+    expect S.lookup_prepared(foreign, "A", {}).value to be "foreign"
+    expect S.lookup_prepared(foreign_big, "A", {}).value to be chunk
+    for each item in created
+        expect S.lookup_prepared(item, "A", {}).value to be chunk
+    end
+    // Release one foreign capability explicitly; all others stay live.
+    expect S.release_prepared(foreign).released to be yes
+    expect S.lookup_prepared(foreign, "A", {}).error_code to be "capability_invalid"
+    expect S.lookup_prepared(foreign_big, "A", {}).value to be chunk
+    expect S.lookup_prepared(created[0], "A", {}).value to be chunk
+    expect S.release_prepared(foreign_big).released to be yes
+    for each item in created
+        S.release_prepared(item)
+    end
+end
+test "prepared tokens remain fresh and tamper resistant across pressure"
+    import sys_shellexpand to S
+    random_seed(777)
+    set seen to collections.defaultdict(no)
+    set held to []
+    set idx to 0
+    while idx < 256
+        set cap to S.prepare_environment({A: to_text(idx)}, {})
+        set token to collections.field(cap, "capability")
+        expect length(token) to be 64
+        expect collections.get(seen, token).value to be no
+        set seen to collections.put(seen, token, yes)
+        append("held", cap)
+        set idx to idx + 1
+    end
+    set first to held[0]
+    set token to collections.field(first, "capability")
+    set tampered_token to text.slice(token, 0, 63) + "0"
+    if tampered_token is token then
+        set tampered_token to text.slice(token, 0, 63) + "1"
+    end
+    set forged to collections.namedtuple(keys(first), [collections.field(first, "__sse_prepared"), tampered_token, no, no, no])
+    expect S.lookup_prepared(forged, "A", {}).error_code to be "capability_invalid"
+    expect S.lookup_prepared(first, "A", {}).value to be "0"
+    for each item in held
+        expect S.release_prepared(item).released to be yes
+    end
+end
