@@ -1,0 +1,236 @@
+// Slice 33 review fixes for web_cookie_parse.
+//
+// Covers NUL-padded edge values/labels/attributes, single-scan list lookup
+// budget parity, and structured lookup value trimming parity with parser.
+
+test "slice33 NUL-padded header, value, and attribute edges fail closed"
+    import web_cookie_parse to W
+    expect keys(W.parse_cookie_header("a=\u0000v")) to be []
+    expect keys(W.parse_cookie_header("a=v\u0000")) to be []
+    expect keys(W.parse_cookie_header("Cookie: a=\u0000v")) to be []
+    expect keys(W.parse_cookie_header("\u0000Cookie: a=1")) to be []
+    expect keys(W.parse_cookie_header("Cookie\u0000: a=1")) to be []
+    // A NUL-padded attribute name or value must not normalize into Path=/.
+    set parsed to W.parse_cookie_header("Cookie: a=1;\u0000Path=/ok")
+    expect keys(parsed) to be ["a"]
+    expect W.parse_cookie_header("Cookie: a=1; Path=\u0000/ok").path is nothing to be yes
+    expect W.parse_set_cookie("a=\u0000v").name is "" to be yes
+    expect W.parse_set_cookie("a=1; Path=\u0000/ok").path is nothing to be yes
+    expect W.parse_set_cookie("a=1; \u0000Path=/ok").path is nothing to be yes
+    // Structured attribute/option forms reject NUL-padded values too.
+    expect W.parse_set_cookie({name: "a", value: "b", path: "\u0000/ok"}).path is nothing to be yes
+    expect W.serialize_cookie("a", "b", {attributes: [{name: "\u0000Path", value: "/ok"}]}) to be "a=b"
+end
+
+test "slice33 get_cookie_value list parse does not double-charge node budget"
+    import web_cookie_parse to W
+    set source to []
+    set index to 0
+    while index < 3000
+        set source to push(source, {name: "a", value: "b"})
+        set index to index + 1
+    end
+    // 3000 records * 3 nodes = 9000 nodes, between max_raw_nodes/2 and the
+    // 16384 cap. A single scan succeeds; the old double scan overflowed.
+    set parsed to W.parse_cookie_header(source)
+    expect parsed.a to be "b"
+    expect W.get_cookie_value(source, "a") to be "b"
+end
+
+test "slice33 structured lookup trims values like parse_cookie_header"
+    import web_cookie_parse to W
+    set record to {sid: "  1  "}
+    expect W.parse_cookie_header(record).sid to be "1"
+    expect W.get_cookie_value(record, "sid") to be "1"
+    set nested to {cookies: {sid: " 2 "}}
+    expect W.parse_cookie_header(nested.cookies).sid to be "2"
+    expect W.get_cookie_value(nested, "sid") to be "2"
+    set pair_records to {pairs: [{name: "sid", value: " 3 "}]}
+    expect W.get_cookie_value(pair_records, "sid") to be "3"
+    set pair_lists to {pairs: [["sid", " 4 "]]}
+    expect W.get_cookie_value(pair_lists, "sid") to be "4"
+    set list_pair_records to [{name: "sid", value: " 5 "}]
+    expect W.get_cookie_value(list_pair_records, "sid") to be "5"
+    set padded_name to collections.namedtuple(["sid", " sid "], [" 6 ", " 7 "])
+    expect W.parse_cookie_header(padded_name).sid to be "7"
+    expect W.get_cookie_value(padded_name, "sid") to be "7"
+    // Values whose trimming would expose a forbidden byte still fail closed.
+    expect W.get_cookie_value({sid: " \u0000 "}, "sid") is nothing to be yes
+    expect W.get_cookie_value({pairs: [["sid", "\u0000 5 \u0000"]]}, "sid") is nothing to be yes
+end
+
+test "slice33 oversized semicolon headers are rejected before segment scans"
+    import web_cookie_parse to W
+    set unit to ""
+    set unit_index to 0
+    while unit_index < 1024
+        set unit to unit + ";"
+        set unit_index to unit_index + 1
+    end
+    set huge to ""
+    set repeats to 0
+    while repeats < 64
+        set huge to huge + unit
+        set repeats to repeats + 1
+    end
+    expect length(huge) to be 65536
+    expect length(keys(W.parse_cookie_header(huge))) to be 0
+    expect W.parse_set_cookie(huge).name to be ""
+    expect length(keys(W.cookie_attributes(huge))) to be 0
+    // A labeled Set-Cookie or Cookie header reaching the single-header
+    // scanner with a 65k segment tail is rejected the same way.
+    set labeled_cookie to "Cookie: " + text.slice(huge, 0, 5000)
+    expect length(keys(W.parse_cookie_header(labeled_cookie))) to be 0
+    set labeled_set_cookie to "Set-Cookie: " + text.slice(huge, 0, 5000)
+    expect length(keys(W.parse_cookie_header(labeled_set_cookie))) to be 0
+    expect W.parse_set_cookie(labeled_set_cookie).name to be ""
+    expect length(keys(W.cookie_attributes(labeled_set_cookie))) to be 0
+end
+
+test "slice33 structured values reject non-ASCII and commas consistently"
+    import web_cookie_parse to W
+    expect length(keys(W.parse_cookie_header({sid: "café"}))) to be 0
+    expect W.get_cookie_value({sid: "café"}, "sid") is nothing to be yes
+    expect W.get_cookie_value({cookies: {sid: "café"}}, "sid") is nothing to be yes
+    expect W.get_cookie_value({pairs: [{name: "sid", value: "café"}]}, "sid") is nothing to be yes
+    expect W.get_cookie_value({pairs: [["sid", "café"]]}, "sid") is nothing to be yes
+    expect W.get_cookie_value([{name: "sid", value: "café"}], "sid") is nothing to be yes
+    expect W.get_cookie_value([["sid", "café"]], "sid") is nothing to be yes
+    expect W.parse_set_cookie({name: "sid", value: "café"}).name to be ""
+    expect length(keys(W.parse_cookie_header({sid: "a,b"}))) to be 0
+    expect W.get_cookie_value({sid: "a,b"}, "sid") is nothing to be yes
+    expect W.get_cookie_value({pairs: [["sid", "a,b"]]}, "sid") is nothing to be yes
+    expect W.get_cookie_value({sid: " ascii "}, "sid") to be "ascii"
+end
+
+test "slice33 noncanonical reserved Attributes containers are canonicalized"
+    import web_cookie_parse to W
+    set upper to W.parse_set_cookie({name: "a", value: "b", Attributes: {secure: yes}})
+    expect upper.name to be "a"
+    expect upper.secure to be yes
+    expect W.parse_set_cookie({name: "a", value: "b", ATTRIBUTES: {secure: yes}}).secure to be yes
+    expect W.parse_set_cookie({name: "a", value: "b", attributes: {secure: yes}}).secure to be yes
+    expect W.cookie_attributes({Attributes: {path: "/"}}).path to be "/"
+    expect W.cookie_attributes({ATTRIBUTES: {path: "/"}}).path to be "/"
+    expect W.cookie_attributes({attributes: {path: "/"}}).path to be "/"
+    // Nested reserved containers inside an attributes record still fail closed.
+    expect W.parse_set_cookie({name: "a", value: "b", attributes: {Attributes: {path: "/"}}}).name to be ""
+end
+
+test "slice33 get_cookie_value pair-list fallback shares node budget"
+    import web_cookie_parse to W
+    set source to []
+    set index to 0
+    while index < 3000
+        set source to push(source, {name: "filler", value: "x"})
+        set index to index + 1
+    end
+    set source to push(source, ["target", "ok"])
+    expect W.get_cookie_value(source, "target") to be "ok"
+    set pairs_source to {pairs: source}
+    expect W.get_cookie_value(pairs_source, "target") to be "ok"
+end
+
+test "slice33 get_cookie_value rejects malformed trimmed record keys like parse_cookie_header"
+    import web_cookie_parse to W
+    set bad_keys to ["sid" + bytes.text([13]), "sid" + bytes.text([10]), "sid" + bytes.text([11]), "sid" + bytes.text([12]), "sid" + bytes.text([194, 133]), "sid" + bytes.text([226, 128, 168]), "sid" + bytes.text([226, 128, 169]), "sid" + bytes.text([194, 160]), "sid" + text.pad("", 1024, " ")]
+    for each bad_key in bad_keys
+        set record to collections.namedtuple([bad_key], ["1"])
+        expect length(keys(W.parse_cookie_header(record))) to be 0
+        expect W.get_cookie_value(record, "sid") is nothing to be yes
+        expect W.get_cookie_value({cookies: record}, "sid") is nothing to be yes
+    end
+    // Ordinary ASCII space padding remains readable and normalises to the key.
+    set spaced to collections.namedtuple(["sid "], ["1"])
+    expect W.get_cookie_value(spaced, "sid") to be "1"
+end
+
+test "slice33 structured scalar lookups canonicalize numbers and booleans to trimmed text"
+    import web_cookie_parse to W
+    expect W.parse_cookie_header({sid: 1}).sid to be "1"
+    expect W.get_cookie_value({sid: 1}, "sid") to be "1"
+    expect W.get_cookie_value({sid: 0}, "sid") to be "0"
+    expect W.get_cookie_value({sid: yes}, "sid") to be "yes"
+    expect W.get_cookie_value({sid: no}, "sid") to be "no"
+    expect W.parse_cookie_header({sid: yes}).sid to be "yes"
+    expect W.get_cookie_value({cookies: {sid: 1}}, "sid") to be "1"
+    expect W.get_cookie_value({pairs: [["sid", 1]]}, "sid") to be "1"
+    expect W.get_cookie_value({pairs: [{name: "sid", value: yes}]}, "sid") to be "yes"
+    expect W.get_cookie_value([{name: "sid", value: no}], "sid") to be "no"
+    expect W.get_cookie_value([["sid", 2]], "sid") to be "2"
+    expect W.get_cookie_value({sid: nothing}, "sid") is nothing to be yes
+    expect W.get_cookie_value({pairs: [["sid", nothing]]}, "sid") is nothing to be yes
+    expect W.get_cookie_value({pairs: [{name: "sid", value: nothing}]}, "sid") is nothing to be yes
+end
+
+test "slice33 malformed reserved Attributes container keys fail closed"
+    import web_cookie_parse to W
+    set bad_keys to ["Attributes ", "Attributes\t", "Attributes" + bytes.text([13]), "Attributes" + bytes.text([10]), "Attributes" + bytes.text([11]), "Attributes" + bytes.text([12]), "Attributes" + bytes.text([194, 160])]
+    for each bad_key in bad_keys
+        set nested_record to collections.namedtuple([bad_key], [{path: "/evil", secure: yes}])
+        set parsed_record to W.parse_set_cookie(nested_record)
+        expect parsed_record.name to be ""
+        expect parsed_record.secure to be no
+        expect length(keys(parsed_record.attributes)) to be 0
+        expect length(keys(W.cookie_attributes(nested_record))) to be 0
+        set nested_list to collections.namedtuple([bad_key], [[["Path", "/evil"], ["Secure", yes]]])
+        set parsed_list to W.parse_set_cookie(nested_list)
+        expect parsed_list.name to be ""
+        expect parsed_list.secure to be no
+        expect length(keys(parsed_list.attributes)) to be 0
+        expect length(keys(W.cookie_attributes(nested_list))) to be 0
+    end
+    set mixed to collections.namedtuple(["name", "value", "Attributes\r"], ["a", "b", {path: "/evil", secure: yes}])
+    set mixed_parsed to W.parse_set_cookie(mixed)
+    expect mixed_parsed.name to be "a"
+    expect mixed_parsed.value to be "b"
+    expect mixed_parsed.secure to be no
+    expect length(keys(mixed_parsed.attributes)) to be 0
+end
+
+test "slice33 labeled attribute-only Set-Cookie text fails closed while cookie_attributes stays separate"
+    import web_cookie_parse to W
+    set headers to ["Set-Cookie: Secure", "Set-Cookie: Secure; Path=/", "Set-Cookie: HttpOnly; SameSite=None", "Set-Cookie: Path; Secure", "Set-Cookie: =abc; Secure", "Set-Cookie: ; Secure"]
+    for each header in headers
+        set parsed to W.parse_set_cookie(header)
+        expect parsed.name to be ""
+        expect parsed.value to be ""
+        expect parsed.path is nothing to be yes
+        expect parsed.secure to be no
+        expect length(keys(parsed.attributes)) to be 0
+    end
+    set flag_attrs to W.cookie_attributes("Set-Cookie: Secure")
+    expect flag_attrs.secure to be yes
+    expect length(keys(flag_attrs)) to be 1
+    set labeled_attrs to W.cookie_attributes("Set-Cookie: Secure; Path=/")
+    expect labeled_attrs.secure to be yes
+    expect labeled_attrs.path to be "/"
+    expect length(keys(labeled_attrs)) to be 2
+    // A labeled cookie-name/value pair using an attribute word remains a cookie pair.
+    set pair to W.parse_set_cookie("Set-Cookie: Path=/p; Secure")
+    expect pair.name to be "Path"
+    expect pair.value to be "/p"
+    expect pair.path is nothing to be yes
+    expect pair.secure to be yes
+end
+
+test "slice33 parse_set_cookie record list charges each record once against node budget"
+    import web_cookie_parse to W
+    set source to []
+    set index to 0
+    while index < 3000
+        set source to push(source, {name: "a", value: "b", attributes: {path: "/"}})
+        set index to index + 1
+    end
+    // Each record has 5 reachable raw nodes, so 3000 records need 15000 nodes,
+    // below the 16384 cap. Charging the already-counted attributes container a
+    // second time during per-record validation would overflow and fail closed.
+    set parsed to W.parse_set_cookie(source)
+    expect length(parsed) to be 3000
+    expect parsed[0].name to be "a"
+    expect parsed[0].value to be "b"
+    expect parsed[0].path to be "/"
+    expect parsed[2999].name to be "a"
+    expect parsed[2999].value to be "b"
+    expect parsed[2999].path to be "/"
+end

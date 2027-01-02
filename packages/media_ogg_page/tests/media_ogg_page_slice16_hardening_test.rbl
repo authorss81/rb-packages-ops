@@ -1,0 +1,772 @@
+// Slice-16 review hardening: stream seal process-identity lifecycle.
+// Covers constant-cost incremental sealing, pending cursors bound to their
+// originating state lineage, behavioral PID/identity cache invalidation,
+// fail-closed identity and CSPRNG faults, and field-by-field state/pending
+// provenance-seal tamper rejection.
+
+test "incremental stream seals cover every accepted state and replay deterministically"
+    import media_ogg_page to P
+    set pages to []
+    set count to 192
+    set index to 0
+    while index < count
+        append("pages", P.build_page({body: [], segments: [], serial: 41, sequence: index, bos: index is 0, eos: index is count - 1}))
+        set index to index + 1
+    end
+    set state to P.stream_state_init()
+    set pending to nothing
+    set seals to []
+    set index to 0
+    while index < count
+        set stepped to P.stream_state_step(state, pages[index], pending, nothing)
+        expect stepped.ok to be yes
+        expect length(stepped.state.seal) to be 64
+        if index > 0 then
+            // Every accepted page advances the sealed sequence counter and
+            // page count, so a constant or stale seal would fail here.
+            expect stepped.state.seal is not state.seal to be yes
+            expect stepped.state.seal is not seals[index - 1] to be yes
+        end
+        append("seals", stepped.state.seal)
+        set state to stepped.state
+        set pending to stepped.pending
+        set index to index + 1
+    end
+    // All 192 state seals must be distinct; a constant seal would pass the
+    // old length-only test but fails this pairwise check.
+    set left to 0
+    while left < length(seals)
+        set right to left + 1
+        while right < length(seals)
+            expect seals[left] is not seals[right] to be yes
+            set right to right + 1
+        end
+        set left to left + 1
+    end
+    expect length(state.serials) to be 1
+    expect length(state.last.entries) to be 1
+    expect P.stream_state_finish(state, pending) to be yes
+
+    // Replaying the exact same page sequence from a fresh init under the same
+    // process identity must reproduce the same final authenticated seal.
+    set replay_state to P.stream_state_init()
+    set replay_pending to nothing
+    set index to 0
+    while index < count
+        set replay_step to P.stream_state_step(replay_state, pages[index], replay_pending, nothing)
+        expect replay_step.ok to be yes
+        set replay_state to replay_step.state
+        set replay_pending to replay_step.pending
+        set index to index + 1
+    end
+    expect replay_state.seal is state.seal to be yes
+    expect P.stream_state_finish(replay_state, replay_pending) to be yes
+end
+
+test "pending seals are bound to the exact state that produced them"
+    import media_ogg_page to P
+    set a0 to P.build_page({body: [1], segments: [1], serial: 51, sequence: 0, bos: yes})
+    set a1 to P.build_page({body: [2], segments: [1], serial: 51, sequence: 1, eos: yes})
+    set b0 to P.build_page({body: [3], segments: [1], serial: 52, sequence: 0, bos: yes})
+    set sa to P.stream_state_step(P.stream_state_init(), a0, nothing)
+    expect sa.ok to be yes
+    expect length(sa.state.seal) to be 64
+    set sb to P.stream_state_step(P.stream_state_init(), b0, nothing)
+    expect sb.ok to be yes
+    expect sb.state.seal is sa.state.seal to be no
+    set prefix to []
+    set i to 0
+    while i < 12
+        append("prefix", a1[i])
+        set i to i + 1
+    end
+    set partial to P.stream_state_step(sa.state, prefix, sa.pending)
+    expect partial.ok to be yes
+    expect length(partial.pending.buf) to be 12
+    expect length(partial.pending.seal) to be 64
+    set rest to []
+    set i to 12
+    while i < length(a1)
+        append("rest", a1[i])
+        set i to i + 1
+    end
+    // Replaying the cursor against a state/seal from another serial lineage
+    // must fail authentication even though the bytes are well-formed.
+    set caught_foreign_state to no
+    try
+        set ignored to P.stream_state_step(sb.state, rest, partial.pending)
+    catch error of Runtime
+        set caught_foreign_state to yes
+        expect text.contains(to_text(error), "provenance seal") to be yes
+    end
+    expect caught_foreign_state to be yes
+    // Replaying the cursor with a pending seal copied from another lineage
+    // must likewise fail.
+    set foreign_pending to {buf: partial.pending.buf, need: partial.pending.need, seal: partial.pending.seal}
+    set caught_foreign_pending to no
+    try
+        set ignored to P.stream_state_step(sb.state, rest, foreign_pending)
+    catch error of Runtime
+        set caught_foreign_pending to yes
+        expect text.contains(to_text(error), "provenance seal") to be yes
+    end
+    expect caught_foreign_pending to be yes
+    // The genuine same-process continuation still authenticates.
+    set done to P.stream_state_step(partial.state, rest, partial.pending)
+    expect done.ok to be yes
+    expect P.stream_state_finish(done.state, done.pending) to be yes
+end
+
+test "no stream test seam is exported and the host identity is usable"
+    import media_ogg_page to P
+    set page to P.build_page({body: [1], segments: [1], bos: yes, sequence: 0, serial: 71})
+    set seam_caught to no
+    set seam_message to ""
+    try
+        set ignored to P.stream_state_test_seam("test-only-non-production-seams", "normal")
+    catch error of Runtime
+        set seam_caught to yes
+        set seam_message to to_text(error)
+    end
+    expect seam_caught to be yes
+    expect text.contains(seam_message, "stream_state_test_seam") to be yes
+    // The real host identity path (procfs PID plus start time required; hosts
+    // without it fail closed rather than using an inherited fallback) must
+    // still initialize and seal pages without any seam.
+    set stepped to P.stream_state_step(P.stream_state_init(), page, nothing)
+    expect stepped.ok to be yes
+    expect length(stepped.state.seal) to be 64
+    expect stepped.pending.need to be 0
+end
+
+test "process seal key is reused across interleaved stream initializations"
+    import media_ogg_page to P
+    set page_a to P.build_page({body: [1, 2], segments: [2], bos: yes, sequence: 0, serial: 72, granule_position: 1})
+    set page_b to P.build_page({body: [9], segments: [1], bos: yes, sequence: 0, serial: 73, granule_position: 1})
+    set a1 to P.stream_state_step(P.stream_state_init(), page_a, nothing)
+    set b1 to P.stream_state_step(P.stream_state_init(), page_b, nothing)
+    set a2 to P.stream_state_step(P.stream_state_init(), page_a, nothing)
+    set b2 to P.stream_state_step(P.stream_state_init(), page_b, nothing)
+    expect a1.ok to be yes
+    expect b1.ok to be yes
+    expect a2.ok to be yes
+    expect b2.ok to be yes
+    // Identical inputs under the same process key must produce identical tags;
+    // regenerating or partially replacing the key between calls would drift.
+    expect a1.state.seal is a2.state.seal to be yes
+    expect b1.state.seal is b2.state.seal to be yes
+    expect a1.state.seal is b1.state.seal to be no
+    // Continue both interleaved lineages successfully after repeated init.
+    set next_a to P.build_page({body: [3], segments: [1], eos: yes, sequence: 1, serial: 72, granule_position: 2})
+    set next_b to P.build_page({body: [10], segments: [1], eos: yes, sequence: 1, serial: 73, granule_position: 2})
+    set a3 to P.stream_state_step(a1.state, next_a, nothing)
+    set b3 to P.stream_state_step(b1.state, next_b, nothing)
+    expect a3.ok to be yes
+    expect b3.ok to be yes
+    expect P.stream_state_finish(a3.state, a3.pending) to be yes
+    expect P.stream_state_finish(b3.state, b3.pending) to be yes
+end
+
+test "failed validation leaves the initialized process seal key intact"
+    import media_ogg_page to P
+    set page1 to P.build_page({body: [1, 2], segments: [2], bos: yes, sequence: 0, serial: 74, granule_position: 1})
+    set page2 to P.build_page({body: [3], segments: [1], eos: yes, sequence: 1, serial: 74, granule_position: 2})
+    set r1 to P.stream_state_step(P.stream_state_init(), page1, nothing)
+    expect r1.ok to be yes
+    set tampered to {serials: r1.state.serials, last: r1.state.last, seal: text.slice(r1.state.seal, 0, 63)}
+    set caught to no
+    try
+        set ignored to P.stream_state_step(tampered, page2, nothing)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+    // A failed authentication attempt must not clear or reseed the process
+    // key: a fresh identical initialization still yields the same seal and
+    // the original state lineage continues to authenticate.
+    set r2 to P.stream_state_step(P.stream_state_init(), page1, nothing)
+    expect r2.ok to be yes
+    expect r2.state.seal is r1.state.seal to be yes
+    set r3 to P.stream_state_step(r1.state, page2, nothing)
+    expect r3.ok to be yes
+    expect P.stream_state_finish(r3.state, r3.pending) to be yes
+end
+
+test "CRC cache initialization is stable under repeated and nested use"
+    import media_ogg_page to P
+    set page1 to P.build_page({body: [1, 2, 3], segments: [3], bos: yes, sequence: 0, serial: 75})
+    set page2 to P.build_page({body: [4, 5], segments: [2], eos: yes, sequence: 1, serial: 75})
+    set expected1 to P.compute_crc32(page1, yes)
+    set expected2 to P.compute_crc32(page2, yes)
+    set index to 0
+    while index < 40
+        expect P.compute_crc32(page1, yes) to be expected1
+        expect P.compute_crc32(page2, yes) to be expected2
+        expect P.validate_crc(page1) to be yes
+        expect P.validate_crc(page2) to be yes
+        set index to index + 1
+    end
+    // Building a page and validating an existing page interleave both CRC
+    // table readers; all results must come from one complete immutable cache.
+    set built to P.build_page({body: [6, 7], segments: [2], bos: yes, eos: yes, sequence: 0, serial: 76})
+    expect P.validate_crc(built) to be yes
+    expect P.validate_stream([page1, page2]) to be yes
+end
+
+test "state provenance seal rejects field-by-field tampering"
+    import media_ogg_page to P
+    set page to P.build_page({body: [1, 2, 3], segments: [3], bos: yes, sequence: 0, serial: 77, granule_position: 42})
+    set next_page to P.build_page({body: [4], segments: [1], eos: yes, sequence: 1, serial: 77, granule_position: 43})
+    set r1 to P.stream_state_step(P.stream_state_init(), page, nothing)
+    expect r1.ok to be yes
+    expect r1.state.serials to be [77]
+    expect length(r1.state.last.entries) to be 1
+    set entry to r1.state.last.entries[0][1]
+    expect entry.next_seq to be 1
+    expect entry.open_packet to be no
+    expect entry.ended to be no
+    expect entry.last_granule to be decimal.from_text("42")
+
+    to s16_copy_entry(state, field, value)
+        set out to collections.defaultdict(nothing)
+        for each pair in state.last.entries
+            set old_entry to pair[1]
+            set new_entry to {
+                next_seq: old_entry.next_seq,
+                open_packet: old_entry.open_packet,
+                ended: old_entry.ended,
+                last_granule: old_entry.last_granule
+            }
+            if field is "next_seq" then
+                set new_entry.next_seq to value
+            else if field is "open_packet" then
+                set new_entry.open_packet to value
+            else if field is "ended" then
+                set new_entry.ended to value
+            else if field is "last_granule" then
+                set new_entry.last_granule to value
+            end
+            set out to collections.put(out, pair[0], new_entry)
+        end
+        give back {serials: state.serials, last: out, seal: state.seal}
+    end
+
+    to s16_copy_serial(state, new_serial)
+        set out to collections.defaultdict(nothing)
+        for each pair in state.last.entries
+            set out to collections.put(out, new_serial, pair[1])
+        end
+        give back {serials: [new_serial], last: out, seal: state.seal}
+    end
+
+    set seal_tampers to [
+        {label: "serials and entry key", state: s16_copy_serial(r1.state, 78)},
+        {label: "next_seq", state: s16_copy_entry(r1.state, "next_seq", 2)},
+        {label: "open_packet", state: s16_copy_entry(r1.state, "open_packet", yes)},
+        {label: "ended", state: s16_copy_entry(r1.state, "ended", yes)},
+        {label: "last_granule value", state: s16_copy_entry(r1.state, "last_granule", 43)},
+        {label: "last_granule nothing", state: s16_copy_entry(r1.state, "last_granule", nothing)}
+    ]
+    for each tamper in seal_tampers
+        set caught to no
+        set message to ""
+        try
+            set ignored to P.stream_state_step(tamper.state, next_page, nothing)
+        catch error of Runtime
+            set caught to yes
+            set message to to_text(error)
+        end
+        expect caught to be yes
+        expect text.contains(message, "provenance seal") to be yes
+    end
+
+    // Malformed state fields fail closed before any seal comparison can pass.
+    set malformed_states to [
+        {label: "negative next_seq", state: s16_copy_entry(r1.state, "next_seq", -1)},
+        {label: "wide next_seq", state: s16_copy_entry(r1.state, "next_seq", 4294967296)},
+        {label: "fractional next_seq", state: s16_copy_entry(r1.state, "next_seq", 1.5)},
+        {label: "flag type", state: s16_copy_entry(r1.state, "open_packet", "no")},
+        {label: "flag number", state: s16_copy_entry(r1.state, "ended", 0)},
+        {label: "negative granule", state: s16_copy_entry(r1.state, "last_granule", -1)},
+        {label: "fractional granule", state: s16_copy_entry(r1.state, "last_granule", 1.5)},
+        {label: "wide granule", state: s16_copy_entry(r1.state, "last_granule", decimal.from_text("18446744073709551616"))},
+        {label: "missing serials", state: {last: r1.state.last, seal: r1.state.seal}},
+        {label: "missing last", state: {serials: r1.state.serials, seal: r1.state.seal}},
+        {label: "missing seal", state: {serials: r1.state.serials, last: r1.state.last}},
+        {label: "bad seal width", state: {serials: r1.state.serials, last: r1.state.last, seal: text.slice(r1.state.seal, 0, 63)}}
+    ]
+    for each malformed in malformed_states
+        set caught to no
+        set message to ""
+        try
+            set ignored to P.stream_state_step(malformed.state, next_page, nothing)
+        catch error of Runtime
+            set caught to yes
+            set message to to_text(error)
+        end
+        expect caught to be yes
+        expect text.contains(message, "media_ogg_page") to be yes
+    end
+end
+
+test "pending provenance seal rejects field-by-field cursor tampering"
+    import media_ogg_page to P
+    set body to []
+    set index to 0
+    while index < 600
+        append("body", (index * 3) % 251)
+        set index to index + 1
+    end
+    set page to P.build_page({body: body, segments: [255, 255, 90], bos: yes, eos: yes, sequence: 0, serial: 81})
+    set header_size to P.parse_page_header(page).header_size
+    set first_chunk to []
+    set index to 0
+    while index < header_size + 512
+        append("first_chunk", page[index])
+        set index to index + 1
+    end
+    set rest to []
+    while index < length(page)
+        append("rest", page[index])
+        set index to index + 1
+    end
+    set r1 to P.stream_state_step(P.stream_state_init(), first_chunk, nothing)
+    expect r1.ok to be yes
+    expect r1.pending.mode to be "body"
+    expect r1.pending.remaining to be 88
+    expect length(r1.pending.body_prefix) to be 512
+    expect r1.pending.last_segment to be 90
+    expect r1.pending.has_segments to be yes
+
+    to s16_copy_pending(base)
+        give back {
+            buf: base.buf,
+            need: base.need,
+            owned: base.owned,
+            mode: base.mode,
+            header: base.header,
+            header_crc: base.header_crc,
+            crc: base.crc,
+            body_crc: base.body_crc,
+            stored: base.stored,
+            remaining: base.remaining,
+            total: base.total,
+            serial: base.serial,
+            sequence: base.sequence,
+            granule: base.granule,
+            bos: base.bos,
+            eos: base.eos,
+            continued: base.continued,
+            packet_count: base.packet_count,
+            last_segment: base.last_segment,
+            has_segments: base.has_segments,
+            body_prefix: base.body_prefix,
+            seal: base.seal
+        }
+    end
+
+    to s16_change_pending(base, field, value)
+        set out to s16_copy_pending(base)
+        if field is "buf" then
+            set out.buf to value
+        else if field is "need" then
+            set out.need to value
+        else if field is "owned" then
+            set out.owned to value
+        else if field is "mode" then
+            set out.mode to value
+        else if field is "header" then
+            set out.header to value
+        else if field is "header_crc" then
+            set out.header_crc to value
+        else if field is "crc" then
+            set out.crc to value
+        else if field is "body_crc" then
+            set out.body_crc to value
+        else if field is "stored" then
+            set out.stored to value
+        else if field is "remaining" then
+            set out.remaining to value
+        else if field is "total" then
+            set out.total to value
+        else if field is "serial" then
+            set out.serial to value
+        else if field is "sequence" then
+            set out.sequence to value
+        else if field is "granule" then
+            set out.granule to value
+        else if field is "bos" then
+            set out.bos to value
+        else if field is "eos" then
+            set out.eos to value
+        else if field is "continued" then
+            set out.continued to value
+        else if field is "packet_count" then
+            set out.packet_count to value
+        else if field is "last_segment" then
+            set out.last_segment to value
+        else if field is "has_segments" then
+            set out.has_segments to value
+        else if field is "body_prefix" then
+            set out.body_prefix to value
+        else if field is "seal" then
+            set out.seal to value
+        end
+        give back out
+    end
+
+    set changed_prefix to []
+    set byte_index to 0
+    while byte_index < length(r1.pending.body_prefix)
+        set prefix_byte to r1.pending.body_prefix[byte_index]
+        if byte_index is 0 then
+            set prefix_byte to (prefix_byte + 1) % 256
+        end
+        append("changed_prefix", prefix_byte)
+        set byte_index to byte_index + 1
+    end
+    set changed_header to []
+    set byte_index to 0
+    while byte_index < length(r1.pending.header)
+        set header_byte to r1.pending.header[byte_index]
+        if byte_index is 0 then
+            set header_byte to (header_byte + 1) % 256
+        end
+        append("changed_header", header_byte)
+        set byte_index to byte_index + 1
+    end
+    set changed_seal_char to "0"
+    if text.slice(r1.pending.seal, 0, 1) is "0" then
+        set changed_seal_char to "1"
+    end
+    set changed_seal to changed_seal_char + text.slice(r1.pending.seal, 1, 63)
+
+    set pending_tampers to [
+        {label: "buf", pending: s16_change_pending(r1.pending, "buf", [1])},
+        {label: "need", pending: s16_change_pending(r1.pending, "need", r1.pending.total + 1)},
+        {label: "owned", pending: s16_change_pending(r1.pending, "owned", no)},
+        {label: "mode", pending: s16_change_pending(r1.pending, "mode", "header")},
+        {label: "header", pending: s16_change_pending(r1.pending, "header", changed_header)},
+        {label: "header_crc", pending: s16_change_pending(r1.pending, "header_crc", r1.pending.header_crc + 1)},
+        {label: "crc", pending: s16_change_pending(r1.pending, "crc", r1.pending.crc + 1)},
+        {label: "body_crc", pending: s16_change_pending(r1.pending, "body_crc", r1.pending.body_crc + 1)},
+        {label: "stored", pending: s16_change_pending(r1.pending, "stored", r1.pending.stored + 1)},
+        {label: "remaining", pending: s16_change_pending(r1.pending, "remaining", r1.pending.remaining - 1)},
+        {label: "total", pending: s16_change_pending(r1.pending, "total", r1.pending.total + 1)},
+        {label: "serial", pending: s16_change_pending(r1.pending, "serial", r1.pending.serial + 1)},
+        {label: "sequence", pending: s16_change_pending(r1.pending, "sequence", r1.pending.sequence + 1)},
+        {label: "granule", pending: s16_change_pending(r1.pending, "granule", "1")},
+        {label: "bos", pending: s16_change_pending(r1.pending, "bos", no)},
+        {label: "eos", pending: s16_change_pending(r1.pending, "eos", no)},
+        {label: "continued", pending: s16_change_pending(r1.pending, "continued", yes)},
+        {label: "packet_count", pending: s16_change_pending(r1.pending, "packet_count", r1.pending.packet_count + 1)},
+        {label: "last_segment", pending: s16_change_pending(r1.pending, "last_segment", 91)},
+        {label: "has_segments", pending: s16_change_pending(r1.pending, "has_segments", no)},
+        {label: "body_prefix", pending: s16_change_pending(r1.pending, "body_prefix", changed_prefix)},
+        {label: "seal", pending: s16_change_pending(r1.pending, "seal", changed_seal)}
+    ]
+    for each tamper in pending_tampers
+        set caught to no
+        set message to ""
+        try
+            set ignored to P.stream_state_step(r1.state, rest, tamper.pending)
+        catch error of Runtime
+            set caught to yes
+            set message to to_text(error)
+        end
+        expect caught to be yes
+        expect text.contains(message, "media_ogg_page") to be yes
+    end
+
+    // Fields authenticated only by the seal (owned and body_prefix bytes) must
+    // report the provenance seal check, not silently accept a valid shape.
+    set caught_owned to no
+    set owned_message to ""
+    try
+        set ignored to P.stream_state_step(r1.state, rest, s16_change_pending(r1.pending, "owned", no))
+    catch error of Runtime
+        set caught_owned to yes
+        set owned_message to to_text(error)
+    end
+    expect caught_owned to be yes
+    expect text.contains(owned_message, "provenance seal") to be yes
+    set caught_prefix to no
+    set prefix_message to ""
+    try
+        set ignored to P.stream_state_step(r1.state, rest, s16_change_pending(r1.pending, "body_prefix", changed_prefix))
+    catch error of Runtime
+        set caught_prefix to yes
+        set prefix_message to to_text(error)
+    end
+    expect caught_prefix to be yes
+    expect text.contains(prefix_message, "provenance seal") to be yes
+
+    // Missing required cursor fields and the unsealed legacy form reject.
+    set missing_header to {
+        buf: [],
+        need: r1.pending.need,
+        owned: yes,
+        mode: "body",
+        header_crc: r1.pending.header_crc,
+        crc: r1.pending.crc,
+        stored: r1.pending.stored,
+        remaining: r1.pending.remaining,
+        total: r1.pending.total,
+        serial: r1.pending.serial,
+        sequence: r1.pending.sequence,
+        granule: r1.pending.granule,
+        bos: r1.pending.bos,
+        eos: r1.pending.eos,
+        continued: r1.pending.continued,
+        packet_count: r1.pending.packet_count,
+        last_segment: r1.pending.last_segment,
+        has_segments: r1.pending.has_segments,
+        body_prefix: r1.pending.body_prefix,
+        seal: r1.pending.seal
+    }
+    set caught_missing to no
+    try
+        set ignored to P.stream_state_step(r1.state, rest, missing_header)
+    catch error of Runtime
+        set caught_missing to yes
+    end
+    expect caught_missing to be yes
+    set missing_prefix to {
+        buf: [],
+        need: r1.pending.need,
+        owned: yes,
+        mode: "body",
+        header: r1.pending.header,
+        header_crc: r1.pending.header_crc,
+        crc: r1.pending.crc,
+        stored: r1.pending.stored,
+        remaining: r1.pending.remaining,
+        total: r1.pending.total,
+        serial: r1.pending.serial,
+        sequence: r1.pending.sequence,
+        granule: r1.pending.granule,
+        bos: r1.pending.bos,
+        eos: r1.pending.eos,
+        continued: r1.pending.continued,
+        packet_count: r1.pending.packet_count,
+        last_segment: r1.pending.last_segment,
+        has_segments: r1.pending.has_segments,
+        seal: r1.pending.seal
+    }
+    set caught_missing_prefix to no
+    try
+        set ignored to P.stream_state_step(r1.state, rest, missing_prefix)
+    catch error of Runtime
+        set caught_missing_prefix to yes
+    end
+    expect caught_missing_prefix to be yes
+    set caught_list to no
+    try
+        set ignored to P.stream_state_step(r1.state, rest, r1.pending.body_prefix)
+    catch error of Runtime
+        set caught_list to yes
+        expect text.contains(to_text(error), "legacy pending") to be yes
+    end
+    expect caught_list to be yes
+
+    // The untouched cursor still completes the page and stream successfully.
+    set done to P.stream_state_step(r1.state, rest, r1.pending)
+    expect done.ok to be yes
+    expect done.pending.buf to be []
+    expect P.stream_state_finish(done.state, done.pending) to be yes
+end
+
+test "stream process identity requires live procfs PID and start time with no fallback"
+    import media_ogg_page to P
+    import files
+
+    // Exercise the live procfs identity capture path and behavioral keying.
+    // Real cross-process isolation (parent state/pending replay rejected and
+    // distinct seal in a separate OS process) is covered by the sorted
+    // zz_process_isolation_* test files, which run as independent rb processes.
+    set stat to nothing
+    set read_caught to no
+    try
+        set stat to files.read("/proc/self/stat")
+    catch error of Runtime
+        set read_caught to yes
+    end
+    expect read_caught to be no
+    expect is_text(stat) to be yes
+    set link to path.readlink("/proc/self")
+    expect is_text(to_text(link)) to be yes
+
+    // The live identity seals deterministically within one process, rejects
+    // tampered state, and distinguishes independent stream lineages.
+    set page_a to P.build_page({body: [1], segments: [1], serial: 98, sequence: 0, bos: yes, eos: yes})
+    set page_b to P.build_page({body: [2], segments: [1], serial: 99, sequence: 0, bos: yes, eos: yes})
+    set a1 to P.stream_state_step(P.stream_state_init(), page_a, nothing)
+    set a2 to P.stream_state_step(P.stream_state_init(), page_a, nothing)
+    set b1 to P.stream_state_step(P.stream_state_init(), page_b, nothing)
+    expect a1.ok to be yes
+    expect b1.ok to be yes
+    expect a1.state.seal is a2.state.seal to be yes
+    expect a1.state.seal is not b1.state.seal to be yes
+    set tampered to {serials: a1.state.serials, last: a1.state.last, bytes: a1.state.bytes, pages: a1.state.pages, seal: b1.state.seal}
+    set rejected to no
+    try
+        set ignored to P.stream_state_step(tampered, page_b, nothing)
+    catch error of Runtime
+        set rejected to yes
+    end
+    expect rejected to be yes
+end
+
+test "incremental stream_state_step enforces the cumulative 1 MiB byte budget"
+    import media_ogg_page to P
+
+    to s16_repeat_text(piece, count)
+        set out to ""
+        set chunk to piece
+        set remaining to count
+        while remaining > 0
+            if remaining % 2 is 1 then
+                set out to out + chunk
+            end
+            set remaining to math.floor(remaining / 2)
+            if remaining > 0 then
+                set chunk to chunk + chunk
+            end
+        end
+        give back out
+    end
+
+    // All-ASCII 16,283-byte valid Ogg pages: 127 segments of 127 bytes each
+    // (the final lacing value closes the packet), serial 0x41414141. A page
+    // byte layout is encoded as valid UTF-8 text so stream_state_step takes its
+    // text input path; body trailing chars and CRC bytes were chosen so every
+    // header/body byte is below 0x80. 64 pages fit in 1 MiB; page 65 crosses.
+    set body_base to s16_repeat_text("a", 16128)
+    set lacing_text to s16_repeat_text(bytes.text([127]), 127)
+    set chars to [33, 40, 74, 41, 66, 33, 67, 39, 65, 34, 64, 35, 72, 43, 73, 42, 42, 73, 43, 72, 35, 64, 34, 65, 39, 67, 33, 66, 41, 74, 40, 75, 67, 39, 66, 33, 74, 41, 75, 40, 73, 42, 72, 43, 64, 35, 65, 34, 34, 65, 35, 64, 43, 72, 42, 73, 40, 75, 41, 74, 33, 66, 39, 67, 74]
+    set crcs to [[32, 124, 59, 67], [91, 41, 101, 101], [13, 28, 61, 91], [75, 79, 78, 112], [92, 125, 11, 79], [26, 46, 120, 100], [76, 27, 32, 90], [15, 24, 20, 111], [87, 66, 53, 38], [17, 17, 70, 13], [71, 36, 30, 51], [1, 119, 109, 24], [22, 69, 40, 39], [80, 22, 91, 12], [6, 35, 3, 50], [64, 112, 112, 25], [5, 124, 33, 105], [67, 47, 82, 66], [21, 26, 10, 124], [83, 73, 121, 87], [68, 123, 60, 104], [2, 40, 79, 67], [84, 29, 23, 125], [18, 78, 100, 86], [74, 20, 69, 31], [9, 23, 113, 42], [95, 34, 41, 20], [25, 113, 90, 63], [14, 67, 31, 0], [72, 16, 108, 43], [30, 37, 52, 21], [88, 118, 71, 62], [98, 48, 120, 114], [33, 51, 76, 71], [114, 86, 83, 103], [52, 5, 32, 76], [35, 55, 101, 115], [101, 100, 22, 88], [51, 81, 78, 102], [117, 2, 61, 77], [40, 8, 91, 26], [110, 91, 40, 49], [56, 110, 112, 15], [126, 61, 3, 36], [105, 15, 70, 27], [47, 92, 53, 48], [121, 105, 109, 14], [63, 58, 30, 37], [122, 54, 79, 85], [60, 101, 60, 126], [106, 80, 100, 64], [44, 3, 23, 107], [59, 49, 82, 84], [125, 98, 33, 127], [43, 87, 121, 65], [109, 4, 10, 106], [48, 14, 108, 61], [118, 93, 31, 22], [32, 104, 71, 40], [102, 59, 52, 3], [113, 9, 113, 60], [55, 90, 2, 23], [100, 63, 29, 55], [39, 60, 41, 2], [36, 40, 26, 126]]
+    set pages to []
+    set seq to 0
+    while seq < 65
+        set htype to 0
+        if seq is 0 then
+            set htype to 2
+        end
+        set h to [79, 103, 103, 83, 0, htype, 0, 0, 0, 0, 0, 0, 0, 0, 65, 65, 65, 65, seq, 0, 0, 0, crcs[seq][0], crcs[seq][1], crcs[seq][2], crcs[seq][3], 127]
+        set page_text to bytes.text(h) + lacing_text + body_base + bytes.text([chars[seq]])
+        expect length(page_text) to be 16283
+        expect length(bytes.from_text(page_text)) to be 16283
+        append("pages", page_text)
+        set seq to seq + 1
+    end
+
+    set state to P.stream_state_init()
+    set pending to nothing
+    set index to 0
+    while index < 64
+        set stepped to P.stream_state_step(state, pages[index], pending, nothing)
+        expect stepped.ok to be yes
+        expect stepped.state.bytes to be (index + 1) * 16283
+        expect stepped.state.pages to be index + 1
+        expect length(stepped.state.seal) to be 64
+        set state to stepped.state
+        set pending to stepped.pending
+        set index to index + 1
+    end
+    expect state.bytes to be 1042112
+    expect state.pages to be 64
+    expect P.stream_state_finish(state, pending, {require_eos: no}) to be yes
+
+    // The 65th page would raise cumulative bytes to 1,058,395 > 1 MiB.
+    set oversized to P.stream_state_step(state, pages[64], pending, nothing)
+    expect oversized.ok to be no
+    expect oversized.state.bytes to be 1042112
+    expect oversized.state.pages to be 64
+    expect oversized.state.seal is state.seal to be yes
+    expect oversized.state.last is state.last to be yes
+    expect oversized.pending is pending to be yes
+    expect P.stream_state_finish(oversized.state, oversized.pending, {require_eos: no}) to be yes
+
+    // Tampering with sealed cumulative accounting is rejected, never treated
+    // as a way to reset the byte or page budget.
+    set lowered_bytes to {serials: state.serials, last: state.last, bytes: state.bytes - 16283, pages: state.pages, seal: state.seal}
+    set caught_bytes to no
+    set bytes_message to ""
+    try
+        set ignored to P.stream_state_step(lowered_bytes, pages[64], pending, nothing)
+    catch error of Runtime
+        set caught_bytes to yes
+        set bytes_message to to_text(error)
+    end
+    expect caught_bytes to be yes
+    expect text.contains(bytes_message, "provenance seal") to be yes
+    set reset_pages to {serials: state.serials, last: state.last, bytes: state.bytes, pages: 0, seal: state.seal}
+    set caught_pages to no
+    set pages_message to ""
+    try
+        set ignored to P.stream_state_step(reset_pages, pages[64], pending, nothing)
+    catch error of Runtime
+        set caught_pages to yes
+        set pages_message to to_text(error)
+    end
+    expect caught_pages to be yes
+    expect text.contains(pages_message, "provenance seal") to be yes
+    set over_budget_state to {serials: state.serials, last: state.last, bytes: 1048577, pages: state.pages, seal: state.seal}
+    set caught_schema to no
+    try
+        set ignored to P.stream_state_step(over_budget_state, pages[64], pending, nothing)
+    catch error of Runtime
+        set caught_schema to yes
+    end
+    expect caught_schema to be yes
+
+    // A page that fits the remaining 6,464-byte budget completes the stream
+    // on the unchanged serial/sequence lineage: rejected bytes were not charged.
+    set small_page to P.build_page({body: [1, 2, 3], bos: no, eos: yes, sequence: 64, serial: 1094795585})
+    expect length(small_page) < 6464 to be yes
+    set done to P.stream_state_step(state, small_page, pending, nothing)
+    expect done.ok to be yes
+    expect done.state.bytes to be 1042112 + length(small_page)
+    expect done.state.pages to be 65
+    expect P.stream_state_finish(done.state, done.pending) to be yes
+
+    // Fragmented pending headers near the boundary: a partial header is
+    // accepted into a sealed pending cursor, then completing that header for
+    // an over-budget page must fail without advancing the state or destroying
+    // the caller's original pending cursor.
+    set split to 13
+    set header_prefix to text.slice(pages[64], 0, split)
+    set tail to text.slice(pages[64], split, length(pages[64]) - split)
+    set partial to P.stream_state_step(state, header_prefix, nothing, nothing)
+    expect partial.ok to be yes
+    expect partial.state.seal is state.seal to be yes
+    expect length(partial.pending.buf) to be split
+    expect partial.pending.need to be 27
+    set failed_header to P.stream_state_step(partial.state, tail, partial.pending, nothing)
+    expect failed_header.ok to be no
+    expect failed_header.state.seal is state.seal to be yes
+    expect failed_header.state.bytes to be state.bytes
+    expect failed_header.state.pages to be state.pages
+    expect failed_header.pending is partial.pending to be yes
+    expect length(failed_header.pending.buf) to be split
+
+    // A fragmented in-budget page still succeeds after the failed completion.
+    set small_prefix to []
+    set small_rest to []
+    set smi to 0
+    while smi < length(small_page)
+        if smi < split then
+            append("small_prefix", small_page[smi])
+        else
+            append("small_rest", small_page[smi])
+        end
+        set smi to smi + 1
+    end
+    set fresh_partial to P.stream_state_step(state, small_prefix, nothing, nothing)
+    expect fresh_partial.ok to be yes
+    set small_done to P.stream_state_step(fresh_partial.state, small_rest, fresh_partial.pending, nothing)
+    expect small_done.ok to be yes
+    expect small_done.state.bytes to be 1042112 + length(small_page)
+    expect small_done.state.pages to be 65
+    expect P.stream_state_finish(small_done.state, small_done.pending) to be yes
+end
