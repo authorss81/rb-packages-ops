@@ -1,0 +1,212 @@
+// Slice 14 review fixes: mutable runtime type rejection, native record clone
+// without JSON coercion, bounded/charged huge-key record rejection, permissive
+// host abort barrier, and fail-closed scaling constants.
+
+test "copy rejects mutable non-list/record runtime metadata while preserving primitives"
+    import ai_cosine_similarity to C
+    // Primitive-only metadata/list payloads remain cloneable and independent.
+    set primitives to [nothing, yes, no, 0, 1.5, "", "text"]
+    set score_ranked to C.rank_scores([{score: 0.5, value: primitives}])
+    expect length(score_ranked) to be 1
+    expect score_ranked[0].value.value to be primitives
+    set direct_list_ranked to C.rank_scores([{score: 0.4, payload: [primitives]}])
+    expect length(direct_list_ranked) to be 1
+    expect direct_list_ranked[0].value.payload to be [primitives]
+
+    // Runtime object values (collections.deque is type_of "object") must not
+    // be returned by reference at root or nested positions.
+    set payload_deque to collections.deque([1, 2])
+    set cases to [
+        {id: "root-deque", vector: [1, 0], meta: payload_deque},
+        {id: "nested-deque", vector: [1, 0], meta: {inner: payload_deque}},
+        {id: "list-deque", vector: [1, 0], meta: [1, payload_deque]}
+    ]
+    set index to 0
+    while index < length(cases)
+        set message to ""
+        try
+            set ignored to C.rank_by_score([1, 0], [cases[index]])
+        catch error of Runtime failure
+            set message to failure.message
+        end
+        expect contains(message, "ai_cosine_similarity:") to be yes
+        expect contains(message, "output copy limit") to be yes
+        set index to index + 1
+    end
+    set score_message to ""
+    try
+        set ignored to C.rank_scores([{score: 0.5, meta: payload_deque}])
+    catch error of Runtime failure
+        set score_message to failure.message
+    end
+    expect contains(score_message, "ai_cosine_similarity:") to be yes
+    expect contains(score_message, "output copy limit") to be yes
+
+    // Score-mode lists containing only scalars still fast-path safely, while a
+    // mixed finite-number/list payload clones recursively and rejects objects.
+    set score_list_message to ""
+    try
+        set ignored to C.rank_scores([{score: 0.5, meta: [payload_deque]}])
+    catch error of Runtime failure
+        set score_list_message to failure.message
+    end
+    expect contains(score_list_message, "ai_cosine_similarity:") to be yes
+    expect contains(score_list_message, "output copy limit") to be yes
+    expect length(C.rank_scores([0.2, 0.8])) to be 2
+end
+
+test "record copy is native and preserves JSON-unsafe keys and values"
+    import ai_cosine_similarity to C
+    import json to J
+    // Arbitrary keys plus values JSON would reject or coerce (nested records,
+    // booleans, nothing, special text, huge/tiny finite numbers).
+    set original to J.parse("{\"a\":1,\"bad-key\":[1,2],\"class\":{\"nested-key\":[1,2]},\"\":true,\"123\":null,\"quote\\\"key\":\"line\\nbreak\"}")
+    set original_class to collections.field(original, "class")
+    set ranked to C.rank_scores([{score: 0.75, payload: original}])
+    expect length(ranked) to be 1
+    set returned to ranked[0].value.payload
+    expect is_record(returned) to be yes
+    expect keys(returned) to be keys(original)
+    expect collections.field(returned, "a") to be 1
+    expect collections.field(returned, "bad-key") to be [1, 2]
+    expect collections.field(returned, "class") to be original_class
+    expect collections.field(returned, "") to be yes
+    expect collections.field(returned, "123") to be nothing
+    expect collections.field(returned, "quote\"key") to be "line\nbreak"
+    // Mutating the returned nested record/list cannot reach the input.
+    set returned_class to collections.field(returned, "class")
+    set returned_class_inner to collections.field(returned_class, "nested-key")
+    append("returned_class_inner", 99)
+    set returned_bad to collections.field(returned, "bad-key")
+    append("returned_bad", 99)
+    expect collections.field(original_class, "nested-key") to be [1, 2]
+    expect collections.field(original, "bad-key") to be [1, 2]
+
+    // A non-JSON runtime object in a record fails closed natively rather than
+    // being silently converted/errored by JSON stringify.
+    set deque_record to collections.namedtuple(["score", "meta"], [0.5, collections.deque([1])])
+    set record_message to ""
+    try
+        set ignored to C.rank_scores([deque_record])
+    catch error of Runtime failure
+        set record_message to failure.message
+    end
+    expect contains(record_message, "ai_cosine_similarity:") to be yes
+    // Failed record copies leave the module usable for further native copies.
+    set after_ranked to C.rank_scores([{score: 0.25, payload: {ok: yes, items: [1, 2]}}])
+    expect length(after_ranked) to be 1
+    expect after_ranked[0].value.payload to be {ok: yes, items: [1, 2]}
+end
+
+test "huge-key records fail closed under copy budget"
+    import ai_cosine_similarity to C
+    // Build a record with more keys than the whole copy node budget. Ranking
+    // must fail closed with the prefixed copy-limit error, not return it.
+    set names to []
+    set values to []
+    set index to 0
+    while index < 262145
+        append("names", "k" + to_text(index))
+        append("values", 0)
+        set index to index + 1
+    end
+    set huge to collections.namedtuple(names, values)
+    set message to ""
+    try
+        set ignored to C.rank_scores([{score: 0.5, payload: huge}])
+    catch error of Runtime failure
+        set message to failure.message
+    end
+    expect contains(message, "ai_cosine_similarity:") to be yes
+    expect contains(message, "output copy limit") to be yes
+    // Module remains usable after the failed huge-copy attempt.
+    expect length(C.rank_scores([0.1, 0.9])) to be 2
+end
+
+test "public failure barrier always raises through production paths"
+    import ai_cosine_similarity to C
+    // Drive every failure path through the production public API and verify it
+    // raises a catchable Runtime failure carrying the package prefix; no
+    // sentinel or normal return value may escape the failure barrier.
+    to failure_message(action_label)
+        set caught to no
+        set message to ""
+        try
+            if action_label is 0 then
+                set ignored to C.dot_product([], [1])
+            end
+            if action_label is 1 then
+                set ignored to C.vector_norm([1, "2"])
+            end
+            if action_label is 2 then
+                set ignored to C.normalize_vector([0, 0])
+            end
+            if action_label is 3 then
+                set ignored to C.cosine_similarity([1, 2], [1])
+            end
+            if action_label is 4 then
+                set ignored to C.rank_by_score([1, 0], [[1, 0], [1]])
+            end
+            if action_label is 5 then
+                set ignored to C.rank_scores([0.1, "0.2"])
+            end
+        catch error of Runtime failure
+            set caught to yes
+            set message to failure.message
+        end
+        expect caught to be yes
+        expect contains(message, "ai_cosine_similarity:") to be yes
+        expect contains(message, "ai_cosine_similarity: ai_cosine_similarity:") to be no
+        give back message
+    end
+    set rounds to 0
+    while rounds < 16
+        set action to rounds - (rounds / 6) * 6
+        set checked_message to failure_message(action)
+        expect length(checked_message) > 0 to be yes
+        set rounds to rounds + 1
+    end
+    // Deep-copy and copy-budget failures also use the same production barrier.
+    set deep to 1
+    set depth to 0
+    while depth < 40
+        set deep to [deep]
+        set depth to depth + 1
+    end
+    set copy_caught to no
+    set copy_message to ""
+    try
+        set ignored to C.rank_scores([{score: 0.5, payload: deep}])
+    catch error of Runtime failure
+        set copy_caught to yes
+        set copy_message to failure.message
+    end
+    expect copy_caught to be yes
+    expect contains(copy_message, "ai_cosine_similarity:") to be yes
+    expect contains(copy_message, "output copy limit") to be yes
+    // Normal arithmetic remains healthy after repeated failure paths.
+    expect C.dot_product([1, 2], [3, 4]) to be 11
+    expect length(C.rank_scores([0.1, 0.9])) to be 2
+end
+
+test "scaling constants remain stable at extreme finite boundaries"
+    import ai_cosine_similarity to C
+    // Literal scaling constants must keep dot products accurate at both the
+    // maximum finite and minimum subnormal boundaries without module-load
+    // derived constants drifting or overflowing.
+    set scaled to C.dot_product([1e308, 0 - 1e308], [1, 1])
+    expect math.abs(scaled) < 0.000000001 to be yes
+    set tiny_dot to C.dot_product([1e-160, 1e-160], [1e-160, 1e-160])
+    expect tiny_dot > 0 to be yes
+    expect tiny_dot < 1e-319 to be yes
+    set max_cancelled to C.dot_product([1.7976931348623157e308, 0 - 1.7976931348623157e308], [1, 1])
+    expect max_cancelled is 0 to be yes
+    set max_norm to C.vector_norm([1.7976931348623157e308, 0])
+    expect max_norm is 1.7976931348623157e308 to be yes
+    set subnormal to C.vector_norm([5e-324, 0])
+    expect subnormal > 0 to be yes
+    expect subnormal < 1e-322 to be yes
+    expect C.dot_product([1, 2], [3, 4]) to be 11
+    expect C.cosine_similarity([1, 0], [1, 0]) to be 1
+    expect C.cosine_similarity([1, 0], [0, 1]) to be 0
+end
