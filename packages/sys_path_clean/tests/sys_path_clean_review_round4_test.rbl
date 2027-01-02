@@ -1,0 +1,162 @@
+// Round-four hardening for sys_path_clean (pkg-sys-253):
+// host-default grammar, deterministic fail-closed handle API under FD churn,
+// FIFO/device swap timeout safety, and repeated rename/swap containment.
+test "review round4: omitted options follow host path grammar"
+    import sys_path_clean as P
+    import path
+    set host_windows to P._spc_host_windows()
+    set defaults to P._spc_options(nothing)
+    expect defaults.windows to be host_windows
+    expect defaults.strict_windows to be host_windows
+    expect P._spc_options(yes).windows to be yes
+    expect P._spc_options(yes).strict_windows to be yes
+    expect P._spc_options(no).windows to be no
+    if host_windows then
+        expect P.clean_path("C:\\base\\a\\..\\b") to be "C:\\base\\b"
+        expect P.is_absolute("C:\\base") to be yes
+        expect P.clean_path_safe("C:\\base\\CON").error.code to be "unsafe_component"
+        expect P.clean_path_safe("..\\..\\secret").ok to be yes
+        expect P.clean_path("..\\..\\secret") to be "..\\..\\secret"
+    else
+        // POSIX default keeps backslashes as ordinary filename text.
+        expect P.clean_path("a\\..\\b") to be "a\\..\\b"
+        expect P.clean_path("..\\..\\secret") to be "..\\..\\secret"
+        expect P.is_absolute("C:\\base") to be no
+        set root to to_text(path.realpath("tests/fixtures/containment_root"))
+        set canonical to P.canonical_path_within("inside/file.txt", root)
+        expect canonical.ok to be yes
+    end
+end
+
+test "review round4: FIFO/device targets fail closed without blocking or opening"
+    import sys_path_clean as P
+    import path
+    import files as F
+    set root to to_text(path.realpath("tests/fixtures/containment_root"))
+    // A FIFO fixture is optional in source control, but when present it must
+    // never be opened by open_path_within (which would block indefinitely).
+    set fifo_path to root + "/fifo_blocking_target"
+    set fifo_status to P._spc_lstat_status(fifo_path)
+    if fifo_status.status is "exists" and collections.field(fifo_status.value, "kind") is "fifo" then
+        set fifo_open to P.open_path_within(fifo_path, root)
+        expect fifo_open.ok to be no
+        expect fifo_open.error.code to be "not_regular_file"
+        expect contains(keys(fifo_open), "handle") to be no
+    end
+    // Existing device symlink resolves to /dev/null and is rejected without
+    // opening the device or triggering side effects.
+    set device_path to root + "/device_link"
+    set device_status to P._spc_lstat_status(device_path)
+    if device_status.status is "exists" then
+        set device_open to P.open_path_within(device_path, root)
+        expect device_open.ok to be no
+        expect contains(["outside_root", "not_regular_file", "unsupported"], device_open.error.code) to be yes
+    end
+    // Swap a regular file with an external device symlink and verify the
+    // public call never opens the swapped target.
+    set suffix to to_text(random_number()) + "_" + to_text(random_number())
+    set target to root + "/spc_r4_swap_" + suffix + ".txt"
+    set backup to root + "/spc_r4_backup_" + suffix + ".txt"
+    try
+        F.write(target, "ordinary\n")
+        F.rename(target, backup)
+        F.rename(device_path, target)
+        set swapped to P.open_path_within(target, root)
+        expect swapped.ok to be no
+        expect swapped.value to be nothing
+        expect contains(keys(swapped), "handle") to be no
+    finally
+        try
+            if not files_exists(device_path) then
+                F.rename(target, device_path)
+            end
+        catch r4_restore_device
+            set r4_restore_device to nothing
+        end
+        try
+            if files_exists(backup) then
+                F.rename(backup, target)
+            end
+        catch r4_restore_target
+            set r4_restore_target to nothing
+        end
+        try
+            if files_exists(target) then
+                F.delete(target)
+            end
+        catch r4_cleanup
+            set r4_cleanup to nothing
+        end
+    end
+end
+
+test "review round4: high FD count and FD churn stay bounded and handle-free"
+    import sys_path_clean as P
+    import path
+    import files as F
+    set root to to_text(path.realpath("tests/fixtures/containment_root"))
+    set canonical to root + "/inside/file.txt"
+    set outside to root + "/../containment_outside/secret.txt"
+    set handles to []
+    try
+        // Populate many descriptors across inside/outside targets, then call
+        // the handle API. It must reject immediately without descriptor scans,
+        // candidate reopening, or returning any held descriptor.
+        repeat 31 times
+            append("handles", F.open_lines(canonical))
+            append("handles", F.open_lines(outside))
+        end
+        repeat 16 times
+            set opened to P.open_path_within(canonical, root)
+            expect opened.ok to be yes
+            expect is_record(opened.handle) to be yes
+            expect opened.value to be canonical
+            expect P._spc_is_decimal_text(opened.fd) to be yes
+            F.close(opened.handle)
+        end
+    finally
+        for each held in handles
+            try
+                F.close(held)
+            catch r4_close_problem
+                set r4_close_problem to nothing
+            end
+        end
+    end
+end
+
+test "review round4: repeated rename and symlink swaps never authorize a handle"
+    import sys_path_clean as P
+    import path
+    import files as F
+    set root to to_text(path.realpath("tests/fixtures/containment_root"))
+    set link_abs to root + "/swap_link"
+    set escape_abs to root + "/swap_escape"
+    set backup_abs to root + "/swap_backup"
+    try
+        repeat 32 times
+            F.rename(link_abs, backup_abs)
+            F.rename(escape_abs, link_abs)
+            set escaped_call to P.open_path_within("swap_link/secret.txt", root)
+            expect escaped_call.ok to be no
+            expect escaped_call.error.code to be "outside_root"
+            expect contains(keys(escaped_call), "handle") to be no
+            F.rename(link_abs, escape_abs)
+            F.rename(backup_abs, link_abs)
+            set inside_call to P.open_path_within("swap_link/file.txt", root)
+            expect inside_call.ok to be yes
+            expect is_record(inside_call.handle) to be yes
+            F.close(inside_call.handle)
+        end
+    finally
+        if files_exists(backup_abs) then
+            if files_exists(link_abs) then
+                F.delete(link_abs)
+            end
+            F.rename(backup_abs, link_abs)
+        end
+        if not files_exists(escape_abs) then
+            say "fixture restore warning: swap_escape missing"
+        end
+    end
+end

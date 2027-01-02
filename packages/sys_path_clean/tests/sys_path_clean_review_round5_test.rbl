@@ -1,0 +1,219 @@
+// Round-five review hardening for sys_path_clean (pkg-sys-253):
+// Windows reserved-name trailing-space aliases, realistic component-count DoS
+// cap with near-cap coverage, real descriptor-issuing open confinement with a
+// post-open symlink swap, and structured-error boundaries for malformed paths.
+test "review round5: Windows reserved names trim spaces before extension"
+    import sys_path_clean as P
+    set strict to {windows: yes, strict_windows: yes}
+    set hostile to [
+        "C:\\base\\CON .txt",
+        "C:\\base\\NUL .log",
+        "C:\\base\\PRN .txt",
+        "C:\\base\\AUX   .dat",
+        "C:\\base\\COM1 .x",
+        "C:\\base\\LPT9 .x",
+        "C:\\base\\CON..txt",
+        "C:\\base\\CON . .txt",
+        "C:\\base\\COM\u00B9 .txt",
+        "C:\\base\\LPT\u00B3 .log",
+        "C:\\base\\CONIN$ .txt",
+        "C:\\base\\CONOUT$ .log",
+        "C:\\base\\CLOCK$ .tmp"
+    ]
+    for each candidate in hostile
+        set safe to P.clean_path_safe(candidate, strict)
+        expect safe.ok to be no
+        expect safe.value to be nothing
+        expect safe.error.code to be "unsafe_component"
+        set checked to P.windows_path_check(candidate, yes)
+        expect checked.ok to be no
+        expect checked.value to be nothing
+        expect checked.error.code to be "unsafe_component"
+        set within to P.lexical_path_within(candidate, "C:\\base", strict)
+        expect within.ok to be no
+        expect within.error.code to be "unsafe_component"
+    end
+    // Ordinary names that merely start with reserved text stay accepted.
+    expect P.clean_path_safe("C:\\base\\CONSOLE .txt", strict).ok to be yes
+    expect P.clean_path_safe("C:\\base\\NULL .log", strict).ok to be yes
+    expect P.clean_path_safe("C:\\base\\COM10 .txt", strict).ok to be yes
+end
+
+test "review round5: component cap rejects floods early and accepts near-cap paths"
+    import sys_path_clean as P
+    // Build 262,144 "a/" components (524,288 chars), then one more component.
+    set unit to "a/"
+    repeat 18 times
+        set unit to unit + unit
+    end
+    expect length(unit) to be 524288
+    set over to unit + "a"
+    set over_safe to P.clean_path_safe(over)
+    expect over_safe.ok to be no
+    expect over_safe.value to be nothing
+    expect over_safe.error.code to be "component_limit"
+    expect contains(to_text(over_safe.error.message), "262144") to be yes
+    set at_limit to text.slice(unit, 0, 524287)
+    set at_safe to P.clean_path_safe(at_limit)
+    expect at_safe.ok to be yes
+    expect length(P.path_components(at_limit)) to be 262144
+    expect length(P.split_path(at_limit)) to be 262144
+    // A ~2 MiB separator/component flood that formerly allocated hundreds of
+    // MB fails from the pre-split count scan.
+    set flood to unit
+    repeat 2 times
+        set flood to flood + flood
+    end
+    expect length(flood) to be 2097152
+    set flood_safe to P.clean_path_safe(flood)
+    expect flood_safe.ok to be no
+    expect flood_safe.value to be nothing
+    expect flood_safe.error.code to be "component_limit"
+    // join_paths enforces the same entry ceiling before joining.
+    set slashes to "/"
+    repeat 18 times
+        set slashes to slashes + slashes
+    end
+    expect length(slashes) to be 262144
+    set parts_at_limit to text.split(text.slice(slashes, 0, 262143), "/")
+    expect length(parts_at_limit) to be 262144
+    expect P.join_paths(parts_at_limit) to be ""
+    append("parts_at_limit", "")
+    set rejected to no
+    try
+        P.join_paths(parts_at_limit)
+    catch error of Runtime
+        set rejected to yes
+        expect contains(to_text(error.message), "[component_limit]") to be yes
+    end
+    expect rejected to be yes
+end
+
+test "review round5: open_path_within returns verified handle and rejects post-open swap"
+    import sys_path_clean as P
+    import path
+    import files as F
+    set root to to_text(path.realpath("tests/fixtures/containment_root"))
+    set canonical to root + "/inside/file.txt"
+    set opened to P.open_path_within("inside/file.txt", root)
+    expect opened.ok to be yes
+    expect opened.value to be canonical
+    expect opened.error to be nothing
+    expect is_record(opened.handle) to be yes
+    expect collections.field(opened.handle, "kind") to be "file_reader"
+    expect contains(keys(opened.handle), "token") to be yes
+    expect P._spc_is_decimal_text(opened.fd) to be yes
+    expect P._spc_is_decimal_text(opened.ino) to be yes
+    expect P._spc_is_decimal_text(opened.mnt_id) to be yes
+    expect path.same_file("/proc/self/fd/" + opened.fd, canonical) to be yes
+    F.close(opened.handle)
+    // Alias returns the same descriptor-verified shape.
+    set aliased to P.open_within_root("inside/file.txt", root)
+    expect aliased.ok to be yes
+    expect is_record(aliased.handle) to be yes
+    F.close(aliased.handle)
+    // A post-open swap that replaces the validated pathname with an outside
+    // symlink is rejected against the opened descriptor's actual target/inode.
+    set suffix to to_text(random_number()) + "_" + to_text(random_number())
+    set target to root + "/spc_r5_swap_" + suffix + ".txt"
+    set backup to root + "/spc_r5_backup_" + suffix + ".txt"
+    try
+        F.write(target, "safe\n")
+        to spc_swap_after_open()
+            F.rename(target, backup)
+            F.rename(root + "/escape_file", target)
+        end
+        set rejected to P._spc_open_path_within_with_hooks(target, root, nothing, nothing, spc_swap_after_open)
+        expect rejected.ok to be no
+        expect rejected.value to be nothing
+        expect contains(["outside_root", "not_regular_file"], rejected.error.code) to be yes
+        expect contains(keys(rejected), "handle") to be no
+    finally
+        try
+            if files_exists(root + "/escape_file") and files_exists(target) then
+                F.rename(target, root + "/escape_file")
+            else if files_exists(target) and not files_exists(root + "/escape_file") then
+                F.rename(target, root + "/escape_file")
+            end
+        catch spc_r5_restore_escape
+            set spc_r5_restore_escape to nothing
+        end
+        try
+            if files_exists(backup) then
+                if files_exists(target) then
+                    F.delete(target)
+                end
+                F.rename(backup, target)
+            end
+            if files_exists(target) then
+                F.delete(target)
+            end
+        catch spc_r5_cleanup
+            set spc_r5_cleanup to nothing
+        end
+    end
+    // A pre-open hook deleting the target is rejected before any handle is
+    // returned; deterministic missing/directory/escape/device targets do too.
+    set target2 to root + "/spc_r5_pre_" + suffix + ".txt"
+    try
+        F.write(target2, "safe\n")
+        to spc_delete_before_open()
+            F.delete(target2)
+        end
+        set pre_rejected to P._spc_open_path_within_with_hooks(target2, root, nothing, spc_delete_before_open, nothing)
+        expect pre_rejected.ok to be no
+        expect contains(keys(pre_rejected), "handle") to be no
+    finally
+        try
+            if files_exists(target2) then
+                F.delete(target2)
+            end
+        catch spc_r5_pre_cleanup
+            set spc_r5_pre_cleanup to nothing
+        end
+    end
+    expect contains(keys(P.open_path_within("inside/missing.txt", root)), "handle") to be no
+    expect contains(keys(P.open_path_within("inside", root)), "handle") to be no
+    expect contains(keys(P.open_path_within("escape_dir/secret.txt", root)), "handle") to be no
+    if not P._spc_host_windows() then
+        set device_open to P.open_path_within("null", "/dev")
+        expect device_open.ok to be no
+        expect contains(keys(device_open), "handle") to be no
+    end
+end
+
+test "review round5: open_path_within error boundary and advisory naming"
+    import sys_path_clean as P
+    import path
+    set root to to_text(path.realpath("tests/fixtures/containment_root"))
+    set bad_paths to [nothing, yes, 42, [], {}, "a\u0000b"]
+    for each bad in bad_paths
+        set result to P.open_path_within(bad, root)
+        expect is_record(result) to be yes
+        expect result.ok to be no
+        expect result.value to be nothing
+        expect contains(keys(result), "handle") to be no
+        expect is_text(result.error.code) to be yes
+    end
+    set bad_roots to [nothing, 42, "relative/root", root + "\u0000"]
+    for each bad_root in bad_roots
+        set result to P.open_path_within("inside/file.txt", bad_root)
+        expect is_record(result) to be yes
+        expect result.ok to be no
+        expect contains(keys(result), "handle") to be no
+    end
+    for each bad_option in [{windows: "maybe"}, {separator: 1}, {unknown: yes}, {windows: no, allow_device: yes}]
+        set result to P.open_path_within("inside/file.txt", root, bad_option)
+        expect result.ok to be no
+        expect result.error.code to be "invalid_option"
+        expect contains(keys(result), "handle") to be no
+    end
+    // Explicit advisory names retain canonical check-then-use semantics and
+    // are documented separately from the atomic handle API.
+    set advisory to P.advisory_path_within("inside/file.txt", root)
+    expect advisory.ok to be yes
+    expect advisory.value to be root + "/inside/file.txt"
+    expect P.advisory_within_root("inside/file.txt", root) to be yes
+    expect P.clean_path_within("inside/file.txt", root).value to be advisory.value
+    expect P.within_root("inside/file.txt", root) to be yes
+end

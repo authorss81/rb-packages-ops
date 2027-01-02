@@ -1,0 +1,244 @@
+// Round-3 review hardening: assertion-independent failure, bounded text
+// sizing, bounded decimal offset comparisons, opt-in strict granule rules,
+// explicit lacing modes, and CRC-table deferral on malformed inputs.
+
+test "fail path raises a catchable media_ogg_page error regardless of assertion config"
+    import media_ogg_page to P
+    set caught to no
+    set message to ""
+    try
+        P.compute_crc32(123)
+    catch error of Runtime
+        set caught to yes
+        set message to to_text(error)
+    end
+    expect caught to be yes
+    expect text.contains(message, "media_ogg_page") to be yes
+    set caught to no
+    try
+        P.validate_stream(nothing)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        P.lacing_segments(nothing)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "text byte caps use bounded chunked sizing for multibyte input"
+    import media_ogg_page to P
+    // 40,000 two-byte characters = 80,000 UTF-8 bytes, over the 65,307-byte
+    // CRC cap but under it in character count. Build by binary doubling so the
+    // fixture itself is linear in size.
+    set two_byte_over to ""
+    set block to "é"
+    set n to 40000
+    while n > 0
+        if n % 2 is 1 then
+            set two_byte_over to two_byte_over + block
+        end
+        set n to math.floor(n / 2)
+        if n > 0 then
+            set block to block + block
+        end
+    end
+    expect P.validate_crc(two_byte_over) to be no
+    set caught to no
+    try
+        P.compute_crc32(two_byte_over)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+    // Over the 262,144-byte page cap: predicate style returns no, never raises.
+    set page_over to two_byte_over + two_byte_over + two_byte_over + two_byte_over + two_byte_over + two_byte_over + two_byte_over + two_byte_over + two_byte_over + two_byte_over
+    expect P.is_ogg_page(page_over) to be no
+    // Over the 1 MiB stream cap: returns no without a transient 4x buffer.
+    set stream_over to page_over + page_over + page_over
+    expect P.validate_stream(stream_over) to be no
+    expect P.validate_crc(page_over) to be no
+    // Exact cap-sized ASCII remains accepted by compute_crc32.
+    set at_crc_cap to ""
+    set block to "a"
+    set n to 65307
+    while n > 0
+        if n % 2 is 1 then
+            set at_crc_cap to at_crc_cap + block
+        end
+        set n to math.floor(n / 2)
+        if n > 0 then
+            set block to block + block
+        end
+    end
+    expect P.compute_crc32(at_crc_cap) to be 1503624802
+    expect P.compute_crc32(at_crc_cap, no) to be 1503624802
+    expect P.validate_crc(at_crc_cap) to be no
+    set at_page_cap to ""
+    set block to "a"
+    set n to 262144
+    while n > 0
+        if n % 2 is 1 then
+            set at_page_cap to at_page_cap + block
+        end
+        set n to math.floor(n / 2)
+        if n > 0 then
+            set block to block + block
+        end
+    end
+    expect P.is_ogg_page(at_page_cap) to be no
+end
+
+test "parse_page bounds decimal offsets before comparing against input length"
+    import media_ogg_page to P
+    set page to P.build_page({body: [1, 2], segments: [2], bos: yes, sequence: 0, serial: 12})
+    set ok to P.parse_page(page, decimal.from_text("0"), yes)
+    expect ok.ok to be yes
+    expect ok.next to be length(page)
+    set beyond to P.parse_page(page, decimal.from_text("1000000"), yes)
+    expect beyond.ok to be no
+    expect beyond.error_code to be "truncated_header"
+    set frac to P.parse_page(page, decimal.from_text("1.5"), yes)
+    expect frac.ok to be no
+    expect frac.error_code to be "bad_offset"
+    set caught to no
+    set huge to nothing
+    try
+        set huge to P.parse_page(page, "999999999999999999999999999999999999999999", yes)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be no
+    expect huge.ok to be no
+    expect huge.error_code to be "bad_offset"
+    set neg to P.parse_page(page, decimal.from_text("-1"), yes)
+    expect neg.ok to be no
+    expect neg.error_code to be "bad_offset"
+    set bad_text to P.parse_page(page, "not-a-number", yes)
+    expect bad_text.ok to be no
+    expect bad_text.error_code to be "bad_offset"
+    set exp_text to P.parse_page(page, "1e3", yes)
+    expect exp_text.ok to be no
+    expect exp_text.error_code to be "bad_offset"
+end
+
+test "stream strict_granule is opt-in and supports aliases and chunk validation"
+    import media_ogg_page to P
+    set open_page to P.build_page({body: [1, 2, 3], segments: [3], granule_position: 7, bos: yes, sequence: 0, serial: 21})
+    expect P.validate_stream([open_page], {require_eos: no}) to be yes
+    expect P.validate_stream([open_page], {require_eos: no, strict_granule: yes}) to be yes
+    set packetless to P.build_page({body: [1, 2, 3, 4], segments: [4], granule_position: 9, bos: yes, sequence: 0, serial: 22})
+    // Single packet page has packet_count 1, so use a 255-open page for the
+    // packetless-page strict rule.
+    set open_255 to []
+    set i to 0
+    while i < 255
+        append("open_255", i % 256)
+        set i to i + 1
+    end
+    set loose to P.build_page({body: open_255, segments: [255], granule_position: 4, bos: yes, sequence: 0, serial: 23})
+    expect P.validate_stream([loose], {require_eos: no}) to be yes
+    expect P.validate_stream([loose], {require_eos: no, strict_granule: yes}) to be no
+    expect P.validate_stream([loose], {require_eos: no, strict_granule_positions: yes}) to be no
+    set chunks to []
+    append("chunks", P.build_page({body: [1, 2], segments: [2], granule_position: -1, bos: yes, sequence: 0, serial: 24}))
+    expect P.validate_stream_chunks(chunks, {require_eos: no}) to be yes
+    expect P.validate_stream_chunks(chunks, {require_eos: no, strict_granule: yes}) to be no
+    set caught to no
+    try
+        P.validate_stream([open_page], {require_eos: no, strict_granule: yes, strict_granule_positions: no})
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        P.validate_stream([open_page], {require_eos: no, strict_granules: yes})
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+end
+
+test "lacing_segments explicit modes resolve OggS-prefixed raw tables"
+    import media_ogg_page to P
+    // A raw lacing table whose first four byte values spell OggS and whose
+    // length reaches 27 bytes is ambiguous in auto mode.
+    set ambiguous to [79, 103, 103, 83]
+    set i to 0
+    while i < 30
+        append("ambiguous", 1)
+        set i to i + 1
+    end
+    set caught to no
+    try
+        P.lacing_segments(ambiguous)
+    catch error of Runtime
+        set caught to yes
+    end
+    expect caught to be yes
+    set raw to P.lacing_segments(ambiguous, no)
+    expect raw.count to be length(ambiguous)
+    expect raw.continued to be no
+    set raw2 to P.lacing_segments(ambiguous, "raw")
+    expect raw2.count to be length(ambiguous)
+    set raw3 to P.lacing_segments(ambiguous, "table")
+    expect raw3.count to be length(ambiguous)
+    expect raw3.body_length to be 398
+    set page to P.build_page({body: [1, 2], segments: [2], bos: yes, sequence: 0, serial: 31})
+    set from_page to P.lacing_segments(page, "page")
+    expect from_page.from_page to be yes
+    set auto to P.lacing_segments(page, "auto")
+    expect auto.from_page to be yes
+    set bad_mode to no
+    try
+        P.lacing_segments(page, "nonsense")
+    catch error of Runtime
+        set bad_mode to yes
+    end
+    expect bad_mode to be yes
+end
+
+test "malformed inputs fail structural screening before CRC table validation"
+    import media_ogg_page to P
+    set good to P.build_page({body: [1, 2, 3], segments: [3], bos: yes, sequence: 0, serial: 41})
+    expect P.validate_crc(good) to be yes
+    expect P.validate_single_page(good) to be yes
+    expect P.validate_crc([79, 103, 103, 83]) to be no
+    expect P.validate_crc([79, 103, 103, 84, 0, 0]) to be no
+    set bad_version to []
+    set bi to 0
+    while bi < length(good)
+        if bi is 4 then
+            append("bad_version", 1)
+        else
+            append("bad_version", good[bi])
+        end
+        set bi to bi + 1
+    end
+    expect P.validate_crc(bad_version) to be no
+    set bad_flags to []
+    set bi to 0
+    while bi < length(good)
+        if bi is 5 then
+            append("bad_flags", 8)
+        else
+            append("bad_flags", good[bi])
+        end
+        set bi to bi + 1
+    end
+    expect P.validate_crc(bad_flags) to be no
+    expect P.validate_crc("not a page") to be no
+    expect P.validate_crc_chunks(["not a page"]) to be no
+    expect P.validate_crc_chunks([good, "not a page"]) to be no
+    expect P.validate_crc_chunks([[], ""]) to be no
+    expect P.validate_stream([79, 103, 103, 83]) to be no
+    expect P.validate_stream("OggS") to be no
+end
+
+
+
