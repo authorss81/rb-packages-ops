@@ -1,0 +1,218 @@
+// web_httparse - round-19 review hardening: bounded cumulative rescan budget,
+// strict Host/authority validation, fail-closed option schema, and distinct
+// non-UTF-8 obs-text lookup results.
+
+test "slow-drip incomplete lines fail closed on cumulative rescan budget"
+    import web_httparse to H
+    set pad to "a"
+    while length(pad) < 60000
+        set pad to pad + pad
+    end
+    set line to "X: " + text.slice(pad, 0, 59997)
+    expect length(line) to be 60000
+    set state to nothing
+    set rounds to 0
+    set saw_limit to no
+    set last_scan to 0
+    while rounds < 80 and saw_limit is no
+        set opts to {}
+        if state is not nothing then
+            set opts to {state: state}
+        end
+        set res to H.parse_headers(line, opts)
+        if res.status is "error" then
+            expect res.error_code to be "rescan_budget_exceeded"
+            expect res.budget.scan_bytes > 0 to be yes
+            expect res.budget.scan_bytes <= 4194304 to be yes
+            set saw_limit to yes
+        else
+            expect res.status to be "partial"
+            expect res.budget.scan_bytes > last_scan to be yes
+            set last_scan to res.budget.scan_bytes
+            set state to res.budget
+            set line to line + "a"
+        end
+        set rounds to rounds + 1
+    end
+    expect saw_limit to be yes
+    expect rounds > 1 to be yes
+
+    // A complete single-pass header line is not charged as a rescan.
+    set complete to H.parse_headers("X: " + text.slice(pad, 0, 1000) + "\r\n\r\n")
+    expect complete.status to be "complete"
+    expect complete.budget.scan_bytes to be 0
+
+    // Start-line and header-line partial paths share the same budget.
+    set start_input to "GET /" + text.slice(pad, 0, 5000)
+    set start_res to H.parse_headers(start_input, {skip_start_line: yes, state: {scan_bytes: 4190000}})
+    expect start_res.error_code to be "rescan_budget_exceeded"
+    expect start_res.budget.scan_bytes <= 4194304 to be yes
+    set header_res to H.parse_headers("X: y", {state: {scan_bytes: 4194304}})
+    expect header_res.error_code to be "rescan_budget_exceeded"
+    expect H.parse_headers("X: y", {state: {scan_bytes: 4194305}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("X: y", {state: {scan_bytes: -1}}).error_code to be "invalid_budget_state"
+end
+
+test "Host headers enforce uniqueness, grammar, and absolute-target consistency"
+    import web_httparse to H
+    // Duplicate/multiple Host headers fail closed, including mixed case.
+    expect H.parse_headers("Host: a\r\nHost: b\r\n\r\n").error_code to be "duplicate_host"
+    expect H.parse_headers("Host: a\r\nhOsT: a\r\n\r\n").error_code to be "duplicate_host"
+    // Empty and malformed Host values are rejected; valid authorities pass.
+    for each bad in [
+        "Host:\r\n\r\n",
+        "Host: \t \r\n\r\n",
+        "Host: bad host\r\n\r\n",
+        "Host: example.test/path\r\n\r\n",
+        "Host: user@example.test\r\n\r\n",
+        "Host: example.test:99999\r\n\r\n",
+        "Host: example.test:\r\n\r\n",
+        "Host: [abc]\r\n\r\n",
+        "Host: \u00E9.test\r\n\r\n"
+    ]
+        expect H.parse_headers(bad).status to be "error"
+        expect H.parse_headers(bad).error_code to be "invalid_host"
+    end
+    expect H.parse_headers("Host: example.test\r\n\r\n").status to be "complete"
+    expect H.parse_headers("Host: Example.Test:8080\r\n\r\n").status to be "complete"
+    expect H.parse_headers("Host: [::1]:443\r\n\r\n").status to be "complete"
+    // Absent Host remains compatible with generic header parsing.
+    expect H.parse_headers("X: y\r\n\r\n").status to be "complete"
+
+    // Absolute-form target authority must match Host (case-insensitive,
+    // excluding any deprecated userinfo component).
+    set good_msg to "GET http://example.test/a HTTP/1.1\r\nHost: example.test\r\n\r\n"
+    expect H.parse_headers(good_msg, {skip_start_line: yes}).status to be "complete"
+    set case_msg to "GET http://Example.Test/a HTTP/1.1\r\nHost: example.test\r\n\r\n"
+    expect H.parse_headers(case_msg, {skip_start_line: yes}).status to be "complete"
+    set port_msg to "GET http://example.test:8080/a HTTP/1.1\r\nHost: example.test:8080\r\n\r\n"
+    expect H.parse_headers(port_msg, {skip_start_line: yes}).status to be "complete"
+    set user_msg to "GET http://user:pass@example.test/a HTTP/1.1\r\nHost: example.test\r\n\r\n"
+    expect H.parse_headers(user_msg, {skip_start_line: yes}).status to be "complete"
+    set bad_host_msg to "GET http://example.test/a HTTP/1.1\r\nHost: evil.test\r\n\r\n"
+    expect H.parse_headers(bad_host_msg, {skip_start_line: yes}).error_code to be "host_target_mismatch"
+    set bad_port_msg to "GET http://example.test:8080/a HTTP/1.1\r\nHost: example.test:9090\r\n\r\n"
+    expect H.parse_headers(bad_port_msg, {skip_start_line: yes}).error_code to be "host_target_mismatch"
+    set relative_msg to "GET /a HTTP/1.1\r\nHost: example.test\r\n\r\n"
+    expect H.parse_headers(relative_msg, {skip_start_line: yes}).status to be "complete"
+
+    // Host state and authority persist across partial resume boundaries.
+    set partial_src to "GET http://example.test/a HTTP/1.1\r\nHost: other\r\nX: y\r\nZ: q"
+    set partial to H.parse_headers(partial_src, {skip_start_line: yes})
+    expect partial.status to be "partial"
+    expect partial.budget.host_count to be 1
+    expect partial.budget.request_authority_bytes to be bytes.from_text("example.test")
+    set partial_tail to text.slice(partial_src, partial.consumed, length(partial_src) - partial.consumed)
+    set resumed_bad to H.parse_headers(partial_tail + "\r\n\r\n", {state: partial.budget})
+    expect resumed_bad.error_code to be "host_target_mismatch"
+    set dup_src to "Host: a\r\nX: y\r\nZ: q"
+    set dup_partial to H.parse_headers(dup_src)
+    expect dup_partial.status to be "partial"
+    expect dup_partial.budget.host_count to be 1
+    expect dup_partial.budget.host_value_bytes to be bytes.from_text("a")
+    set dup_tail to text.slice(dup_src, dup_partial.consumed, length(dup_src) - dup_partial.consumed)
+    set resumed_dup to H.parse_headers("Host: b\r\n\r\n", {state: dup_partial.budget})
+    expect resumed_dup.error_code to be "duplicate_host"
+    set resumed_ok to H.parse_headers(dup_tail + "\r\n\r\n", {state: dup_partial.budget})
+    expect resumed_ok.status to be "complete"
+    // Malformed persisted Host state fails closed structurally.
+    expect H.parse_headers("X: y\r\n\r\n", {state: {host_count: -1}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("X: y\r\n\r\n", {state: {host_count: 1, host_value_bytes: [256]}}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("X: y\r\n\r\n", {state: {request_authority_bytes: "bad"}}).error_code to be "invalid_budget_state"
+end
+
+test "security options fail closed on wrong types and unknown or typoed keys"
+    import web_httparse to H
+    set bad_request_opts to [
+        {strict: "yes"},
+        {strict_rfc: 1},
+        {strict_lines: []},
+        {reject_smuggling: 1},
+        {strict_framing: "no"},
+        {reject_framing_conflicts: 0},
+        {reject_obs_fold: 1},
+        {strict_obs_fold: "yes"},
+        {allow_obs_fold: 1},
+        {allow_lf: "yes"},
+        {strict_crlf: 0},
+        {allow_non_ascii_target: 1},
+        {strict_target_canonical: "yes"},
+        {permissive: "yes"},
+        {allow_legacy: 1},
+        {allow_obsolete_version: "yes"},
+        {allow_extended_status: 1},
+        {start_line: 1},
+        {obs_fold: []},
+        {line_endings: yes},
+        {mode: yes},
+        {allowed: yes},
+        {reject_smugling: yes},
+        {typo_option: yes}
+    ]
+    for each opts in bad_request_opts
+        expect H.parse_request_line("GET / HTTP/1.1\r\n", opts).error_code to be "invalid_options"
+        expect H.parse_status_line("HTTP/1.1 200 OK\r\n", opts).error_code to be "invalid_options"
+        expect H.parse_headers("Host: x\r\n\r\n", opts).error_code to be "invalid_options"
+    end
+    expect H.parse_request_line("GET / HTTP/1.1\r\n", 0).error_code to be "invalid_options"
+    expect H.parse_status_line("HTTP/1.1 200 OK\r\n", 0).error_code to be "invalid_options"
+    // Non-record legacy options remain ignored for compatibility.
+    expect H.parse_headers("Host: x\r\n\r\n", "ignored").status to be "complete"
+    // Correctly typed option values still work.
+    expect H.parse_request_line("GET / HTTP/1.1\n", {allow_lf: yes}).status to be "complete"
+    expect H.parse_request_line("GET / HTTP/1.1\n", {line_endings: "any"}).status to be "complete"
+    expect H.parse_headers("GET / HTTP/1.1\r\nHost: x\r\n\r\n", {start_line: "skip"}).status to be "complete"
+    expect H.parse_headers("GET / HTTP/1.1\r\nHost: x\r\n\r\n", {mode: "message"}).status to be "complete"
+    expect H.parse_headers("X: a\r\n b\r\n\r\n", {obs_fold: "allow"}).status to be "complete"
+    // Dedicated diagnostics and conflict codes remain intact.
+    expect H.parse_headers("Host: x\r\n\r\n", {max_headers: "bad"}).error_code to be "invalid_max_headers"
+    expect H.parse_headers("Host: x\r\n\r\n", {offset: "1"}).error_code to be "invalid_offset"
+    expect H.parse_headers("Host: x\r\n\r\n", {state: "bad"}).error_code to be "invalid_budget_state"
+    expect H.parse_headers("Host: x\r\n\r\n", {offset: 0, offset_bytes: 0}).error_code to be "option_conflict"
+    expect H.parse_headers("Host: x\r\n\r\n", {max_headers: 1, limit: 1}).error_code to be "option_conflict"
+end
+
+test "obs-text lookup contract is distinct from malformed header values"
+    import web_httparse to H
+    set parsed to H.parse_headers([88, 58, 32, 255, 13, 10, 13, 10])
+    expect parsed.status to be "complete"
+    expect parsed.headers[0].value_bytes to be [255]
+    expect parsed.headers[0].value_utf8_valid to be no
+    set found to H.find_header(parsed, "X")
+    expect found.name to be "X"
+    expect found.value_utf8_valid to be no
+    expect found.value_bytes to be [255]
+    set looked to H.lookup_header(parsed, "X")
+    expect looked.status to be "error"
+    expect looked.present to be yes
+    expect looked.valid to be no
+    expect looked.error_code to be "invalid_utf8"
+    expect looked.header.value_bytes to be [255]
+    set detailed to H.header_values_detailed(parsed, "X")
+    expect detailed.status to be "error"
+    expect detailed.present to be yes
+    expect detailed.invalid_count to be 1
+    expect detailed.error_code to be "invalid_utf8"
+    expect detailed.entries[0].reason to be "invalid_utf8"
+    expect detailed.entries[0].header.value_bytes to be [255]
+    expect H.header_values(parsed, "X") to be []
+    // Direct records follow the same distinction.
+    set direct_obs to [{name: "X", value_bytes: [111, 107, 255]}]
+    expect H.lookup_header(direct_obs, "X").error_code to be "invalid_utf8"
+    expect H.header_values_detailed(direct_obs, "X").error_code to be "invalid_utf8"
+    expect H.find_header(direct_obs, "X").value_bytes to be [111, 107, 255]
+    set direct_flag to [{name: "X", value_utf8_valid: no, value: ""}]
+    expect H.lookup_header(direct_flag, "X").error_code to be "invalid_utf8"
+    // Malformed control bytes stay invalid_header_value, even when mixed.
+    set malformed to [{name: "X", value_bytes: [111, 0, 107]}]
+    expect H.lookup_header(malformed, "X").error_code to be "invalid_header_value"
+    set malformed_detailed to H.header_values_detailed(malformed, "X")
+    expect malformed_detailed.error_code to be "invalid_header_value"
+    expect malformed_detailed.entries[0].reason to be "invalid_header_value"
+    set mixed to [{name: "X", value_bytes: [255]}, {name: "X", value_bytes: [111, 0]}]
+    set mixed_lookup to H.header_values_detailed(mixed, "X")
+    expect mixed_lookup.invalid_count to be 2
+    expect mixed_lookup.error_code to be "invalid_header_value"
+    expect mixed_lookup.entries[0].reason to be "invalid_utf8"
+    expect mixed_lookup.entries[1].reason to be "invalid_header_value"
+end

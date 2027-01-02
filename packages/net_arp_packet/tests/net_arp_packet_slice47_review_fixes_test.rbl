@@ -1,0 +1,188 @@
+// Slice 47 review fixes for net_arp_packet (pkg-fix-331).
+// Regression coverage for explicit auto-mode bare-ARP rejection, the
+// 65535-byte aliased record identity path, payload-beyond-raw bounds failures,
+// and explicit hardware-width metadata for non-classic ARP records.
+
+test "slice47 28-byte bare ARP is explicitly rejected in auto mode"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set same_ip to [10, 0, 0, 2]
+    set bare to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: same_ip, target_mac: mac_t, target_ip: same_ip})
+    expect length(bare) to be 28
+
+    // Auto mode treats every >=14-byte buffer as Ethernet-framed and rejects
+    // bare bytes uniformly across parse_arp, checksum_valid, is_gratuitous_arp,
+    // and the internal unwrap path.
+    set caught_parse to no
+    try
+        net_arp_packet.parse_arp(bare)
+    catch auto_error
+        set caught_parse to yes
+    end
+    expect caught_parse to be yes
+    expect net_arp_packet.checksum_valid(bare) to be no
+    expect net_arp_packet.is_gratuitous_arp(bare) to be no
+    expect net_arp_packet._npa_bytes_to_arp(bare) is nothing to be yes
+
+    // Explicit bare/arp/raw formats remain fully functional.
+    set parsed to net_arp_packet.parse_arp(bare, "bare")
+    expect parsed.valid to be yes
+    expect net_arp_packet.checksum_valid(bare, nothing, "bare") to be yes
+    expect net_arp_packet.checksum_valid(bare, nothing, "arp") to be yes
+    expect net_arp_packet.checksum_valid(bare, nothing, "raw") to be yes
+    expect net_arp_packet.is_gratuitous_arp(parsed) to be yes
+end
+
+test "slice47 65535-byte record alias identity fits the shared budget"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set same_ip to [10, 0, 0, 2]
+    set canonical to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: same_ip, target_mac: mac_t, target_ip: same_ip})
+    set zero_text to ""
+    set remaining to 65507
+    set piece to "\u0000"
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set zero_text to zero_text + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    expect length(zero_text) to be 65507
+    set zeros to bytes.from_text(zero_text)
+    set big to chain(canonical, zeros)
+    expect length(big) to be 65535
+
+    // Direct identity comparison and field-alias comparison both succeed.
+    expect net_arp_packet._npa_same_value(big, big) to be yes
+    set record to {a: big, b: big}
+    set cache to net_arp_packet._npa_capped_keys(record)
+    expect is_record(cache) to be yes
+    expect net_arp_packet._npa_field_any_c(record, cache, ["a", "b"], nothing) is big to be yes
+
+    // Record-form validation of a 65535-byte padded ARP with identical raw
+    // and bytes aliases stays accepted.
+    set padded_record to {
+        opcode: 1,
+        sender_mac: mac_s,
+        sender_ip: same_ip,
+        target_mac: mac_t,
+        target_ip: same_ip,
+        raw: big,
+        bytes: big,
+        packet_length: 65535,
+        padding: zeros,
+        padding_length: 65507
+    }
+    expect net_arp_packet.checksum_valid(padded_record) to be yes
+    expect net_arp_packet.is_gratuitous_arp(padded_record) to be yes
+end
+
+test "slice47 payload beyond raw bounds failures return no without aborting"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    // Opaque 14+20 byte frame with a declared payload longer than the raw frame.
+    set payload to []
+    set index to 0
+    while index < 20
+        set payload to push(payload, index + 1)
+        set index to index + 1
+    end
+    set raw to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: payload})
+    expect length(raw) to be 34
+    set too_long_payload to []
+    set index to 0
+    while index < 200
+        set too_long_payload to push(too_long_payload, index % 256)
+        set index to index + 1
+    end
+    set record to {
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 34915,
+        payload: too_long_payload,
+        raw: raw
+    }
+    set cache to net_arp_packet._npa_capped_keys(record)
+    expect is_record(cache) to be yes
+    expect net_arp_packet._npa_eth_raw_ok_c(record, cache, raw) to be no
+    expect net_arp_packet.checksum_valid(record) to be no
+    expect net_arp_packet.is_gratuitous_arp(record) to be no
+
+    // Conflicting ARP aliases become a clean nothing from the alias helper.
+    set conflict to {arp: payload, arp_packet: [1, 2, 3]}
+    set conflict_cache to net_arp_packet._npa_capped_keys(conflict)
+    expect net_arp_packet._npa_eth_arp_alias_c(conflict, conflict_cache) is nothing to be yes
+    expect net_arp_packet.checksum_valid(conflict) to be no
+end
+
+test "slice47 non-classic hardware width metadata marks MAC aliases explicitly"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set same_ip to [10, 0, 0, 2]
+    set classic to net_arp_packet.parse_arp(net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: same_ip, target_mac: mac_t, target_ip: same_ip}), "bare")
+    expect classic.sender_mac_is_mac to be yes
+    expect classic.sender_mac_is_ethernet to be yes
+    expect classic.sender_mac_length to be 6
+    expect classic.is_classic_widths to be yes
+
+    // Unknown hardware type with the maximum supported hlen (64) parses, but
+    // the width markers tell consumers the legacy MAC aliases are not MACs.
+    set wide to [0, 2, 8, 0, 64, 4, 0, 1]
+    set index to 0
+    while index < 64
+        set wide to push(wide, index)
+        set index to index + 1
+    end
+    for each b in same_ip
+        set wide to push(wide, b)
+    end
+    set index to 0
+    while index < 64
+        set wide to push(wide, 64 + index)
+        set index to index + 1
+    end
+    for each b in [10, 0, 0, 1]
+        set wide to push(wide, b)
+    end
+    expect length(wide) to be 144
+    set parsed to net_arp_packet.parse_arp(wide, "bare")
+    expect parsed.valid to be yes
+    expect parsed.hardware_length to be 64
+    expect length(parsed.sender_mac) to be 64
+    expect parsed.sender_mac_is_mac to be no
+    expect parsed.sender_mac_is_ethernet to be no
+    expect parsed.target_mac_is_mac to be no
+    expect parsed.sender_mac_length to be 64
+    expect parsed.target_mac_length to be 64
+    expect parsed.is_classic_widths to be no
+    expect net_arp_packet.checksum_valid(parsed) to be yes
+
+    // Forged width markers are rejected during record validation.
+    set forged to net_arp_packet._npa_capped_keys(parsed)
+    expect is_record(forged) to be yes
+    set bad to {
+        hardware_type: 2,
+        protocol_type: 2048,
+        hardware_length: 64,
+        protocol_length: 4,
+        opcode: 1,
+        sender_mac: parsed.sender_mac,
+        sender_mac_length: 6,
+        sender_mac_is_mac: yes,
+        sender_ip: same_ip,
+        target_mac: parsed.target_mac,
+        target_ip: [10, 0, 0, 1],
+        raw: wide
+    }
+    set bad_cache to net_arp_packet._npa_capped_keys(bad)
+    expect is_record(bad_cache) to be yes
+    expect net_arp_packet.checksum_valid(bad) to be no
+    expect net_arp_packet.is_gratuitous_arp(bad) to be no
+end

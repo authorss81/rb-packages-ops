@@ -1,0 +1,111 @@
+// web_httparse - round-18 review hardening: direct-record header field-value
+// grammar validation and explicit non-UTF-8 Transfer-Encoding metadata.
+
+test "direct records reject CRLF, NUL, and DEL header values across lookup APIs"
+    import web_httparse to H
+    set bad_values to [
+        "ok\r\nInjected: 1",
+        "ok\nInjected: 1",
+        "ok\rInjected: 1",
+        "ok" + bytes.text([0]) + "tail",
+        "ok" + bytes.text([127]) + "tail",
+        "ok" + bytes.text([1]) + "tail"
+    ]
+    for each bad in bad_values
+        set record to {name: "X-Test", value: bad}
+        set headers to [record]
+        expect H.lookup_header(headers, "X-Test").ok to be no
+        expect H.lookup_header(headers, "X-Test").present to be yes
+        expect H.lookup_header(headers, "X-Test").valid to be no
+        expect H.lookup_header(headers, "X-Test").error_code to be "invalid_header_value"
+        expect H.header_values(headers, "x-test") to be []
+        set detailed to H.header_values_detailed(headers, "X-Test")
+        expect detailed.ok to be no
+        expect detailed.invalid_count to be 1
+        expect detailed.error_code to be "invalid_header_value"
+        expect H.find_header(headers, "X-Test") to be nothing
+    end
+    set byte_records to [
+        {name: "X-Test", value_bytes: [111, 107, 13, 10, 73, 110, 106]},
+        {name: "X-Test", value_bytes: [0]},
+        {name: "X-Test", value_bytes: [111, 127, 107]},
+        {name: "X-Test", value: [111, 107, 0]}
+    ]
+    for each record in byte_records
+        set headers to [record]
+        expect H.lookup_header(headers, "X-Test").error_code to be "invalid_header_value"
+        expect H.header_values(headers, "X-Test") to be []
+        expect H.header_values_detailed(headers, "X-Test").error_code to be "invalid_header_value"
+        expect H.find_header(headers, "X-Test") to be nothing
+    end
+    // Valid HTAB, SP, VCHAR, and obs-text bytes remain accepted. RFC-valid
+    // non-UTF-8 obs-text is distinguished from malformed header values.
+    set good to {name: "X-Test", value_bytes: [111, 107, 9, 32, 255]}
+    expect H.find_header([good], "X-Test").name to be "X-Test"
+    expect H.lookup_header([good], "X-Test").ok to be no
+    expect H.lookup_header([good], "X-Test").present to be yes
+    expect H.lookup_header([good], "X-Test").error_code to be "invalid_utf8"
+    set good_detailed to H.header_values_detailed([good], "X-Test")
+    expect good_detailed.ok to be no
+    expect good_detailed.present to be yes
+    expect good_detailed.invalid_count to be 1
+    expect good_detailed.error_code to be "invalid_utf8"
+    expect good_detailed.entries[0].valid to be no
+    expect good_detailed.entries[0].reason to be "invalid_utf8"
+    expect H.header_values([{name: "X-Test", value: "ok\t value"}], "X-Test") to be ["ok\t value"]
+end
+
+test "framing helpers reject direct records with control-character values"
+    import web_httparse to H
+    expect H.content_length([{name: "Content-Length", value: "1\r\nX: y"}]).ok to be no
+    expect H.content_length([{name: "Content-Length", value_bytes: [49, 0]}]).error_code to be "invalid_content_length"
+    set te_crlf to H.smuggling_conflicts([{name: "Transfer-Encoding", value: "chunked\r\nX: y"}])
+    expect te_crlf.ok to be no
+    expect te_crlf.error_code to be "invalid_transfer_encoding"
+    set te_nul to H.smuggling_conflicts([{name: "Transfer-Encoding", value_bytes: [99, 104, 117, 110, 107, 101, 100, 0]}])
+    expect te_nul.ok to be no
+    expect te_nul.error_code to be "invalid_transfer_encoding"
+end
+
+test "non-UTF-8 Transfer-Encoding parameters preserve coding tokens and raw metadata"
+    import web_httparse to H
+    set value to chain(bytes.from_text("gzip;note=\""), [255, 34, 44, 32, 99, 104, 117, 110, 107, 101, 100])
+    set record to {name: "Transfer-Encoding", value_bytes: value}
+    set validated to H.validate_framing_headers([record])
+    expect validated.ok to be yes
+    expect validated.transfer_encoding to be ["gzip", "chunked"]
+    expect validated.transfer_encoding_utf8_valid to be [no, yes]
+    expect length(validated.transfer_encoding_bytes) to be 2
+    expect validated.transfer_encoding_bytes[0] to be take(value, 13)
+    expect H.has_transfer_encoding([record]) to be yes
+    expect H.smuggling_conflicts([record]).ok to be yes
+    // Parsed message with obs-text in a quoted TE parameter remains valid and
+    // must not collapse the gzip coding token to an empty string.
+    set raw_line to chain(bytes.from_text("Transfer-Encoding: "), value)
+    set raw_message to chain(raw_line, [13, 10, 13, 10])
+    set parsed to H.parse_headers(raw_message, {reject_smuggling: no})
+    expect parsed.status to be "complete"
+    expect parsed.headers[0].value_utf8_valid to be no
+    set checked to H.validate_framing_headers(parsed)
+    expect checked.ok to be yes
+    expect checked.transfer_encoding to be ["gzip", "chunked"]
+    expect checked.transfer_encoding_utf8_valid to be [no, yes]
+    // Non-UTF-8 coding token itself is not valid token grammar (high byte).
+    set bad_coding to H.validate_framing_headers([{name: "Transfer-Encoding", value_bytes: [255, 44, 32, 99, 104, 117, 110, 107, 101, 100]}])
+    expect bad_coding.ok to be no
+    expect bad_coding.error_code to be "invalid_transfer_encoding"
+end
+
+test "resumable framing state rejects control characters in stored values"
+    import web_httparse to H
+    set bad_states to [
+        {headers_seen: 0, framing_headers: [{name: "Content-Length", value_bytes: [49, 13, 10]}]},
+        {headers_seen: 0, framing_headers: [{name: "Content-Length", value_bytes: [49, 0]}]},
+        {headers_seen: 0, framing_headers: [{name: "Transfer-Encoding", value_bytes: [99, 104, 117, 110, 107, 101, 100, 127]}]},
+        {headers_seen: 0, framing_state_validated: yes, framing_headers: [{name: "Transfer-Encoding", value_bytes: [103, 122, 105, 112, 13, 10, 99, 104, 117, 110, 107, 101, 100]}]}
+    ]
+    for each state in bad_states
+        set checked_state to H.parse_headers("Host: x\r\n\r\n", {state: state})
+        expect checked_state.status to be "error"
+    end
+end

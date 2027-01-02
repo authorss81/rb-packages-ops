@@ -1,0 +1,261 @@
+// Review slice 3 regression tests: exact UTF-8 byte-width boundaries,
+// NUL-prefixed multibyte work accounting, post-conversion work re-checks,
+// internal key/nonce shape validation, list-branch work capping, and the
+// documented raw-ChaCha20 counter/nonce reuse hazard.
+
+test "UTF-8 byte-width measurement matches exact regex class edges"
+    import crypto_chacha20_poly1305 to C
+    // One code point per boundary: last 1-byte, first/last 2-byte, first/last
+    // 3-byte, first/last 4-byte, plus U+FFFF (noncharacter, still 3 bytes).
+    set edges to [
+        bytes.text([127]),
+        bytes.text([194, 128]),
+        bytes.text([223, 191]),
+        bytes.text([224, 160, 128]),
+        bytes.text([239, 191, 191]),
+        bytes.text([240, 144, 128, 128]),
+        bytes.text([244, 143, 191, 191])
+    ]
+    set expected_widths to [1, 2, 2, 3, 3, 4, 4]
+    set index to 0
+    while index < length(edges)
+        set edge to edges[index]
+        expect length(edge) to be 1
+        set actual to length(bytes.from_text(edge))
+        expect actual to be expected_widths[index]
+        expect C._cp_utf8_byte_length(edge) to be actual
+        set index to index + 1
+    end
+    // Mixed sequence at every edge still measures exactly.
+    set mixed to ""
+    set index to 0
+    while index < length(edges)
+        set mixed to mixed + edges[index]
+        set index to index + 1
+    end
+    expect length(mixed) to be 7
+    expect C._cp_utf8_byte_length(mixed) to be length(bytes.from_text(mixed))
+    expect C._cp_utf8_byte_length(mixed) to be 19
+    // ASCII-only fast path stays exact.
+    expect C._cp_utf8_byte_length("abc") to be 3
+    expect C._cp_utf8_byte_length("") to be 0
+end
+
+test "NUL-prefixed multibyte text is measured without truncation at the work boundary"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set nul to bytes.text([0])
+    set two_byte to bytes.text([194, 128])
+    set four_byte to bytes.text([240, 144, 128, 128])
+    // NUL followed by a 2-byte code point: 3 UTF-8 bytes, 2 code points.
+    expect C._cp_utf8_byte_length(nul + two_byte) to be 3
+    expect length(bytes.from_text(nul + two_byte)) to be 3
+    // NUL-prefixed text exactly at the 4096-byte work cap is accepted.
+    set ascii to ""
+    set half to "a"
+    set remaining to 4095
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set ascii to ascii + half
+        end
+        set half to half + half
+        set remaining to math.floor(remaining / 2)
+    end
+    expect length(ascii) to be 4095
+    set exact_text to nul + ascii
+    expect C._cp_utf8_byte_length(exact_text) to be 4096
+    set accepted to C.chacha20_poly1305_encrypt_result(key, nonce, exact_text, [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect accepted.ok to be yes
+    expect length(accepted.ciphertext) to be 4096
+    // One more ASCII byte (NUL + 4096) is over budget and fails before XOR.
+    set over_text to nul + ascii + "a"
+    expect C._cp_utf8_byte_length(over_text) to be 4097
+    set over to C.chacha20_poly1305_encrypt_result(key, nonce, over_text, [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect over.ok to be no
+    expect over.error_code to be "work_limit"
+    expect over.ciphertext to be []
+    // NUL-prefixed 2-byte and 4-byte text at the byte cap.
+    set two_exact to nul + text.slice(ascii, 0, 4093) + two_byte
+    expect C._cp_utf8_byte_length(two_exact) to be 4096
+    expect C.chacha20_poly1305_encrypt_result(key, nonce, two_exact, [], C.chacha20_poly1305_non_production_acknowledgment()).ok to be yes
+    set four_exact to nul + text.slice(ascii, 0, 4091) + four_byte
+    expect C._cp_utf8_byte_length(four_exact) to be 4096
+    expect C.chacha20_poly1305_encrypt_result(key, nonce, four_exact, [], C.chacha20_poly1305_non_production_acknowledgment()).ok to be yes
+    // 4096 bytes of pure multibyte code points is also exactly at the cap.
+    set doubles to ""
+    set half to two_byte
+    set remaining to 2048
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set doubles to doubles + half
+        end
+        set half to half + half
+        set remaining to math.floor(remaining / 2)
+    end
+    expect C._cp_utf8_byte_length(doubles) to be 4096
+    expect C.chacha20_poly1305_encrypt_result(key, nonce, doubles, [], C.chacha20_poly1305_non_production_acknowledgment()).ok to be yes
+    set doubles_over to doubles + two_byte
+    expect C._cp_utf8_byte_length(doubles_over) to be 4098
+    expect C.chacha20_poly1305_encrypt_result(key, nonce, doubles_over, [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "work_limit"
+end
+
+test "list-branch measurement and conversion honor the work cap"
+    import crypto_chacha20_poly1305 to C
+    set exact_list to []
+    set index to 0
+    while index < 4096
+        set exact_list to push(exact_list, 65)
+        set index to index + 1
+    end
+    set over_list to push(exact_list, 65)
+    set exact_measure to C._cp_measure_input(exact_list, "plaintext", "invalid_data", 65536, "too long", 4096, "work")
+    expect exact_measure.ok to be yes
+    expect exact_measure.bytes to be 4096
+    expect exact_measure.over_work to be no
+    set over_measure to C._cp_measure_input(over_list, "plaintext", "invalid_data", 65536, "too long", 4096, "work")
+    expect over_measure.ok to be yes
+    expect over_measure.bytes to be 4097
+    expect over_measure.over_work to be yes
+    // The work-aware conversion rejects the same over-budget list.
+    expect length(C._cp_convert_measured_work(exact_list, "plaintext", "invalid_data", 65536, "too long", 4096, "work")) to be 4096
+    set over_convert to C._cp_convert_measured_work(over_list, "plaintext", "invalid_data", 65536, "too long", 4096, "work")
+    expect over_convert.ok to be no
+    expect over_convert.error_code to be "work_limit"
+    // Post-conversion re-check budgets padded AAD+ciphertext blocks.
+    expect C._cp_recheck_aead_work([], exact_list) to be yes
+    set recheck_over to C._cp_recheck_aead_work([1], over_list)
+    expect recheck_over.ok to be no
+    expect recheck_over.error_code to be "work_limit"
+end
+
+test "internal AEAD primitives reject malformed key and nonce shapes"
+    import crypto_chacha20_poly1305 to C
+    to r3_take(values, count)
+        set out to []
+        set i to 0
+        while i < count
+            set out to push(out, values[i])
+            set i to i + 1
+        end
+        give back out
+    end
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set long_key to chain(key, [0])
+    set short_key to r3_take(key, 31)
+    set long_nonce to chain(nonce, [0])
+    set short_nonce to r3_take(nonce, 11)
+    // Exact shapes pass and preserve the existing AEAD tag.
+    expect length(C._cp_internal_key(key)) to be 32
+    expect length(C._cp_internal_nonce(nonce)) to be 12
+    expect length(C._cp_one_time_key(key, nonce, C.chacha20_poly1305_non_production_acknowledgment())) to be 32
+    set baseline_tag to C._cp_tag(key, nonce, [], [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect length(baseline_tag) to be 16
+    set sealed to C.chacha20_poly1305_encrypt_result(key, nonce, "hello", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect sealed.ok to be yes
+    expect C._cp_tag(key, nonce, [], sealed.ciphertext, C.chacha20_poly1305_non_production_acknowledgment()) to be sealed.tag
+    // Malformed key shapes fail typed instead of silently truncating.
+    expect C._cp_internal_key(long_key).error_code to be "invalid_key"
+    expect C._cp_internal_key(short_key).error_code to be "invalid_key"
+    expect C._cp_internal_key(chain(key, key)).error_code to be "invalid_key"
+    expect C._cp_internal_key("not a key").error_code to be "invalid_key"
+    expect C._cp_one_time_key(long_key, nonce, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_key"
+    expect C._cp_tag(long_key, nonce, [], [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_key"
+    expect C._cp_tag(key, long_nonce, [], [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_nonce"
+    // Malformed nonce shapes fail typed.
+    expect C._cp_internal_nonce(long_nonce).error_code to be "invalid_nonce"
+    expect C._cp_internal_nonce(short_nonce).error_code to be "invalid_nonce"
+    expect C._cp_internal_nonce(chain(nonce, nonce)).error_code to be "invalid_nonce"
+    expect C._cp_one_time_key(key, long_nonce, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_nonce"
+    // Byte-value validation still applies to direct primitive callers.
+    set bad_key to chain([256], r3_take(key, 31))
+    expect C._cp_internal_key(bad_key).error_code to be "invalid_key"
+end
+
+test "raw ChaCha20 counter and nonce shape guards fail closed"
+    import crypto_chacha20_poly1305 to C
+    to r3_take(values, count)
+        set out to []
+        set i to 0
+        while i < count
+            set out to push(out, values[i])
+            set i to i + 1
+        end
+        give back out
+    end
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set data to [1, 2, 3]
+    expect length(C._cp_counter_xor(key, 1, nonce, data, C.chacha20_poly1305_non_production_acknowledgment())) to be 3
+    expect C._cp_counter_xor(chain(key, [0]), 1, nonce, data, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_key"
+    expect C._cp_counter_xor(r3_take(key, 31), 1, nonce, data, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_key"
+    expect C._cp_counter_xor(key, 1, chain(nonce, [0]), data, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_nonce"
+    expect C._cp_counter_xor(key, 1, r3_take(nonce, 11), data, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_nonce"
+    expect C._cp_counter_xor(key, 4294967296, nonce, data, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "counter_overflow"
+    expect C._cp_counter_xor(key, -1, nonce, data, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_counter"
+    expect C._cp_counter_xor(key, 1, nonce, "text", C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_data"
+    // Counter exhaustion is still detected at the top of the range.
+    // Two 64-byte ChaCha20 blocks are needed, so use 65 data bytes.
+    set data65 to []
+    set index to 0
+    while index < 65
+        set data65 to push(data65, index % 256)
+        set index to index + 1
+    end
+    expect C._cp_counter_xor(key, 4294967295, nonce, data65, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "counter_overflow"
+    expect length(C._cp_counter_xor(key, 4294967294, nonce, data65, C.chacha20_poly1305_non_production_acknowledgment())) to be 65
+    // Documented hazard: raw ChaCha20 is a stream cipher. Reusing the same
+    // key/nonce/counter yields the same keystream, so ciphertexts are stable
+    // and XOR-comparable. AEAD callers must never reuse a nonce.
+    set first to C.chacha20_xor(key, 0, nonce, data, C.chacha20_poly1305_non_production_acknowledgment())
+    set second to C.chacha20_xor(key, 0, nonce, data, C.chacha20_poly1305_non_production_acknowledgment())
+    expect first to be second
+    set other_counter to C.chacha20_xor(key, 1, nonce, data, C.chacha20_poly1305_non_production_acknowledgment())
+    if other_counter is first then
+        expect "counter 0" to be "distinct from counter 1"
+    end
+end
+
+test "seal_result wrapper fails typed and never raises on bad framing"
+    import crypto_chacha20_poly1305 to C
+    to r3_take(values, count)
+        set out to []
+        set i to 0
+        while i < count
+            set out to push(out, values[i])
+            set i to i + 1
+        end
+        give back out
+    end
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set ok_seal to C.chacha20_poly1305_seal_result(key, nonce, "seal me", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect ok_seal.ok to be yes
+    expect length(ok_seal.tag) to be 16
+    expect length(ok_seal.sealed) to be 7 + 16
+    expect ok_seal.sealed to be chain(ok_seal.ciphertext, ok_seal.tag)
+    expect C.chacha20_poly1305_open_result(key, nonce, ok_seal.sealed, [], C.chacha20_poly1305_non_production_acknowledgment()).plaintext to be bytes.from_text("seal me")
+    set bad_key to C.chacha20_poly1305_seal_result(r3_take(key, 31), nonce, "x", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect bad_key.ok to be no
+    expect bad_key.error_code to be "invalid_key"
+    expect bad_key.sealed to be []
+    expect bad_key.ciphertext to be []
+    expect bad_key.tag to be []
+    set bad_nonce to C.chacha20_poly1305_seal_result(key, r3_take(nonce, 11), "x", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect bad_nonce.ok to be no
+    expect bad_nonce.error_code to be "invalid_nonce"
+    set bad_plain to C.chacha20_poly1305_seal_result(key, nonce, [256], [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect bad_plain.ok to be no
+    expect bad_plain.error_code to be "invalid_data"
+    set over_list to []
+    set index to 0
+    while index < 4097
+        set over_list to push(over_list, 65)
+        set index to index + 1
+    end
+    set over_plain to C.chacha20_poly1305_seal_result(key, nonce, over_list, [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect over_plain.ok to be no
+    expect over_plain.error_code to be "work_limit"
+    expect over_plain.sealed to be []
+end

@@ -1,0 +1,738 @@
+// Deterministic mocked-FFI and chunk-boundary hardening tests for pkg-fix-347.
+//
+// tests/modules/crypto_argon2_ffi_bridge.rbl shadows the production bridge for
+// this test process only, letting hostile native behavior (wrong ABI, malformed
+// output, symbol failures, path swaps, failing OPENSSL_cleanse, thrown calls) be
+// exercised deterministically without touching host libraries. Every scenario
+// resets to the real bridge before the test finishes.
+
+test "mocked native FFI KAT success verifies marshaling, cleanup, and honesty"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    import crypto_argon2_ffi_bridge to B
+    set selected to B.test_set_scenario("kat")
+    expect selected to be yes
+    try
+        set status to F.argon2_facade_status()
+        set summary to B.test_summary()
+
+        // Fixed Argon2id KAT parameters and exact hash/encoded output were checked
+        // byte-for-byte by the mock bridge during the native probe.
+        expect summary.kat_checked to be yes
+        expect summary.kat_args_ok to be yes
+        expect summary.live_count to be 0
+        expect summary.double_free to be no
+        expect summary.overflow to be no
+        expect summary.free_count to be summary.alloc_count
+        expect summary.open_count > 0 to be yes
+        expect summary.close_count to be summary.open_count
+        expect summary.cleanse_count > 0 to be yes
+        expect status.ok to be yes
+        expect status.native_backend_available to be yes
+        expect status.native_temporary_cleansing to be yes
+        expect status.library_integrity_verified to be no
+        expect contains(status.library_integrity_scope, "integrity is NOT proven") to be yes
+        expect status.production_api to be no
+        expect status.production_ready to be no
+        expect status.production_backend_available to be no
+        expect status.facade_production_api to be no
+        expect status.facade_demoted_from_production to be yes
+        expect status.constant_time_guarantee to be no
+        expect status.memory_zeroization_guarantee to be no
+        expect status.zeroization_supported to be no
+        expect contains(status.demotion_reason, "native FFI libargon2 execution callable") to be yes
+        expect contains(status.demotion_reason, "production API remains demoted") to be yes
+
+        // Identity-keyed cache: repeated status/profile/policy queries reuse
+        // the validated snapshot without reopening libraries or rerunning KATs.
+        expect summary.kat_d to be yes
+        expect summary.kat_i to be yes
+        expect summary.kat_id to be yes
+        set opened_once to summary.open_count
+        set cleansed_once to summary.cleanse_count
+        set status_again to F.argon2_facade_status()
+        set profile to F.argon2_security_profile()
+        set policy to F.argon2_verify_policy()
+        set summary_again to B.test_summary()
+        expect status_again.native_backend_available to be yes
+        expect summary_again.open_count is opened_once to be yes
+        expect summary_again.cleanse_count is cleansed_once to be yes
+        expect summary_again.close_count to be summary_again.open_count
+        expect summary_again.live_handle_count to be 0
+        expect summary_again.live_count to be 0
+        expect summary_again.free_count to be summary_again.alloc_count
+        expect summary_again.double_free to be no
+        expect summary_again.kat_d to be yes
+        expect summary_again.kat_i to be yes
+        expect summary_again.kat_id to be yes
+        expect profile.backend to be "platform-native-ffi-libargon2-unhardened"
+        expect profile.library_integrity_verified to be no
+        expect profile.production_ready to be no
+        expect profile.production_secret_use_allowed to be no
+        expect profile.hardened_backend_available to be no
+        expect profile.production_entry_points_fail_closed to be yes
+        expect policy.production_ready to be no
+        expect policy.production_grade to be no
+        expect policy.hardened_backend_available to be no
+        expect F.argon2_hardened_backend_available() to be no
+        expect F.argon2_production_secret_use_allowed() to be no
+
+        // Even with a callable KAT-verified native binding, production-named
+        // entry points stay fail-closed guards and never probe native libraries.
+        set raised to 0
+        try
+            set ignored to F.argon2_production_hash("password", "saltsalt", "argon2id", 19456, 2, 1, 32, nothing, nothing, "raw")
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_argon2: non_production:") to be yes
+            set raised to raised + 1
+        end
+        expect raised to be 1
+        set raised to 0
+        try
+            set ignored to F.argon2_production_verify("password", "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$+oMPEIU1KxM8sbBZuz4VsA", nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing)
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_argon2: non_production:") to be yes
+            set raised to raised + 1
+        end
+        expect raised to be 1
+        set raised to 0
+        try
+            set ignored to F.argon2_require_production_safe()
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_argon2: non_production:") to be yes
+            set raised to raised + 1
+        end
+        expect raised to be 1
+        set opened_before_guards to summary_again.open_count
+        set summary_after_guards to B.test_summary()
+        expect summary_after_guards.open_count to be opened_before_guards
+        expect summary_after_guards.alloc_count to be summary_again.alloc_count
+        expect summary_after_guards.cleanse_count to be summary_again.cleanse_count
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "mocked native FFI hostile scenarios fail closed with complete cleanup"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    import crypto_argon2_ffi_bridge to B
+    set cases to [
+        {name: "hash_rc", want: "argon2_hash failed with error code -35"},
+        {name: "hash_throw", want: "native backend argon2_hash invocation unavailable"},
+        {name: "short_hash", want: "malformed hash output hex"},
+        {name: "short_encoded", want: "malformed encoded hash output hex"},
+        {name: "unterminated_encoded", want: "empty or unterminated encoded hash output"},
+        {name: "malformed_encoded", want: "malformed encoded hash output"},
+        {name: "bad_encoded_meta", want: "encoded output mismatch against canonical PHC expectation"},
+        {name: "wrong_abi", want: "hash mismatch against RFC 9106 KAT/ABI expectation"},
+        {name: "cleanse_throw", want: "native backend temporary cleanup failed"},
+        {name: "asn1_set0_throw", want: "native backend returned malformed hash output"},
+        {name: "asn1_set0_post_throw", want: "native backend returned malformed hash output"},
+        {name: "asn1_free_throw", want: "native backend cleanup failed"},
+        {name: "asn1_free_post_throw", want: "native backend cleanup failed"},
+        {name: "contiguous_hex", want: "native backend returned malformed"},
+        {name: "symbol_throw", want: "libcrypto native library is missing symbols: OPENSSL_cleanse"},
+        {name: "symbol_throw_argon", want: "libargon2 native library is missing symbols: argon2_hash"},
+        {name: "path_swap", want: "path/inode changed or failed revalidation after open"}
+    ]
+    try
+        for each scenario in cases
+            set selected to B.test_set_scenario(scenario.name)
+            expect selected to be yes
+            set status to F.argon2_facade_status()
+            set summary to B.test_summary()
+            expect status.ok to be yes
+            expect status.native_backend_available to be no
+            expect status.native_temporary_cleansing to be no
+            expect status.production_ready to be no
+            expect status.production_api to be no
+            expect contains(status.demotion_reason, scenario.want) to be yes
+            // Cleanup-on-throw and cleanup-on-error: every opened handle and
+            // allocation that can be safely released is balanced with no double
+            // free. A throwing owner-free is reported as cleanup failure and
+            // relinquished rather than risking a post-free double free.
+            expect summary.double_free to be no
+            expect summary.overflow to be no
+            expect summary.close_count to be summary.open_count
+            if scenario.name is "asn1_free_throw" then
+                expect summary.live_count > 0 to be yes
+                expect contains(status.demotion_reason, "holder free failed") to be yes
+            else
+                // Copy-semantics ASN1_STRING_set keeps the OPENSSL_buf2hexstr
+                // allocation caller-owned: even pre-copy/post-copy throws and
+                // failing/non-text probes release both buffer and holder exactly
+                // once (no ambiguous ownership transfer / leak).
+                expect summary.live_count to be 0
+                expect summary.free_count to be summary.alloc_count
+            end
+            if scenario.name is "cleanse_throw" then
+                expect summary.cleanse_count > 0 to be yes
+                expect summary.free_count > 0 to be yes
+            end
+            if scenario.name is "asn1_set0_throw" or scenario.name is "asn1_set0_post_throw" or scenario.name is "asn1_free_throw" or scenario.name is "asn1_free_post_throw" then
+                expect summary.alloc_count > 0 to be yes
+                if scenario.name is not "asn1_free_throw" then
+                    expect summary.free_count > 0 to be yes
+                end
+            end
+            if scenario.name is "symbol_throw" or scenario.name is "symbol_throw_argon" then
+                expect summary.open_count > 0 to be yes
+                expect summary.close_count to be summary.open_count
+                expect summary.alloc_count is 0 to be yes
+            end
+            if scenario.name is "path_swap" then
+                expect summary.open_count > 0 to be yes
+                expect summary.close_count to be summary.open_count
+                expect summary.alloc_count is 0 to be yes
+            end
+        end
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+
+test "mocked native verify return codes exercise success, mismatch, malformed, and unexpected branches"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    import crypto_argon2_ffi_bridge to B
+    import crypto_argon2_non_production to A
+    set cap to A.argon2_non_production_opt_in("non-production-test-vector-only")
+    set kat_encoded to "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$+oMPEIU1KxM8sbBZuz4VsA"
+    try
+        for each case in [
+            {rc: 0, want: yes},
+            {rc: -35, want: no},
+            {rc: -32, want: no},
+            {rc: -34, want: no}
+        ]
+            set selected to B.test_set_scenario("kat")
+            expect selected to be yes
+            set set_rc to B.test_set_verify_rc(case.rc)
+            expect set_rc to be yes
+            set verified to DP.argon2_native_verify_probe("password", kat_encoded, 2, cap)
+            expect verified to be case.want
+            set summary to B.test_summary()
+            expect summary.verify_count to be 1
+            expect summary.verify_args_ok to be yes
+            expect summary.live_count to be 0
+            expect summary.double_free to be no
+            expect summary.overflow to be no
+            expect summary.free_count to be summary.alloc_count
+            expect summary.close_count to be summary.open_count
+            expect summary.cleanse_count > 0 to be yes
+        end
+        // Unexpected native error code raises a structured backend failure and
+        // still cleanses/frees the marshaled password buffer.
+        set selected to B.test_set_scenario("kat")
+        set set_rc to B.test_set_verify_rc(-1)
+        set raised to 0
+        try
+            set ignored to DP.argon2_native_verify_probe("password", kat_encoded, 2, cap)
+        catch error of Runtime problem
+            expect contains(problem.message, "argon2_verify failed with error code -1") to be yes
+            set raised to raised + 1
+        end
+        expect raised to be 1
+        set summary to B.test_summary()
+        expect summary.verify_count to be 1
+        expect summary.live_count to be 0
+        expect summary.double_free to be no
+        expect summary.free_count to be summary.alloc_count
+        expect summary.close_count to be summary.open_count
+
+        // Invocation throw maps to the structured unavailable error and cleanup.
+        set selected to B.test_set_scenario("verify_throw")
+        set raised to 0
+        try
+            set ignored to DP.argon2_native_verify_probe("password", kat_encoded, 2, cap)
+        catch error of Runtime problem
+            expect contains(problem.message, "native backend argon2_verify invocation unavailable") to be yes
+            set raised to raised + 1
+        end
+        expect raised to be 1
+        set summary to B.test_summary()
+        expect summary.verify_count to be 1
+        expect summary.live_count to be 0
+        expect summary.double_free to be no
+        expect summary.free_count to be summary.alloc_count
+        expect summary.close_count to be summary.open_count
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "configurable mock path metadata rejects every untrusted path branch"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    import crypto_argon2_ffi_bridge to B
+    import crypto_argon2_non_production to A
+    set cap to A.argon2_non_production_opt_in("non-production-test-vector-only")
+    set candidate to "/usr/lib/x86_64-linux-gnu/libargon2.so.1"
+    set good_stat to {kind: "file", is_symlink: no, uid: 0, mode: 420, dev: 1, inode: 111, size: 123}
+    set good_dir to {kind: "directory", is_symlink: no, uid: 0, mode: 493, dev: 1, inode: 5, size: 123}
+    try
+        set selected to B.test_set_scenario("path")
+        expect selected to be yes
+
+        // Non-root owner and missing/malformed owner metadata.
+        set bad_uid to {kind: "file", is_symlink: no, uid: 1000, mode: 420, dev: 1, inode: 111, size: 123}
+        set missing_uid to {kind: "file", is_symlink: no, mode: 420, dev: 1, inode: 111, size: 123}
+        set malformed_uid to {kind: "file", is_symlink: no, uid: "0", mode: 420, dev: 1, inode: 111, size: 123}
+        for each bad in [bad_uid, missing_uid, malformed_uid]
+            set cleared to B.test_clear_path_overrides()
+            set set_stat to B.test_set_stat_override(candidate, bad)
+            set result to DP.argon2_native_path_probe(candidate, cap)
+            expect result.ok to be no
+            expect contains(result.reason, "owner metadata is missing or not root-owned") to be yes
+        end
+
+        // Group/world writable mode and missing/malformed mode metadata.
+        set group_writable to {kind: "file", is_symlink: no, uid: 0, mode: 436, dev: 1, inode: 111, size: 123}
+        set world_writable to {kind: "file", is_symlink: no, uid: 0, mode: 438, dev: 1, inode: 111, size: 123}
+        set missing_mode to {kind: "file", is_symlink: no, uid: 0, dev: 1, inode: 111, size: 123}
+        set malformed_mode to {kind: "file", is_symlink: no, uid: 0, mode: 1.5, dev: 1, inode: 111, size: 123}
+        for each bad in [group_writable, world_writable]
+            set cleared to B.test_clear_path_overrides()
+            set set_stat to B.test_set_stat_override(candidate, bad)
+            set result to DP.argon2_native_path_probe(candidate, cap)
+            expect result.ok to be no
+            expect contains(result.reason, "group- or world-writable") to be yes
+        end
+        for each bad in [missing_mode, malformed_mode]
+            set cleared to B.test_clear_path_overrides()
+            set set_stat to B.test_set_stat_override(candidate, bad)
+            set result to DP.argon2_native_path_probe(candidate, cap)
+            expect result.ok to be no
+            expect contains(result.reason, "mode metadata is missing or malformed") to be yes
+        end
+
+        // Wrong kind, symlink truthy, and missing/malformed kind/is_symlink
+        // metadata must all reject structurally without an uncaught record
+        // field failure.
+        set wrong_kind to {kind: "directory", is_symlink: no, uid: 0, mode: 493, dev: 1, inode: 5, size: 123}
+        set symlink_stat to {kind: "file", is_symlink: yes, uid: 0, mode: 420, dev: 1, inode: 111, size: 123}
+        set symlink_kind to {kind: "symlink", is_symlink: yes, uid: 0, mode: 420, dev: 1, inode: 111, size: 123}
+        set missing_kind to {is_symlink: no, uid: 0, mode: 420, dev: 1, inode: 111, size: 123}
+        set missing_symlink to {kind: "file", uid: 0, mode: 420, dev: 1, inode: 111, size: 123}
+        set non_text_kind to {kind: 1, is_symlink: no, uid: 0, mode: 420, dev: 1, inode: 111, size: 123}
+        set string_symlink_no to {kind: "file", is_symlink: "no", uid: 0, mode: 420, dev: 1, inode: 111, size: 123}
+        set string_symlink_yes to {kind: "file", is_symlink: "yes", uid: 0, mode: 420, dev: 1, inode: 111, size: 123}
+        set numeric_symlink to {kind: "file", is_symlink: 1, uid: 0, mode: 420, dev: 1, inode: 111, size: 123}
+        set null_symlink to {kind: "file", is_symlink: nothing, uid: 0, mode: 420, dev: 1, inode: 111, size: 123}
+        for each bad in [wrong_kind, symlink_stat, symlink_kind, missing_kind, missing_symlink, non_text_kind, string_symlink_no, string_symlink_yes, numeric_symlink, null_symlink]
+            set cleared to B.test_clear_path_overrides()
+            set set_stat to B.test_set_stat_override(candidate, bad)
+            set result to DP.argon2_native_path_probe(candidate, cap)
+            expect result.ok to be no
+            expect contains(result.reason, "not a regular non-symlink file") to be yes
+        end
+
+        // Missing device/inode/size metadata fields.
+        set missing_dev to {kind: "file", is_symlink: no, uid: 0, mode: 420, inode: 111, size: 123}
+        set missing_inode to {kind: "file", is_symlink: no, uid: 0, mode: 420, dev: 1, size: 123}
+        set missing_size to {kind: "file", is_symlink: no, uid: 0, mode: 420, dev: 1, inode: 111}
+        for each item in [
+            {stat: missing_dev, want: "device metadata is missing"},
+            {stat: missing_inode, want: "inode metadata is missing"},
+            {stat: missing_size, want: "size metadata is missing"}
+        ]
+            set cleared to B.test_clear_path_overrides()
+            set set_stat to B.test_set_stat_override(candidate, item.stat)
+            set result to DP.argon2_native_path_probe(candidate, cap)
+            expect result.ok to be no
+            expect contains(result.reason, item.want) to be yes
+        end
+
+        // lstat missing/throw.
+        set cleared to B.test_clear_path_overrides()
+        set set_missing to B.test_set_stat_missing(candidate)
+        set result to DP.argon2_native_path_probe(candidate, cap)
+        expect result.ok to be no
+        expect contains(result.reason, "metadata could not be verified") to be yes
+        set cleared to B.test_clear_path_overrides()
+        set set_throw to B.test_set_stat_throw(candidate)
+        set result to DP.argon2_native_path_probe(candidate, cap)
+        expect result.ok to be no
+        expect contains(result.reason, "metadata could not be verified") to be yes
+
+        // realpath mismatch/throw/non-ASCII/NUL canonical paths.
+        set cleared to B.test_clear_path_overrides()
+        set set_rp to B.test_set_realpath_override(candidate, "/usr/lib/x86_64-linux-gnu/evil.so")
+        set result to DP.argon2_native_path_probe(candidate, cap)
+        expect result.ok to be no
+        expect contains(result.reason, "canonical path differs") to be yes
+        set cleared to B.test_clear_path_overrides()
+        set set_rp to B.test_set_realpath_throw(candidate)
+        set result to DP.argon2_native_path_probe(candidate, cap)
+        expect result.ok to be no
+        expect contains(result.reason, "could not be resolved") to be yes
+        set cleared to B.test_clear_path_overrides()
+        set set_rp to B.test_set_realpath_override(candidate, candidate + bytes.text([0]))
+        set result to DP.argon2_native_path_probe(candidate, cap)
+        expect result.ok to be no
+        expect contains(result.reason, "canonical path differs") to be yes
+        set cleared to B.test_clear_path_overrides()
+        set set_rp to B.test_set_realpath_override(candidate, "/usr/lib/x86_64-linux-gnu/é")
+        set result to DP.argon2_native_path_probe(candidate, cap)
+        expect result.ok to be no
+        expect contains(result.reason, "canonical path differs") to be yes
+
+        // Bad ancestor directory and bad root metadata.
+        set cleared to B.test_clear_path_overrides()
+        set bad_ancestor to {kind: "directory", is_symlink: no, uid: 0, mode: 511, dev: 1, inode: 5, size: 123}
+        set set_stat to B.test_set_stat_override("/usr/lib", bad_ancestor)
+        set result to DP.argon2_native_path_probe(candidate, cap)
+        expect result.ok to be no
+        expect contains(result.reason, "group- or world-writable") to be yes
+        set cleared to B.test_clear_path_overrides()
+        set bad_root to {kind: "directory", is_symlink: no, uid: 1, mode: 493, dev: 1, inode: 5, size: 123}
+        set set_stat to B.test_set_stat_override("/", bad_root)
+        set result to DP.argon2_native_path_probe(candidate, cap)
+        expect result.ok to be no
+        expect contains(result.reason, "owner metadata is missing or not root-owned") to be yes
+
+        // Candidate lexical/ASCII/ABI/trusted-root rejection branches.
+        set non_ascii_candidate to "/usr/lib/x86_64-linux-gnu/libargon2é.so.1"
+        set nul_candidate to "/usr/lib/x86_64-linux-gnu/libargon2" + bytes.text([0]) + ".so.1"
+        for each bad_candidate in [non_ascii_candidate, nul_candidate, "relative/x86_64-linux-gnu/lib.so", "/usr/lib/x86_64-linux-gnu/../libargon2.so.1", "/usr/lib//x86_64-linux-gnu/libargon2.so.1", "/"]
+            set result to DP.argon2_native_path_probe(bad_candidate, cap)
+            expect result.ok to be no
+            expect contains(result.reason, "trusted ASCII absolute path") to be yes
+        end
+        set result to DP.argon2_native_path_probe("/usr/lib64/libargon2.so.1", cap)
+        expect result.ok to be no
+        expect contains(result.reason, "does not prove a supported LP64") to be yes
+        // Untrusted lexical paths are rejected before any lstat or realpath
+        // probe, even when overrides would make them look root-owned.
+        set selected to B.test_set_scenario("path")
+        expect selected to be yes
+        set outside_candidate to "/tmp/x86_64-linux-gnu/libargon2.so.1"
+        set set_stat to B.test_set_stat_override(outside_candidate, good_stat)
+        set set_rp to B.test_set_realpath_override(outside_candidate, outside_candidate)
+        set result to DP.argon2_native_path_probe(outside_candidate, cap)
+        expect result.ok to be no
+        expect contains(result.reason, "outside trusted system roots") to be yes
+        set outside_summary to B.test_summary()
+        expect outside_summary.lstat_count to be 0
+        expect outside_summary.realpath_count to be 0
+        set outside_nested to "/tmp/x86_64-linux-gnu/nested/libargon2.so.1"
+        set result to DP.argon2_native_path_probe(outside_nested, cap)
+        expect result.ok to be no
+        expect contains(result.reason, "outside trusted system roots") to be yes
+        set outside_summary2 to B.test_summary()
+        expect outside_summary2.lstat_count to be 0
+        expect outside_summary2.realpath_count to be 0
+        set cleared to B.test_clear_path_overrides()
+
+        // Sanity: clean root-owned metadata passes the same probe.
+        set cleared to B.test_clear_path_overrides()
+        set result to DP.argon2_native_path_probe(candidate, cap)
+        expect result.ok to be yes
+        expect result.path to be candidate
+        set root_ok to DP.argon2_native_path_probe("/usr/lib/x86_64-linux-gnu/libargon2.so.1", cap)
+        expect root_ok.ok to be yes
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "hostile native verify PHC parameters and type pins reject before FFI"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    import crypto_argon2_ffi_bridge to B
+    import crypto_argon2_non_production to A
+    set cap to A.argon2_non_production_opt_in("non-production-test-vector-only")
+    set good_tag to "AQIDBAUGBwgJCgsMDQ4PEA"
+    set hostile_encoded to [
+        "$argon2id$v=19$m=2147483647,t=1,p=1$c2FsdHNhbHQ$" + good_tag,
+        "$argon2id$v=19$m=131072,t=5,p=1$c2FsdHNhbHQ$" + good_tag,
+        "$argon2id$v=19$m=8,t=13,p=1$c2FsdHNhbHQ$" + good_tag,
+        "$argon2id$v=19$m=8,t=1,p=17$c2FsdHNhbHQ$" + good_tag,
+        "$argon2id$v=19$m=8,t=1,p=2$c2FsdHNhbHQ$" + good_tag,
+        "$argon2id$v=19$m=08,t=1,p=1$c2FsdHNhbHQ$" + good_tag,
+        "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$" + "AQIDBAUGBwgJCgsMDQ4P",
+        "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$" + good_tag + "=",
+        "$argon2i$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$" + good_tag,
+        "$argon2d$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$" + good_tag,
+        "not-a-phc-string"
+    ]
+    try
+        for each encoded in hostile_encoded
+            set selected to B.test_set_scenario("kat")
+            expect selected to be yes
+            // If validation failed open, rc=0 would make the probe return yes.
+            set set_rc to B.test_set_verify_rc(0)
+            expect set_rc to be yes
+            set verified to DP.argon2_native_verify_probe("password", encoded, 2, cap)
+            expect verified to be no
+            set summary to B.test_summary()
+            expect summary.verify_count to be 0
+            expect summary.open_count to be 0
+            expect summary.live_count to be 0
+            expect summary.double_free to be no
+            expect summary.overflow to be no
+        end
+        // Explicit legacy expected-type pin must also agree with the PHC type;
+        // even valid bounded PHC rejects a mismatched expected type before FFI.
+        set selected to B.test_set_scenario("kat")
+        expect selected to be yes
+        set set_rc to B.test_set_verify_rc(0)
+        set mismatch to DP.argon2_native_verify_probe("password", "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$" + good_tag, 1, cap)
+        expect mismatch to be no
+        set summary to B.test_summary()
+        expect summary.verify_count to be 0
+        expect summary.open_count to be 0
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "deterministic mocked native KAT covers Argon2d/i/id and type pins"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    import crypto_argon2_ffi_bridge to B
+    import crypto_argon2_non_production to A
+    set cap to A.argon2_non_production_opt_in("non-production-test-vector-only")
+    try
+        set selected to B.test_set_scenario("kat")
+        expect selected to be yes
+        set status to F.argon2_facade_status()
+        expect status.ok to be yes
+        expect status.native_backend_available to be yes
+        expect status.native_temporary_cleansing to be yes
+        expect status.production_ready to be no
+        expect status.production_api to be no
+        expect status.facade_production_api to be no
+        set summary to B.test_summary()
+        expect summary.kat_checked to be yes
+        expect summary.kat_d to be yes
+        expect summary.kat_i to be yes
+        expect summary.kat_id to be yes
+        expect summary.kat_args_ok to be yes
+        expect summary.live_count to be 0
+        expect summary.free_count to be summary.alloc_count
+        expect summary.close_count to be summary.open_count
+        expect summary.live_handle_count to be 0
+
+        set vectors to [
+            {type: 2, encoded: "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$+oMPEIU1KxM8sbBZuz4VsA"},
+            {type: 1, encoded: "$argon2i$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$/Rv4v9s5cYseBiwIXBIueg"},
+            {type: 0, encoded: "$argon2d$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$jHw7uGGC6EFeRgTz5agTcw"}
+        ]
+        for each vector in vectors
+            set selected to B.test_set_scenario("kat")
+            expect selected to be yes
+            set set_rc to B.test_set_verify_rc(0)
+            expect set_rc to be yes
+            set verified to DP.argon2_native_verify_probe("password", vector.encoded, vector.type, cap)
+            expect verified to be yes
+            set vector_summary to B.test_summary()
+            expect vector_summary.verify_count to be 1
+            expect vector_summary.verify_args_ok to be yes
+            expect vector_summary.last_verify_type to be vector.type
+            expect vector_summary.last_verify_encoded to be vector.encoded
+            expect vector_summary.live_count to be 0
+            expect vector_summary.free_count to be vector_summary.alloc_count
+            expect vector_summary.close_count to be vector_summary.open_count
+            expect vector_summary.cleanse_count > 0 to be yes
+        end
+
+        // Mismatched type pin rejects before any FFI verify invocation.
+        set selected to B.test_set_scenario("kat")
+        expect selected to be yes
+        set set_rc to B.test_set_verify_rc(0)
+        expect DP.argon2_native_verify_probe("password", "$argon2i$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$/Rv4v9s5cYseBiwIXBIueg", 0, cap) to be no
+        set mismatch_summary to B.test_summary()
+        expect mismatch_summary.verify_count to be 0
+        expect mismatch_summary.open_count to be 0
+        expect mismatch_summary.live_count to be 0
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "strict ASCII selectors reject Unicode whitespace/case-fold and control bytes"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    import crypto_argon2_ffi_bridge to B
+    import crypto_argon2_non_production to A
+    set cap to A.argon2_non_production_opt_in("non-production-test-vector-only")
+    set selected to B.test_set_scenario("kat")
+    expect selected to be yes
+    set bad_selectors to [
+        " argon2id ",
+        "argon2id ",
+        "Kid",
+        "argon2id" + bytes.text([0]),
+        "argon2id\t",
+        "é"
+    ]
+    for each bad in bad_selectors
+        set raised to 0
+        try
+            set ignored to DP.argon2_native_verify_probe("password", "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$+oMPEIU1KxM8sbBZuz4VsA", bad, cap)
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_argon2: bad_type: type must be argon2d, argon2i, or argon2id") to be yes
+            set raised to raised + 1
+        end
+        expect raised to be 1
+        set raised to 0
+        try
+            set ignored to A.argon2_hash("password", "saltsalt", "argon2id", 8, 1, 1, 16, nothing, nothing, bad, cap)
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_argon2: bad_parameter: mode must be one of") to be yes
+            set raised to raised + 1
+        end
+        expect raised to be 1
+    end
+    // Printable ASCII padding still normalizes to the exact RFC/Node KAT
+    // tag and canonical encoded output, not merely a 16-byte length.
+    set padded_tag to A.argon2_hash("password", "saltsalt", "  Argon2id ", 8, 1, 1, 16, nothing, nothing, " raw ", cap)
+    expect length(padded_tag) to be 16
+    expect hex.encode(padded_tag) to be "fa830f1085352b133cb1b059bb3e15b0"
+    set padded_encoded to A.argon2_hash("password", "saltsalt", "  Argon2id ", 8, 1, 1, 16, nothing, nothing, " encoded ", cap)
+    expect padded_encoded to be "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$+oMPEIU1KxM8sbBZuz4VsA"
+    set padded_encoded2 to A.argon2_hash("password", "saltsalt", " Argon2id ", 8, 1, 1, 16, nothing, nothing, " phc ", cap)
+    expect padded_encoded2 to be padded_encoded
+    set reset to B.test_set_scenario("real")
+    expect reset to be yes
+end
+
+
+test "mock FFI enforces signatures, post-call ownership, colon hex bounds, and probe capability gates"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    import crypto_argon2_ffi_bridge to B
+    import crypto_argon2_non_production to A
+    set cap to A.argon2_non_production_opt_in("non-production-test-vector-only")
+    try
+        // Wrong signature, arg count, and arg types are rejected by the mock.
+        set selected to B.test_set_scenario("kat")
+        expect selected to be yes
+        set bad_sig_raised to 0
+        try
+            set ignored to B.call({mock_symbol: "CRYPTO_malloc"}, "void*()", [])
+        catch error of Runtime problem
+            expect contains(problem.message, "mock FFI signature mismatch") to be yes
+            set bad_sig_raised to bad_sig_raised + 1
+        end
+        expect bad_sig_raised to be 1
+        set bad_count_raised to 0
+        try
+            set ignored to B.call({mock_symbol: "CRYPTO_malloc"}, "void*(long,char*,int)", [16])
+        catch error of Runtime problem
+            expect contains(problem.message, "mock FFI arg count mismatch") to be yes
+            set bad_count_raised to bad_count_raised + 1
+        end
+        expect bad_count_raised to be 1
+        set bad_type_raised to 0
+        try
+            set ignored to B.call({mock_symbol: "OPENSSL_cleanse"}, "void(void*,long)", [1, "wrong"])
+        catch error of Runtime problem
+            expect contains(problem.message, "mock FFI type mismatch") to be yes
+            set bad_type_raised to bad_type_raised + 1
+        end
+        expect bad_type_raised to be 1
+
+        // Canonical colon-separated hex transport is cleansed within exact
+        // allocation bounds and round-trips data through verification.
+        set selected to B.test_set_scenario("kat")
+        expect selected to be yes
+        set rc_set to B.test_set_verify_rc(0)
+        expect rc_set to be yes
+        set kat_encoded to "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$+oMPEIU1KxM8sbBZuz4VsA"
+        expect DP.argon2_native_verify_probe("password", kat_encoded, 2, cap) to be yes
+        set summary to B.test_summary()
+        expect summary.overflow to be no
+        expect summary.double_free to be no
+        expect summary.live_count to be 0
+        expect summary.close_count to be summary.open_count
+
+        // Post-call ASN1 ownership exceptions leave no double free; pre-free
+        // throwing owner-free reports cleanup failure rather than double-free.
+        for each scenario in ["asn1_set0_post_throw", "asn1_free_post_throw"]
+            set selected to B.test_set_scenario(scenario)
+            expect selected to be yes
+            set status to F.argon2_facade_status()
+            set summary to B.test_summary()
+            expect status.native_backend_available to be no
+            expect summary.double_free to be no
+            expect summary.live_count to be 0
+            expect summary.free_count to be summary.alloc_count
+            expect contains(status.demotion_reason, "native backend") to be yes
+        end
+
+        // Contiguous alternate hex transport is rejected, and its shorter
+        // allocation is cleansed with exact bounds (no heap over-cleanse).
+        set selected to B.test_set_scenario("contiguous_hex")
+        expect selected to be yes
+        set status to F.argon2_facade_status()
+        set summary to B.test_summary()
+        expect status.native_backend_available to be no
+        expect contains(status.demotion_reason, "malformed") to be yes
+        expect summary.overflow to be no
+        expect summary.double_free to be no
+        expect summary.live_count to be 0
+        expect summary.free_count to be summary.alloc_count
+
+        // Native diagnostic probes are removed from the production facade
+        // entirely (test-support-only module) and never bypass production.
+        set isolation to F.argon2_api_isolation_policy()
+        expect length(isolation.native_diagnostic_probes) to be 0
+        expect isolation.native_diagnostic_probes_exported to be no
+        expect isolation.native_diagnostic_probes_in_production_module to be no
+        expect isolation.native_diagnostic_probes_removed_from_production_src to be yes
+        expect isolation.native_diagnostic_probes_test_support_only to be yes
+        expect isolation.native_diagnostic_probes_deployed to be no
+        expect isolation.native_diagnostic_probes_bypass_production_boundary to be no
+        set selected to B.test_set_scenario("path")
+        expect selected to be yes
+        for each bad_cap in [nothing, yes, no, "non-production-test-vector-only", {}, {ok: yes, kind: "wrong"}]
+            set raised to 0
+            try
+                set ignored to DP.argon2_native_path_probe("/usr/lib/x86_64-linux-gnu/libargon2.so.1", bad_cap)
+            catch error of Runtime problem
+                expect contains(problem.message, "crypto_argon2: non_production_opt_in_required:") to be yes
+                set raised to raised + 1
+            end
+            expect raised to be 1
+            set raised to 0
+            try
+                set ignored to DP.argon2_native_verify_probe("password", "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$+oMPEIU1KxM8sbBZuz4VsA", 2, bad_cap)
+            catch error of Runtime problem
+                expect contains(problem.message, "crypto_argon2: non_production_opt_in_required:") to be yes
+                set raised to raised + 1
+            end
+            expect raised to be 1
+        end
+        set summary to B.test_summary()
+        expect summary.lstat_count is 0 to be yes
+        expect summary.verify_count is 0 to be yes
+        expect summary.open_count is 0 to be yes
+
+        // /lib multiarch candidates resolve through usrmerge to /usr/lib and
+        // remain available while mismatched canonical targets still reject.
+        set selected to B.test_set_scenario("path")
+        expect selected to be yes
+        set lib_candidate to "/lib/x86_64-linux-gnu/libargon2.so.1"
+        set set_rp to B.test_set_realpath_override(lib_candidate, "/usr/lib/x86_64-linux-gnu/libargon2.so.1")
+        set lib_probe to DP.argon2_native_path_probe(lib_candidate, cap)
+        expect lib_probe.ok to be yes
+        expect lib_probe.path to be "/usr/lib/x86_64-linux-gnu/libargon2.so.1"
+        set set_rp_bad to B.test_set_realpath_override(lib_candidate, "/tmp/evil/libargon2.so.1")
+        set bad_lib_probe to DP.argon2_native_path_probe(lib_candidate, cap)
+        expect bad_lib_probe.ok to be no
+        expect contains(bad_lib_probe.reason, "canonical path differs") to be yes
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
