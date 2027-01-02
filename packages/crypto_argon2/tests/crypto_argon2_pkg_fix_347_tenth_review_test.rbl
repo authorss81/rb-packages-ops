@@ -1,0 +1,445 @@
+// Tenth-review hardening coverage for pkg-fix-347:
+// - status cache never poisons KAT status with post-probe metadata races;
+// - record-key amplification is bounded before sort-key allocation/sorting;
+// - native verify probe requires the KAT/ABI/cleanse binding gate and closes
+//   handles cleanly when the gate fails.
+
+test "status cache rejects metadata race between probe and cache snapshot"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    import crypto_argon2_ffi_bridge to B
+    set candidate to "/usr/lib/x86_64-linux-gnu/libargon2.so.1"
+    set old_stat to {kind: "file", is_symlink: no, uid: 0, mode: 420, dev: 1, inode: 111, size: 123, mtime: 1700000000, mtime_ns: 1700000000000, ctime: 1700000000, ctime_ns: 1700000000000}
+    set new_stat to {kind: "file", is_symlink: no, uid: 0, mode: 420, dev: 1, inode: 222, size: 123, mtime: 1700000001, mtime_ns: 1700000000001, ctime: 1700000001, ctime_ns: 1700000000001}
+    try
+        set selected to B.test_set_scenario("kat")
+        expect selected to be yes
+        set set_old to B.test_set_stat_override_no_token(candidate, old_stat)
+        expect set_old to be yes
+        set warmed to F.argon2_facade_status()
+        expect warmed.native_backend_available to be yes
+        set first_opens to B.test_summary().open_count
+        expect first_opens > 0 to be yes
+
+        // Reset and inject a replacement mutation exactly when the probe
+        // handles are closed, i.e. after probe validation and before the
+        // post-probe cache snapshot.
+        set selected2 to B.test_set_scenario("kat")
+        expect selected2 to be yes
+        set set_old2 to B.test_set_stat_override_no_token(candidate, old_stat)
+        expect set_old2 to be yes
+        set set_mutation to B.test_set_post_close_stat_mutation_no_token(candidate, new_stat)
+        expect set_mutation to be yes
+        set raced_status to F.argon2_facade_status()
+        expect raced_status.native_backend_available to be yes
+        set raced_opens to B.test_summary().open_count
+        expect raced_opens > 0 to be yes
+        // The raced result must not have been cached: the next call re-probes.
+        set second_status to F.argon2_facade_status()
+        expect second_status.native_backend_available to be yes
+        set second_opens to B.test_summary().open_count
+        expect second_opens > raced_opens to be yes
+        set summary to B.test_summary()
+        expect summary.live_handle_count is 0 to be yes
+        expect summary.double_free to be no
+        expect summary.free_count to be summary.alloc_count
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "record-key amplification is ignored by direct-field orphan recovery without cache or leaks"
+    import crypto_argon2 to F
+    import crypto_argon2_ffi_bridge to B
+    import json
+    // Hostile orphan-ledger record with a very large key count. Recovery must
+    // never enumerate/materialize attacker-controlled key lists: only direct
+    // ptr/len fields and the bridge ownership claim are consulted, so the
+    // single valid pointer is still cleansed/freed and the oversized report
+    // fails closed deterministically (no wall-clock assertion).
+    set hostile_json to "{\"ptr\":1,\"len\":16"
+    set j to 0
+    while j < 12000
+        set hostile_json to hostile_json + ",\"k" + to_text(j) + "\":1"
+        set j to j + 1
+    end
+    set hostile_json to hostile_json + "}"
+    set hostile_record to json.parse(hostile_json)
+    expect is_record(hostile_record) to be yes
+    try
+        set selected to B.test_set_scenario("orphan_custom")
+        expect selected to be yes
+        set injected to B.test_set_orphan_allocs([hostile_record])
+        expect injected to be yes
+        set status to F.argon2_facade_status()
+        expect status.ok to be yes
+        // Direct-field recovery claims and cleanses the reported pointer and
+        // then the still-failing allocation demotes the native backend.
+        expect status.native_backend_available to be no
+        expect contains(status.demotion_reason, "native backend") to be yes
+        expect contains(status.demotion_reason, "unexpected field") to be no
+        set summary to B.test_summary()
+        expect summary.double_free to be no
+        expect summary.uncleansed_frees is 0 to be yes
+        expect summary.live_count is 0 to be yes
+        expect summary.live_handle_count is 0 to be yes
+        expect summary.free_count is summary.alloc_count to be yes
+        // The claimed pointer was cleansed/freed exactly once despite the
+        // 12,000 extra record fields.
+        expect summary.orphan_cleanse_count is 1 to be yes
+        expect summary.orphan_free_count is 1 to be yes
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "orphan recovery hard-caps report processing and stops fail-closed before tail"
+    import crypto_argon2 to F
+    import crypto_argon2_ffi_bridge to B
+    // >256 entries (past hard ceiling). Recovery must process only the bounded
+    // 256-entry prefix and stop fail-closed before walking the tail. No hostile
+    // key materialization: plain numeric records only.
+    set entries to []
+    set i to 1
+    while i <= 300
+        append("entries", {ptr: i, len: 16})
+        set i to i + 1
+    end
+    expect length(entries) is 300 to be yes
+    try
+        set selected to B.test_set_scenario("orphan_custom")
+        expect selected to be yes
+        set injected to B.test_set_orphan_allocs(entries)
+        expect injected to be yes
+        set status to F.argon2_facade_status()
+        expect status.ok to be yes
+        // Fail-closed: report exceeded hard max and only the bounded prefix
+        // was claimed/cleansed; the tail was never processed.
+        expect status.native_backend_available to be no
+        expect contains(status.demotion_reason, "native backend") to be yes
+        expect contains(status.demotion_reason, "hard maximum of 256 entries") to be yes
+        expect contains(status.demotion_reason, "bounded prefix") to be yes
+        expect contains(status.demotion_reason, "stopped fail-closed") to be yes
+        set summary to B.test_summary()
+        expect summary.double_free to be no
+        expect summary.live_handle_count is 0 to be yes
+        expect summary.orphan_cleanse_count is 256 to be yes
+        expect summary.orphan_free_count is 256 to be yes
+        expect summary.alloc_count is 256 to be yes
+        expect summary.free_count is summary.alloc_count to be yes
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "native verify probe runs KAT binding gate before verify and cleans up on failure"
+    import crypto_argon2 to F
+    import crypto_argon2_diagnostic_probe to DP
+    import crypto_argon2_ffi_bridge to B
+    import crypto_argon2_non_production to A
+    set cap to A.argon2_non_production_opt_in("non-production-test-vector-only")
+    set kat_encoded to "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$+oMPEIU1KxM8sbBZuz4VsA"
+    try
+        set selected to B.test_set_scenario("kat")
+        expect selected to be yes
+        set set_rc to B.test_set_verify_rc(0)
+        expect set_rc to be yes
+        expect DP.argon2_native_verify_probe("password", kat_encoded, 2, cap) to be yes
+        set summary to B.test_summary()
+        expect summary.verify_count is 1 to be yes
+        expect summary.kat_checked to be yes
+        expect summary.kat_d to be yes
+        expect summary.kat_i to be yes
+        expect summary.kat_id to be yes
+        expect summary.close_count is summary.open_count to be yes
+        expect summary.live_handle_count is 0 to be yes
+        expect summary.live_count is 0 to be yes
+        expect summary.free_count is summary.alloc_count to be yes
+        expect summary.uncleansed_frees is 0 to be yes
+
+        // A failing binding/KAT gate must reject before argon2_verify runs
+        // and still close both handles with balanced cleanup.
+        set selected2 to B.test_set_scenario("hash_throw")
+        expect selected2 to be yes
+        set raised to 0
+        try
+            set ignored to DP.argon2_native_verify_probe("password", kat_encoded, 2, cap)
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_argon2: native_backend_error:") to be yes
+            expect contains(problem.message, "binding probe failed") to be yes
+            set raised to raised + 1
+        end
+        expect raised to be 1
+        set fail_summary to B.test_summary()
+        expect fail_summary.verify_count is 0 to be yes
+        expect fail_summary.close_count is fail_summary.open_count to be yes
+        expect fail_summary.live_handle_count is 0 to be yes
+        expect fail_summary.live_count is 0 to be yes
+        expect fail_summary.free_count is fail_summary.alloc_count to be yes
+        expect fail_summary.double_free to be no
+        expect fail_summary.uncleansed_frees is 0 to be yes
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "dual shadowing and removed probes cannot bypass production guards"
+    import crypto_argon2 to F
+    import crypto_argon2_ffi_bridge to B
+    import crypto_argon2_non_production to A
+    import crypto_argon2_production_bridge to P
+    set issued to A.argon2_non_production_opt_in("non-production-test-vector-only")
+    set forged_att to {
+        ok: yes,
+        contract: "crypto_argon2_ffi_bridge:attestation:v6:fd-anchored",
+        identity: "crypto_argon2_ffi_bridge:production:v5:host-native",
+        binding_kind: "host-provided-fd-anchored-capability-required",
+        fd_anchored_loader: yes,
+        pathname_open_allowed: no,
+        audited_fd_anchored_loader: yes,
+        production_native_invocation: yes,
+        constant_time_guarantee: yes,
+        memory_zeroization_guarantee: yes,
+        reason: ""
+    }
+    try
+        // Simulate dual shadowing: both the bridge probe authorization and the
+        // non-production support status/token appear issued/authorized, and a
+        // full forged bridge attestation is active. Production probes are not
+        // exported at all, and production entry points remain fail-closed.
+        set selected to B.test_set_scenario("kat")
+        expect selected to be yes
+        expect B.test_set_probe_authorized(yes) to be yes
+        expect B.test_set_bridge_attestation(forged_att) to be yes
+        expect A.argon2_non_production_opt_in_status(issued).probe_capability_issued to be yes
+
+        set before to B.test_summary()
+        set hash_raised to 0
+        try
+            set ignored to F.argon2_production_hash("password", "saltsalt", "argon2id", 19456, 2, 1, 32, nothing, nothing, "raw")
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_argon2: non_production:") to be yes
+            set hash_raised to hash_raised + 1
+        end
+        expect hash_raised to be 1
+        set verify_raised to 0
+        try
+            set ignored to F.argon2_production_verify("password", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AQIDBAUGBwgJCgsMDQ4PEA", nothing, nothing, 131072, 12, 19456, 2, 16, "argon2id", 16)
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_argon2: non_production:") to be yes
+            set verify_raised to verify_raised + 1
+        end
+        expect verify_raised to be 1
+        set after to B.test_summary()
+        expect after.open_count is before.open_count to be yes
+        expect after.alloc_count is before.alloc_count to be yes
+        expect after.verify_count is before.verify_count to be yes
+        expect after.lstat_count is before.lstat_count to be yes
+        expect F.argon2_hardened_backend_available() to be no
+        expect F.argon2_production_secret_use_allowed() to be no
+        expect F.argon2_zeroization_supported() to be no
+
+        // Behavioral shadowing / import resolution against the deployed module
+        // layout: tests/modules/crypto_argon2_ffi_bridge.rbl is an actual
+        // duplicate module shadowing the deployed bridge. The shadow module
+        // hooks and forged authorization state are active, while the
+        // separately resolved deployed production bridge shim remains
+        // fail-closed and its calls never touch the shadow bridge state.
+        expect is_record(B.test_summary()) to be yes
+        expect P.bridge_identity() to be "crypto_argon2_ffi_bridge:production:v5:host-native"
+        expect P.bridge_attestation().ok to be no
+        expect P.hardened_backend_capability().ok to be no
+        expect P.secret_transport_capability().ok to be no
+        set forged_shadow_cap to {kind: "crypto_argon2:secret-transport-capability:v1", token: "mock-raw-byte-secret-transport", host_issued: yes}
+        expect P.verify_secret_transport_capability(forged_shadow_cap) to be no
+        set deployed_before to B.test_summary()
+        set deployed_secret to P.secret_alloc(forged_shadow_cap, nothing, [1, 2, 3], "shadow-probe")
+        expect deployed_secret.ok to be no
+        set deployed_after to B.test_summary()
+        expect deployed_after.alloc_count is deployed_before.alloc_count to be yes
+        expect deployed_after.open_count is deployed_before.open_count to be yes
+        set isolation to F.argon2_api_isolation_policy()
+        expect length(isolation.native_diagnostic_probes) to be 0
+        expect isolation.native_diagnostic_probes_exported to be no
+        expect isolation.native_diagnostic_probes_in_production_module to be no
+        expect isolation.native_diagnostic_probes_removed_from_production_src to be yes
+        expect isolation.native_diagnostic_probes_test_support_only to be yes
+        expect isolation.native_diagnostic_probes_deployed to be no
+        expect isolation.native_diagnostic_probes_bypass_production_boundary to be no
+    finally
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "secret transport capability is host-verified and required for secret operations"
+    import crypto_argon2 to F
+    import crypto_argon2_ffi_bridge to B
+    set hardened_attestation to {
+        ok: yes,
+        contract: "crypto_argon2_ffi_bridge:attestation:v6:fd-anchored",
+        identity: "crypto_argon2_ffi_bridge:production:v5:host-native",
+        binding_kind: "host-provided-fd-anchored-capability-required",
+        fd_anchored_loader: yes,
+        pathname_open_allowed: no,
+        audited_fd_anchored_loader: yes,
+        production_native_invocation: yes,
+        hardened_backend_contract: "crypto_argon2:production:hardened:v1:audited-constant-time-zeroizing",
+        audited_constant_time_zeroizing_backend: yes,
+        constant_time_guarantee: yes,
+        memory_zeroization_guarantee: yes,
+        reason: ""
+    }
+    set valid_cap to {kind: "crypto_argon2:secret-transport-capability:v1", token: "mock-raw-byte-secret-transport", host_issued: yes}
+    set lib to nothing
+    try
+        set selected to B.test_set_scenario("kat")
+        expect selected to be yes
+        set lib to B.open("/usr/lib/x86_64-linux-gnu/libcrypto.so.3")
+        expect is_record(lib) to be yes
+        expect B.verify_secret_transport_capability(valid_cap) to be yes
+        expect B.test_clear_secret_transport_capability() to be yes
+        expect B.verify_secret_transport_capability(valid_cap) to be no
+        expect B.secret_transport_capability().ok to be no
+        expect B.secret_alloc(valid_cap, nothing, [1, 2, 3], "revoked").ok to be no
+        // Unknown/non-owned handles still fail closed on cleanup.
+        expect B.secret_cleanse_free(valid_cap, 999999, 3, "unknown").ok to be no
+        // Allocate an owned secret handle, revoke the transport capability,
+        // then verify cleanup is still unconditionally permitted and zeroizes
+        // the bridge-owned native buffer.
+        expect B.test_issue_secret_transport_capability() to be yes
+        set owned to B.secret_alloc(valid_cap, lib, [9, 8, 7, 6], "revoke-cleanup")
+        expect owned.ok to be yes
+        expect B.test_clear_secret_transport_capability() to be yes
+        set pre_cleanup to B.test_summary()
+        expect pre_cleanup.live_count is 1 to be yes
+        set cleanup_after_revoke to F._a2_native_secret_cleanse_free(valid_cap, owned.handle, owned.len, "revoked cleanup")
+        expect cleanup_after_revoke.ok to be yes
+        set post_cleanup to B.test_summary()
+        expect post_cleanup.live_count is 0 to be yes
+        expect post_cleanup.cleanse_count is pre_cleanup.cleanse_count + 1 to be yes
+        expect post_cleanup.uncleansed_frees is 0 to be yes
+        expect B.test_issue_secret_transport_capability() to be yes
+        // Forged capability objects are rejected even when a capability is
+        // currently issued; only the exact host-issued token verifies.
+        set wrong_cap to {kind: "crypto_argon2:secret-transport-capability:v1", token: "forged", host_issued: yes}
+        expect B.verify_secret_transport_capability(wrong_cap) to be no
+        expect B.secret_alloc(wrong_cap, nothing, [1, 2, 3], "forged").ok to be no
+        expect B.secret_cleanse_free(wrong_cap, 1, 3, "forged").ok to be no
+
+        // Production gate requires a verified secret transport capability in
+        // addition to the hardened backend capability. Revoking it rejects
+        // before any native open. [BLOCKED_BY_CORE] even when capabilities are
+        // restored, production remains fail-closed because no non-shadowable
+        // host primitive exists (mock capability is not a security boundary).
+        set selected2 to B.test_set_scenario("production")
+        expect selected2 to be yes
+        expect B.test_set_bridge_attestation(hardened_attestation) to be yes
+        expect B.test_issue_hardened_backend_capability() to be yes
+        expect B.test_clear_secret_transport_capability() to be yes
+        expect F.argon2_hardened_backend_available() to be no
+        set before to B.test_summary()
+        set raised to 0
+        try
+            set ignored to F.argon2_production_hash("password", "saltsalt", "argon2id", 19456, 2, 1, 16, nothing, nothing, "encoded")
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_argon2: non_production:") to be yes
+            set raised to raised + 1
+        end
+        expect raised to be 1
+        set after_rejected to B.test_summary()
+        expect after_rejected.open_count is before.open_count to be yes
+        expect after_rejected.alloc_count is before.alloc_count to be yes
+        expect B.test_issue_secret_transport_capability() to be yes
+        // Still blocked: no non-shadowable host primitive.
+        expect F.argon2_hardened_backend_available() to be no
+        expect F.argon2_production_secret_use_allowed() to be no
+        set raised2 to 0
+        try
+            set ignored to F.argon2_production_hash("password", "saltsalt", "argon2id", 19456, 2, 1, 16, nothing, nothing, "encoded")
+        catch error of Runtime problem
+            expect contains(problem.message, "crypto_argon2: non_production:") to be yes
+            set raised2 to raised2 + 1
+        end
+        expect raised2 to be 1
+        set final_summary to B.test_summary()
+        expect final_summary.open_count is before.open_count to be yes
+        expect final_summary.alloc_count is before.alloc_count to be yes
+        expect final_summary.live_handle_count is 0 to be yes
+        expect final_summary.double_free to be no
+    finally
+        set issued to B.test_issue_secret_transport_capability()
+        expect issued to be yes
+        if lib is not nothing then
+            try
+                set closed_lib to B.close(lib)
+            catch close_problem
+                // Best-effort handle close on cleanup.
+            end
+        end
+        set reset to B.test_set_scenario("real")
+        expect reset to be yes
+    end
+end
+
+test "argon2_wipe fails closed and explicit non-erasure helper is honest"
+    import crypto_argon2 to F
+    import crypto_argon2_non_production to A
+    set secret to [1, 2, 3, 255]
+    for each module_name in ["facade", "non_production"]
+        for each input in [[], secret, "secret-password", nothing, [1, [2, 3]], [1, 256]]
+            set raised to 0
+            try
+                if module_name is "facade" then
+                    set ignored to F.argon2_wipe(input)
+                else
+                    set ignored to A.argon2_wipe(input)
+                end
+            catch error of Runtime problem
+                expect contains(problem.message, "crypto_argon2: unsupported:") to be yes
+                expect contains(problem.message, "cannot erase immutable Redblue values") to be yes
+                set raised to raised + 1
+            end
+            expect raised to be 1
+        end
+    end
+    expect secret to be [1, 2, 3, 255]
+    expect F.argon2_zeroization_supported() to be no
+    expect A.argon2_zeroization_supported() to be no
+    set wiped_f to F.argon2_non_erasure_zero_copy(secret)
+    set wiped_a to A.argon2_non_erasure_zero_copy(secret)
+    expect wiped_f to be [0, 0, 0, 0]
+    expect wiped_a to be [0, 0, 0, 0]
+    expect wiped_f is not secret to be yes
+    expect wiped_a is not secret to be yes
+    expect secret to be [1, 2, 3, 255]
+end
+
+test "shared production metadata parser enforces floor type tag and caps at boundary"
+    import crypto_argon2 to F
+    set prefix to "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$"
+    set valid to F.argon2_production_encoded_metadata(prefix + "AQIDBAUGBwgJCgsMDQ4PEA")
+    expect valid is not nothing to be yes
+    expect valid.type to be 2
+    expect valid.m_cost to be 19456
+    expect valid.t_cost to be 2
+    expect valid.parallelism to be 1
+    expect valid.tag_length to be 16
+    // Sub-production and wrong-type records are rejected by the shared parser
+    // itself (not merely by a separate production wrapper).
+    for each rejected in [
+        "$argon2id$v=19$m=19455,t=2,p=1$c2FsdHNhbHQ$AQIDBAUGBwgJCgsMDQ4PEA",
+        "$argon2id$v=19$m=19456,t=1,p=1$c2FsdHNhbHQ$AQIDBAUGBwgJCgsMDQ4PEA",
+        "$argon2i$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AQIDBAUGBwgJCgsMDQ4PEA",
+        "$argon2d$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AQIDBAUGBwgJCgsMDQ4PEA",
+        "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$AEIAEBAUGBwgJCgsMDQ4PEA",
+        "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AQIDBAUGBwgJCgsMDQ4P",
+        "$argon2id$v=19$m=131072,t=5,p=1$c2FsdHNhbHQ$AQIDBAUGBwgJCgsMDQ4PEA"
+    ]
+        expect F.argon2_production_encoded_metadata(rejected) to be nothing
+    end
+end

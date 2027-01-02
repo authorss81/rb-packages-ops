@@ -1,0 +1,139 @@
+// Real multi-process stream-seal isolation (child half). Runs as its own OS
+// process after the parent test file: parent-sealed state and pending cursor
+// from another process must be rejected, and identical input must produce a
+// distinct process-bound seal. Missing, malformed, or contaminated handoff
+// fixtures fail closed; cleanup is guaranteed and asserted on every path.
+
+test "process isolation child rejects parent state and pending and seals distinctly"
+    import media_ogg_page to P
+    import files to F
+    import path
+    import json to J
+
+    to isolation_proc_stat(stat_text)
+        set close_pos to text.last_index_of(stat_text, ")")
+        if close_pos is nothing or close_pos < 0 then
+            give back nothing
+        end
+        if close_pos + 2 >= length(stat_text) then
+            give back nothing
+        end
+        set rest_text to text.slice(stat_text, close_pos + 2, length(stat_text) - close_pos - 2)
+        set fields to text.split(rest_text, " ")
+        if length(fields) < 20 then
+            give back nothing
+        end
+        give back {ppid: fields[1], start: fields[19]}
+    end
+
+    to isolation_run_token()
+        set current to "self"
+        set hops to 0
+        while hops < 2
+            set stat_text to F.read("/proc/" + current + "/stat")
+            set parsed to isolation_proc_stat(stat_text)
+            if parsed is nothing then
+                assert(no, "process isolation test requires a readable procfs ancestor stat")
+            end
+            if regex_is_match(parsed.ppid, "^[0-9]{1,20}$") is not yes then
+                assert(no, "process isolation test requires a valid procfs ancestor pid")
+            end
+            set current to parsed.ppid
+            set hops to hops + 1
+        end
+        set ancestor_stat to F.read("/proc/" + current + "/stat")
+        set ancestor to isolation_proc_stat(ancestor_stat)
+        if ancestor is nothing then
+            assert(no, "process isolation test requires a readable suite ancestor stat")
+        end
+        if regex_is_match(ancestor.start, "^[0-9]{1,20}$") is not yes then
+            assert(no, "process isolation test requires a valid suite ancestor start time")
+        end
+        give back hash_sha256("media_ogg_page|process-isolation|v2|" + current + ":" + ancestor.start)
+    end
+
+    set run_token to isolation_run_token()
+    expect is_text(run_token) to be yes
+    expect length(run_token) is 64 to be yes
+    set artifact_path to "/tmp/media_ogg_page_process_isolation_" + run_token + ".json"
+    set child_identity to to_text(path.readlink("/proc/self"))
+    expect is_text(child_identity) to be yes
+    expect length(child_identity) > 0 to be yes
+
+    set child_failed to no
+    set child_failure to ""
+    try
+        // Suite-mode absence is a hard failure: never silently fall back to a
+        // same-process-only seal check.
+        expect F.exists(artifact_path) to be yes
+        set artifact_text to F.read(artifact_path)
+        expect is_text(artifact_text) to be yes
+        expect length(artifact_text) > 0 to be yes
+        set artifact to J.parse(artifact_text)
+        expect is_record(artifact) to be yes
+        expect artifact.schema is "media_ogg_page.process_isolation.v2" to be yes
+        expect artifact.run_token is run_token to be yes
+        expect artifact.parent_identity is not child_identity to be yes
+
+        set page1 to artifact.page1
+        set page2 to artifact.page2
+        set parent_state to artifact.state
+        set parent_pending to artifact.pending
+        expect is_record(parent_state) to be yes
+        expect is_record(parent_pending) to be yes
+        expect parent_state.seal is artifact.parent_seal to be yes
+        expect parent_pending.seal is not nothing to be yes
+
+        // Parent-sealed state must fail authentication in the child process.
+        set replay_rejected to no
+        set replay_message to ""
+        try
+            set ignored to P.stream_state_step(parent_state, page2, parent_pending)
+        catch error of Runtime
+            set replay_rejected to yes
+            set replay_message to to_text(error)
+        end
+        expect replay_rejected to be yes
+        expect text.contains(replay_message, "seal") to be yes
+
+        // Identical input in the child process derives a distinct seal.
+        set child_r1 to P.stream_state_step(P.stream_state_init(), page1, nothing)
+        expect child_r1.ok to be yes
+        expect length(child_r1.state.seal) to be 64
+        expect child_r1.state.seal is not artifact.parent_seal to be yes
+        expect child_r1.pending.seal is not parent_pending.seal to be yes
+
+        // A parent-sealed pending cursor cannot be spliced onto child state,
+        // even though the child state itself is authentic and page2 is
+        // well-formed.
+        set pending_rejected to no
+        set pending_message to ""
+        try
+            set ignored to P.stream_state_step(child_r1.state, page2, parent_pending)
+        catch error of Runtime
+            set pending_rejected to yes
+            set pending_message to to_text(error)
+        end
+        expect pending_rejected to be yes
+        expect text.contains(pending_message, "seal") to be yes
+
+        // Genuine child continuation succeeds and its final seal differs from
+        // the parent's final seal for the exact same page sequence.
+        set child_r2 to P.stream_state_step(child_r1.state, page2, child_r1.pending)
+        expect child_r2.ok to be yes
+        expect P.stream_state_finish(child_r2.state, child_r2.pending) to be yes
+        expect child_r2.state.seal is not artifact.parent_final_seal to be yes
+    catch error of Runtime
+        set child_failed to yes
+        set child_failure to to_text(error)
+    finally
+        // Cleanup runs even when an assertion fails above.
+        if F.exists(artifact_path) then
+            F.delete(artifact_path)
+        end
+    end
+    expect F.exists(artifact_path) to be no
+    if child_failed is yes then
+        assert(no, child_failure)
+    end
+end
