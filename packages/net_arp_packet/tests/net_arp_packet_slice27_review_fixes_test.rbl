@@ -1,0 +1,203 @@
+// Slice 27 review fixes for net_arp_packet (pkg-fix-331).
+// Covers auto expected-checksum collision hardening for framed ARP/RARP with
+// 0x4* destination prefixes, ARP padding serialization round-trip, and
+// numeric-vs-bytes Ethernet padding parity across the public validators.
+
+test "slice27 auto expected checksum ignores spoofed bare IPv4 field on framed ARP"
+    import net_arp_packet
+    // Valid 42-byte Ethernet ARP request whose destination MAC starts with
+    // 0x45 and whose first 20 bytes also happen to satisfy the bare-IPv4
+    // header checksum contract. Before the fix, expected=bytes[10..11]
+    // (41158) was treated as the stored IPv4 checksum and accepted.
+    set arp_frame to [69, 1, 0, 42, 2, 3, 2, 0, 0, 0, 160, 198, 8, 6, 0, 1, 8, 0, 6, 4, 0, 1, 0, 1, 2, 3, 4, 8, 10, 0, 0, 2, 6, 7, 8, 9, 10, 11, 10, 0, 0, 3]
+    expect length(arp_frame) to be 42
+    set parsed to net_arp_packet.parse_ethernet(arp_frame)
+    expect parsed.valid to be yes
+    expect parsed.is_arp to be yes
+    expect net_arp_packet.checksum_valid(arp_frame) to be yes
+
+    set spoofed to arp_frame[10] * 256 + arp_frame[11]
+    expect spoofed to be 41158
+    expect net_arp_packet.checksum_valid(arp_frame, spoofed) to be no
+    expect net_arp_packet.checksum_valid(arp_frame, spoofed, "ethernet") to be no
+    expect net_arp_packet.checksum_valid(arp_frame, spoofed, "frame") to be no
+
+    // Whole-frame checksum remains valid in auto and explicit Ethernet modes.
+    set frame_sum to 0
+    set index to 0
+    while index + 1 < length(arp_frame)
+        set frame_sum to frame_sum + arp_frame[index] * 256 + arp_frame[index + 1]
+        set frame_sum to (frame_sum % 65536) + math.floor(frame_sum / 65536)
+        set index to index + 2
+    end
+    set frame_expected to 65535 - frame_sum
+    expect frame_expected to be 52690
+    expect net_arp_packet.checksum_valid(arp_frame, frame_expected) to be no
+    expect net_arp_packet.checksum_valid(arp_frame, frame_expected, "ethernet") to be no
+    expect net_arp_packet.checksum_valid(arp_frame, frame_expected, "frame") to be no
+
+    // RARP framing with a 0x4* destination prefix is equally not a bare IPv4
+    // header checksum carrier.
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set rarp to net_arp_packet.build_arp({opcode: 3, sender_mac: mac_s, sender_ip: [10, 0, 0, 2], target_mac: mac_t, target_ip: [10, 0, 0, 3]})
+    set rarp_frame to net_arp_packet.build_ethernet({destination_mac: [69, 1, 2, 3, 4, 5], source_mac: mac_s, ethertype: 32821, payload: rarp})
+    set rarp_spoof to rarp_frame[10] * 256 + rarp_frame[11]
+    expect net_arp_packet.parse_ethernet(rarp_frame).valid to be yes
+    expect net_arp_packet.checksum_valid(rarp_frame) to be yes
+    expect net_arp_packet.checksum_valid(rarp_frame, rarp_spoof) to be no
+end
+
+test "slice27 build_arp round-trips validated zero padding"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set ip_s to [10, 0, 0, 2]
+    set ip_t to [10, 0, 0, 3]
+    set canonical to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: ip_s, target_mac: mac_t, target_ip: ip_t})
+    set padded to []
+    for each value in canonical
+        set padded to push(padded, value)
+    end
+    set padded to push(padded, 0)
+    set padded to push(padded, 0)
+    expect length(padded) to be 30
+
+    set rec to {
+        opcode: 1,
+        sender_mac: mac_s,
+        sender_ip: ip_s,
+        target_mac: mac_t,
+        target_ip: ip_t,
+        raw: padded,
+        length: 30,
+        packet_length: 30,
+        padding: [0, 0],
+        trailing: [0, 0],
+        padding_length: 2,
+        has_padding: yes
+    }
+    expect net_arp_packet.checksum_valid(rec) to be yes
+    expect net_arp_packet.is_gratuitous_arp(rec) to be no
+    expect net_arp_packet.build_arp(rec) to be padded
+    set parsed_padded to net_arp_packet.parse_arp(net_arp_packet.build_arp(rec), "bare")
+    expect parsed_padded.valid to be yes
+    expect parsed_padded.padding_length to be 2
+    expect parsed_padded.padding to be [0, 0]
+    expect parsed_padded.length to be 30
+
+    // Contradictory declared padding length/metadata must still be rejected.
+    set bad_length to {
+        opcode: 1,
+        sender_mac: mac_s,
+        sender_ip: ip_s,
+        target_mac: mac_t,
+        target_ip: ip_t,
+        raw: padded,
+        length: 28,
+        padding: [0, 0],
+        padding_length: 2
+    }
+    expect net_arp_packet.checksum_valid(bad_length) to be no
+    set caught_bad to no
+    try
+        net_arp_packet.build_arp(bad_length)
+    catch bad_pad_error
+        set caught_bad to yes
+    end
+    expect caught_bad to be yes
+
+    set bad_alias to {
+        opcode: 1,
+        sender_mac: mac_s,
+        sender_ip: ip_s,
+        target_mac: mac_t,
+        target_ip: ip_t,
+        raw: padded,
+        length: 30,
+        padding: [0, 0],
+        trailing: [0, 1],
+        padding_length: 2
+    }
+    expect net_arp_packet.checksum_valid(bad_alias) to be no
+    set caught_alias to no
+    try
+        net_arp_packet.build_arp(bad_alias)
+    catch bad_alias_error
+        set caught_alias to yes
+    end
+    expect caught_alias to be yes
+end
+
+test "slice27 numeric Ethernet padding agrees across builders and validators"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set same_ip to [10, 0, 0, 2]
+    set arp to net_arp_packet.build_arp({opcode: 1, sender_mac: mac_s, sender_ip: same_ip, target_mac: mac_t, target_ip: same_ip})
+    set frame60 to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, payload: arp, min_length: 60})
+    set parsed to net_arp_packet.parse_ethernet(frame60)
+    expect parsed.valid to be yes
+    expect parsed.padding_length to be 18
+
+    // Numeric padding build and full record validation agree.
+    expect net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, payload: arp, padding: 18}) to be frame60
+    set numeric_record to {
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 2054,
+        payload: parsed.payload,
+        raw: frame60,
+        padding: 18
+    }
+    expect net_arp_packet.checksum_valid(numeric_record) to be yes
+    expect net_arp_packet.is_gratuitous_arp(numeric_record) to be yes
+    expect net_arp_packet.build_ethernet(numeric_record) to be frame60
+
+    // trailing alias uses the same numeric count contract.
+    set trailing_record to {
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 2054,
+        payload: parsed.payload,
+        raw: frame60,
+        trailing: 18
+    }
+    expect net_arp_packet.checksum_valid(trailing_record) to be yes
+    expect net_arp_packet.is_gratuitous_arp(trailing_record) to be yes
+
+    // Mismatched counts fail across all three entry points.
+    for each wrong_count in [-1, 17, 19, 18.5, 65536]
+        set bad_record to {
+            destination_mac: mac_t,
+            source_mac: mac_s,
+            ethertype: 2054,
+            payload: parsed.payload,
+            raw: frame60,
+            padding: wrong_count
+        }
+        expect net_arp_packet.checksum_valid(bad_record) to be no
+        expect net_arp_packet.is_gratuitous_arp(bad_record) to be no
+        set caught to no
+        try
+            net_arp_packet.build_ethernet(bad_record)
+        catch bad_count_error
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+
+    // Zero numeric padding matches an unpadded frame across validators.
+    set unpadded to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, payload: arp})
+    set unpadded_record to {
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 2054,
+        payload: arp,
+        raw: unpadded,
+        padding: 0
+    }
+    expect net_arp_packet.checksum_valid(unpadded_record) to be yes
+    expect net_arp_packet.is_gratuitous_arp(unpadded_record) to be yes
+    expect net_arp_packet.build_ethernet(unpadded_record) to be unpadded
+end

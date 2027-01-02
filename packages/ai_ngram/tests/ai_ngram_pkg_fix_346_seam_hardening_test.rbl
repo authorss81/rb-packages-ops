@@ -1,0 +1,194 @@
+// pkg-fix-346 final seam hardening: reachable trusted seams, empty-token
+// decode rejection, unified plain-key validation, and deterministic work
+// accounting without comparison-sort amplification.
+
+test "_ang_group_generated_keys validates malformed inputs fail-closed"
+    import ai_ngram_internal_probe to P
+    import text
+    set bad_cases to [
+        nothing,
+        7,
+        "not-a-list",
+        {a: 1},
+        ["a", 7],
+        ["a", ""],
+        ["index"],
+        ["_fields"],
+        ["~x"],
+        ["~e"],
+        ["~m1:0:"],
+        ["a\u0000b"],
+        ["a\nb"]
+    ]
+    for each bad in bad_cases
+        set caught to no
+        try
+            P._ang_group_generated_keys(bad)
+        catch error of Runtime failure
+            if text.contains(to_text(failure.message), "ai_ngram: InvalidInputError:") then
+                set caught to yes
+            end
+        end
+        expect caught to be yes
+    end
+    set grouped to P._ang_group_generated_keys(["b", "a", "b", "c", "a"])
+    expect grouped.entries to be [["b", 2], ["a", 2], ["c", 1]]
+end
+
+test "decode rejects empty tokens through public decoder and direct result seam"
+    import ai_ngram to N
+    import ai_ngram_internal_probe to P
+    import text
+    set bad_keys to ["~e", "~c1:~e", "~c2:~e,1:62", "~c2:1:61,~e"]
+    for each bad_key in bad_keys
+        set caught to no
+        try
+            N.decode_ngram_key(bad_key, {separator: "-"})
+        catch error of Runtime failure
+            if text.contains(to_text(failure.message), "ai_ngram: InvalidInputError: key is not a canonical ngram key") then
+                set caught to yes
+            end
+        end
+        expect caught to be yes
+    end
+    set direct_empty to no
+    try
+        P._ang_decode_result("~e", "encoded", [""], "-")
+    catch error of Runtime failure
+        if text.contains(to_text(failure.message), "ai_ngram: InvalidInputError: key is not a canonical ngram key") then
+            set direct_empty to yes
+        end
+    end
+    expect direct_empty to be yes
+    // Valid direct result paths still join canonical non-empty tokens.
+    set direct_ok to P._ang_decode_result("~e61-~e62", "encoded_composed", ["a", "b"], "-")
+    expect direct_ok.text to be "a-b"
+end
+
+test "direct _ang_decode_result enforces shared separator validation"
+    import ai_ngram_internal_probe to P
+    import text
+    set separator_cases to [
+        [7, "separator must be text"],
+        ["\u0000", "separator must not contain unsafe characters"],
+        ["\n", "separator must not contain unsafe characters"],
+        ["\u001b[31m", "separator must not contain unsafe characters"],
+        ["\u202e", "separator must not contain unsafe characters"],
+        ["a\u0000b", "separator must not contain unsafe characters"]
+    ]
+    for each item in separator_cases
+        set caught to no
+        try
+            P._ang_decode_result("k", "encoded", ["a", "b"], item[0])
+        catch error of Runtime failure
+            if text.contains(to_text(failure.message), "ai_ngram: InvalidInputError: " + item[1]) then
+                set caught to yes
+            end
+        end
+        expect caught to be yes
+    end
+end
+
+test "plain decode validates canonical shape while preserving emitted overlap keys"
+    import ai_ngram to N
+    import text
+    // Reserved, underscore-prefixed, tilde-prefixed, and unsafe plain forms
+    // are rejected with typed errors rather than treated as canonical plain keys.
+    set bad_plain to ["count", "_fields", "~x", "~e", "a\u0000b", "a\u202eb"]
+    for each bad in bad_plain
+        set caught to no
+        try
+            N.decode_ngram_key(bad)
+        catch error of Runtime failure
+            if text.contains(to_text(failure.message), "ai_ngram: InvalidInputError:") then
+                set caught to yes
+            end
+        end
+        expect caught to be yes
+    end
+    // Public char generation emits safe plain keys even when they contain the
+    // output separator; decoding a whole single-token key must preserve them.
+    set counts to N.ngram_frequencies("a b", 2, "char")
+    expect keys(counts) to be ["a ", " b"]
+    set first_decoded to N.decode_ngram_key(keys(counts)[0], {separator: " "})
+    expect first_decoded.kind to be "plain"
+    expect first_decoded.tokens to be ["a "]
+    expect first_decoded.text to be "a "
+    expect N.decode_ngram_key("plain", {separator: "-"}).text to be "plain"
+end
+
+test "key composition and grouping accept near-cap workloads and reject empty parts"
+    import ai_ngram to N
+    import ai_ngram_internal_probe to P
+    import text
+    // Two 50k-char structural tokens stay under the token input cap and their
+    // ~200k-char encoded key now validates within the truthful work budget.
+    set chunks to []
+    set i to 0
+    while i < 5000
+        append("chunks", "aaaaaaaaaa")
+        set i to i + 1
+    end
+    set part to join(chunks, "")
+    expect length(part) to be 50000
+    set parts to []
+    set j to 0
+    while j < 2
+        append("parts", part)
+        set j to j + 1
+    end
+    set joined_key to P._ang_key_window(parts, 0, 2, " ", yes)
+    expect text.starts_with(joined_key, "~m2:") to be yes
+    set joined_decoded to N.decode_ngram_key(joined_key)
+    expect joined_decoded.tokens to be parts
+    // Grouping a large same-key list stays within truthful canonical work and
+    // output caps without blowing the VM step budget.
+    set keys to []
+    set k to 0
+    while k < 5000
+        append("keys", "aaaaaaaaaaaaa")
+        set k to k + 1
+    end
+    set grouped to P._ang_group_generated_keys(keys)
+    expect grouped.entries to be [["aaaaaaaaaaaaa", 5000]]
+    // Near-cap cumulative work still fails closed deterministically.
+    set group_caught to no
+    try
+        P._ang_group_validated_keys(keys, 99999990)
+    catch error of Runtime failure
+        if text.contains(to_text(failure.message), "ai_ngram: InvalidInputError:") and text.contains(to_text(failure.message), "work budget") then
+            set group_caught to yes
+        end
+    end
+    expect group_caught to be yes
+    // Cumulative work exactly at cap is rejected before sort/grouping work.
+    set at_cap_caught to no
+    try
+        P._ang_group_validated_keys(["a"], 100000000)
+    catch error of Runtime failure
+        if text.contains(to_text(failure.message), "ai_ngram: InvalidInputError:") and text.contains(to_text(failure.message), "work budget") then
+            set at_cap_caught to yes
+        end
+    end
+    expect at_cap_caught to be yes
+    // Empty parts are rejected before any ~e sentinel can be emitted.
+    set empty_part_caught to no
+    try
+        P._ang_key_window(["a", "", "b"], 0, 3, "-", no)
+    catch error of Runtime failure
+        if text.contains(to_text(failure.message), "ai_ngram: InvalidInputError: key parts must not be empty") then
+            set empty_part_caught to yes
+        end
+    end
+    expect empty_part_caught to be yes
+end
+
+test "sanitizer complete escapes truncate cleanly and validate tail"
+    import ai_ngram_error_sanitizer to S
+    expect S.sanitize_error_text("\\", 1) to be ""
+    expect S.sanitize_error_text("a\\", 2) to be "a"
+    expect S.sanitize_error_text("abc\n", 8) to be "abc"
+    expect S.sanitize_error_text("abc\ndef", 8) to be "abc"
+    expect length(S.sanitize_error_text("abc\ndef", 8)) to be 3
+    expect S.sanitize_error_text("abc\ndef", 9) to be "abc\\u000a"
+end

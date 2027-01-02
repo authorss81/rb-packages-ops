@@ -1,0 +1,1045 @@
+// data_lru_k_cache - LRU-K / 2Q / ARC-lite scan-resistant cache with
+// correlated reference period, ghost lists, TTL, and hit/miss/eviction telemetry.
+import text
+
+module data_lru_k_cache
+    to _lc_is_rec(val)
+        give back type_of(val) is "record"
+    end
+
+    to _lc_is_list(val)
+        give back type_of(val) is "list"
+    end
+
+    to _lc_is_num(val)
+        give back type_of(val) is "number"
+    end
+
+    to _lc_is_text(val)
+        give back type_of(val) is "text"
+    end
+
+    to _lc_has_key(rec, target_key)
+        if not _lc_is_rec(rec) then
+            give back no
+        end
+        set hk_keys to keys(rec)
+        set hk_i to 0
+        while hk_i < length(hk_keys)
+            if hk_keys[hk_i] is target_key then
+                give back yes
+            end
+            set hk_i to hk_i + 1
+        end
+        give back no
+    end
+
+    to _lc_get_field(rec, target_key)
+        if not _lc_is_rec(rec) then
+            give back nothing
+        end
+        set gf_keys to keys(rec)
+        set gf_vals to values(rec)
+        set gf_i to 0
+        while gf_i < length(gf_keys)
+            if gf_keys[gf_i] is target_key then
+                give back gf_vals[gf_i]
+            end
+            set gf_i to gf_i + 1
+        end
+        give back nothing
+    end
+
+    to _lc_opt_num(opts, k, fallback_val)
+        if not _lc_has_key(opts, k) then
+            give back fallback_val
+        end
+        set on_v to _lc_get_field(opts, k)
+        if _lc_is_num(on_v) then
+            give back on_v
+        end
+        give back fallback_val
+    end
+
+    to _lc_opt_text(opts, k, fallback_val)
+        if not _lc_has_key(opts, k) then
+            give back fallback_val
+        end
+        set ot_v to _lc_get_field(opts, k)
+        if _lc_is_text(ot_v) then
+            give back ot_v
+        end
+        give back fallback_val
+    end
+
+    to _lc_set_list_at(arr, idx, val)
+        set sla_out to []
+        set sla_i to 0
+        while sla_i < length(arr)
+            if sla_i is idx then
+                append("sla_out", val)
+            else
+                append("sla_out", arr[sla_i])
+            end
+            set sla_i to sla_i + 1
+        end
+        give back sla_out
+    end
+
+    to _lc_remove_at(arr, idx)
+        set ra_out to []
+        set ra_i to 0
+        while ra_i < length(arr)
+            if ra_i != idx then
+                append("ra_out", arr[ra_i])
+            end
+            set ra_i to ra_i + 1
+        end
+        give back ra_out
+    end
+
+    to _lc_remove_text(arr, target)
+        set rt_out to []
+        set rt_i to 0
+        while rt_i < length(arr)
+            if arr[rt_i] != target then
+                append("rt_out", arr[rt_i])
+            end
+            set rt_i to rt_i + 1
+        end
+        give back rt_out
+    end
+
+    to _lc_contains_text(arr, target)
+        set ct_i to 0
+        while ct_i < length(arr)
+            if arr[ct_i] is target then
+                give back yes
+            end
+            set ct_i to ct_i + 1
+        end
+        give back no
+    end
+
+    to _lc_push_bounded_ghost(ghost_list, key_str, cap)
+        if cap <= 0 then
+            give back []
+        end
+        set pbg_out to _lc_remove_text(ghost_list, key_str)
+        append("pbg_out", key_str)
+        while length(pbg_out) > cap
+            set pbg_out to _lc_remove_at(pbg_out, 0)
+        end
+        give back pbg_out
+    end
+
+    to _lc_is_expired(entry, now_tick)
+        if entry.expires_at < 0 then
+            give back no
+        end
+        give back now_tick >= entry.expires_at
+    end
+
+    to _lc_find_entry_idx(entries, key_str)
+        set fei_i to 0
+        while fei_i < length(entries)
+            if entries[fei_i].key_name is key_str then
+                give back fei_i
+            end
+            set fei_i to fei_i + 1
+        end
+        give back -1
+    end
+
+    to _lc_record_access_history(hist, now_tick, k_param, corr_period)
+        // Only append a new K-history reference if outside correlated_period
+        set rah_n to length(hist)
+        if rah_n > 0 then
+            set rah_last to hist[rah_n - 1]
+            if (now_tick - rah_last) <= corr_period then
+                give back {hist: hist, correlated: yes}
+            end
+        end
+        set rah_next to []
+        set rah_start to 0
+        if rah_n >= k_param then
+            set rah_start to rah_n - k_param + 1
+        end
+        set rah_i to rah_start
+        while rah_i < rah_n
+            append("rah_next", hist[rah_i])
+            set rah_i to rah_i + 1
+        end
+        append("rah_next", now_tick)
+        give back {hist: rah_next, correlated: no}
+    end
+
+    to create_cache(capacity, opts)
+        if not _lc_is_num(capacity) then
+            give back {ok: no, err: "capacity must be a number"}
+        end
+        set cc_cap to floor(capacity)
+        if cc_cap < 1 then
+            give back {ok: no, err: "capacity must be >= 1"}
+        end
+        set cc_policy to _lc_opt_text(opts, "policy", "lru_k")
+        if cc_policy != "lru_k" and cc_policy != "2q" and cc_policy != "arc_lite" then
+            give back {ok: no, err: "Unsupported policy: " + cc_policy}
+        end
+        set cc_k to floor(_lc_opt_num(opts, "k", 2))
+        if cc_k < 1 then
+            set cc_k to 2
+        end
+        set cc_corr to floor(_lc_opt_num(opts, "correlated_period", 0))
+        if cc_corr < 0 then
+            set cc_corr to 0
+        end
+        set cc_ttl to _lc_opt_num(opts, "ttl", -1)
+        set cc_ghost_cap to floor(_lc_opt_num(opts, "ghost_capacity", cc_cap * 2))
+        if cc_ghost_cap < 0 then
+            set cc_ghost_cap to 0
+        end
+        set cc_p_init to floor(cc_cap / 2)
+        if cc_p_init < 1 then
+            set cc_p_init to 1
+        end
+
+        give back {
+            ok: yes,
+            capacity: cc_cap,
+            policy: cc_policy,
+            k: cc_k,
+            correlated_period: cc_corr,
+            default_ttl: cc_ttl,
+            ghost_capacity: cc_ghost_cap,
+            p_target: cc_p_init,
+            seq: 0,
+            entries: [],
+            ghost_b1: [],
+            ghost_b2: [],
+            stats: {
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+                expirations: 0,
+                ghost_hits: 0,
+                scan_rejections: 0,
+                puts: 0
+            },
+            err: ""
+        }
+    end
+
+    to _lc_count_tier(entries, tier_name)
+        set ct_cnt to 0
+        set ct_i to 0
+        while ct_i < length(entries)
+            if entries[ct_i].tier is tier_name then
+                set ct_cnt to ct_cnt + 1
+            end
+            set ct_i to ct_i + 1
+        end
+        give back ct_cnt
+    end
+
+    // Victim selection across policies:
+    // - lru_k: entries with < K refs are evicted first (oldest last_seq),
+    //          else smallest K-th reference timestamp (tie-break by last_seq)
+    // - 2q / arc_lite: evict oldest from T1 if |T1| >= p_target (or T2 is empty), else oldest from T2
+    to _lc_select_victim_idx(cache, now_tick)
+        set svi_entries to cache.entries
+        set svi_n to length(svi_entries)
+        if svi_n is 0 then
+            give back -1
+        end
+
+        // First prefer any already-expired entry
+        set svi_i to 0
+        while svi_i < svi_n
+            if _lc_is_expired(svi_entries[svi_i], now_tick) then
+                give back svi_i
+            end
+            set svi_i to svi_i + 1
+        end
+
+        if cache.policy is "2q" or cache.policy is "arc_lite" then
+            set svi_t1_cnt to _lc_count_tier(svi_entries, "T1")
+            set svi_target_tier to "T2"
+            if svi_t1_cnt > 0 then
+                if svi_t1_cnt >= cache.p_target or svi_t1_cnt is svi_n then
+                    set svi_target_tier to "T1"
+                end
+            end
+            set svi_best_idx to -1
+            set svi_best_seq to 9007199254740991
+            set svi_i to 0
+            while svi_i < svi_n
+                set svi_e to svi_entries[svi_i]
+                if svi_e.tier is svi_target_tier then
+                    if svi_e.last_seq < svi_best_seq then
+                        set svi_best_seq to svi_e.last_seq
+                        set svi_best_idx to svi_i
+                    end
+                end
+                set svi_i to svi_i + 1
+            end
+            if svi_best_idx >= 0 then
+                give back svi_best_idx
+            end
+        end
+
+        // LRU-K victim selection
+        set svi_k to cache.k
+        set svi_best_idx to 0
+        set svi_best_has_k to (length(svi_entries[0].hist) >= svi_k)
+        set svi_best_k_tick to -1
+        if svi_best_has_k then
+            set svi_best_k_tick to svi_entries[0].hist[0]
+        end
+        set svi_best_seq to svi_entries[0].last_seq
+
+        set svi_i to 1
+        while svi_i < svi_n
+            set svi_e to svi_entries[svi_i]
+            set svi_has_k to (length(svi_e.hist) >= svi_k)
+            set svi_k_tick to -1
+            if svi_has_k then
+                set svi_k_tick to svi_e.hist[0]
+            end
+
+            set svi_is_worse to no
+            if svi_best_has_k and (not svi_has_k) then
+                set svi_is_worse to yes
+            else
+                if (not svi_best_has_k) and (not svi_has_k) then
+                    if svi_e.last_seq < svi_best_seq then
+                        set svi_is_worse to yes
+                    end
+                else
+                    if svi_best_has_k and svi_has_k then
+                        if svi_k_tick < svi_best_k_tick then
+                            set svi_is_worse to yes
+                        else
+                            if svi_k_tick is svi_best_k_tick and svi_e.last_seq < svi_best_seq then
+                                set svi_is_worse to yes
+                            end
+                        end
+                    end
+                end
+            end
+
+            if svi_is_worse then
+                set svi_best_idx to svi_i
+                set svi_best_has_k to svi_has_k
+                set svi_best_k_tick to svi_k_tick
+                set svi_best_seq to svi_e.last_seq
+            end
+            set svi_i to svi_i + 1
+        end
+        give back svi_best_idx
+    end
+
+    to _lc_with_stats(cache, stats_rec)
+        give back {
+            ok: cache.ok,
+            capacity: cache.capacity,
+            policy: cache.policy,
+            k: cache.k,
+            correlated_period: cache.correlated_period,
+            default_ttl: cache.default_ttl,
+            ghost_capacity: cache.ghost_capacity,
+            p_target: cache.p_target,
+            seq: cache.seq,
+            entries: cache.entries,
+            ghost_b1: cache.ghost_b1,
+            ghost_b2: cache.ghost_b2,
+            stats: stats_rec,
+            err: ""
+        }
+    end
+
+    to cache_get(cache, key_str, now_tick)
+        if not _lc_is_rec(cache) then
+            give back {ok: no, hit: no, expired: no, value: nothing, cache: cache, err: "Invalid cache"}
+        end
+        set cg_k to to_text(key_str)
+        set cg_idx to _lc_find_entry_idx(cache.entries, cg_k)
+        set cg_st to cache.stats
+
+        if cg_idx < 0 then
+            set cg_next_st to {
+                hits: cg_st.hits,
+                misses: cg_st.misses + 1,
+                evictions: cg_st.evictions,
+                expirations: cg_st.expirations,
+                ghost_hits: cg_st.ghost_hits,
+                scan_rejections: cg_st.scan_rejections,
+                puts: cg_st.puts
+            }
+            give back {
+                ok: yes,
+                hit: no,
+                expired: no,
+                value: nothing,
+                cache: _lc_with_stats(cache, cg_next_st),
+                err: ""
+            }
+        end
+
+        set cg_entry to cache.entries[cg_idx]
+        if _lc_is_expired(cg_entry, now_tick) then
+            set cg_entries to _lc_remove_at(cache.entries, cg_idx)
+            set cg_b1 to cache.ghost_b1
+            set cg_b2 to cache.ghost_b2
+            if cg_entry.tier is "T1" then
+                set cg_b1 to _lc_push_bounded_ghost(cg_b1, cg_k, cache.ghost_capacity)
+            else
+                set cg_b2 to _lc_push_bounded_ghost(cg_b2, cg_k, cache.ghost_capacity)
+            end
+            set cg_next_st to {
+                hits: cg_st.hits,
+                misses: cg_st.misses + 1,
+                evictions: cg_st.evictions,
+                expirations: cg_st.expirations + 1,
+                ghost_hits: cg_st.ghost_hits,
+                scan_rejections: cg_st.scan_rejections,
+                puts: cg_st.puts
+            }
+            set cg_next_c to {
+                ok: yes,
+                capacity: cache.capacity,
+                policy: cache.policy,
+                k: cache.k,
+                correlated_period: cache.correlated_period,
+                default_ttl: cache.default_ttl,
+                ghost_capacity: cache.ghost_capacity,
+                p_target: cache.p_target,
+                seq: cache.seq,
+                entries: cg_entries,
+                ghost_b1: cg_b1,
+                ghost_b2: cg_b2,
+                stats: cg_next_st,
+                err: ""
+            }
+            give back {ok: yes, hit: no, expired: yes, value: nothing, cache: cg_next_c, err: ""}
+        end
+
+        // Valid hit: update history (respecting correlated_period) and promote T1 -> T2 if non-correlated
+        set cg_seq to cache.seq + 1
+        set cg_rah to _lc_record_access_history(cg_entry.hist, now_tick, cache.k, cache.correlated_period)
+        set cg_next_tier to cg_entry.tier
+        if not cg_rah.correlated then
+            set cg_next_tier to "T2"
+        end
+        set cg_updated to {
+            key_name: cg_entry.key_name,
+            val: cg_entry.val,
+            hist: cg_rah.hist,
+            last_seq: cg_seq,
+            expires_at: cg_entry.expires_at,
+            tier: cg_next_tier,
+            hits: cg_entry.hits + 1
+        }
+        set cg_entries to _lc_set_list_at(cache.entries, cg_idx, cg_updated)
+        set cg_next_st to {
+            hits: cg_st.hits + 1,
+            misses: cg_st.misses,
+            evictions: cg_st.evictions,
+            expirations: cg_st.expirations,
+            ghost_hits: cg_st.ghost_hits,
+            scan_rejections: cg_st.scan_rejections,
+            puts: cg_st.puts
+        }
+        set cg_next_c to {
+            ok: yes,
+            capacity: cache.capacity,
+            policy: cache.policy,
+            k: cache.k,
+            correlated_period: cache.correlated_period,
+            default_ttl: cache.default_ttl,
+            ghost_capacity: cache.ghost_capacity,
+            p_target: cache.p_target,
+            seq: cg_seq,
+            entries: cg_entries,
+            ghost_b1: cache.ghost_b1,
+            ghost_b2: cache.ghost_b2,
+            stats: cg_next_st,
+            err: ""
+        }
+        give back {
+            ok: yes,
+            hit: yes,
+            expired: no,
+            value: cg_entry.val,
+            correlated: cg_rah.correlated,
+            cache: cg_next_c,
+            err: ""
+        }
+    end
+
+    to cache_put(cache, key_str, val, now_tick, opts)
+        if not _lc_is_rec(cache) then
+            give back {ok: no, evicted: no, evicted_key: "", cache: cache, err: "Invalid cache"}
+        end
+        set cp_k to to_text(key_str)
+        set cp_ttl to _lc_opt_num(opts, "ttl", cache.default_ttl)
+        set cp_expires to -1
+        if cp_ttl >= 0 then
+            set cp_expires to now_tick + cp_ttl
+        end
+        set cp_seq to cache.seq + 1
+        set cp_st to cache.stats
+        set cp_entries to cache.entries
+        set cp_b1 to cache.ghost_b1
+        set cp_b2 to cache.ghost_b2
+        set cp_p to cache.p_target
+        set cp_evicted to no
+        set cp_evicted_key to ""
+
+        set cp_idx to _lc_find_entry_idx(cp_entries, cp_k)
+        if cp_idx >= 0 then
+            // Update existing entry
+            set cp_old to cp_entries[cp_idx]
+            set cp_rah to _lc_record_access_history(cp_old.hist, now_tick, cache.k, cache.correlated_period)
+            set cp_tier to cp_old.tier
+            if not cp_rah.correlated then
+                set cp_tier to "T2"
+            end
+            set cp_upd to {
+                key_name: cp_k,
+                val: val,
+                hist: cp_rah.hist,
+                last_seq: cp_seq,
+                expires_at: cp_expires,
+                tier: cp_tier,
+                hits: cp_old.hits
+            }
+            set cp_entries to _lc_set_list_at(cp_entries, cp_idx, cp_upd)
+            set cp_next_st to {
+                hits: cp_st.hits,
+                misses: cp_st.misses,
+                evictions: cp_st.evictions,
+                expirations: cp_st.expirations,
+                ghost_hits: cp_st.ghost_hits,
+                scan_rejections: cp_st.scan_rejections,
+                puts: cp_st.puts + 1
+            }
+            set cp_next_c to {
+                ok: yes,
+                capacity: cache.capacity,
+                policy: cache.policy,
+                k: cache.k,
+                correlated_period: cache.correlated_period,
+                default_ttl: cache.default_ttl,
+                ghost_capacity: cache.ghost_capacity,
+                p_target: cp_p,
+                seq: cp_seq,
+                entries: cp_entries,
+                ghost_b1: cp_b1,
+                ghost_b2: cp_b2,
+                stats: cp_next_st,
+                err: ""
+            }
+            give back {ok: yes, evicted: no, evicted_key: "", cache: cp_next_c, err: ""}
+        end
+
+        // Check ghost lists (B1 / B2) for scan-resistance & ARC-lite adaptation
+        set cp_in_b1 to _lc_contains_text(cp_b1, cp_k)
+        set cp_in_b2 to _lc_contains_text(cp_b2, cp_k)
+        set cp_ghost_hits to cp_st.ghost_hits
+        set cp_new_tier to "T1"
+        set cp_init_hist to [now_tick]
+
+        if cp_in_b1 then
+            set cp_ghost_hits to cp_ghost_hits + 1
+            set cp_b1 to _lc_remove_text(cp_b1, cp_k)
+            set cp_new_tier to "T2"
+            if cache.policy is "arc_lite" then
+                set cp_delta to 1
+                if length(cp_b1) > 0 and length(cp_b2) > length(cp_b1) then
+                    set cp_delta to floor(length(cp_b2) / length(cp_b1))
+                end
+                set cp_p to cp_p + cp_delta
+                if cp_p > cache.capacity then
+                    set cp_p to cache.capacity
+                end
+            end
+        else
+            if cp_in_b2 then
+                set cp_ghost_hits to cp_ghost_hits + 1
+                set cp_b2 to _lc_remove_text(cp_b2, cp_k)
+                set cp_new_tier to "T2"
+                if cache.policy is "arc_lite" then
+                    set cp_delta to 1
+                    if length(cp_b2) > 0 and length(cp_b1) > length(cp_b2) then
+                        set cp_delta to floor(length(cp_b1) / length(cp_b2))
+                    end
+                    set cp_p to cp_p - cp_delta
+                    if cp_p < 1 then
+                        set cp_p to 1
+                    end
+                end
+            end
+        end
+
+        // Evict if at capacity
+        set cp_evictions to cp_st.evictions
+        set cp_expirations to cp_st.expirations
+        set cp_scan_rej to cp_st.scan_rejections
+        if length(cp_entries) >= cache.capacity then
+            set cp_tmp_cache to {
+                ok: yes,
+                capacity: cache.capacity,
+                policy: cache.policy,
+                k: cache.k,
+                correlated_period: cache.correlated_period,
+                default_ttl: cache.default_ttl,
+                ghost_capacity: cache.ghost_capacity,
+                p_target: cp_p,
+                seq: cp_seq,
+                entries: cp_entries,
+                ghost_b1: cp_b1,
+                ghost_b2: cp_b2,
+                stats: cp_st,
+                err: ""
+            }
+            set cp_vidx to _lc_select_victim_idx(cp_tmp_cache, now_tick)
+            set cp_victim to cp_entries[cp_vidx]
+            set cp_entries to _lc_remove_at(cp_entries, cp_vidx)
+            set cp_evicted to yes
+            set cp_evicted_key to cp_victim.key_name
+            if _lc_is_expired(cp_victim, now_tick) then
+                set cp_expirations to cp_expirations + 1
+            else
+                set cp_evictions to cp_evictions + 1
+            end
+            if cp_victim.tier is "T1" and length(cp_victim.hist) < cache.k then
+                set cp_scan_rej to cp_scan_rej + 1
+            end
+            if cp_victim.tier is "T1" then
+                set cp_b1 to _lc_push_bounded_ghost(cp_b1, cp_victim.key_name, cache.ghost_capacity)
+            else
+                set cp_b2 to _lc_push_bounded_ghost(cp_b2, cp_victim.key_name, cache.ghost_capacity)
+            end
+        end
+
+        append("cp_entries", {
+            key_name: cp_k,
+            val: val,
+            hist: cp_init_hist,
+            last_seq: cp_seq,
+            expires_at: cp_expires,
+            tier: cp_new_tier,
+            hits: 0
+        })
+
+        set cp_next_st to {
+            hits: cp_st.hits,
+            misses: cp_st.misses,
+            evictions: cp_evictions,
+            expirations: cp_expirations,
+            ghost_hits: cp_ghost_hits,
+            scan_rejections: cp_scan_rej,
+            puts: cp_st.puts + 1
+        }
+        set cp_next_c to {
+            ok: yes,
+            capacity: cache.capacity,
+            policy: cache.policy,
+            k: cache.k,
+            correlated_period: cache.correlated_period,
+            default_ttl: cache.default_ttl,
+            ghost_capacity: cache.ghost_capacity,
+            p_target: cp_p,
+            seq: cp_seq,
+            entries: cp_entries,
+            ghost_b1: cp_b1,
+            ghost_b2: cp_b2,
+            stats: cp_next_st,
+            err: ""
+        }
+        give back {
+            ok: yes,
+            evicted: cp_evicted,
+            evicted_key: cp_evicted_key,
+            ghost_promoted: cp_in_b1 or cp_in_b2,
+            cache: cp_next_c,
+            err: ""
+        }
+    end
+
+    to cache_peek(cache, key_str, now_tick)
+        set pk_k to to_text(key_str)
+        set pk_idx to _lc_find_entry_idx(cache.entries, pk_k)
+        if pk_idx < 0 then
+            give back {found: no, expired: no, value: nothing}
+        end
+        set pk_e to cache.entries[pk_idx]
+        if _lc_is_expired(pk_e, now_tick) then
+            give back {found: no, expired: yes, value: nothing}
+        end
+        give back {found: yes, expired: no, value: pk_e.val, tier: pk_e.tier, hist: pk_e.hist}
+    end
+
+    to cache_contains(cache, key_str, now_tick)
+        give back cache_peek(cache, key_str, now_tick).found
+    end
+
+    to cache_delete(cache, key_str)
+        set cd_k to to_text(key_str)
+        set cd_idx to _lc_find_entry_idx(cache.entries, cd_k)
+        if cd_idx < 0 then
+            give back {ok: yes, deleted: no, cache: cache}
+        end
+        set cd_entries to _lc_remove_at(cache.entries, cd_idx)
+        set cd_next to {
+            ok: yes,
+            capacity: cache.capacity,
+            policy: cache.policy,
+            k: cache.k,
+            correlated_period: cache.correlated_period,
+            default_ttl: cache.default_ttl,
+            ghost_capacity: cache.ghost_capacity,
+            p_target: cache.p_target,
+            seq: cache.seq,
+            entries: cd_entries,
+            ghost_b1: cache.ghost_b1,
+            ghost_b2: cache.ghost_b2,
+            stats: cache.stats,
+            err: ""
+        }
+        give back {ok: yes, deleted: yes, cache: cd_next}
+    end
+
+    to cache_purge_expired(cache, now_tick)
+        set cpe_kept to []
+        set cpe_purged to 0
+        set cpe_i to 0
+        while cpe_i < length(cache.entries)
+            set cpe_e to cache.entries[cpe_i]
+            if _lc_is_expired(cpe_e, now_tick) then
+                set cpe_purged to cpe_purged + 1
+            else
+                append("cpe_kept", cpe_e)
+            end
+            set cpe_i to cpe_i + 1
+        end
+        set cpe_st to cache.stats
+        set cpe_next_st to {
+            hits: cpe_st.hits,
+            misses: cpe_st.misses,
+            evictions: cpe_st.evictions,
+            expirations: cpe_st.expirations + cpe_purged,
+            ghost_hits: cpe_st.ghost_hits,
+            scan_rejections: cpe_st.scan_rejections,
+            puts: cpe_st.puts
+        }
+        set cpe_next to {
+            ok: yes,
+            capacity: cache.capacity,
+            policy: cache.policy,
+            k: cache.k,
+            correlated_period: cache.correlated_period,
+            default_ttl: cache.default_ttl,
+            ghost_capacity: cache.ghost_capacity,
+            p_target: cache.p_target,
+            seq: cache.seq,
+            entries: cpe_kept,
+            ghost_b1: cache.ghost_b1,
+            ghost_b2: cache.ghost_b2,
+            stats: cpe_next_st,
+            err: ""
+        }
+        give back {ok: yes, purged_count: cpe_purged, cache: cpe_next}
+    end
+
+    to cache_keys(cache)
+        set ck_out to []
+        set ck_i to 0
+        while ck_i < length(cache.entries)
+            append("ck_out", cache.entries[ck_i].key_name)
+            set ck_i to ck_i + 1
+        end
+        give back ck_out
+    end
+
+    to cache_stats(cache)
+        set cs_st to cache.stats
+        set cs_reqs to cs_st.hits + cs_st.misses
+        set cs_hit_rate to 0.0
+        if cs_reqs > 0 then
+            set cs_hit_rate to cs_st.hits / cs_reqs
+        end
+        set cs_t1 to _lc_count_tier(cache.entries, "T1")
+        set cs_t2 to _lc_count_tier(cache.entries, "T2")
+        give back {
+            policy: cache.policy,
+            capacity: cache.capacity,
+            size: length(cache.entries),
+            t1_size: cs_t1,
+            t2_size: cs_t2,
+            p_target: cache.p_target,
+            ghost_b1_size: length(cache.ghost_b1),
+            ghost_b2_size: length(cache.ghost_b2),
+            hits: cs_st.hits,
+            misses: cs_st.misses,
+            hit_rate: cs_hit_rate,
+            puts: cs_st.puts,
+            evictions: cs_st.evictions,
+            expirations: cs_st.expirations,
+            ghost_hits: cs_st.ghost_hits,
+            scan_rejections: cs_st.scan_rejections
+        }
+    end
+
+    to cache_reset_stats(cache)
+        give back _lc_with_stats(cache, {
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            expirations: 0,
+            ghost_hits: 0,
+            scan_rejections: 0,
+            puts: 0
+        })
+    end
+
+    to cache_clear(cache)
+        if not _lc_is_rec(cache) then
+            give back cache
+        end
+        give back {
+            ok: yes,
+            capacity: cache.capacity,
+            policy: cache.policy,
+            k: cache.k,
+            correlated_period: cache.correlated_period,
+            default_ttl: cache.default_ttl,
+            ghost_capacity: cache.ghost_capacity,
+            p_target: floor(cache.capacity / 2),
+            seq: 0,
+            entries: [],
+            ghost_b1: [],
+            ghost_b2: [],
+            stats: cache.stats,
+            err: ""
+        }
+    end
+
+    to cache_batch_put(cache, items, now_tick, opts)
+        set cbp_cur to cache
+        set cbp_evictions to 0
+        set cbp_i to 0
+        while cbp_i < length(items)
+            set cbp_it to items[cbp_i]
+            set cbp_r to cache_put(cbp_cur, cbp_it.key_name, cbp_it.val, now_tick, opts)
+            if cbp_r.evicted then
+                set cbp_evictions to cbp_evictions + 1
+            end
+            set cbp_cur to cbp_r.cache
+            set cbp_i to cbp_i + 1
+        end
+        give back {ok: yes, count: length(items), evictions: cbp_evictions, cache: cbp_cur}
+    end
+
+    to cache_batch_get(cache, key_list, now_tick)
+        set cbg_cur to cache
+        set cbg_vals to []
+        set cbg_hits to 0
+        set cbg_i to 0
+        while cbg_i < length(key_list)
+            set cbg_r to cache_get(cbg_cur, key_list[cbg_i], now_tick)
+            set cbg_cur to cbg_r.cache
+            if cbg_r.hit then
+                set cbg_hits to cbg_hits + 1
+            end
+            append("cbg_vals", {key_name: to_text(key_list[cbg_i]), hit: cbg_r.hit, value: cbg_r.value})
+            set cbg_i to cbg_i + 1
+        end
+        give back {ok: yes, hits: cbg_hits, results: cbg_vals, cache: cbg_cur}
+    end
+
+    to cache_get_or_load(cache, key_str, now_tick, default_val, opts)
+        set cgl_g to cache_get(cache, key_str, now_tick)
+        if cgl_g.hit then
+            give back {
+                ok: yes,
+                hit: yes,
+                loaded: no,
+                value: cgl_g.value,
+                cache: cgl_g.cache,
+                err: ""
+            }
+        end
+        set cgl_p to cache_put(cgl_g.cache, key_str, default_val, now_tick, opts)
+        if not cgl_p.ok then
+            give back {ok: no, hit: no, loaded: no, value: no, cache: cgl_g.cache, err: cgl_p.err}
+        end
+        give back {
+            ok: yes,
+            hit: no,
+            loaded: yes,
+            value: default_val,
+            cache: cgl_p.cache,
+            err: ""
+        }
+    end
+
+    to cache_inspect_entry(cache, key_str, now_tick)
+        if not _lc_is_rec(cache) then
+            give back {ok: no, found: no, err: "Invalid cache"}
+        end
+        set cie_idx to _lc_find_entry_idx(cache.entries, key_str)
+        if cie_idx < 0 then
+            give back {ok: yes, found: no, expired: no, err: ""}
+        end
+        set cie_e to cache.entries[cie_idx]
+        set cie_exp to _lc_is_expired(cie_e, now_tick)
+        give back {
+            ok: yes,
+            found: yes,
+            expired: cie_exp,
+            key_name: cie_e.key_name,
+            value: cie_e.val,
+            hits: cie_e.hits,
+            tier: cie_e.tier,
+            expires_at: cie_e.expires_at,
+            history_len: length(cie_e.hist),
+            err: ""
+        }
+    end
+
+    to cache_touch(cache, key_str, now_tick, ttl_override)
+        if not _lc_is_rec(cache) then
+            give back {ok: no, touched: no, cache: cache, err: "Invalid cache"}
+        end
+        set ct_idx to _lc_find_entry_idx(cache.entries, key_str)
+        if ct_idx < 0 then
+            give back {ok: yes, touched: no, cache: cache, err: ""}
+        end
+        set ct_e to cache.entries[ct_idx]
+        if _lc_is_expired(ct_e, now_tick) then
+            give back {ok: yes, touched: no, cache: cache, err: ""}
+        end
+        set ct_exp to ct_e.expires_at
+        if _lc_is_num(ttl_override) then
+            if ttl_override > 0 then
+                set ct_exp to now_tick + ttl_override
+            end
+        end
+        set ct_rah to _lc_record_access_history(ct_e.hist, now_tick, cache.k, cache.correlated_period)
+        set ct_seq to cache.seq + 1
+        set ct_updated to {
+            key_name: ct_e.key_name,
+            val: ct_e.val,
+            hist: ct_rah.hist,
+            hits: ct_e.hits + 1,
+            tier: ct_e.tier,
+            last_seq: ct_seq,
+            expires_at: ct_exp
+        }
+        set ct_entries to _lc_set_list_at(cache.entries, ct_idx, ct_updated)
+        give back {
+            ok: yes,
+            touched: yes,
+            cache: {
+                ok: yes,
+                capacity: cache.capacity,
+                policy: cache.policy,
+                k: cache.k,
+                correlated_period: cache.correlated_period,
+                default_ttl: cache.default_ttl,
+                ghost_capacity: cache.ghost_capacity,
+                p_target: cache.p_target,
+                seq: ct_seq,
+                entries: ct_entries,
+                ghost_b1: cache.ghost_b1,
+                ghost_b2: cache.ghost_b2,
+                stats: cache.stats,
+                err: ""
+            },
+            err: ""
+        }
+    end
+
+    to cache_resize(cache, new_capacity, now_tick)
+        if not _lc_is_rec(cache) then
+            give back {ok: no, evicted_count: 0, cache: cache, err: "Invalid cache"}
+        end
+        if not _lc_is_num(new_capacity) or new_capacity < 1 then
+            give back {ok: no, evicted_count: 0, cache: cache, err: "new_capacity must be >= 1"}
+        end
+        set cr_cap to floor(new_capacity)
+        set cr_cur to {
+            ok: yes,
+            capacity: cr_cap,
+            policy: cache.policy,
+            k: cache.k,
+            correlated_period: cache.correlated_period,
+            default_ttl: cache.default_ttl,
+            ghost_capacity: cache.ghost_capacity,
+            p_target: floor(cr_cap / 2),
+            seq: cache.seq,
+            entries: cache.entries,
+            ghost_b1: cache.ghost_b1,
+            ghost_b2: cache.ghost_b2,
+            stats: cache.stats,
+            err: ""
+        }
+        set cr_evicted to 0
+        while length(cr_cur.entries) > cr_cap
+            set cr_vidx to _lc_select_victim_idx(cr_cur, now_tick)
+            if cr_vidx < 0 then
+                set cr_vidx to 0
+            end
+            set cr_next_entries to _lc_remove_at(cr_cur.entries, cr_vidx)
+            set cr_cur to {
+                ok: yes,
+                capacity: cr_cur.capacity,
+                policy: cr_cur.policy,
+                k: cr_cur.k,
+                correlated_period: cr_cur.correlated_period,
+                default_ttl: cr_cur.default_ttl,
+                ghost_capacity: cr_cur.ghost_capacity,
+                p_target: cr_cur.p_target,
+                seq: cr_cur.seq,
+                entries: cr_next_entries,
+                ghost_b1: cr_cur.ghost_b1,
+                ghost_b2: cr_cur.ghost_b2,
+                stats: cr_cur.stats,
+                err: ""
+            }
+            set cr_evicted to cr_evicted + 1
+        end
+        give back {ok: yes, evicted_count: cr_evicted, cache: cr_cur, err: ""}
+    end
+
+    to cache_snapshot(cache, now_tick)
+        if not _lc_is_rec(cache) then
+            give back {ok: no, entries: [], err: "Invalid cache"}
+        end
+        set cs_live to []
+        set cs_i to 0
+        while cs_i < length(cache.entries)
+            set cs_e to cache.entries[cs_i]
+            if not _lc_is_expired(cs_e, now_tick) then
+                append("cs_live", {
+                    key_name: cs_e.key_name,
+                    value: cs_e.val,
+                    hits: cs_e.hits,
+                    tier: cs_e.tier,
+                    expires_at: cs_e.expires_at
+                })
+            end
+            set cs_i to cs_i + 1
+        end
+        give back {
+            ok: yes,
+            capacity: cache.capacity,
+            policy: cache.policy,
+            live_count: length(cs_live),
+            entries: cs_live,
+            err: ""
+        }
+    end
+end
