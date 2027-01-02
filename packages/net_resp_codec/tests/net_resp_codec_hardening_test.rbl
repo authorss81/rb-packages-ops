@@ -1,0 +1,1346 @@
+// net_resp_codec hardening tests: strict canonical RESP2 wire numbers,
+// int64 exactness, binary round trips, smuggling rejection, configurable hard
+// size limits, and targeted error-identity assertions.
+
+
+test "parse_frame rejects non-decimal and whitespace integer tokens"
+    import net_resp_codec
+    set bad_lines to [":1e3\r\n", ": 7\r\n", ":7 \r\n", ":1.0\r\n", ":\r\n", ":+\r\n", ":--1\r\n", ":+-1\r\n"]
+    set i to 0
+    while i < length(bad_lines)
+        set caught to no
+        try
+            set bad to net_resp_codec.parse_frame(bad_lines[i])
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "net_resp_codec: invalid integer token") to be yes
+        end
+        expect caught to be yes
+        set i to i + 1
+    end
+    expect net_resp_codec.parse_frame(":+0\r\n").value to be 0
+    expect net_resp_codec.parse_frame(":-0\r\n").value to be 0
+end
+
+test "parse_frame enforces exact signed int64 integer range"
+    import net_resp_codec
+    set max_frame to net_resp_codec.parse_frame(":9223372036854775807\r\n")
+    expect type_of(max_frame.value) is "decimal" to be yes
+    expect decimal.to_text(max_frame.value) to be "9223372036854775807"
+    set min_frame to net_resp_codec.parse_frame(":-9223372036854775808\r\n")
+    expect type_of(min_frame.value) is "decimal" to be yes
+    expect decimal.to_text(min_frame.value) to be "-9223372036854775808"
+    expect net_resp_codec.encode_integer(max_frame.value) to be ":9223372036854775807\r\n"
+    expect net_resp_codec.encode_integer(min_frame.value) to be ":-9223372036854775808\r\n"
+end
+
+test "parse_frame rejects int64 overflow and encodes 2^53 as decimal not number"
+    import net_resp_codec
+    set bad_values to [":9223372036854775808\r\n", ":-9223372036854775809\r\n", ":999999999999999999999999\r\n"]
+    set i to 0
+    while i < length(bad_values)
+        set caught to no
+        try
+            set bad to net_resp_codec.parse_frame(bad_values[i])
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "net_resp_codec: integer out of int64 range") to be yes
+        end
+        expect caught to be yes
+        set i to i + 1
+    end
+    set exact to net_resp_codec.parse_frame(":9007199254740992\r\n")
+    expect type_of(exact.value) is "decimal" to be yes
+    expect decimal.to_text(exact.value) to be "9007199254740992"
+    for each unsafe_number in [9007199254740992, 0 - 9007199254740992]
+        set caught_unsafe to no
+        try
+            set bad_unsafe to net_resp_codec.encode_integer(unsafe_number)
+        catch error of Runtime failure
+            set caught_unsafe to yes
+            expect contains(to_text(failure.message), "net_resp_codec: integer number is not exact") to be yes
+        end
+        expect caught_unsafe to be yes
+    end
+    expect net_resp_codec.encode_integer(exact.value) to be ":9007199254740992\r\n"
+    expect net_resp_codec.encode_integer(9007199254740991) to be ":9007199254740991\r\n"
+    expect net_resp_codec.encode_integer(0 - 9007199254740991) to be ":-9007199254740991\r\n"
+end
+
+test "parse_frame rejects non-canonical bulk and array length tokens"
+    import net_resp_codec
+    set bad_lines to [
+        "$+3\r\nabc\r\n", "$03\r\nabc\r\n", "$00\r\n\r\n", "$-0\r\n",
+        "$-01\r\n", "$-1 \r\n", "$ 2\r\nxx\r\n", "$2 \r\nxx\r\n",
+        "$1e2\r\nxx\r\n", "$1.0\r\nx\r\n", "$x\r\nhello\r\n",
+        "*+2\r\n+OK\r\n+OK\r\n", "*-01\r\n", "*-0\r\n", "*02\r\n+OK\r\n+OK\r\n",
+        "*1.5\r\n", "* 1\r\n+OK\r\n"
+    ]
+    set i to 0
+    while i < length(bad_lines)
+        set caught to no
+        try
+            set bad to net_resp_codec.parse_frame(bad_lines[i])
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "net_resp_codec: invalid length token") to be yes
+        end
+        expect caught to be yes
+        set i to i + 1
+    end
+end
+
+test "parse_frame rejects lone CR and lone LF in simple and error lines"
+    import net_resp_codec
+    set cr_inputs to ["+OK\rBAD\r\n", "-ERR\rBAD\r\n", ":1\r2\r\n", "$3\rX\r\nabc\r\n"]
+    set i to 0
+    while i < length(cr_inputs)
+        set caught to no
+        try
+            set bad to net_resp_codec.parse_frame(cr_inputs[i])
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "net_resp_codec: bare CR in line") to be yes
+        end
+        expect caught to be yes
+        set i to i + 1
+    end
+    set lf_inputs to ["+OK\nBAD\r\n", "-ERR\nBAD\r\n", ":\n1\r\n", "*1\n+OK\r\n"]
+    set i to 0
+    while i < length(lf_inputs)
+        set caught to no
+        try
+            set bad to net_resp_codec.parse_frame(lf_inputs[i])
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "net_resp_codec: bare LF in line") to be yes
+        end
+        expect caught to be yes
+        set i to i + 1
+    end
+end
+
+test "parse_frame enforces configurable line bulk array and frame limits"
+    import net_resp_codec
+    to _nrc_h_repeat(piece, count)
+        if count <= 0 then
+            give back ""
+        end
+        set nrc_h_out to piece
+        while length(nrc_h_out) < count
+            set nrc_h_out to nrc_h_out + nrc_h_out
+        end
+        give back text.slice(nrc_h_out, 0, count)
+    end
+    set long_line to "+" + _nrc_h_repeat("a", 5000) + "\r\n"
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame(long_line)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: line exceeds maximum length") to be yes
+    end
+    expect caught to be yes
+    set unterminated to "+" + _nrc_h_repeat("b", 5000)
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame(unterminated)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: line exceeds maximum length") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame("+OK\r\n", {max_line_length: 1})
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: line exceeds maximum length") to be yes
+    end
+    expect caught to be yes
+    expect net_resp_codec.parse_frame("+OK\r\n", {max_line_length: 2}).value to be "OK"
+
+    set over_bulk to "$17\r\n" + _nrc_h_repeat("z", 17) + "\r\n"
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame(over_bulk, {max_bulk_length: 16})
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: bulk length exceeds maximum") to be yes
+    end
+    expect caught to be yes
+    expect net_resp_codec.parse_frame("$4\r\nabcd\r\n", {max_bulk_length: 4}).value to be "abcd"
+
+    set over_array to "*101\r\n" + _nrc_h_repeat("+OK\r\n", 101 * 5)
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame(over_array, {max_array_length: 100})
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: array count exceeds maximum") to be yes
+    end
+    expect caught to be yes
+    expect net_resp_codec.parse_frame("*2\r\n+OK\r\n+PONG\r\n", {max_array_length: 2}).value to be ["OK", "PONG"]
+
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame("+" + _nrc_h_repeat("x", 30) + "\r\n", {max_frame_bytes: 16})
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: input exceeds maximum frame size") to be yes
+    end
+    expect caught to be yes
+
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame("+OK\r\n", {max_bulk_length: 999999999})
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: limit exceeds hard maximum") to be yes
+    end
+    expect caught to be yes
+end
+
+test "parse_frame applies default caps to headers before scanning payloads"
+    import net_resp_codec
+    set lim to net_resp_codec.default_limits()
+    set declared_array to lim.max_array_length + 1
+    set wire to "*" + to_text(declared_array) + "\r\n"
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame(wire)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: array count exceeds maximum") to be yes
+    end
+    expect caught to be yes
+
+    set over_bulk to "$" + to_text(lim.max_bulk_length + 1) + "\r\n"
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame(over_bulk)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: bulk length exceeds maximum") to be yes
+    end
+    expect caught to be yes
+end
+
+test "parse_frame rejects excessive nesting and invalid limits records"
+    import net_resp_codec
+    to _nrc_h_repeat(piece, count)
+        if count <= 0 then
+            give back ""
+        end
+        set nrc_h_out to piece
+        while length(nrc_h_out) < count
+            set nrc_h_out to nrc_h_out + nrc_h_out
+        end
+        give back text.slice(nrc_h_out, 0, count)
+    end
+    set deep to _nrc_h_repeat("*1\r\n", 520 * 4) + ":1\r\n"
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame(deep)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: nesting depth exceeds maximum") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame("+OK\r\n", {max_line_length: 0})
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: invalid limits record") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame("+OK\r\n", "limits")
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: limits must be a record or nothing") to be yes
+    end
+    expect caught to be yes
+end
+
+test "encode_integer and encode_array reject unsafe or invalid counts"
+    import net_resp_codec
+    set caught_unsafe_int to no
+    try
+        set bad_unsafe_int to net_resp_codec.encode_integer(9007199254740992)
+    catch error of Runtime failure
+        set caught_unsafe_int to yes
+        expect contains(to_text(failure.message), "net_resp_codec: integer number is not exact") to be yes
+    end
+    expect caught_unsafe_int to be yes
+    expect net_resp_codec.encode_integer(9007199254740991) to be ":9007199254740991\r\n"
+    set too_big to decimal.from_text("9223372036854775808")
+    set caught_int to no
+    try
+        set bad_int to net_resp_codec.encode_integer(too_big)
+    catch error of Runtime failure
+        set caught_int to yes
+        expect contains(to_text(failure.message), "net_resp_codec: integer out of int64 range") to be yes
+    end
+    expect caught_int to be yes
+    set caught_neg to no
+    try
+        set bad_neg to net_resp_codec.encode_array(-2)
+    catch error of Runtime failure
+        set caught_neg to yes
+        expect contains(to_text(failure.message), "net_resp_codec: array count must be at least -1") to be yes
+    end
+    expect caught_neg to be yes
+    set caught_frac_neg to no
+    try
+        set bad_frac_neg to net_resp_codec.encode_array(-1.5)
+    catch error of Runtime failure
+        set caught_frac_neg to yes
+        expect contains(to_text(failure.message), "net_resp_codec: array count must be a whole number") to be yes
+    end
+    expect caught_frac_neg to be yes
+    expect net_resp_codec.encode_array(-1) to be "*-1\r\n"
+    set caught_overflow to no
+    try
+        set bad_overflow to net_resp_codec.encode_array(net_resp_codec.default_limits().max_array_length + 1)
+    catch error of Runtime failure
+        set caught_overflow to yes
+        expect contains(to_text(failure.message), "net_resp_codec: array count exceeds maximum") to be yes
+    end
+    expect caught_overflow to be yes
+
+    // Decimal counts follow the same -1/0/allowed range rules as numbers.
+    expect net_resp_codec.encode_array(decimal.from_text("-1")) to be "*-1\r\n"
+    expect net_resp_codec.encode_array(decimal.from_text("-0")) to be "*0\r\n"
+    expect net_resp_codec.encode_array(decimal.from_text("0")) to be "*0\r\n"
+    expect net_resp_codec.encode_array(decimal.from_text("2")) to be "*2\r\n"
+    expect net_resp_codec.encode_array(decimal.from_text("-0.0")) to be "*0\r\n"
+    set caught_dec_neg to no
+    try
+        set bad_dec_neg to net_resp_codec.encode_array(decimal.from_text("-2"))
+    catch error of Runtime failure
+        set caught_dec_neg to yes
+        expect contains(to_text(failure.message), "net_resp_codec: array count must be at least -1") to be yes
+    end
+    expect caught_dec_neg to be yes
+    set caught_dec_overflow to no
+    try
+        set bad_dec_overflow to net_resp_codec.encode_array(decimal.from_text("65537"))
+    catch error of Runtime failure
+        set caught_dec_overflow to yes
+        expect contains(to_text(failure.message), "net_resp_codec: array count exceeds maximum") to be yes
+    end
+    expect caught_dec_overflow to be yes
+    set caught_dec_frac to no
+    try
+        set bad_dec_frac to net_resp_codec.encode_array(decimal.from_text("1.5"))
+    catch error of Runtime failure
+        set caught_dec_frac to yes
+        expect contains(to_text(failure.message), "net_resp_codec: array count decimal is not canonical") to be yes
+    end
+    expect caught_dec_frac to be yes
+end
+
+test "parse_frame validates byte list elements with specific errors"
+    import net_resp_codec
+    set bad_inputs to [[300, 13, 10], [-1, 13, 10], [43, "x", 13, 10], [43, 1.5, 13, 10]]
+    set i to 0
+    while i < length(bad_inputs)
+        set caught to no
+        try
+            set bad to net_resp_codec.parse_frame(bad_inputs[i])
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "net_resp_codec: invalid byte list element") to be yes
+        end
+        expect caught to be yes
+        set i to i + 1
+    end
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame([43, 79, 13])
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: unterminated line") to be yes
+    end
+    expect caught to be yes
+end
+
+test "encode_bulk rejects non-byte list values with specific errors"
+    import net_resp_codec
+    set bad_values to [[-1], [256], [1.5], ["A"]]
+    set i to 0
+    while i < length(bad_values)
+        set caught to no
+        try
+            set bad to net_resp_codec.encode_bulk(bad_values[i])
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "net_resp_codec: invalid byte list element") to be yes
+        end
+        expect caught to be yes
+        set i to i + 1
+    end
+end
+
+test "binary bulk values round trip through typed tokens and raw frames"
+    import net_resp_codec
+    set binary to [0, 255, 13, 10]
+    set raw_bulk to net_resp_codec.encode_bulk(binary)
+    set token to net_resp_codec.encode_raw(raw_bulk)
+    set array_wire to net_resp_codec.encode_array([token])
+    expect is_list(array_wire) to be yes
+    set parsed to net_resp_codec.parse_frame(array_wire)
+    expect parsed.kind to be "array"
+    expect parsed.value is [[0, 255, 13, 10]] to be yes
+    expect parsed.items[0].raw is raw_bulk to be yes
+    // Plain lists are nested arrays; binary bulk payloads use typed tokens.
+    expect net_resp_codec.encode_array(parsed.value) to be "*1\r\n*4\r\n:0\r\n:255\r\n:13\r\n:10\r\n"
+
+    set bulk_token to net_resp_codec.encode_bulk_token(binary)
+    set typed_wire to net_resp_codec.encode_array([bulk_token])
+    expect is_list(typed_wire) to be yes
+    set typed_parsed to net_resp_codec.parse_frame(typed_wire)
+    expect typed_parsed.kind to be "array"
+    expect typed_parsed.value is [[0, 255, 13, 10]] to be yes
+    expect typed_parsed.items[0].kind to be "bulk"
+    expect typed_parsed.items[0].raw is raw_bulk to be yes
+    set reencoded to net_resp_codec.encode_array([net_resp_codec.encode_bulk_token(typed_parsed.items[0].value)])
+    expect reencoded is typed_wire to be yes
+    expect net_resp_codec.encode_value(net_resp_codec.encode_bulk_token(binary)) is raw_bulk to be yes
+    set direct to net_resp_codec.parse_frame(raw_bulk)
+    expect net_resp_codec.encode_bulk(direct.value) is raw_bulk to be yes
+end
+
+test "parse_frame accepts valid adversarial edge inputs without throwing"
+    import net_resp_codec
+    expect net_resp_codec.parse_frame("+\r\n").value to be ""
+    expect net_resp_codec.parse_frame("-\r\n").kind to be "error"
+    expect net_resp_codec.parse_frame("$0\r\n\r\n").value to be ""
+    expect net_resp_codec.parse_frame("$-1\r\n").is_null to be yes
+    expect net_resp_codec.parse_frame("*-1\r\n").is_null to be yes
+    expect net_resp_codec.parse_frame("*0\r\n").value to be []
+    expect net_resp_codec.parse_frame("+\tUTF8-é\r\n").value to be "\tUTF8-é"
+    expect net_resp_codec.parse_frame("$3\r\n\r\nx\r\n").value to be "\r\nx"
+    expect net_resp_codec.parse_frame(":0\r\n").value to be 0
+    expect net_resp_codec.parse_frame(":9007199254740991\r\n").value to be 9007199254740991
+end
+
+test "parse_frame rejects non-canonical integer leading zeros"
+    import net_resp_codec
+    set bad_ints to [
+        ":01\r\n", ":0000000000001\r\n", ":+0001\r\n",
+        ":-000\r\n", ":-01\r\n", ":+01\r\n"
+    ]
+    set i to 0
+    while i < length(bad_ints)
+        set caught to no
+        try
+            set bad to net_resp_codec.parse_frame(bad_ints[i])
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "net_resp_codec: invalid integer token") to be yes
+        end
+        expect caught to be yes
+        set i to i + 1
+    end
+    expect net_resp_codec.parse_frame(":0\r\n").value to be 0
+    expect net_resp_codec.parse_frame(":+0\r\n").value to be 0
+    expect net_resp_codec.parse_frame(":-0\r\n").value to be 0
+    expect net_resp_codec.parse_frame(":+7\r\n").value to be 7
+    expect net_resp_codec.parse_frame(":-7\r\n").value to be -7
+end
+
+test "encoders reject unsupported value types instead of stringifying"
+    import net_resp_codec
+    set bad_bulk to [{a: 1}, 42, yes, no, [1, 2, "x"]]
+    set i to 0
+    while i < length(bad_bulk)
+        set caught to no
+        try
+            set bad to net_resp_codec.encode_bulk(bad_bulk[i])
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "net_resp_codec: ") to be yes
+        end
+        expect caught to be yes
+        set i to i + 1
+    end
+    set caught_record to no
+    try
+        set bad_record to net_resp_codec.encode_value({kind: "not_raw", value: "x"})
+    catch error of Runtime failure
+        set caught_record to yes
+        expect contains(to_text(failure.message), "net_resp_codec: unsupported record value for encoding") to be yes
+    end
+    expect caught_record to be yes
+    set caught_array_record to no
+    try
+        set bad_array_record to net_resp_codec.encode_array([{kind: "x"}])
+    catch error of Runtime failure
+        set caught_array_record to yes
+        expect contains(to_text(failure.message), "net_resp_codec: unsupported record value for encoding") to be yes
+    end
+    expect caught_array_record to be yes
+    expect net_resp_codec.encode_bulk(nothing) to be "$-1\r\n"
+    expect net_resp_codec.encode_array([yes, no, nothing, 1, "s"]) to be "*5\r\n:1\r\n:0\r\n$-1\r\n:1\r\n$1\r\ns\r\n"
+end
+
+test "parse_frame rejects unknown limits keys instead of ignoring typos"
+    import net_resp_codec
+    set bad_limits to [
+        {max_frame_byte: 16},
+        {max_line_lenght: 16},
+        {max_line_length: 100, unknown: 1},
+        {max_bulk_length: 16, typo_key: 2}
+    ]
+    set i to 0
+    while i < length(bad_limits)
+        set caught to no
+        try
+            set bad to net_resp_codec.parse_frame("+OK\r\n", bad_limits[i])
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "net_resp_codec: unknown limits key") to be yes
+        end
+        expect caught to be yes
+        set i to i + 1
+    end
+    set good to net_resp_codec.parse_frame("+OK\r\n", {max_line_length: 2})
+    expect good.value to be "OK"
+    set empty_limits to net_resp_codec.parse_frame("+OK\r\n", {})
+    expect empty_limits.value to be "OK"
+end
+
+test "encoders enforce pre-conversion size checks and global frame budgets"
+    import net_resp_codec
+    to _nrc_h_repeat(piece, count)
+        if count <= 0 then
+            give back ""
+        end
+        set nrc_h_out to piece
+        while length(nrc_h_out) < count
+            set nrc_h_out to nrc_h_out + nrc_h_out
+        end
+        give back text.slice(nrc_h_out, 0, count)
+    end
+    set lim to net_resp_codec.default_limits()
+    set too_long_line to _nrc_h_repeat("a", lim.max_line_length + 1)
+    set caught_simple to no
+    try
+        set bad_simple to net_resp_codec.encode_simple(too_long_line)
+    catch error of Runtime failure
+        set caught_simple to yes
+        expect contains(to_text(failure.message), "net_resp_codec: simple string exceeds maximum line length") to be yes
+    end
+    expect caught_simple to be yes
+    set caught_error to no
+    try
+        set bad_error to net_resp_codec.encode_error(too_long_line)
+    catch error of Runtime failure
+        set caught_error to yes
+        expect contains(to_text(failure.message), "net_resp_codec: error string exceeds maximum line length") to be yes
+    end
+    expect caught_error to be yes
+    set too_long_bulk to _nrc_h_repeat("b", lim.max_bulk_length + 1)
+    set caught_bulk_text to no
+    try
+        set bad_bulk_text to net_resp_codec.encode_bulk(too_long_bulk)
+    catch error of Runtime failure
+        set caught_bulk_text to yes
+        expect contains(to_text(failure.message), "net_resp_codec: bulk length exceeds maximum") to be yes
+    end
+    expect caught_bulk_text to be yes
+    set too_long_bytes to bytes.from_text(too_long_bulk)
+    set caught_bulk_list to no
+    try
+        set bad_bulk_list to net_resp_codec.encode_bulk(too_long_bytes)
+    catch error of Runtime failure
+        set caught_bulk_list to yes
+        expect contains(to_text(failure.message), "net_resp_codec: bulk length exceeds maximum") to be yes
+    end
+    expect caught_bulk_list to be yes
+
+    set max_bulk_text to _nrc_h_repeat("c", lim.max_bulk_length)
+    set caught_frame to no
+    try
+        set bad_frame to net_resp_codec.encode_array([max_bulk_text, max_bulk_text])
+    catch error of Runtime failure
+        set caught_frame to yes
+        expect contains(to_text(failure.message), "net_resp_codec: encoded frame exceeds maximum frame size") to be yes
+    end
+    expect caught_frame to be yes
+end
+
+test "parse_frame supports deep frames and honors explicit raw-copy budget"
+    import net_resp_codec
+    to _nrc_h_repeat(piece, count)
+        if count <= 0 then
+            give back ""
+        end
+        set nrc_h_out to piece
+        while length(nrc_h_out) < count
+            set nrc_h_out to nrc_h_out + nrc_h_out
+        end
+        give back text.slice(nrc_h_out, 0, count)
+    end
+    set nested to ""
+    set i to 0
+    while i < 512
+        set nested to nested + "*1\r\n"
+        set i to i + 1
+    end
+    set payload to "$20000\r\n" + _nrc_h_repeat("z", 20000) + "\r\n"
+    set deep_wire to nested + payload
+    // Every documented default limit allows this frame, so parsing must succeed.
+    // The default raw-copy budget is bounded well below the 1 GiB class that
+    // allowed ~512x amplification of the 2 MiB maximum frame.
+    expect net_resp_codec.default_limits().max_raw_bytes <= 16777216 to be yes
+    set parsed to net_resp_codec.parse_frame(deep_wire)
+    expect parsed.kind to be "array"
+    set leaf to parsed
+    set d to 0
+    while d < 512
+        expect leaf.kind to be "array"
+        set leaf to leaf.items[0]
+        set d to d + 1
+    end
+    expect leaf.kind to be "bulk"
+    expect leaf.count to be 20000
+    expect parsed.raw is deep_wire to be yes
+
+    // The raw-copy budget is an explicit, caller-lowerable limit.
+    set caught_low to no
+    try
+        set bad_low to net_resp_codec.parse_frame(deep_wire, {max_raw_bytes: 1048576})
+    catch error of Runtime failure
+        set caught_low to yes
+        expect contains(to_text(failure.message), "net_resp_codec: frame raw copy budget exceeded") to be yes
+    end
+    expect caught_low to be yes
+    set shallow to "*1\r\n*1\r\n+OK\r\n"
+    set shallow_parsed to net_resp_codec.parse_frame(shallow)
+    expect shallow_parsed.value to be [["OK"]]
+    expect shallow_parsed.raw to be shallow
+    expect net_resp_codec.parse_frame(shallow, {max_raw_bytes: 128}).value to be [["OK"]]
+    set caught_raw_limit to no
+    try
+        set bad_raw_limit to net_resp_codec.parse_frame(shallow, {max_raw_bytes: net_resp_codec.default_limits().max_raw_bytes + 1})
+    catch error of Runtime failure
+        set caught_raw_limit to yes
+        expect contains(to_text(failure.message), "net_resp_codec: limit exceeds hard maximum") to be yes
+    end
+    expect caught_raw_limit to be yes
+end
+
+test "parse_frame and encoders share explicit global element and node budgets"
+    import net_resp_codec
+    to _nrc_h_repeat(piece, count)
+        if count <= 0 then
+            give back ""
+        end
+        set nrc_h_out to piece
+        while length(nrc_h_out) < count
+            set nrc_h_out to nrc_h_out + nrc_h_out
+        end
+        give back text.slice(nrc_h_out, 0, count)
+    end
+    // 1000 elements fit in 4096 bytes and within all default advertised limits.
+    set flat to "*1000\r\n" + _nrc_h_repeat("+\r\n", 1000 * 3)
+    expect length(flat) < 4096 to be yes
+    set flat_frame to net_resp_codec.parse_frame(flat, {max_frame_bytes: 4096})
+    expect flat_frame.kind to be "array"
+    expect length(flat_frame.value) to be 1000
+
+    // Caller overrides lower the explicit global element and node budgets.
+    set caught_flat to no
+    try
+        set bad_flat to net_resp_codec.parse_frame(flat, {max_frame_bytes: 4096, max_elements: 999})
+    catch error of Runtime failure
+        set caught_flat to yes
+        expect contains(to_text(failure.message), "net_resp_codec: frame element budget exceeded") to be yes
+    end
+    expect caught_flat to be yes
+    set caught_nodes to no
+    try
+        set bad_nodes to net_resp_codec.parse_frame(flat, {max_nodes: 1000})
+    catch error of Runtime failure
+        set caught_nodes to yes
+        expect contains(to_text(failure.message), "net_resp_codec: frame node budget exceeded") to be yes
+    end
+    expect caught_nodes to be yes
+
+    // Each nested array is individually legal, but their combined total is global.
+    set branch to "*80\r\n" + _nrc_h_repeat("+\r\n", 80 * 3)
+    set combined to "*2\r\n" + branch + branch
+    set combined_frame to net_resp_codec.parse_frame(combined)
+    expect combined_frame.kind to be "array"
+    expect length(combined_frame.items[0].items) to be 80
+    set caught_combined to no
+    try
+        set bad_combined to net_resp_codec.parse_frame(combined, {max_elements: 100})
+    catch error of Runtime failure
+        set caught_combined to yes
+        expect contains(to_text(failure.message), "net_resp_codec: frame element budget exceeded") to be yes
+    end
+    expect caught_combined to be yes
+    expect net_resp_codec.parse_frame("*2\r\n+OK\r\n+PONG\r\n", {max_array_length: 2}).value to be ["OK", "PONG"]
+
+    // The encoder enforces the same global element budget so its output always
+    // parses under the same limits.
+    set empty_branch to []
+    set i to 0
+    while i < 32768
+        append("empty_branch", [])
+        set i to i + 1
+    end
+    set caught_enc_elements to no
+    try
+        set bad_enc_elements to net_resp_codec.encode_array([empty_branch, empty_branch])
+    catch error of Runtime failure
+        set caught_enc_elements to yes
+        expect contains(to_text(failure.message), "net_resp_codec: frame element budget exceeded") to be yes
+    end
+    expect caught_enc_elements to be yes
+
+    // Lowered encoder limits match parser limits for the same structure.
+    set small_wire to net_resp_codec.encode_array([[1, 2], [3]], {max_elements: 100})
+    expect net_resp_codec.parse_frame(small_wire, {max_elements: 100}).value to be [[1, 2], [3]]
+    set caught_enc_override to no
+    try
+        set bad_enc_override to net_resp_codec.encode_array([[1, 2], [3]], {max_elements: 3})
+    catch error of Runtime failure
+        set caught_enc_override to yes
+        expect contains(to_text(failure.message), "net_resp_codec: frame element budget exceeded") to be yes
+    end
+    expect caught_enc_override to be yes
+    set caught_enc_nodes_override to no
+    try
+        set bad_enc_nodes_override to net_resp_codec.encode_array([[1, 2], [3]], {max_nodes: 5})
+    catch error of Runtime failure
+        set caught_enc_nodes_override to yes
+        expect contains(to_text(failure.message), "net_resp_codec: frame node budget exceeded") to be yes
+    end
+    expect caught_enc_nodes_override to be yes
+end
+
+test "parsing and encoding do not mutate caller-owned lists"
+    import net_resp_codec
+    set input to [43, 79, 75, 13, 10]
+    set input_snapshot to [43, 79, 75, 13, 10]
+    set frame to net_resp_codec.parse_frame(input)
+    expect frame.value to be "OK"
+    expect input is input_snapshot to be yes
+
+    set bulk_input to [104, 105]
+    set bulk_snapshot to [104, 105]
+    expect net_resp_codec.encode_bulk(bulk_input) to be "$2\r\nhi\r\n"
+    expect bulk_input is bulk_snapshot to be yes
+
+    set nested to [["a"], []]
+    set nested_snapshot to [["a"], []]
+    expect net_resp_codec.encode_array(nested) to be "*2\r\n*1\r\n$1\r\na\r\n*0\r\n"
+    expect nested is nested_snapshot to be yes
+end
+
+test "parse(encode(x)) round trips at hard limits"
+    import net_resp_codec
+    to _nrc_h_repeat(piece, count)
+        if count <= 0 then
+            give back ""
+        end
+        set nrc_h_out to piece
+        while length(nrc_h_out) < count
+            set nrc_h_out to nrc_h_out + nrc_h_out
+        end
+        give back text.slice(nrc_h_out, 0, count)
+    end
+    set lim to net_resp_codec.default_limits()
+    set max_line to _nrc_h_repeat("s", lim.max_line_length)
+    set simple_wire to net_resp_codec.encode_simple(max_line)
+    expect net_resp_codec.parse_frame(simple_wire).value to be max_line
+    set error_wire to net_resp_codec.encode_error(max_line)
+    expect net_resp_codec.parse_frame(error_wire).value to be max_line
+
+    set max_bulk to _nrc_h_repeat("b", lim.max_bulk_length)
+    set bulk_wire to net_resp_codec.encode_bulk(max_bulk)
+    expect length(bulk_wire) to be lim.max_bulk_length + 12
+    set bulk_frame to net_resp_codec.parse_frame(bulk_wire)
+    expect bulk_frame.count to be lim.max_bulk_length
+    expect bulk_frame.value to be max_bulk
+
+    set nested to "leaf"
+    set i to 0
+    while i < lim.max_nesting_depth
+        set nested to [nested]
+        set i to i + 1
+    end
+    set nested_wire to net_resp_codec.encode_array(nested)
+    set nested_frame to net_resp_codec.parse_frame(nested_wire)
+    expect nested_frame.kind to be "array"
+    expect net_resp_codec.encode_array(nested_frame.value) to be nested_wire
+
+    // A large bulk payload at maximum nesting depth must round trip too.
+    set large_payload to _nrc_h_repeat("p", 20000)
+    set deep_payload to large_payload
+    set j to 0
+    while j < lim.max_nesting_depth
+        set deep_payload to [deep_payload]
+        set j to j + 1
+    end
+    set deep_wire to net_resp_codec.encode_array(deep_payload)
+    set deep_parsed to net_resp_codec.parse_frame(deep_wire)
+    expect deep_parsed.kind to be "array"
+    set leaf to deep_parsed
+    set d to 0
+    while d < lim.max_nesting_depth
+        set leaf to leaf.items[0]
+        set d to d + 1
+    end
+    expect leaf.kind to be "bulk"
+    expect leaf.value to be large_payload
+    expect net_resp_codec.encode_array(deep_parsed.value) to be deep_wire
+
+    // Encoder and parser agree on raw accounting when the limit is lowered.
+    set raw_small to net_resp_codec.encode_array(["abc", ["de"]], {max_raw_bytes: 128})
+    expect net_resp_codec.parse_frame(raw_small, {max_raw_bytes: 128}).value to be ["abc", ["de"]]
+    set caught_raw_over to no
+    try
+        set bad_raw_over to net_resp_codec.encode_array(["abc", ["de"]], {max_raw_bytes: 16})
+    catch error of Runtime failure
+        set caught_raw_over to yes
+        expect contains(to_text(failure.message), "net_resp_codec: frame raw copy budget exceeded") to be yes
+    end
+    expect caught_raw_over to be yes
+end
+
+test "NaN and Infinity fail closed across encode and limit paths"
+    import net_resp_codec
+    set constructors to [
+        { kind: "number_nan", error: "finite number" },
+        { kind: "number_inf", error: "finite number" },
+        { kind: "number_neg_inf", error: "finite number" },
+        { kind: "div_nan", error: "Division by zero" },
+        { kind: "div_inf", error: "Division by zero" },
+        { kind: "div_neg_inf", error: "Division by zero" }
+    ]
+    set trapped to 0
+    set materialized to 0
+    for each entry in constructors
+        set made to no
+        set probe to 0
+        try
+            if entry.kind is "number_nan" then
+                set probe to to_number("NaN")
+            else if entry.kind is "number_inf" then
+                set probe to to_number("Infinity")
+            else if entry.kind is "number_neg_inf" then
+                set probe to to_number("-Infinity")
+            else if entry.kind is "div_nan" then
+                set probe to 0.0 / 0.0
+            else if entry.kind is "div_inf" then
+                set probe to 1.0 / 0.0
+            else
+                set probe to -1.0 / 0.0
+            end
+            set made to yes
+        catch error of Runtime problem
+            expect contains(problem.message, entry.error) to be yes
+            set trapped to trapped + 1
+        end
+        if made then
+            expect (probe is not probe or probe - probe is not 0) to be yes
+            set materialized to materialized + 1
+            set caught_int to no
+            try
+                set bad_int to net_resp_codec.encode_integer(probe)
+            catch error of Runtime failure
+                set caught_int to yes
+                expect contains(to_text(failure.message), "net_resp_codec: integer must be a finite number") to be yes
+            end
+            expect caught_int to be yes
+            set caught_arr to no
+            try
+                set bad_arr to net_resp_codec.encode_array(probe)
+            catch error of Runtime failure
+                set caught_arr to yes
+                expect contains(to_text(failure.message), "net_resp_codec: array count must be a finite number") to be yes
+            end
+            expect caught_arr to be yes
+            set caught_lim to no
+            try
+                set bad_lim to net_resp_codec.parse_frame("+OK\r\n", {max_line_length: probe})
+            catch error of Runtime failure
+                set caught_lim to yes
+                expect contains(to_text(failure.message), "net_resp_codec: invalid limits record") to be yes
+            end
+            expect caught_lim to be yes
+        end
+    end
+    // The runtime boundary must be all-or-nothing: either every producer traps
+    // non-finite construction or every producer materializes a value we probe.
+    expect trapped + materialized to be 6
+    if trapped is 6 then
+        expect materialized to be 0
+    else
+        expect materialized to be 6
+    end
+
+    // Non-numeric values fail closed through the public API without any
+    // exported internal probe seams.
+    set caught_bad_int_type to no
+    try
+        set bad_int_type to net_resp_codec.encode_integer("1")
+    catch error of Runtime failure
+        set caught_bad_int_type to yes
+        expect contains(to_text(failure.message), "net_resp_codec: integer must be a number or decimal") to be yes
+    end
+    expect caught_bad_int_type to be yes
+    set caught_bad_arr_type to no
+    try
+        set bad_arr_type to net_resp_codec.encode_array("1")
+    catch error of Runtime failure
+        set caught_bad_arr_type to yes
+        expect contains(to_text(failure.message), "net_resp_codec: array items must be a list or count") to be yes
+    end
+    expect caught_bad_arr_type to be yes
+    set caught_text_limit to no
+    try
+        set bad_text_limit to net_resp_codec.parse_frame("+OK\r\n", {max_line_length: "1"})
+    catch error of Runtime failure
+        set caught_text_limit to yes
+        expect contains(to_text(failure.message), "net_resp_codec: invalid limits record: max_line_length") to be yes
+    end
+    expect caught_text_limit to be yes
+end
+
+test "is_error rejects malformed spoofed and mismatched inputs"
+    import net_resp_codec
+    expect net_resp_codec.is_error("-ERR\r\n") to be yes
+    expect net_resp_codec.is_error("-ERR raw\r\n") to be yes
+    expect net_resp_codec.is_error([45, 69, 13, 10]) to be yes
+    expect net_resp_codec.is_error("  -OK") to be no
+    expect net_resp_codec.is_error("-") to be no
+    expect net_resp_codec.is_error("-ERR\r\njunk") to be no
+    expect net_resp_codec.is_error("-ERR\r\n+PONG\r\n") to be no
+    expect net_resp_codec.is_error("+OK\r\n") to be no
+    expect net_resp_codec.is_error(nothing) to be no
+    expect net_resp_codec.is_error({error: yes}) to be no
+    expect net_resp_codec.is_error({marker: "-"}) to be no
+    expect net_resp_codec.is_error({kind: "bulk", marker: "-"}) to be no
+    expect net_resp_codec.is_error({kind: "error"}) to be no
+    expect net_resp_codec.is_error({kind: "error", marker: "+"}) to be no
+    expect net_resp_codec.is_error({kind: "error", marker: "-", type: "bulk"}) to be no
+    expect net_resp_codec.is_error({kind: "error", marker: "-", error: no}) to be no
+    expect net_resp_codec.is_error({kind: "error", marker: "-", ok: yes}) to be no
+    expect net_resp_codec.is_error({kind: "error", marker: "-", type: "error", error: yes, ok: no}) to be no
+    expect net_resp_codec.is_error({kind: "error", marker: "-"}) to be no
+    expect net_resp_codec.is_error({kind: "error", marker: "-", type: "error", error: yes, ok: no, rest: "junk"}) to be no
+    expect net_resp_codec.is_error({kind: "error", marker: "-", type: "error", error: yes, ok: no, raw: "-OK\r\n"}) to be no
+    set parsed to net_resp_codec.parse_frame("-ERR unknown\r\n")
+    expect net_resp_codec.is_error(parsed) to be yes
+    set forged_rest to parsed
+    set forged_rest.rest to "junk"
+    expect net_resp_codec.is_error(forged_rest) to be no
+    set forged_raw to parsed
+    set forged_raw.raw to "-OTHER\r\n"
+    expect net_resp_codec.is_error(forged_raw) to be no
+    set forged_value to parsed
+    set forged_value.value to "OTHER"
+    expect net_resp_codec.is_error(forged_value) to be no
+    expect net_resp_codec.is_error(net_resp_codec.parse_frame("+OK\r\n")) to be no
+    expect net_resp_codec.is_error(net_resp_codec.parse_frame("$-1\r\n")) to be no
+    expect net_resp_codec.is_error(net_resp_codec.parse_frame("*-1\r\n")) to be no
+end
+
+test "is_null rejects forged minimal and mismatched records"
+    import net_resp_codec
+    expect net_resp_codec.is_null({is_null: yes}) to be no
+    expect net_resp_codec.is_null({is_null: yes, kind: "bulk", marker: "$"}) to be no
+    expect net_resp_codec.is_null({is_null: yes, kind: "simple", marker: "+", count: 0}) to be no
+    set null_bulk to net_resp_codec.parse_frame("$-1\r\n")
+    expect net_resp_codec.is_null(null_bulk) to be yes
+    set null_array to net_resp_codec.parse_frame("*-1\r\n")
+    expect net_resp_codec.is_null(null_array) to be yes
+    expect net_resp_codec.is_null(net_resp_codec.parse_frame("$0\r\n\r\n")) to be no
+    expect net_resp_codec.is_null(net_resp_codec.parse_frame("*0\r\n")) to be no
+    set forged_kind to null_bulk
+    set forged_kind.kind to "array"
+    set forged_kind.type to "array"
+    expect net_resp_codec.is_null(forged_kind) to be no
+    set forged_marker to null_bulk
+    set forged_marker.marker to "*"
+    expect net_resp_codec.is_null(forged_marker) to be no
+    set forged_count to null_bulk
+    set forged_count.count to 0
+    expect net_resp_codec.is_null(forged_count) to be no
+    set forged_rest to null_bulk
+    set forged_rest.rest to "x"
+    expect net_resp_codec.is_null(forged_rest) to be no
+    set forged_raw to null_bulk
+    set forged_raw.raw to "$0\r\n\r\n"
+    expect net_resp_codec.is_null(forged_raw) to be no
+    set nested to net_resp_codec.parse_frame("*2\r\n$-1\r\n*-1\r\n")
+    expect net_resp_codec.is_null(nested.items[0]) to be yes
+    expect net_resp_codec.is_null(nested.items[1]) to be yes
+end
+
+test "encode_integer emits canonical digits for large safe numbers"
+    import net_resp_codec
+    expect net_resp_codec.encode_integer(1e12) to be ":1000000000000\r\n"
+    expect net_resp_codec.encode_integer(1e15) to be ":1000000000000000\r\n"
+    expect net_resp_codec.encode_integer(0 - 1e12) to be ":-1000000000000\r\n"
+    expect net_resp_codec.encode_integer(0 - 1e15) to be ":-1000000000000000\r\n"
+    expect net_resp_codec.encode_integer(9007199254740991) to be ":9007199254740991\r\n"
+    expect net_resp_codec.encode_integer(0 - 9007199254740991) to be ":-9007199254740991\r\n"
+    for each sample in [1e12, 1e15, 0 - 1e12, 0 - 1e15]
+        set wire to net_resp_codec.encode_integer(sample)
+        expect contains(wire, "e") to be no
+        expect contains(wire, "E") to be no
+    end
+end
+
+test "exact decimal integers normalize while fractional and nonfinite decimals fail"
+    import net_resp_codec
+    expect net_resp_codec.encode_integer(decimal.from_text("1.0")) to be ":1\r\n"
+    expect net_resp_codec.encode_integer(decimal.from_text("1.000")) to be ":1\r\n"
+    expect net_resp_codec.encode_integer(decimal.from_text("0.0")) to be ":0\r\n"
+    expect net_resp_codec.encode_integer(decimal.from_text("-0.0")) to be ":0\r\n"
+    expect net_resp_codec.encode_integer(decimal.from_text("-1.0")) to be ":-1\r\n"
+    expect net_resp_codec.encode_array(decimal.from_text("1.0")) to be "*1\r\n"
+    expect net_resp_codec.encode_array(decimal.from_text("1.00")) to be "*1\r\n"
+    expect net_resp_codec.encode_array(decimal.from_text("-0.0")) to be "*0\r\n"
+    set caught_int_frac to no
+    try
+        set bad_int_frac to net_resp_codec.encode_integer(decimal.from_text("1.5"))
+    catch error of Runtime failure
+        set caught_int_frac to yes
+        expect contains(to_text(failure.message), "net_resp_codec: integer decimal is not canonical") to be yes
+    end
+    expect caught_int_frac to be yes
+    set caught_int_neg_frac to no
+    try
+        set bad_int_neg_frac to net_resp_codec.encode_integer(decimal.from_text("-0.5"))
+    catch error of Runtime failure
+        set caught_int_neg_frac to yes
+        expect contains(to_text(failure.message), "net_resp_codec: integer decimal is not canonical") to be yes
+    end
+    expect caught_int_neg_frac to be yes
+    set caught_arr_frac to no
+    try
+        set bad_arr_frac to net_resp_codec.encode_array(decimal.from_text("-1.5"))
+    catch error of Runtime failure
+        set caught_arr_frac to yes
+        expect contains(to_text(failure.message), "net_resp_codec: array count decimal is not canonical") to be yes
+    end
+    expect caught_arr_frac to be yes
+    // Exponent forms are not canonical decimals in this runtime.
+    set caught_exp to no
+    try
+        set bad_dec_exp to decimal.from_text("1e3")
+    catch error of Runtime failure
+        set caught_exp to yes
+    end
+    expect caught_exp to be yes
+    // Non-finite decimal values cannot be constructed and therefore fail closed.
+    set nonfinite_decimals to ["NaN", "Infinity", "-Infinity"]
+    set i to 0
+    while i < length(nonfinite_decimals)
+        set caught_nf to no
+        try
+            set bad_nf to decimal.from_text(nonfinite_decimals[i])
+        catch error of Runtime failure
+            set caught_nf to yes
+        end
+        expect caught_nf to be yes
+        set i to i + 1
+    end
+end
+
+test "byte lists normalize integral values and reject booleans"
+    import net_resp_codec
+    expect net_resp_codec.encode_bulk([72.0, 105.0]) to be "$2\r\nHi\r\n"
+    expect net_resp_codec.parse_frame([43.0, 79.0, 75.0, 13.0, 10.0]).value to be "OK"
+    expect net_resp_codec.encode_bulk([-0.0]) is net_resp_codec.encode_bulk([0]) to be yes
+    set bad_elements to [yes, no, nothing, "x", 1.5]
+    set i to 0
+    while i < length(bad_elements)
+        set caught_bulk to no
+        try
+            set bad_bulk to net_resp_codec.encode_bulk([bad_elements[i]])
+        catch error of Runtime failure
+            set caught_bulk to yes
+            expect contains(to_text(failure.message), "net_resp_codec: invalid byte list element") to be yes
+        end
+        expect caught_bulk to be yes
+        set i to i + 1
+    end
+    set caught_parse_bool to no
+    try
+        set bad_parse_bool to net_resp_codec.parse_frame([43, yes, 13, 10])
+    catch error of Runtime failure
+        set caught_parse_bool to yes
+        expect contains(to_text(failure.message), "net_resp_codec: invalid byte list element") to be yes
+    end
+    expect caught_parse_bool to be yes
+end
+
+test "outputs and tokens defensively copy caller byte lists"
+    import net_resp_codec
+    set binary to [0, 255, 13, 10]
+    set token to net_resp_codec.encode_bulk_token(binary)
+    append("binary", 7)
+    set wire to net_resp_codec.encode_array([token])
+    expect wire is net_resp_codec.encode_array([net_resp_codec.encode_bulk_token([0, 255, 13, 10])]) to be yes
+    append("wire", 9)
+
+    set raw_list to net_resp_codec.encode_bulk([0, 255])
+    set snapshot to [36, 50, 13, 10, 0, 255, 13, 10]
+    set raw_token to net_resp_codec.encode_raw(raw_list)
+    append("raw_list", 99)
+    expect raw_token.raw is snapshot to be yes
+    expect raw_token.value is snapshot to be yes
+    set emitted to net_resp_codec.encode_value(raw_token)
+    expect emitted is snapshot to be yes
+    append("emitted", 8)
+    expect raw_token.raw is snapshot to be yes
+
+    set frame_input to [36, 50, 13, 10, 0, 255, 13, 10]
+    set parsed to net_resp_codec.parse_frame(frame_input)
+    append("frame_input", 5)
+    expect parsed.raw is [36, 50, 13, 10, 0, 255, 13, 10] to be yes
+    expect parsed.value is [0, 255] to be yes
+
+    set payload to [72, 105]
+    set bulk_wire to net_resp_codec.encode_bulk(payload)
+    append("payload", 33)
+    expect bulk_wire is "$2\r\nHi\r\n" to be yes
+end
+
+test "encoder enforces nesting depth and parse honors lowered depth limits"
+    import net_resp_codec
+    set nested to "leaf"
+    set i to 0
+    while i < 512
+        set nested to [nested]
+        set i to i + 1
+    end
+    set too_deep to [nested]
+    set caught_deep to no
+    try
+        set bad_deep to net_resp_codec.encode_array(too_deep)
+    catch error of Runtime failure
+        set caught_deep to yes
+        expect contains(to_text(failure.message), "net_resp_codec: nesting depth exceeds maximum") to be yes
+    end
+    expect caught_deep to be yes
+
+    set depth2 to "*1\r\n*1\r\n+OK\r\n"
+    expect net_resp_codec.parse_frame(depth2, {max_nesting_depth: 2}).value is [["OK"]] to be yes
+    set caught_low_depth to no
+    try
+        set bad_low_depth to net_resp_codec.parse_frame(depth2, {max_nesting_depth: 1})
+    catch error of Runtime failure
+        set caught_low_depth to yes
+        expect contains(to_text(failure.message), "net_resp_codec: nesting depth exceeds maximum") to be yes
+    end
+    expect caught_low_depth to be yes
+    set depth3 to "*1\r\n*1\r\n*1\r\n+OK\r\n"
+    set caught_depth3 to no
+    try
+        set bad_depth3 to net_resp_codec.parse_frame(depth3, {max_nesting_depth: 2})
+    catch error of Runtime failure
+        set caught_depth3 to yes
+        expect contains(to_text(failure.message), "net_resp_codec: nesting depth exceeds maximum") to be yes
+    end
+    expect caught_depth3 to be yes
+end
+
+test "parse_frame enforces byte length rather than character length for frame cap"
+    import net_resp_codec
+    set wire to "+ééé\r\n"
+    expect length(wire) to be 6
+    expect length(bytes.from_text(wire)) to be 9
+    set caught to no
+    try
+        set bad to net_resp_codec.parse_frame(wire, {max_frame_bytes: 8})
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: input exceeds maximum frame size") to be yes
+    end
+    expect caught to be yes
+    expect net_resp_codec.parse_frame(wire, {max_frame_bytes: 9}).value to be "ééé"
+end
+
+test "encode_array rejects oversized lists and assembles large arrays linearly"
+    import net_resp_codec
+    set lim to net_resp_codec.default_limits()
+    set oversized to []
+    set i to 0
+    while i <= lim.max_array_length
+        append("oversized", 0)
+        set i to i + 1
+    end
+    expect length(oversized) to be lim.max_array_length + 1
+    set caught to no
+    try
+        set bad to net_resp_codec.encode_array(oversized)
+    catch error of Runtime failure
+        set caught to yes
+        expect contains(to_text(failure.message), "net_resp_codec: array count exceeds maximum") to be yes
+    end
+    expect caught to be yes
+
+    set items to []
+    set j to 0
+    while j < 20000
+        append("items", 0)
+        set j to j + 1
+    end
+    set wire to net_resp_codec.encode_array(items)
+    expect length(wire) to be 8 + 20000 * 4
+    expect starts_with(wire, "*20000\r\n") to be yes
+end
+
+test "parse_frame enforces raw copy budget on scalar and root frames fail fast"
+    import net_resp_codec
+    set scalar_wires to ["+OK\r\n", "-ERR\r\n", ":123\r\n", "$2\r\nOK\r\n", "$-1\r\n", "*0\r\n", "*-1\r\n"]
+    set i to 0
+    while i < length(scalar_wires)
+        set caught to no
+        try
+            set bad to net_resp_codec.parse_frame(scalar_wires[i], {max_raw_bytes: 1})
+        catch error of Runtime failure
+            set caught to yes
+            expect contains(to_text(failure.message), "net_resp_codec: frame raw copy budget exceeded") to be yes
+        end
+        expect caught to be yes
+        set i to i + 1
+    end
+    expect net_resp_codec.parse_frame("+OK\r\n", {max_raw_bytes: 5}).value to be "OK"
+    set caught_scalar_ok to no
+    try
+        set bad_scalar_ok to net_resp_codec.parse_frame("+OK\r\n", {max_raw_bytes: 4})
+    catch error of Runtime failure
+        set caught_scalar_ok to yes
+        expect contains(to_text(failure.message), "net_resp_codec: frame raw copy budget exceeded") to be yes
+    end
+    expect caught_scalar_ok to be yes
+
+    // Array accounting includes every child scalar frame plus the array frame.
+    set arr_wire to "*1\r\n+OK\r\n"
+    expect length(arr_wire) to be 9
+    expect net_resp_codec.parse_frame(arr_wire, {max_raw_bytes: 14}).value is ["OK"] to be yes
+    set caught_arr_ok to no
+    try
+        set bad_arr_ok to net_resp_codec.parse_frame(arr_wire, {max_raw_bytes: 13})
+    catch error of Runtime failure
+        set caught_arr_ok to yes
+        expect contains(to_text(failure.message), "net_resp_codec: frame raw copy budget exceeded") to be yes
+    end
+    expect caught_arr_ok to be yes
+    set caught_child_fail_fast to no
+    try
+        set bad_child_fail_fast to net_resp_codec.parse_frame("*2\r\n+OK\r\n+PONG\r\n", {max_raw_bytes: 6})
+    catch error of Runtime failure
+        set caught_child_fail_fast to yes
+        expect contains(to_text(failure.message), "net_resp_codec: frame raw copy budget exceeded") to be yes
+    end
+    expect caught_child_fail_fast to be yes
+end
+
+test "parse_frame keeps parsed parent child and alias fields independent"
+    import net_resp_codec
+    set wire to [42, 49, 13, 10, 36, 50, 13, 10, 255, 254, 13, 10]
+    set parsed to net_resp_codec.parse_frame(wire)
+    expect parsed.value is [[255, 254]] to be yes
+    expect parsed.items[0].value is [255, 254] to be yes
+    expect parsed.items[0].data is [255, 254] to be yes
+    set parent_slot to parsed.value[0]
+    append("parent_slot", 9)
+    expect parsed.value is [[255, 254]] to be yes
+    expect parsed.items[0].value is [255, 254] to be yes
+    expect parsed.items[0].data is [255, 254] to be yes
+    expect parsed.items[0].count is 2 to be yes
+    expect parsed.items[0].length is 2 to be yes
+    expect parsed.items[0].raw is [36, 50, 13, 10, 255, 254, 13, 10] to be yes
+    set child_value to parsed.items[0].value
+    append("child_value", 7)
+    expect parsed.value is [[255, 254]] to be yes
+    expect parsed.items[0].value is [255, 254] to be yes
+    expect parsed.items[0].data is [255, 254] to be yes
+    expect parsed.items[0].raw is [36, 50, 13, 10, 255, 254, 13, 10] to be yes
+
+    set nested to net_resp_codec.parse_frame("*1\r\n*1\r\n+OK\r\n")
+    set parent_nested to nested.value[0]
+    append("parent_nested", "X")
+    expect nested.value is [["OK"]] to be yes
+    expect nested.items[0].value is ["OK"] to be yes
+    expect nested.items[0].items[0].value is "OK" to be yes
+    set child_nested to nested.items[0].value
+    append("child_nested", "Y")
+    expect nested.value is [["OK"]] to be yes
+    expect nested.items[0].value is ["OK"] to be yes
+
+    set bulk to net_resp_codec.parse_frame([36, 50, 13, 10, 255, 254, 13, 10])
+    set bulk_value to bulk.value
+    append("bulk_value", 8)
+    expect bulk.value is [255, 254] to be yes
+    expect bulk.data is [255, 254] to be yes
+    expect bulk.raw is [36, 50, 13, 10, 255, 254, 13, 10] to be yes
+end
+
+test "decimal integer conversion rejects oversized decimals with bounded work"
+    import net_resp_codec
+    to _nrc_h_repeat(piece, count)
+        if count <= 0 then
+            give back ""
+        end
+        set nrc_h_out to piece
+        while length(nrc_h_out) < count
+            set nrc_h_out to nrc_h_out + nrc_h_out
+        end
+        give back text.slice(nrc_h_out, 0, count)
+    end
+    set huge to decimal.from_text("9" + _nrc_h_repeat("9", 35))
+    set caught_huge_int to no
+    try
+        set bad_huge_int to net_resp_codec.encode_integer(huge)
+    catch error of Runtime failure
+        set caught_huge_int to yes
+        expect contains(to_text(failure.message), "net_resp_codec: integer out of int64 range") to be yes
+    end
+    expect caught_huge_int to be yes
+    set caught_huge_arr to no
+    try
+        set bad_huge_arr to net_resp_codec.encode_array(huge)
+    catch error of Runtime failure
+        set caught_huge_arr to yes
+        expect contains(to_text(failure.message), "net_resp_codec: array count out of range") to be yes
+    end
+    expect caught_huge_arr to be yes
+    expect net_resp_codec.encode_integer(decimal.from_text("123.000")) to be ":123\r\n"
+end
+
+test "parse_frame handles large flat arrays in linear time"
+    import net_resp_codec
+    to _nrc_h_repeat(piece, count)
+        if count <= 0 then
+            give back ""
+        end
+        set nrc_h_out to piece
+        while length(nrc_h_out) < count
+            set nrc_h_out to nrc_h_out + nrc_h_out
+        end
+        give back text.slice(nrc_h_out, 0, count)
+    end
+    set count to 20000
+    set flat to "*" + to_text(count) + "\r\n" + _nrc_h_repeat("+\r\n", count * 3)
+    set parsed to net_resp_codec.parse_frame(flat)
+    expect parsed.kind to be "array"
+    expect length(parsed.items) to be count
+    expect parsed.value[count - 1] is "" to be yes
+    expect parsed.items[count - 1].next is length(flat) to be yes
+end
