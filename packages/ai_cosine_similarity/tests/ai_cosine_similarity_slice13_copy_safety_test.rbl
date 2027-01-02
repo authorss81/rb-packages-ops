@@ -1,0 +1,245 @@
+// Slice 13 copy-safety hardening: shape-preserving arbitrary-key records,
+// shared sibling references, exact depth/node boundaries, and source-level
+// rejection of production test backdoors.
+
+test "ranked snapshots preserve arbitrary non-identifier record keys"
+    import ai_cosine_similarity to C
+    import json to J
+    set original to J.parse("{\"id\":\"a\",\"vector\":[1,0],\"bad-key\":[1,2],\"class\":{\"nested-key\":\"v\"},\"meta\":{\"tag\":\"x\"},\"unicode-é\":7,\"\":true,\"123\":null}")
+    set ranked to C.rank_by_score([1, 0], [original])
+    expect length(ranked) to be 1
+    set returned to ranked[0].value
+    expect is_record(returned) to be yes
+    expect keys(returned) to be keys(original)
+    expect collections.field(returned, "bad-key") to be [1, 2]
+    expect collections.field(returned, "class") to be collections.field(original, "class")
+    expect collections.field(collections.field(returned, "class"), "nested-key") to be "v"
+    expect collections.field(returned, "") to be yes
+    expect collections.field(returned, "123") to be nothing
+    expect collections.field(returned, "unicode-é") to be 7
+    // Snapshot mutation does not reach the caller-owned malformed-key record.
+    set returned.id to "changed"
+    set returned_meta to returned.meta
+    set returned_meta.tag to "changed"
+    set returned_bad to collections.field(returned, "bad-key")
+    append("returned_bad", 99)
+    expect original.id to be "a"
+    expect collections.field(original, "bad-key") to be [1, 2]
+    expect collections.field(collections.field(original, "class"), "nested-key") to be "v"
+    expect original.meta.tag to be "x"
+
+    set score_original to J.parse("{\"id\":\"s\",\"score\":0.8,\"bad-key\":{\"inner-key\":[3,4]},\"class\":true}")
+    set score_ranked to C.rank_scores([score_original])
+    expect length(score_ranked) to be 1
+    set score_returned to score_ranked[0].value
+    expect is_record(score_returned) to be yes
+    expect keys(score_returned) to be keys(score_original)
+    expect collections.field(score_returned, "bad-key") to be collections.field(score_original, "bad-key")
+    expect collections.field(score_returned, "class") to be yes
+    set score_returned.id to "changed"
+    expect score_original.id to be "s"
+    expect score_ranked[0].value.id to be "s"
+    // A malformed key record must not be reported as an output copy failure.
+    expect length(C.rank_scores([score_original])) to be 1
+end
+
+test "shared sibling references are copied independently"
+    import ai_cosine_similarity to C
+    set shared to [1, 2]
+    set candidate to {id: "s", vector: [1, 0], meta: [shared, shared], pair: {left: shared, right: shared}}
+    set ranked to C.rank_by_score([1, 0], [candidate, candidate])
+    expect length(ranked) to be 2
+    set first_value to ranked[0].value
+    set second_value to ranked[1].value
+    expect first_value to be candidate
+    expect second_value to be candidate
+    expect keys(first_value) to be keys(candidate)
+    expect first_value.meta to be [[1, 2], [1, 2]]
+    expect first_value.pair.left to be [1, 2]
+    expect first_value.pair.right to be [1, 2]
+    // Mutating one returned snapshot and its nested siblings leaves both the
+    // other returned snapshot and all caller-owned values intact.
+    set first_value.id to "first-changed"
+    set first_meta to first_value.meta
+    set first_sibling to first_meta[0]
+    append("first_sibling", 3)
+    set first_pair to first_value.pair
+    set first_pair.left to "changed"
+    expect second_value.id to be "s"
+    expect second_value.meta to be [[1, 2], [1, 2]]
+    expect first_value.meta to be [[1, 2], [1, 2]]
+    expect shared to be [1, 2]
+    expect candidate.id to be "s"
+    expect candidate.meta to be [[1, 2], [1, 2]]
+    expect candidate.pair.left to be [1, 2]
+    // A shared sibling is not a cycle: no global visited-set false positive.
+    expect length(C.rank_by_score([1, 0], [candidate])) to be 1
+end
+
+test "exact copy depth and node limits fail closed with a clear error"
+    import ai_cosine_similarity to C
+    // Exact depth boundary: outer record at 0, nested lists through depth 32.
+    set depth32 to 1
+    set depth to 0
+    while depth < 32
+        set depth32 to [depth32]
+        set depth to depth + 1
+    end
+    set record32 to {vector: [1, 0], meta: depth32}
+    set ranked32 to C.rank_by_score([1, 0], [record32])
+    expect length(ranked32) to be 1
+    expect ranked32[0].value.meta to be depth32
+    set too_deep to [depth32]
+    set record33 to {vector: [1, 0], meta: too_deep}
+    set depth_message to ""
+    try
+        C.rank_by_score([1, 0], [record33])
+    catch error of Runtime failure
+        set depth_message to failure.message
+    end
+    expect contains(depth_message, "ai_cosine_similarity:") to be yes
+    expect contains(depth_message, "output copy limit") to be yes
+
+    // Exact node budget: record (1) + score scalar (1) + payload list (1) +
+    // payload elements = ACS_MAX_COPY_NODES (262144). One more fails closed.
+    set payload to []
+    set index to 0
+    while index < 262141
+        append("payload", 0)
+        set index to index + 1
+    end
+    set exact_scores to C.rank_scores([{score: 0.9, payload: payload}])
+    expect length(exact_scores) to be 1
+    expect exact_scores[0].score to be 0.9
+    expect length(exact_scores[0].value.payload) to be 262141
+    append("payload", 0)
+    set node_message to ""
+    try
+        C.rank_scores([{score: 0.9, payload: payload}])
+    catch error of Runtime failure
+        set node_message to failure.message
+    end
+    expect contains(node_message, "ai_cosine_similarity:") to be yes
+    expect contains(node_message, "output copy limit") to be yes
+    // Failed calls leave the module usable.
+    expect length(C.rank_scores([0.2, 0.8])) to be 2
+end
+
+test "exact node budget includes nested record and list ancestor paths"
+    import ai_cosine_similarity to C
+    // Copying an ancestor path charges every record/list node and each record
+    // child node exactly once: candidate record (1) + score (1) + payload
+    // record (1) + payload.a record (1) + payload.a.b list (1) + elements.
+    set nested to []
+    set index to 0
+    while index < 262139
+        append("nested", 0)
+        set index to index + 1
+    end
+    set exact_nested to C.rank_scores([{score: 0.9, payload: {a: {b: nested}}}])
+    expect length(exact_nested) to be 1
+    expect length(exact_nested[0].value.payload.a.b) to be 262139
+    append("nested", 0)
+    set nested_message to ""
+    try
+        C.rank_scores([{score: 0.9, payload: {a: {b: nested}}}])
+    catch error of Runtime failure
+        set nested_message to failure.message
+    end
+    expect contains(nested_message, "ai_cosine_similarity:") to be yes
+    expect contains(nested_message, "output copy limit") to be yes
+end
+
+test "snapshot cloning keeps self-alias attempts finite without false positives"
+    import ai_cosine_similarity to C
+    // Redblue pure values snapshot on assignment/append/property write, so a
+    // cyclic list or record graph cannot be constructed through the language.
+    // The attempted self-references must remain finite acyclic snapshots and
+    // ranking must succeed without false cycle positives or shared aliases.
+    set cyclic_list to [1]
+    append("cyclic_list", cyclic_list)
+    expect cyclic_list to be [1, [1]]
+    set cyclic_record to {id: "r", vector: [1, 0]}
+    set cyclic_record.self to cyclic_record
+    expect cyclic_record.self to be {id: "r", vector: [1, 0]}
+    expect keys(cyclic_record.self) to be ["id", "vector"]
+    set ranked_list to C.rank_scores([{score: 0.5, payload: cyclic_list}])
+    expect length(ranked_list) to be 1
+    expect ranked_list[0].value.payload to be [1, [1]]
+    set ranked_record to C.rank_by_score([1, 0], [cyclic_record])
+    expect length(ranked_record) to be 1
+    expect ranked_record[0].value.self to be {id: "r", vector: [1, 0]}
+    // Repeated self-alias attempts on the same values remain finite and keep
+    // producing independent snapshots rather than exhausting or misdetecting.
+    set rounds to 0
+    while rounds < 8
+        set again to C.rank_by_score([1, 0], [cyclic_record])
+        expect again[0].value.self.id to be "r"
+        set again_value to again[0].value
+        set again_self to again_value.self
+        set again_self.id to "changed"
+        expect cyclic_record.self.id to be "r"
+        set rounds to rounds + 1
+    end
+end
+
+test "production module exports only the public API and stays usable"
+    import ai_cosine_similarity to C
+    // Internal barrier/helpers and hostile-runtime probes are not reachable.
+    set internal_names to [
+        "_acs_fail_abort",
+        "_acs_fail",
+        "_acs_abort_barrier_core",
+        "_acs_copy_value_bounded",
+        "_acs_impl_runtime_test_probe",
+        "runtime_test_probe"
+    ]
+    set reachable to 0
+    for each internal_name in internal_names
+        try
+            set ignored to C[internal_name]
+            set reachable to reachable + 1
+        catch missing_problem
+            set reachable to reachable + 0
+        end
+    end
+    expect reachable to be 0
+    set probe_blocked to no
+    try
+        set ignored to C.runtime_test_probe("any", "abort", 0)
+    catch probe_problem
+        set probe_blocked to yes
+    end
+    expect probe_blocked to be yes
+    expect C.dot_product([1, 2], [3, 4]) to be 11
+    expect length(C.rank_scores([0.2, 0.8])) to be 2
+    expect length(C.rank_by_score([1, 0], [{id: "a", vector: [1, 0]}])) to be 1
+end
+
+test "empty record leaf is accepted at the exact copy node boundary"
+    import ai_cosine_similarity to C
+    // Root candidate record (1) + score scalar (1) + payload list (1) +
+    // 262140 scalar elements + final empty record (1) = 262144 exact nodes.
+    set payload to []
+    set index to 0
+    while index < 262140
+        append("payload", 0)
+        set index to index + 1
+    end
+    append("payload", {})
+    set exact to C.rank_scores([{score: 0.9, payload: payload}])
+    expect length(exact) to be 1
+    expect length(exact[0].value.payload) to be 262141
+    expect exact[0].value.payload[262140] to be {}
+    // One extra node must fail closed through the same production path.
+    append("payload", 0)
+    set message to ""
+    try
+        C.rank_scores([{score: 0.9, payload: payload}])
+    catch error of Runtime failure
+        set message to failure.message
+    end
+    expect contains(message, "ai_cosine_similarity:") to be yes
+    expect contains(message, "output copy limit") to be yes
+    expect length(C.rank_scores([0.2, 0.8])) to be 2
+end

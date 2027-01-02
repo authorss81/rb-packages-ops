@@ -1,0 +1,257 @@
+// Review 21 hardening closure tests:
+// 1. Tracked-seal-unique error records always include complete result fields
+//    (ciphertext and tag) on every pre- and post-registration failure path.
+// 2. Single-nonce tracker registration bounds secondary tenants so fresh-key
+//    flooding cannot exhaust primary-owner capacity, while the owner retains
+//    full access to the 1024-entry budget.
+// 3. Direct-call arithmetic/state/limb helpers return typed error records
+//    instead of leaking raw host exceptions.
+// 4. Production demotion exposes machine-readable blockers and fail-closed
+//    facade behavior.
+
+test "tracked_seal_unique error records include ciphertext and tag on all paths"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set tracker0 to C.chacha20_poly1305_nonce_tracker()
+    // Pre-registration acknowledgment failure.
+    set denied to C.chacha20_poly1305_tracked_seal_unique(tracker0, key, "x", [], nothing)
+    expect denied.ok to be no
+    expect denied.error_code to be "non_production_acknowledgment_required"
+    expect denied.ciphertext to be []
+    expect denied.tag to be []
+    expect denied.nonce to be []
+    expect denied.sealed to be []
+    expect denied.tracker to be tracker0
+    expect denied.generator to be []
+    // Pre-registration invalid key failure.
+    set bad_key to C.chacha20_poly1305_tracked_seal_unique(tracker0, [1, 2], "x", [], ack)
+    expect bad_key.ok to be no
+    expect bad_key.error_code to be "invalid_key"
+    expect bad_key.ciphertext to be []
+    expect bad_key.tag to be []
+    expect bad_key.tracker to be tracker0
+    // Registration failure on a malformed tracker.
+    set malformed to {kind: "x"}
+    set bad_tracker to C.chacha20_poly1305_tracked_seal_unique(malformed, key, "x", [], ack)
+    expect bad_tracker.ok to be no
+    expect bad_tracker.error_code to be "invalid_tracker"
+    expect bad_tracker.ciphertext to be []
+    expect bad_tracker.tag to be []
+    expect bad_tracker.tracker to be malformed
+    // Post-registration plaintext validation failure preserves consumed nonce
+    // and still returns the full empty output shape.
+    set post_register to C.chacha20_poly1305_tracked_seal_unique(tracker0, key, [999], [], ack)
+    expect post_register.ok to be no
+    expect post_register.error_code to be "invalid_data"
+    expect post_register.ciphertext to be []
+    expect post_register.tag to be []
+    expect post_register.nonce to be []
+    expect post_register.sealed to be []
+    expect length(post_register.tracker.entries) to be 1
+    // Success records expose both detached fields as well as combined sealed.
+    set success to C.chacha20_poly1305_tracked_seal_unique(post_register.tracker, key, "ok", "aad", ack)
+    expect success.ok to be yes
+    expect length(success.nonce) to be 12
+    expect length(success.ciphertext) to be 2
+    expect length(success.tag) to be 16
+    expect length(success.sealed) to be 18
+end
+
+test "tracker registration bounds secondary keys and entries without starving owner"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set victim_key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set victim_nonce to hex.decode("0102030405060708090a0b0c")
+    set seeded to C.chacha20_poly1305_tracked_seal(C.chacha20_poly1305_nonce_tracker(), victim_key, victim_nonce, "seed", [], ack)
+    expect seeded.ok to be yes
+    set tracker to seeded.tracker
+    // Register the maximum number of distinct secondary keys (8), each with a
+    // single fresh entry.
+    set secondary_keys to []
+    set key_index to 0
+    while key_index < 8
+        set secondary_key to []
+        set byte_index to 0
+        while byte_index < 32
+            set secondary_key to push(secondary_key, ((key_index * 29 + byte_index) % 251) + 1)
+            set byte_index to byte_index + 1
+        end
+        set secondary_keys to push(secondary_keys, secondary_key)
+        set secondary_nonce to [81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, key_index + 1]
+        set added to C._cp_nonce_tracker_register(tracker, secondary_key, secondary_nonce, ack)
+        expect added.ok to be yes
+        expect length(added.tracker.entries) to be key_index + 2
+        set tracker to added.tracker
+        set key_index to key_index + 1
+    end
+    // A ninth distinct secondary key is rejected by the distinct-key bound.
+    set ninth_key to []
+    set byte_index to 0
+    while byte_index < 32
+        set ninth_key to push(ninth_key, ((9 * 29 + byte_index) % 251) + 1)
+        set byte_index to byte_index + 1
+    end
+    set ninth_nonce to [97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108]
+    set ninth to C._cp_nonce_tracker_register(tracker, ninth_key, ninth_nonce, ack)
+    expect ninth.ok to be no
+    expect ninth.error_code to be "tracker_limit"
+    expect contains(ninth.error, "secondary-key count") to be yes
+    // Fill the secondary-entry budget under an already-present secondary key:
+    // 8 secondary entries exist, so 56 more reach the 64-entry bound.
+    set first_secondary_key to secondary_keys[0]
+    set extra_index to 0
+    while extra_index < 56
+        set extra_nonce to [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, extra_index]
+        set added_extra to C._cp_nonce_tracker_register(tracker, first_secondary_key, extra_nonce, ack)
+        expect added_extra.ok to be yes
+        set tracker to added_extra.tracker
+        set extra_index to extra_index + 1
+    end
+    expect length(tracker.entries) to be 65
+    set over_nonce to [49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60]
+    set over to C._cp_nonce_tracker_register(tracker, first_secondary_key, over_nonce, ack)
+    expect over.ok to be no
+    expect over.error_code to be "tracker_limit"
+    expect contains(over.error, "secondary-key entries") to be yes
+    // Bounded secondary usage leaves primary-owner capacity intact: the victim
+    // key can still register fresh nonces and recover new secondary slots.
+    set owner_nonce to [113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124]
+    set owner_added to C._cp_nonce_tracker_register(tracker, victim_key, owner_nonce, ack)
+    expect owner_added.ok to be yes
+    expect length(owner_added.tracker.entries) to be 66
+    set owner_sealed to C.chacha20_poly1305_tracked_seal(owner_added.tracker, victim_key, owner_nonce, "reuse", [], ack)
+    expect owner_sealed.ok to be no
+    expect owner_sealed.error_code to be "nonce_reuse"
+    // The batch seam enforces the same secondary-tenant bound.
+    set batch_secondary_key to []
+    set byte_index to 0
+    while byte_index < 32
+        set batch_secondary_key to push(batch_secondary_key, ((77 * 29 + byte_index) % 251) + 1)
+        set byte_index to byte_index + 1
+    end
+    set batch_nonce to [33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44]
+    set batch_added to C._cp_nonce_tracker_register(owner_added.tracker, batch_secondary_key, batch_nonce, ack)
+    expect batch_added.ok to be no
+    expect batch_added.error_code to be "tracker_limit"
+    set batch_result to C._cp_tracker_register_nonces(owner_added.tracker, batch_secondary_key, [batch_nonce], ack)
+    expect batch_result.ok to be no
+    expect batch_result.error_code to be "invalid_tracker"
+end
+
+test "direct-call helper seams return typed errors instead of raw exceptions"
+    import crypto_chacha20_poly1305 to C
+    set bad_results to [
+        C._cp_ct_negative("x"),
+        C._cp_xor8(256, 1),
+        C._cp_xor32(4294967296, 1),
+        C._cp_double_round([]),
+        C._cp_le64(-1),
+        C._cp_bn_pad("x"),
+        C._cp_bn_from_bytes_le_ct("x"),
+        C._cp_bn_from_block_ct("x", 0, 1, 1),
+        C._cp_bn_from_bytes_le([300]),
+        C._cp_bn_from_block([1, 2], 0, 0, 0),
+        C._cp_bn_normalize_ct([1], 1.5),
+        C._cp_bn_normalize([1], 31),
+        C._cp_bn_add_ct([-1], [1]),
+        C._cp_bn_add([-1], [1]),
+        C._cp_bn_mul([8192], [1]),
+        C._cp_bn_low_bytes_ct([-1], 1),
+        C._cp_bn_low_bytes([-1], 1)
+    ]
+    set index to 0
+    while index < length(bad_results)
+        set result to bad_results[index]
+        expect is_record(result) to be yes
+        expect result.ok to be no
+        expect result.error_code is not "" to be yes
+        expect result.error is not "" to be yes
+        set index to index + 1
+    end
+    // Normal direct calls still return data lists, not records.
+    expect C._cp_le64(1) to be [1, 0, 0, 0, 0, 0, 0, 0]
+    expect C._cp_xor8(170, 85) to be 255
+    expect C._cp_ct_negative(-1) to be 1
+end
+
+test "production demotion is explicit and fail closed"
+    import crypto_chacha20_poly1305 to C
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.production_ready to be no
+    expect profile.non_production_only to be yes
+    expect profile.production_secret_use_allowed to be no
+    expect profile.production_backend_integrated to be no
+    expect profile.constant_time_guarantee to be no
+    expect profile.memory_zeroization_guarantee to be no
+    expect profile.production_boundary_formally_quarantined to be yes
+    expect profile.production_entry_points_marked_non_production_only to be yes
+    expect length(profile.production_ready_blockers) >= 3 to be yes
+    expect C.chacha20_poly1305_hardened_backend_available() to be no
+    expect C.chacha20_poly1305_production_secret_use_allowed() to be no
+    set requirement to C.chacha20_poly1305_hardened_backend_requirement()
+    expect requirement.available to be no
+    expect requirement.required_constant_time to be yes
+    expect requirement.required_zeroization to be yes
+    expect requirement.pure_redblue_satisfies to be no
+    expect requirement.production_entry_points_fail_closed to be yes
+    // Every production entry point fails closed before validation.
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set tag to [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    set tracker to C.chacha20_poly1305_nonce_tracker()
+    set caught_count to 0
+    try
+        set ignored to C.chacha20_poly1305_production_encrypt(key, nonce, "x", [])
+    catch error of Runtime problem
+        expect contains(problem.message, "non_production") to be yes
+        set caught_count to caught_count + 1
+    end
+    try
+        set ignored to C.chacha20_poly1305_production_decrypt(key, nonce, [], tag, [])
+    catch error of Runtime problem
+        expect contains(problem.message, "non_production") to be yes
+        set caught_count to caught_count + 1
+    end
+    try
+        set ignored to C.chacha20_poly1305_production_seal(key, nonce, "x", [])
+    catch error of Runtime problem
+        expect contains(problem.message, "non_production") to be yes
+        set caught_count to caught_count + 1
+    end
+    try
+        set ignored to C.chacha20_poly1305_production_open(key, nonce, "x", [])
+    catch error of Runtime problem
+        expect contains(problem.message, "non_production") to be yes
+        set caught_count to caught_count + 1
+    end
+    try
+        set ignored to C.chacha20_poly1305_production_encrypt_unique(key, "x", [])
+    catch error of Runtime problem
+        expect contains(problem.message, "non_production") to be yes
+        set caught_count to caught_count + 1
+    end
+    try
+        set ignored to C.chacha20_poly1305_production_seal_unique(key, "x", [])
+    catch error of Runtime problem
+        expect contains(problem.message, "non_production") to be yes
+        set caught_count to caught_count + 1
+    end
+    try
+        set ignored to C.chacha20_poly1305_production_tracked_encrypt(tracker, key, nonce, "x", [])
+    catch error of Runtime problem
+        expect contains(problem.message, "non_production") to be yes
+        set caught_count to caught_count + 1
+    end
+    try
+        set ignored to C.chacha20_poly1305_production_tracked_seal(tracker, key, nonce, "x", [])
+    catch error of Runtime problem
+        expect contains(problem.message, "non_production") to be yes
+        set caught_count to caught_count + 1
+    end
+    expect caught_count to be 8
+    // Raw non-production API still works with explicit acknowledgment.
+    set raw to C.chacha20_poly1305_encrypt(key, nonce, "raw", [], ack)
+    expect length(raw.tag) to be 16
+end
