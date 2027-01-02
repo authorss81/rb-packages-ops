@@ -1,0 +1,1425 @@
+// Additional edge-case hardening for web_router (pkg-fix-373):
+// fail-closed released route verification, malformed percent UTF-8 rejection,
+// per-origin derived snapshot isolation, byte-accurate limits and per-request
+// matching work budgets.
+
+test "web_router pkg-fix-373 hardening: released route verification fails closed and handles large handlers"
+    import web_router as R
+    set payload to []
+    set index to 0
+    while index < 2000
+        set payload to push(payload, index)
+        set index to index + 1
+    end
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/big/:id", {kind: "big", payload: payload})
+    set released to R.release_router(router)
+
+    set matched to R.match_route(released, "GET", "/big/7")
+    expect matched.matched to be yes
+    expect matched.handler.kind to be "big"
+    expect length(matched.handler.payload) to be 2000
+
+    set tampered to released
+    set evil_route to tampered.routes[0]
+    set evil_route.handler to "evil"
+    set tampered.routes to [evil_route]
+    set message to ""
+    try
+        R.match_route(tampered, "GET", "/big/7")
+    catch error of Runtime failure
+        set message to failure.message
+    end
+    expect text.contains(message, "web_router:") to be yes
+    expect text.contains(message, "routes were modified") to be yes
+    expect R.match_route(released, "GET", "/big/7").handler.kind to be "big"
+
+    // Deeply nested tampered handlers must fail the bounded structural
+    // preflight before recursive JSON serialization can overflow or spin.
+    set deep_handler to "leaf"
+    set depth to 0
+    while depth < 80
+        set deep_handler to {next: deep_handler}
+        set depth to depth + 1
+    end
+    set deep_route to released.routes[0]
+    set deep_route.handler to deep_handler
+    set deep_tampered to released
+    set deep_tampered.routes to [deep_route]
+    set deep_message to ""
+    try
+        R.match_route(deep_tampered, "GET", "/big/7")
+    catch error of Runtime failure
+        set deep_message to failure.message
+    end
+    expect text.contains(deep_message, "web_router:") to be yes
+    expect text.contains(deep_message, "routes were modified") to be yes
+
+    // Oversized scalar handlers exceed the registration scalar limit.
+    set huge_text to "0123456789"
+    set round to 0
+    while round < 13
+        set huge_text to huge_text + huge_text
+        set round to round + 1
+    end
+    set huge_route to released.routes[0]
+    set huge_route.handler to huge_text
+    set huge_tampered to released
+    set huge_tampered.routes to [huge_route]
+    set huge_message to ""
+    try
+        R.match_route(huge_tampered, "GET", "/big/7")
+    catch error of Runtime failure
+        set huge_message to failure.message
+    end
+    expect text.contains(huge_message, "web_router:") to be yes
+    expect text.contains(huge_message, "routes were modified") to be yes
+
+    // Oversized route lists must be rejected from their length before any
+    // per-route fingerprinting occurs.
+    set huge_routes to []
+    while length(huge_routes) < 4097
+        set huge_routes to push(huge_routes, released.routes[0])
+    end
+    set list_tampered to released
+    set list_tampered.routes to huge_routes
+    set list_message to ""
+    try
+        R.match_route(list_tampered, "GET", "/big/7")
+    catch error of Runtime failure
+        set list_message to failure.message
+    end
+    expect text.contains(list_message, "web_router:") to be yes
+    expect text.contains(list_message, "routes were modified") to be yes
+
+    set small to R.new_router({max_routes: 1})
+    set small to R.add_route(small, "GET", "/one", "one")
+    set small_released to R.release_router(small)
+    set tied to small_released
+    set tied.routes to [small_released.routes[0], small_released.routes[0]]
+    set tied_message to ""
+    try
+        R.match_route(tied, "GET", "/one")
+    catch error of Runtime failure
+        set tied_message to failure.message
+    end
+    expect text.contains(tied_message, "web_router:") to be yes
+    expect text.contains(tied_message, "routes were modified") to be yes
+    expect R.match_route(released, "GET", "/big/7").handler.kind to be "big"
+end
+
+test "web_router pkg-fix-373 hardening: malformed percent UTF-8 sequences are rejected"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/p/:value", "p")
+    set bad_sequences to [
+        "%C0%AF",
+        "%C0%80",
+        "%E0%80%AF",
+        "%ED%A0%80",
+        "%ED%BF%BF",
+        "%F0%80%80%AF",
+        "%F4%90%80%80",
+        "%F5%80%80%80",
+        "%F7%BF%BF%BF"
+    ]
+    for each bad in bad_sequences
+        set match_message to ""
+        try
+            R.match_route(router, "GET", "/p/x" + bad)
+        catch error of Runtime failure
+            set match_message to failure.message
+        end
+        expect text.contains(match_message, "web_router:") to be yes
+        expect text.contains(match_message, "percent-encoded UTF-8") to be yes
+
+        set pattern_message to ""
+        try
+            R.add_route(router, "GET", "/static" + bad, "bad")
+        catch error of Runtime failure
+            set pattern_message to failure.message
+        end
+        expect text.contains(pattern_message, "web_router:") to be yes
+        expect text.contains(pattern_message, "percent-encoded UTF-8") to be yes
+    end
+    for each malformed in [
+        "%FF",
+        "%C3",
+        "%80",
+        "%FE",
+        "%F8%80%80%80",
+        "%FC%80%80%80%80",
+        "%C3%28",
+        "%E2%82",
+        "%F0%9F%92%41",
+        "%C3x",
+        "%41%FF%42"
+    ]
+        set message to ""
+        try
+            R.match_route(router, "GET", "/p/" + malformed)
+        catch error of Runtime failure
+            set message to failure.message
+        end
+        expect text.contains(message, "web_router:") to be yes
+        expect text.contains(message, "percent-encoded UTF-8") to be yes
+    end
+    // split_segments is an exported preflight helper and must enforce the
+    // same percent-UTF8, decoded-control and decoded-whitespace rules.
+    for each bad_split in ["/%FF", "/%C0%AF", "/%00", "/%E2%80%AE", "/%C2%A0", "/ok/%80", "/ok/%E0%80%AF"]
+        set split_message to ""
+        try
+            R.split_segments(bad_split)
+        catch error of Runtime failure
+            set split_message to failure.message
+        end
+        expect text.contains(split_message, "web_router:") to be yes
+        expect text.contains(split_message, "percent-encoded") to be yes
+    end
+    // Malformed or partial escape syntax rejects consistently as well.
+    for each bad_escape in ["/p/a%zz", "/p/a%", "/p/a%2", "/p/a%2%65", "/p/%%41"]
+        set escape_message to ""
+        try
+            R.match_route(router, "GET", bad_escape)
+        catch error of Runtime failure
+            set escape_message to failure.message
+        end
+        expect text.contains(escape_message, "web_router:") to be yes
+        expect text.contains(escape_message, "malformed percent-encoding") to be yes
+        set split_escape_message to ""
+        try
+            R.split_segments(bad_escape)
+        catch error of Runtime failure
+            set split_escape_message to failure.message
+        end
+        expect text.contains(split_escape_message, "web_router:") to be yes
+        expect text.contains(split_escape_message, "malformed percent-encoding") to be yes
+    end
+    expect R.route_count(router) to be 1
+end
+
+test "web_router pkg-fix-373 hardening: split_segments shares request-target parsing"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/safe/:id", "safe")
+    for each target in ["/safe/%2E%2E?x=1", "/safe/%2E%2E#frag", "/safe/../x?y=1", "/safe/%2e%2e#x", "/safe/%2E%2E?x=/ok"]
+        set match_message to ""
+        try
+            R.match_route(router, "GET", target)
+        catch error of Runtime failure
+            set match_message to failure.message
+        end
+        expect text.contains(match_message, "web_router:") to be yes
+        expect text.contains(match_message, "dot segments") to be yes
+        set split_message to ""
+        try
+            R.split_segments(target)
+        catch error of Runtime failure
+            set split_message to failure.message
+        end
+        expect text.contains(split_message, "web_router:") to be yes
+        expect text.contains(split_message, "dot segments") to be yes
+    end
+    expect R.split_segments("/safe/%61?x=1#f") to be ["safe", "%61"]
+    expect R.split_segments("/?x=1") to be []
+    expect R.split_segments("/a/b?next=/../#frag") to be ["a", "b"]
+    expect R.match_route(router, "GET", "/safe/%61?x=1#f").params.id to be "a"
+    expect R.route_count(router) to be 1
+end
+
+test "web_router pkg-fix-373 hardening: released route verification enforces a cumulative budget"
+    import web_router as R
+    // Scalar payload bytes are charged to one cumulative budget across the
+    // entire released route list rather than per-route and multiplied by
+    // max_routes.
+    set large_text to "0123456789abcdef"
+    while length(large_text) < 65536
+        set large_text to large_text + large_text
+    end
+    set byte_router to R.new_router()
+    set byte_router to R.add_route(byte_router, "GET", "/bytes", large_text)
+    set byte_released to R.release_router(byte_router)
+    expect R.match_route(byte_released, "GET", "/bytes").handler is large_text to be yes
+    set byte_routes to []
+    while length(byte_routes) < 300
+        set byte_routes to push(byte_routes, byte_released.routes[0])
+    end
+    set byte_tampered to byte_released
+    set byte_tampered.routes to byte_routes
+    set byte_message to ""
+    try
+        R.match_route(byte_tampered, "GET", "/bytes")
+    catch error of Runtime failure
+        set byte_message to failure.message
+    end
+    expect text.contains(byte_message, "web_router:") to be yes
+    expect text.contains(byte_message, "routes were modified") to be yes
+    expect R.match_route(byte_released, "GET", "/bytes").handler is large_text to be yes
+
+    // Metadata bytes (pattern and segment values/keys) share that same
+    // cumulative budget.
+    set long_segment to "a"
+    while length(long_segment) < 65536
+        set long_segment to long_segment + long_segment
+    end
+    set meta_router to R.new_router()
+    set meta_router to R.add_route(meta_router, "GET", "/" + long_segment, "meta")
+    set meta_released to R.release_router(meta_router)
+    set meta_routes to []
+    while length(meta_routes) < 120
+        set meta_routes to push(meta_routes, meta_released.routes[0])
+    end
+    set meta_tampered to meta_released
+    set meta_tampered.routes to meta_routes
+    set meta_message to ""
+    try
+        R.match_route(meta_tampered, "GET", "/meta")
+    catch error of Runtime failure
+        set meta_message to failure.message
+    end
+    expect text.contains(meta_message, "web_router:") to be yes
+    expect text.contains(meta_message, "routes were modified") to be yes
+    expect R.match_route(meta_released, "GET", "/" + long_segment).handler to be "meta"
+
+    // Container/record nodes across repeated aliases are also bounded.
+    set nodes_payload to []
+    set index to 0
+    while index < 2000
+        set nodes_payload to push(nodes_payload, index)
+        set index to index + 1
+    end
+    set node_router to R.new_router()
+    set node_router to R.add_route(node_router, "GET", "/nodes", nodes_payload)
+    set node_released to R.release_router(node_router)
+    set node_routes to []
+    while length(node_routes) < 120
+        set node_routes to push(node_routes, node_released.routes[0])
+    end
+    set node_tampered to node_released
+    set node_tampered.routes to node_routes
+    set node_message to ""
+    try
+        R.match_route(node_tampered, "GET", "/nodes")
+    catch error of Runtime failure
+        set node_message to failure.message
+    end
+    expect text.contains(node_message, "web_router:") to be yes
+    expect text.contains(node_message, "routes were modified") to be yes
+    expect length(R.match_route(node_released, "GET", "/nodes").handler) to be 2000
+end
+
+test "web_router pkg-fix-373 hardening: derived snapshot churn is isolated per released handle"
+    import web_router as R
+    set root_a to R.new_router()
+    set root_a to R.add_route(root_a, "GET", "/a/:id", "a")
+    set root_b to R.new_router()
+    set root_b to R.add_route(root_b, "GET", "/b/:id", "b")
+    set released_a to R.release_router(root_a)
+    set released_b to R.release_router(root_b)
+
+    set first_a to R.add_route(released_a, "GET", "/first-a", "first-a")
+    set first_b to R.add_route(released_b, "GET", "/first-b", "first-b")
+    set round to 0
+    while round < 2100
+        set latest_a to R.clear_routes(released_a)
+        set round to round + 1
+    end
+
+    expect R.match_route(released_a, "GET", "/a/1").handler to be "a"
+    expect R.match_route(released_b, "GET", "/b/2").handler to be "b"
+    expect R.match_route(first_b, "GET", "/first-b").handler to be "first-b"
+    expect latest_a.route_count to be 0
+    set evicted_message to ""
+    try
+        R.match_route(first_a, "GET", "/first-a")
+    catch error of Runtime failure
+        set evicted_message to failure.message
+    end
+    expect text.contains(evicted_message, "web_router:") to be yes
+end
+
+test "web_router pkg-fix-373 hardening: configured limits enforce UTF-8 bytes"
+    import web_router as R
+    set pattern_router to R.new_router({max_pattern_length: 4})
+    set pattern_message to ""
+    try
+        R.add_route(pattern_router, "GET", "/éé", "h")
+    catch error of Runtime failure
+        set pattern_message to failure.message
+    end
+    expect text.contains(pattern_message, "web_router:") to be yes
+    expect text.contains(pattern_message, "length limit") to be yes
+
+    set path_router to R.new_router({max_path_length: 4})
+    set path_message to ""
+    try
+        R.match_route(path_router, "GET", "/éé")
+    catch error of Runtime failure
+        set path_message to failure.message
+    end
+    expect text.contains(path_message, "web_router:") to be yes
+    expect text.contains(path_message, "length limit") to be yes
+
+    set method_router to R.new_router({max_method_length: 1})
+    set method_message to ""
+    try
+        R.add_route(method_router, "é", "/ok", "h")
+    catch error of Runtime failure
+        set method_message to failure.message
+    end
+    expect text.contains(method_message, "web_router:") to be yes
+    expect text.contains(method_message, "length limit") to be yes
+
+    set list_router to R.new_router({max_methods: 2, max_method_length: 1})
+    set list_message to ""
+    try
+        R.add_route(list_router, ["GET", "é"], "/ok", "h")
+    catch error of Runtime failure
+        set list_message to failure.message
+    end
+    expect text.contains(list_message, "web_router:") to be yes
+    expect text.contains(list_message, "length limit") to be yes
+
+    set exact_router to R.new_router({max_pattern_length: 5, max_path_length: 5})
+    set exact_router to R.add_route(exact_router, "GET", "/éé", "exact")
+    expect R.match_route(exact_router, "GET", "/éé").handler to be "exact"
+end
+
+test "web_router pkg-fix-373 hardening: configured segment work budget scales with limits"
+    import web_router as R
+    set segments to []
+    set index to 0
+    while index < 1024
+        set segments to push(segments, "a")
+        set index to index + 1
+    end
+    set long_pattern to "/" + text.join(segments, "/")
+    set router to R.new_router({max_routes: 66, max_segments: 1024, max_total_segments: 70000})
+    // Catch-all routes share the root trie node. Matching 66 candidates whose
+    // trial cost is 1 + 1024 + 1 = 1026 segment steps consumes 67716 steps,
+    // above the old hard-coded 65536 cap but within the budget implied by this
+    // valid configuration. The trie node budget also covers max_total_segments
+    // values up to the advertised 1048576 bound.
+    set index to 0
+    while index < 66
+        set router to R.add_route(router, "GET", "/*rest", "h-" + to_text(index))
+        set index to index + 1
+    end
+    expect R.route_count(router) to be 66
+    set matched to R.match_route(router, "GET", long_pattern)
+    expect matched.matched to be yes
+    expect matched.handler to be "h-0"
+    expect length(matched.params.rest) to be 2047
+
+    set message to ""
+    try
+        R.match_route(router, "GET", "/" + text.join(push(segments, "a"), "/"))
+    catch error of Runtime failure
+        set message to failure.message
+    end
+    expect text.contains(message, "web_router:") to be yes
+    expect text.contains(message, "segment limit") to be yes
+end
+
+test "web_router pkg-fix-373 hardening: route payload validation rejects invalid values atomically and accepts finite extremes"
+    import web_router as R
+    import collections as C
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/base", "base")
+
+    // Registration paths remain atomic for nested/depth-invalid payloads and
+    // name fields: no route or handler state mutates on rejection.
+    set deep_bad to "leaf"
+    set depth to 0
+    while depth < 70
+        set deep_bad to {next: deep_bad}
+        set depth to depth + 1
+    end
+    for each bad_payload in [deep_bad, {nested: [deep_bad]}]
+        set nested_rejected to no
+        try
+            R.add_route(router, "GET", "/bad-deep", bad_payload)
+        catch error of Runtime failure
+            set nested_rejected to text.contains(failure.message, "web_router:")
+        end
+        expect nested_rejected to be yes
+        expect R.route_count(router) to be 1
+        expect R.match_route(router, "GET", "/base").handler to be "base"
+        set deep_name_rejected to no
+        try
+            R.add_route(router, "GET", "/bad-deep-name", "ok", bad_payload)
+        catch error of Runtime failure
+            set deep_name_rejected to text.contains(failure.message, "web_router:")
+        end
+        expect deep_name_rejected to be yes
+        expect R.route_count(router) to be 1
+        expect R.match_route(router, "GET", "/base").handler to be "base"
+    end
+
+    // Unsupported handler/name value types and nil handlers are rejected by
+    // the public add_route payload validator at top level and when nested.
+    set bad_deque to C.deque([1, 2])
+    for each bad_value in [bad_deque]
+        for each nested_bad in [bad_value, [bad_value], {inner: [bad_value]}]
+            set handler_type_rejected to no
+            try
+                R.add_route(router, "GET", "/unsupported-handler", nested_bad)
+            catch error of Runtime failure
+                set handler_type_rejected to text.contains(failure.message, "web_router:") and text.contains(failure.message, "unsupported value type")
+            end
+            expect handler_type_rejected to be yes
+            set name_type_rejected to no
+            try
+                R.add_route(router, "GET", "/unsupported-name", "ok", nested_bad)
+            catch error of Runtime failure
+                set name_type_rejected to text.contains(failure.message, "web_router:") and text.contains(failure.message, "unsupported value type")
+            end
+            expect name_type_rejected to be yes
+            expect R.route_count(router) to be 1
+            expect R.match_route(router, "GET", "/base").handler to be "base"
+        end
+    end
+    set invalid_message to ""
+    try
+        R.add_route(router, "GET", "/nil-handler", nothing)
+    catch error of Runtime failure
+        set invalid_message to failure.message
+    end
+    expect text.contains(invalid_message, "web_router:") to be yes
+    expect R.route_count(router) to be 1
+
+    // Finite extreme scalars (including subnormals, the maximum finite double
+    // and the host-canonicalized -0 alias) are exercised strictly through
+    // public add_route/match_route, including nested containers.
+    set finite_router to R.new_router()
+    set finite_values to [0, -0, 5e-324, 1.7976931348623157e308]
+    set index to 0
+    for each extreme in finite_values
+        set finite_router to R.add_route(finite_router, "GET", "/finite-handler-" + to_text(index), extreme)
+        set finite_router to R.add_route(finite_router, "GET", "/finite-name-" + to_text(index), "ok", extreme)
+        expect R.match_route(finite_router, "GET", "/finite-handler-" + to_text(index)).handler is extreme to be yes
+        expect R.match_route(finite_router, "GET", "/finite-name-" + to_text(index)).route.name is extreme to be yes
+        set index to index + 1
+    end
+    set nested_finite to {zero: 0, tiny: 5e-324, huge: 1.7976931348623157e308, nested: [0, -0]}
+    set finite_router to R.add_route(finite_router, "GET", "/finite-nested", nested_finite, {name: nested_finite})
+    set nested_match to R.match_route(finite_router, "GET", "/finite-nested")
+    expect nested_match.handler.huge to be 1.7976931348623157e308
+    expect nested_match.handler.nested[1] is -0 to be yes
+    expect nested_match.route.name.name.huge to be 1.7976931348623157e308
+    expect nested_match.route.name.name.tiny to be 5e-324
+end
+test "web_router pkg-fix-373 hardening: Zl/Zp edge whitespace and split_segments guard"
+    import web_router as R
+    set line_sep to bytes.text([226, 128, 168])
+    set para_sep to bytes.text([226, 128, 169])
+    set em_space to bytes.text([226, 128, 131])
+    set nbsp to bytes.text([194, 160])
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/f/:v", "f")
+    for each edge in [line_sep, para_sep, em_space, nbsp]
+        for each target in ["/f/" + edge, "/f/x" + edge, edge + "/f/x"]
+            set rejected to no
+            try
+                R.match_route(router, "GET", target)
+            catch error of Runtime failure
+                set rejected to text.contains(failure.message, "web_router:") and text.contains(failure.message, "Unicode whitespace")
+            end
+            expect rejected to be yes
+        end
+        set split_rejected to no
+        try
+            R.split_segments("/x" + edge)
+        catch error of Runtime failure
+            set split_rejected to text.contains(failure.message, "web_router:")
+        end
+        expect split_rejected to be yes
+        set pattern_rejected to no
+        try
+            R.add_route(R.new_router(), "GET", "/x" + edge, "h")
+        catch error of Runtime failure
+            set pattern_rejected to text.contains(failure.message, "web_router:")
+        end
+        expect pattern_rejected to be yes
+    end
+    for each encoded in ["%E2%80%A8", "%E2%80%A9"]
+        set rejected to no
+        try
+            R.match_route(router, "GET", "/f/x" + encoded)
+        catch error of Runtime failure
+            set rejected to text.contains(failure.message, "web_router:")
+        end
+        expect rejected to be yes
+    end
+    expect R.match_route(router, "GET", "/f/ok").handler to be "f"
+end
+
+test "web_router pkg-fix-373 hardening: cached route fingerprint rejects tampering and stays fast"
+    import web_router as R
+    import time as T
+    set payload to []
+    set index to 0
+    while index < 2000
+        set payload to push(payload, index)
+        set index to index + 1
+    end
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/big/:id", {kind: "big", payload: payload})
+    set released to R.release_router(router)
+    expect length(released.routes_fingerprint) to be 64
+    set started to T.now()
+    set round to 0
+    while round < 25
+        expect R.match_route(released, "GET", "/big/7").handler.kind to be "big"
+        set round to round + 1
+    end
+    set finished to T.now()
+    set elapsed_ns to (finished.seconds - started.seconds) * 1000000000 + (finished.nanoseconds - started.nanoseconds)
+    expect elapsed_ns < 5000000000 to be yes
+    set bad_fp to released
+    set bad_fp.routes_fingerprint to "0"
+    set fp_message to ""
+    try
+        R.match_route(bad_fp, "GET", "/big/7")
+    catch error of Runtime failure
+        set fp_message to failure.message
+    end
+    expect text.contains(fp_message, "routes were modified") to be yes
+
+    set tampered_route to released.routes[0]
+    set tampered_handler to tampered_route.handler
+    set tampered_handler.kind to "evil"
+    set tampered_route.handler to tampered_handler
+    set tampered to released
+    set tampered.routes to [tampered_route]
+    set tamper_message to ""
+    try
+        R.match_route(tampered, "GET", "/big/7")
+    catch error of Runtime failure
+        set tamper_message to failure.message
+    end
+    expect text.contains(tamper_message, "routes were modified") to be yes
+    expect R.match_route(released, "GET", "/big/7").handler.kind to be "big"
+end
+
+test "web_router pkg-fix-373 hardening: middle unicode whitespace rejects raw and encoded"
+    import web_router as R
+    set spaces to [
+        bytes.text([194, 133]),
+        bytes.text([194, 160]),
+        bytes.text([225, 154, 128]),
+        bytes.text([226, 128, 131]),
+        bytes.text([226, 128, 175]),
+        bytes.text([226, 129, 159]),
+        bytes.text([227, 128, 128])
+    ]
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/f/:v", "f")
+
+    to wr373_mid_reject_path(value)
+        try
+            R.match_route(router, "GET", value)
+        catch error of Runtime failure
+            give back text.contains(failure.message, "web_router:") and text.contains(failure.message, "Unicode whitespace")
+        end
+        give back no
+    end
+    to wr373_mid_reject_pattern(value)
+        try
+            R.add_route(router, "GET", value, "bad")
+        catch error of Runtime failure
+            give back text.contains(failure.message, "web_router:") and text.contains(failure.message, "Unicode whitespace")
+        end
+        give back no
+    end
+    to wr373_mid_reject_method(value)
+        try
+            R.add_route(router, value, "/m", "bad")
+        catch error of Runtime failure
+            give back text.contains(failure.message, "web_router:") and text.contains(failure.message, "Unicode whitespace")
+        end
+        give back no
+    end
+    for each space in spaces
+        expect wr373_mid_reject_path("/f/a" + space + "b") to be yes
+        expect wr373_mid_reject_path("/f/a" + space) to be yes
+        expect wr373_mid_reject_pattern("/x/a" + space + "b") to be yes
+        expect wr373_mid_reject_method("GE" + space + "T") to be yes
+        set split_rejected to no
+        try
+            R.split_segments("/a" + space + "b")
+        catch error of Runtime failure
+            set split_rejected to text.contains(failure.message, "web_router:")
+        end
+        expect split_rejected to be yes
+    end
+    for each encoded in ["%C2%85", "%C2%A0", "%E1%9A%80", "%E2%80%83", "%E2%80%AF", "%E2%81%9F", "%E3%80%80"]
+        set encoded_message to ""
+        try
+            R.match_route(router, "GET", "/f/a" + encoded + "b")
+        catch error of Runtime failure
+            set encoded_message to failure.message
+        end
+        expect text.contains(encoded_message, "web_router:") to be yes
+        expect text.contains(encoded_message, "Unicode whitespace") to be yes
+        set pattern_message to ""
+        try
+            R.add_route(router, "GET", "/x/a" + encoded + "b", "bad")
+        catch error of Runtime failure
+            set pattern_message to failure.message
+        end
+        expect text.contains(pattern_message, "web_router:") to be yes
+    end
+    // ASCII space percent escapes remain supported inside captures.
+    expect R.match_route(router, "GET", "/f/a%20b").params.v to be "a b"
+    expect R.match_route(router, "GET", "/f/ok").handler to be "f"
+end
+
+test "web_router pkg-fix-373 hardening: full canonical route integrity catches unsampled tampering"
+    import web_router as R
+    set router to R.new_router()
+    set index to 0
+    while index < 5
+        set router to R.add_route(router, "GET", "/r" + to_text(index), "h" + to_text(index))
+        set index to index + 1
+    end
+    set router to R.add_route(router, "GET", "/deep", {nested: {deeper: {value: "original"}}})
+    set router to R.add_route(router, "GET", "/large", "prefix-" + "0123456789abcdef" + "middle-" + "0123456789abcdef" + "-suffix")
+    set released to R.release_router(router)
+
+    set middle_route to released.routes[1]
+    set middle_route.handler to "tampered"
+    set middle_tampered to released
+    set middle_tampered.routes to [released.routes[0], middle_route, released.routes[2], released.routes[3], released.routes[4], released.routes[5], released.routes[6]]
+    set middle_message to ""
+    try
+        R.match_route(middle_tampered, "GET", "/r0")
+    catch error of Runtime failure
+        set middle_message to failure.message
+    end
+    expect text.contains(middle_message, "web_router:") to be yes
+    expect text.contains(middle_message, "routes were modified") to be yes
+
+    set deep_route to released.routes[5]
+    set deep_route.handler to {nested: {deeper: {value: "tampered"}}}
+    set deep_tampered to released
+    set deep_tampered.routes to [released.routes[0], released.routes[1], released.routes[2], released.routes[3], released.routes[4], deep_route, released.routes[6]]
+    set deep_message to ""
+    try
+        R.match_route(deep_tampered, "GET", "/r0")
+    catch error of Runtime failure
+        set deep_message to failure.message
+    end
+    expect text.contains(deep_message, "routes were modified") to be yes
+
+    set large_route to released.routes[6]
+    set large_handler to large_route.handler
+    set large_prefix to text.slice(large_handler, 0, 7)
+    set large_suffix to text.slice(large_handler, length(large_handler) - 7, 7)
+    set large_route.handler to large_prefix + "-tampered-" + large_suffix
+    set large_tampered to released
+    set large_tampered.routes to [released.routes[0], released.routes[1], released.routes[2], released.routes[3], released.routes[4], released.routes[5], large_route]
+    set large_message to ""
+    try
+        R.match_route(large_tampered, "GET", "/r0")
+    catch error of Runtime failure
+        set large_message to failure.message
+    end
+    expect text.contains(large_message, "routes were modified") to be yes
+
+    set canonical_deep_handler to "leaf"
+    set canonical_depth to 0
+    while canonical_depth < 80
+        set canonical_deep_handler to {next: canonical_deep_handler}
+        set canonical_depth to canonical_depth + 1
+    end
+    set canonical_deep_route to released.routes[0]
+    set canonical_deep_route.handler to canonical_deep_handler
+    set canonical_deep_tampered to released
+    set canonical_deep_tampered.routes to [canonical_deep_route]
+    set canonical_deep_message to ""
+    try
+        R.match_route(canonical_deep_tampered, "GET", "/r0")
+    catch error of Runtime failure
+        set canonical_deep_message to failure.message
+    end
+    expect text.contains(canonical_deep_message, "web_router:") to be yes
+    expect text.contains(canonical_deep_message, "routes were modified") to be yes
+
+    set canonical_huge_text to "abcdefghij"
+    set canonical_round to 0
+    while canonical_round < 13
+        set canonical_huge_text to canonical_huge_text + canonical_huge_text
+        set canonical_round to canonical_round + 1
+    end
+    set canonical_huge_route to released.routes[0]
+    set canonical_huge_route.handler to canonical_huge_text
+    set canonical_huge_tampered to released
+    set canonical_huge_tampered.routes to [canonical_huge_route]
+    set canonical_huge_message to ""
+    try
+        R.match_route(canonical_huge_tampered, "GET", "/r0")
+    catch error of Runtime failure
+        set canonical_huge_message to failure.message
+    end
+    expect text.contains(canonical_huge_message, "web_router:") to be yes
+    expect text.contains(canonical_huge_message, "routes were modified") to be yes
+
+    expect R.match_route(released, "GET", "/deep").handler.nested.deeper.value to be "original"
+    expect R.match_route(released, "GET", "/r4").handler to be "h4"
+
+    // Type-confusion tampering (text/boolean/container substituted for a
+    // same-printing number) must also fail the type-tagged canonical route MAC.
+    set typed to R.new_router()
+    set typed to R.add_route(typed, "GET", "/typed", {count: 1})
+    set typed_released to R.release_router(typed)
+    for each replacement in [{count: "1"}, {count: yes}, {count: nothing}, [1], "1", {count: 1, extra: 0}]
+        set typed_route to typed_released.routes[0]
+        set typed_route.handler to replacement
+        set typed_tampered to typed_released
+        set typed_tampered.routes to [typed_route]
+        set typed_message to ""
+        try
+            R.match_route(typed_tampered, "GET", "/typed")
+        catch error of Runtime failure
+            set typed_message to failure.message
+        end
+        expect text.contains(typed_message, "routes were modified") to be yes
+    end
+
+    // Redblue canonicalizes -0 to 0 in equality, text, JSON and arithmetic,
+    // so the runtime value model has no distinct -0 to tamper with. Verify
+    // that runtime invariant and that the fingerprint accepts the aliased
+    // value while still rejecting distinct typed replacements for zero.
+    expect -0 is 0 to be yes
+    expect to_text(-0) is "0" to be yes
+    set zero_router to R.new_router()
+    set zero_router to R.add_route(zero_router, "GET", "/zero", {value: 0})
+    set zero_released to R.release_router(zero_router)
+    set zero_alias_route to zero_released.routes[0]
+    set zero_alias_route.handler to {value: -0}
+    set zero_alias to zero_released
+    set zero_alias.routes to [zero_alias_route]
+    set zero_alias_match to R.match_route(zero_alias, "GET", "/zero")
+    expect zero_alias_match.status to be 200
+    expect zero_alias_match.handler.value is 0 to be yes
+    for each zero_replacement in [{value: "0"}, {value: no}, {value: nothing}, [0]]
+        set zero_bad_route to zero_released.routes[0]
+        set zero_bad_route.handler to zero_replacement
+        set zero_tampered to zero_released
+        set zero_tampered.routes to [zero_bad_route]
+        set zero_message to ""
+        try
+            R.match_route(zero_tampered, "GET", "/zero")
+        catch error of Runtime failure
+            set zero_message to failure.message
+        end
+        expect text.contains(zero_message, "routes were modified") to be yes
+    end
+end
+test "web_router pkg-fix-373 hardening: root eviction purges derived snapshots and accounting"
+    import web_router as R
+    set root_a to R.new_router()
+    set root_a to R.add_route(root_a, "GET", "/a", "a")
+    set released_a to R.release_router(root_a)
+    set derived_a to R.clear_routes(released_a)
+    set derived_a2 to R.add_route(released_a, "GET", "/a2", "a2")
+    // Evict released_a and its derived queue by churning the root registry.
+    set round to 0
+    while round < 4160
+        set temp to R.new_router()
+        R.release_router(temp)
+        set round to round + 1
+    end
+    for each evicted in [derived_a, derived_a2]
+        set evicted_message to ""
+        try
+            R.match_route(evicted, "GET", "/a")
+        catch error of Runtime failure
+            set evicted_message to failure.message
+        end
+        expect text.contains(evicted_message, "web_router:") to be yes
+    end
+    set root_evicted_message to ""
+    try
+        R.route_count(released_a)
+    catch error of Runtime failure
+        set root_evicted_message to failure.message
+    end
+    expect text.contains(root_evicted_message, "web_router:") to be yes
+
+    set root_b to R.new_router()
+    set root_b to R.add_route(root_b, "GET", "/b", "b")
+    set released_b to R.release_router(root_b)
+    set round to 0
+    while round < 3
+        set derived_b to R.clear_routes(released_b)
+        set round to round + 1
+    end
+    set root_c to R.new_router()
+    set root_c to R.add_route(root_c, "GET", "/c", "c")
+    set released_c to R.release_router(root_c)
+    set derived_c to R.add_route(released_c, "GET", "/c2", "c2")
+    expect R.route_count(derived_c) to be 2
+    expect R.match_route(derived_c, "GET", "/c2").handler to be "c2"
+    expect R.route_count(released_c) to be 1
+end
+
+test "web_router pkg-fix-373 hardening: tail split, add, clear and match edge paths"
+    import web_router as R
+    to wr373_reject_split(value)
+        try
+            R.split_segments(value)
+        catch error of Runtime failure
+            give back text.contains(failure.message, "web_router:")
+        end
+        give back no
+    end
+    expect R.split_segments("/") to be []
+    expect R.split_segments("/a/b/c") to be ["a", "b", "c"]
+    expect wr373_reject_split("a/b") to be yes
+    expect wr373_reject_split("/a//b") to be yes
+    expect wr373_reject_split("/a/") to be yes
+    expect wr373_reject_split("/../a") to be yes
+
+    set router to R.new_router({case_sensitive: no})
+    set router to R.add_route(router, "GET", "/a/:id?", "optional")
+    set router to R.add_route(router, {method: ["get", "head"], path: "/b/*rest", handler: {ok: yes}, name: "named"})
+    expect R.match_route(router, "GET", "/a").params.id to be nothing
+    expect R.match_route(router, "GET", "/a/1").params.id to be "1"
+    expect R.match_route(router, "HEAD", "/b/x/y").route.name to be "named"
+    expect R.match_route(router, "POST", "/A/1").status to be 405
+    expect R.allowed_methods(router, "/a/1") to be ["GET", "HEAD"]
+    set cleared to R.clear_routes(router)
+    expect R.route_count(cleared) to be 0
+    expect R.match_route(cleared, "GET", "/a/1").status to be 404
+    set cleared_added to R.add_route(cleared, "GET", "/new", "new")
+    expect R.match_route(cleared_added, "GET", "/new").handler to be "new"
+    expect R.match_route(cleared, "GET", "/new").status to be 200
+
+    set released to R.release_router(cleared_added)
+    set released_cleared to R.clear_routes(released)
+    expect R.route_count(released_cleared) to be 0
+    expect R.route_count(released) to be 1
+    expect R.match_route(released, "GET", "/new").handler to be "new"
+    set released_again to R.add_route(released_cleared, "GET", "/again", "again")
+    expect R.match_route(released_again, "GET", "/again").handler to be "again"
+end
+
+test "web_router pkg-fix-373 hardening: private module state and helpers stay inaccessible"
+    import web_router as R
+    for each forbidden in ["_wr_secret", "_wr_secret_probe", "_wr_hmac_sha256", "_wr_states", "_wr_id_states", "_wr_snapshots", "_wr_store_state", "_wr_store_snapshot", "_wr_is_finite_flags", "_wr_is_finite_number", "_wr_build_params", "_wr_routes_fingerprint", "_wr_map_put"]
+        set leaked to no
+        set blocked_message to ""
+        try
+            if forbidden is "_wr_secret" then
+                set probe to R._wr_secret
+            else if forbidden is "_wr_secret_probe" then
+                set probe to R._wr_secret_probe
+            else if forbidden is "_wr_hmac_sha256" then
+                set probe to R._wr_hmac_sha256
+            else if forbidden is "_wr_states" then
+                set probe to R._wr_states
+            else if forbidden is "_wr_id_states" then
+                set probe to R._wr_id_states
+            else if forbidden is "_wr_snapshots" then
+                set probe to R._wr_snapshots
+            else if forbidden is "_wr_store_state" then
+                set probe to R._wr_store_state
+            else if forbidden is "_wr_store_snapshot" then
+                set probe to R._wr_store_snapshot
+            else if forbidden is "_wr_is_finite_flags" then
+                set probe to R._wr_is_finite_flags
+            else if forbidden is "_wr_is_finite_number" then
+                set probe to R._wr_is_finite_number
+            else if forbidden is "_wr_build_params" then
+                set probe to R._wr_build_params
+            else if forbidden is "_wr_routes_fingerprint" then
+                set probe to R._wr_routes_fingerprint
+            else
+                set probe to R._wr_map_put
+            end
+            set leaked to probe is not nothing
+            if leaked then
+                set blocked_message to "private member unexpectedly readable"
+            else
+                set blocked_message to "private member is not exposed"
+            end
+        catch error of Runtime failure
+            set blocked_message to failure.message
+            set leaked to no
+        end
+        expect leaked to be no
+        expect length(blocked_message) > 0 to be yes
+    end
+    // Public package-prefixed failures remain reachable for malformed input.
+    set public_message to ""
+    try
+        R.match_route("not-a-router", "GET", "/")
+    catch error of Runtime failure
+        set public_message to failure.message
+    end
+    expect text.contains(public_message, "web_router:") to be yes
+end
+
+test "web_router pkg-fix-373 hardening: parameter names are safe for type and hyphen cases"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/u/:user-id", "hyphen")
+    set router to R.add_route(router, "GET", "/k/:keys", "keys")
+    set router to R.add_route(router, "GET", "/l/:length?", "length")
+    set router to R.add_route(router, "GET", "/w/*length", "wildcard")
+
+    set hyphen to R.match_route(router, "GET", "/u/42")
+    expect hyphen.matched to be yes
+    expect collections.field(hyphen.params, "user-id") to be "42"
+    expect collections.field(hyphen.raw_params, "user-id") to be "42"
+
+    set keys_match to R.match_route(router, "GET", "/k/abc")
+    expect keys_match.matched to be yes
+    expect collections.field(keys_match.params, "keys") to be "abc"
+    expect collections.field(keys_match.raw_params, "keys") to be "abc"
+
+    set len_present to R.match_route(router, "GET", "/l/7")
+    expect len_present.matched to be yes
+    expect collections.field(len_present.params, "length") to be "7"
+    set len_absent to R.match_route(router, "GET", "/l")
+    expect len_absent.matched to be yes
+    expect collections.field(len_absent.params, "length") to be nothing
+
+    set wild to R.match_route(router, "GET", "/w/a/b")
+    expect wild.matched to be yes
+    expect collections.field(wild.params, "length") to be "a/b"
+
+    set before to R.route_count(router)
+    for each bad_pattern in ["/:1bad", "/:", "/:__proto__", "/:constructor", "/:then", "/w/*1bad"]
+        set message to ""
+        try
+            R.add_route(router, "GET", bad_pattern, "bad")
+        catch error of Runtime failure
+            set message to failure.message
+        end
+        expect text.contains(message, "web_router:") to be yes
+        expect text.contains(message, "invalid") to be yes
+        expect R.route_count(router) to be before
+    end
+    // Duplicate optional/wildcard type names still fail closed with the same
+    // package prefix; ordinary routes remain intact.
+    set dup_message to ""
+    try
+        R.add_route(router, "GET", "/dup/:keys/:keys", "bad")
+    catch error of Runtime failure
+        set dup_message to failure.message
+    end
+    expect text.contains(dup_message, "web_router:") to be yes
+    expect text.contains(dup_message, "duplicate parameter name") to be yes
+    expect R.match_route(router, "GET", "/k/still").handler to be "keys"
+end
+
+test "web_router pkg-fix-373 hardening: unicode middle tamper beyond first eight routes is rejected"
+    import web_router as R
+    set router to R.new_router()
+    set index to 0
+    while index < 15
+        set router to R.add_route(router, "GET", "/route-" + to_text(index), "handler-" + to_text(index))
+        set index to index + 1
+    end
+    set released to R.release_router(router)
+    set tampered_route to released.routes[9]
+    set tampered_route.handler to "tampered-middle"
+    set tampered_routes to []
+    set index to 0
+    while index < 15
+        if index is 9 then
+            set tampered_routes to push(tampered_routes, tampered_route)
+        else
+            set tampered_routes to push(tampered_routes, released.routes[index])
+        end
+        set index to index + 1
+    end
+    set middle to released
+    set middle.routes to tampered_routes
+    set middle_message to ""
+    try
+        R.match_route(middle, "GET", "/route-0")
+    catch error of Runtime failure
+        set middle_message to failure.message
+    end
+    expect text.contains(middle_message, "web_router:") to be yes
+    expect text.contains(middle_message, "routes were modified") to be yes
+    expect R.match_route(released, "GET", "/route-9").handler to be "handler-9"
+    expect R.match_route(released, "GET", "/route-14").handler to be "handler-14"
+end
+
+test "web_router pkg-fix-373 hardening: persistent trie construction stays within bounded work"
+    import web_router as R
+    set router to R.new_router({max_routes: 272, max_total_segments: 4096})
+    set index to 0
+    while index < 256
+        set router to R.add_route(router, "GET", "/n" + to_text(index), "h-" + to_text(index))
+        set index to index + 1
+    end
+    set deep_index to 0
+    while deep_index < 16
+        set segments to ["deep-" + to_text(deep_index)]
+        set level to 0
+        while level < 32
+            set segments to push(segments, "l" + to_text(level))
+            set level to level + 1
+        end
+        set pattern to "/" + text.join(segments, "/")
+        set router to R.add_route(router, "GET", pattern, "deep-" + to_text(deep_index))
+        set deep_index to deep_index + 1
+    end
+    expect R.route_count(router) to be 272
+    expect R.match_route(router, "GET", "/n0").handler to be "h-0"
+    expect R.match_route(router, "GET", "/n255").handler to be "h-255"
+    set deep_pattern to "/deep-15"
+    set level to 0
+    while level < 32
+        set deep_pattern to deep_pattern + "/l" + to_text(level)
+        set level to level + 1
+    end
+    expect R.match_route(router, "GET", deep_pattern).handler to be "deep-15"
+    set limit_message to ""
+    try
+        R.add_route(router, "GET", "/one-too-many", "overflow")
+    catch error of Runtime failure
+        set limit_message to failure.message
+    end
+    expect text.contains(limit_message, "web_router:") to be yes
+    expect text.contains(limit_message, "route limit") to be yes
+    expect R.route_count(router) to be 272
+end
+
+test "web_router pkg-fix-373 hardening: large handlers match repeatedly under one cumulative budget"
+    import web_router as R
+    import time as T
+    set payload to []
+    set index to 0
+    while index < 1200
+        set payload to push(payload, index)
+        set index to index + 1
+    end
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/large-handler", {kind: "large", items: payload})
+    set released to R.release_router(router)
+    set started to T.now()
+    set round to 0
+    while round < 4
+        set matched to R.match_route(released, "GET", "/large-handler")
+        expect matched.matched to be yes
+        expect length(matched.handler.items) to be 1200
+        expect matched.handler.items[1199] to be 1199
+        set round to round + 1
+    end
+    set finished to T.now()
+    set elapsed_ns to (finished.seconds - started.seconds) * 1000000000 + (finished.nanoseconds - started.nanoseconds)
+    expect elapsed_ns < 5000000000 to be yes
+    // Tamper a middle element (not the final item the LIFO walker sees
+    // first) and verify the complete bounded walk still detects it.
+    set tampered_route to released.routes[0]
+    set short_items to []
+    set index to 0
+    while index < 1200
+        if index is 600 then
+            set short_items to push(short_items, "evil-middle")
+        else
+            set short_items to push(short_items, tampered_route.handler.items[index])
+        end
+        set index to index + 1
+    end
+    set tampered_route.handler to {kind: "large", items: short_items}
+    set tampered to released
+    set tampered.routes to [tampered_route]
+    set tamper_message to ""
+    try
+        R.match_route(tampered, "GET", "/large-handler")
+    catch error of Runtime failure
+        set tamper_message to failure.message
+    end
+    expect text.contains(tamper_message, "web_router:") to be yes
+    expect text.contains(tamper_message, "routes were modified") to be yes
+    // Prefix tampering is also detected within the single shared budget.
+    set prefix_items to []
+    set index to 0
+    while index < 1200
+        if index is 0 then
+            set prefix_items to push(prefix_items, "evil-prefix")
+        else
+            set prefix_items to push(prefix_items, tampered_route.handler.items[index])
+        end
+        set index to index + 1
+    end
+    set prefix_route to released.routes[0]
+    set prefix_route.handler to {kind: "large", items: prefix_items}
+    set prefix_tampered to released
+    set prefix_tampered.routes to [prefix_route]
+    set prefix_message to ""
+    try
+        R.match_route(prefix_tampered, "GET", "/large-handler")
+    catch error of Runtime failure
+        set prefix_message to failure.message
+    end
+    expect text.contains(prefix_message, "web_router:") to be yes
+    expect text.contains(prefix_message, "routes were modified") to be yes
+    expect R.match_route(released, "GET", "/large-handler").handler.items[1199] to be 1199
+end
+
+test "web_router pkg-fix-373 hardening: same-length tampering exceeds one cumulative verification budget and fails closed"
+    import web_router as R
+    // Build a released router whose exported route list has seven entries.
+    // Replacing only the first handler with an oversized nested value keeps the
+    // top-level route list length unchanged but exceeds the single cumulative
+    // verification budget derived from the authoritative snapshot, so the
+    // bounded walk fails closed with a budget-specific diagnostic.
+    set router to R.new_router()
+    set route_index to 0
+    while route_index < 7
+        set handler_list to []
+        set item_index to 0
+        while item_index < 2500
+            set handler_list to push(handler_list, item_index)
+            set item_index to item_index + 1
+        end
+        set router to R.add_route(router, "GET", "/cumulative-" + to_text(route_index), handler_list)
+        set route_index to route_index + 1
+    end
+    set released to R.release_router(router)
+    expect R.match_route(released, "GET", "/cumulative-0").handler[2499] to be 2499
+    expect R.match_route(released, "GET", "/cumulative-6").handler[0] to be 0
+
+    set oversized_handler to []
+    set item_index to 0
+    while item_index < 120000
+        set oversized_handler to push(oversized_handler, "tampered-oversized-" + to_text(item_index))
+        set item_index to item_index + 1
+    end
+    set tampered_route to released.routes[0]
+    set tampered_route.handler to oversized_handler
+    set tampered_routes to [tampered_route]
+    set route_index to 1
+    while route_index < 7
+        set tampered_routes to push(tampered_routes, released.routes[route_index])
+        set route_index to route_index + 1
+    end
+    expect length(tampered_routes) is length(released.routes) to be yes
+    set tampered to released
+    set tampered.routes to tampered_routes
+    set message to ""
+    try
+        R.match_route(tampered, "GET", "/cumulative-0")
+    catch error of Runtime failure
+        set message to failure.message
+    end
+    expect text.contains(message, "web_router:") to be yes
+    expect text.contains(message, "budget") to be yes
+    expect text.contains(message, "routes were modified") to be yes
+    expect R.match_route(released, "GET", "/cumulative-6").handler[2499] to be 2499
+end
+
+test "web_router pkg-fix-373 hardening: aggregate handler and name payload budget exact boundaries"
+    import web_router as R
+    // Two handler strings of 8 bytes each exactly fill a 16-byte aggregate
+    // budget; a third route is rejected before copying or mutating state.
+    set byte_router to R.new_router({max_total_payload_bytes: 16, max_total_payload_nodes: 100})
+    set byte_router to R.add_route(byte_router, "GET", "/a", "abcdefgh")
+    set byte_router to R.add_route(byte_router, "GET", "/b", "abcdefgh")
+    expect byte_router.total_payload_bytes to be 16
+    set byte_rejected to no
+    try
+        R.add_route(byte_router, "GET", "/c", "i")
+    catch error of Runtime failure
+        set byte_rejected to text.contains(failure.message, "web_router:") and text.contains(failure.message, "payload byte")
+    end
+    expect byte_rejected to be yes
+    expect R.route_count(byte_router) to be 2
+    expect R.match_route(byte_router, "GET", "/c").status to be 404
+
+    // Name payloads share the exact same byte budget as handlers.
+    set name_router to R.new_router({max_total_payload_bytes: 10, max_total_payload_nodes: 100})
+    set name_router to R.add_route(name_router, "GET", "/n", "12345", "67890")
+    expect name_router.total_payload_bytes to be 10
+    set name_rejected to no
+    try
+        R.add_route(name_router, "GET", "/n2", "", "x")
+    catch error of Runtime failure
+        set name_rejected to text.contains(failure.message, "web_router:") and text.contains(failure.message, "payload byte")
+    end
+    expect name_rejected to be yes
+    expect R.route_count(name_router) to be 1
+
+    // Node boundaries count the root node of each handler and name payload.
+    set node_router to R.new_router({max_total_payload_bytes: 1000, max_total_payload_nodes: 5})
+    set node_router to R.add_route(node_router, "GET", "/nodes", [1, 2])
+    expect node_router.total_payload_nodes to be 4
+    set node_rejected to no
+    try
+        R.add_route(node_router, "GET", "/more", [3])
+    catch error of Runtime failure
+        set node_rejected to text.contains(failure.message, "web_router:") and text.contains(failure.message, "payload node")
+    end
+    expect node_rejected to be yes
+    expect R.route_count(node_router) to be 1
+    expect R.match_route(node_router, "GET", "/nodes").handler to be [1, 2]
+
+    // clear_routes resets the aggregate counters and allows reuse.
+    set cleared to R.clear_routes(node_router)
+    expect cleared.total_payload_nodes to be 0
+    set cleared to R.add_route(cleared, "GET", "/fresh", [1, 2])
+    expect cleared.total_payload_nodes to be 4
+end
+
+test "web_router pkg-fix-373 hardening: patterns and paths reject repeated and trailing slashes symmetrically"
+    import web_router as R
+    set router to R.new_router()
+    for each bad in ["//", "///", "/a//b", "/a/", "a//b/", "/a//:id/"]
+        set pattern_message to ""
+        try
+            R.add_route(router, "GET", bad, "bad")
+        catch error of Runtime failure
+            set pattern_message to failure.message
+        end
+        expect text.contains(pattern_message, "web_router:") to be yes
+        expect text.contains(pattern_message, "slash") to be yes
+        set path_message to ""
+        try
+            R.match_route(router, "GET", bad)
+        catch error of Runtime failure
+            set path_message to failure.message
+        end
+        expect text.contains(path_message, "web_router:") to be yes
+        expect text.contains(path_message, "slash") to be yes
+    end
+    expect R.route_count(router) to be 0
+    set router to R.add_route(router, "GET", "/", "root")
+    set router to R.add_route(router, "GET", "/a/b", "ab")
+    expect R.match_route(router, "GET", "/").handler to be "root"
+    expect R.match_route(router, "GET", "/a/b").handler to be "ab"
+end
+
+test "web_router pkg-fix-373 hardening: capability components are fixed-width and verifiable"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/cap", "cap")
+    set parts to text.split(router.capability, "|")
+    expect length(parts) to be 5
+    expect length(parts[1]) to be 15
+    expect length(parts[2]) to be 15
+    expect length(parts[3]) to be 15
+    expect R.match_route(R.release_router(router), "GET", "/cap").handler to be "cap"
+end
+
+test "web_router pkg-fix-373 hardening: NFKC vertical presentation forms reject traversal"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/safe/:id", "safe")
+    // U+FE12, U+FE14, U+FE19 and U+FE30 NFKC-normalize to ASCII dot or
+    // semicolon path delimiters and must never pass traversal or capture checks.
+    set forms to [
+        [bytes.text([239, 184, 146]), "%EF%B8%92", "dot segments"],
+        [bytes.text([239, 184, 148]), "%EF%B8%94", "compatibility path separators"],
+        [bytes.text([239, 184, 153]), "%EF%B8%99", "compatibility path separators"],
+        [bytes.text([239, 184, 176]), "%EF%B8%B0", "dot segments"]
+    ]
+    for each form in forms
+        set raw to form[0]
+        set encoded to form[1]
+        set standalone_reason to form[2]
+        for each target in ["/safe/" + raw, "/safe/" + encoded]
+            set match_message to ""
+            try
+                R.match_route(router, "GET", target)
+            catch error of Runtime failure
+                set match_message to failure.message
+            end
+            expect text.contains(match_message, "web_router:") to be yes
+            expect text.contains(match_message, standalone_reason) to be yes
+            set split_message to ""
+            try
+                R.split_segments(target)
+            catch error of Runtime failure
+                set split_message to failure.message
+            end
+            expect text.contains(split_message, "web_router:") to be yes
+            expect text.contains(split_message, standalone_reason) to be yes
+            set pattern_message to ""
+            try
+                R.add_route(router, "GET", "/bad" + target, "bad")
+            catch error of Runtime failure
+                set pattern_message to failure.message
+            end
+            expect text.contains(pattern_message, "web_router:") to be yes
+            expect text.contains(pattern_message, standalone_reason) to be yes
+        end
+        for each embedded in ["a" + raw + "b", "a" + encoded + "b"]
+            set match_message to ""
+            try
+                R.match_route(router, "GET", "/safe/" + embedded)
+            catch error of Runtime failure
+                set match_message to failure.message
+            end
+            expect text.contains(match_message, "web_router:") to be yes
+            expect text.contains(match_message, "compatibility path separators") to be yes
+            set split_message to ""
+            try
+                R.split_segments("/safe/" + embedded)
+            catch error of Runtime failure
+                set split_message to failure.message
+            end
+            expect text.contains(split_message, "web_router:") to be yes
+            expect text.contains(split_message, "compatibility path separators") to be yes
+            set pattern_message to ""
+            try
+                R.add_route(router, "GET", "/bad/" + embedded, "bad")
+            catch error of Runtime failure
+                set pattern_message to failure.message
+            end
+            expect text.contains(pattern_message, "web_router:") to be yes
+            expect text.contains(pattern_message, "compatibility path separators") to be yes
+        end
+    end
+    expect R.route_count(router) to be 1
+    expect R.match_route(router, "GET", "/safe/ok").handler to be "safe"
+end
+
+test "web_router pkg-fix-373 hardening: long method names charge byte work budget"
+    import web_router as R
+    set long_name to "M"
+    while length(long_name) < 70000
+        set long_name to long_name + long_name
+    end
+    set long_name to text.slice(long_name, 0, 70000)
+    set router to R.new_router({
+        max_methods: 4,
+        max_method_length: 1048576,
+        max_total_metadata_bytes: 1048576
+    })
+    set router to R.add_route(router, ["GET", long_name], "/", "long")
+    set capped to R.match_route(router, "GET", "/")
+    expect capped.matched to be no
+    expect capped.status to be 413
+    expect capped.budget_exceeded to be yes
+    expect text.contains(capped.reason, "method work budget") to be yes
+
+    // Two individually under-budget long method lists must be cumulative and
+    // exceed the per-request method-work budget across matching candidates.
+    set medium_name to text.slice(long_name, 0, 40000)
+    set many to R.new_router({
+        max_routes: 8,
+        max_methods: 4,
+        max_method_length: 1048576,
+        max_total_metadata_bytes: 1048576
+    })
+    set many to R.add_route(many, ["GET", medium_name], "/", "one")
+    set many to R.add_route(many, ["GET", medium_name], "/", "two")
+    set cumulative to R.match_route(many, "GET", "/")
+    expect cumulative.matched to be no
+    expect cumulative.status to be 413
+    expect cumulative.budget_exceeded to be yes
+    expect text.contains(cumulative.reason, "method work budget") to be yes
+
+    set short to R.new_router()
+    set short to R.add_route(short, "GET", "/", "short")
+    expect R.match_route(short, "GET", "/").status to be 200
+end

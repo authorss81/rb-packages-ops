@@ -1,0 +1,211 @@
+// Slice 8 review hardening for ai_bleu_score (pkg-ai-188).
+//
+// Covers the remaining review findings:
+//   * ngram_counts enforces the 500,000 total-token budget and caps the
+//     returned record's distinct field count
+//   * option text (smoothing, weights, separator) is bounded before any
+//     trimming, folding, splitting, or lowercasing
+//   * separator containment checks are memoized per unique token and charged
+//     against a dedicated split-scan work budget before splitting
+//
+// Additive only: existing APIs, behavior, and .rb/.rbl parity stay intact.
+
+test "ai_bleu_score slice8 review: ngram_counts enforces total token budget"
+    import ai_bleu_score to B
+    set unit to "a "
+    set result to ""
+    set remaining to 500000
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set result to result + unit
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set unit to unit + unit
+        end
+    end
+    set result to result + "a"
+    expect length(result) to be 1000001
+    set over_tokens to text.split(result, " ")
+    expect length(over_tokens) to be 500001
+    set token_cap_hit to no
+    try
+        B.ngram_counts(over_tokens, 1)
+    catch error of Runtime problem
+        expect contains(to_text(problem.message), "ai_bleu_score:") to be yes
+        set token_cap_hit to yes
+    end
+    expect token_cap_hit to be yes
+    expect length(keys(B.ngram_counts(["a", "b"], 1))) to be 2
+    expect math.abs(B.bleu_score("a b c d", "a b c d") - 1) < 0.000000001 to be yes
+end
+
+test "ai_bleu_score slice8 review: overlapping multi-character separators cannot collide ngram keys"
+    import ai_bleu_score to B
+    set tokens to ["c", "abd", "cab", "d"]
+    set counts to B.ngram_counts(tokens, 2, {separator: "abab"})
+    expect length(keys(counts)) to be 3
+    set total to 0
+    for each count_key in keys(counts)
+        expect collections.field(counts, count_key) to be 1
+        set total to total + collections.field(counts, count_key)
+    end
+    expect total to be 3
+    set left to B.ngram_counts(["c", "abd"], 2, {separator: "abab"})
+    set right to B.ngram_counts(["cab", "d"], 2, {separator: "abab"})
+    expect length(keys(left)) to be 1
+    expect length(keys(right)) to be 1
+    expect keys(left)[0] is not keys(right)[0] to be yes
+    set custom to B.ngram_counts(["c", "abd"], 2, {separator: "::"})
+    set custom_right to B.ngram_counts(["cab", "d"], 2, {separator: "::"})
+    expect keys(custom)[0] is not keys(custom_right)[0] to be yes
+    set single to B.ngram_counts(["a", "bc", "d"], 2, {separator: ":"})
+    expect length(keys(single)) to be 2
+    expect collections.field(single, "__ai_bleu_ngram__1:a|2:bc|") to be 1
+    expect collections.field(single, "__ai_bleu_ngram__2:bc|1:d|") to be 1
+end
+
+test "ai_bleu_score slice8 review: reserved token names are safe in internal memo maps"
+    import ai_bleu_score to B
+    set tokens to ["keys", "__proto__", "constructor", "toString"]
+    set counts to B.ngram_counts(tokens, 2, {separator: " "})
+    expect length(keys(counts)) to be 3
+    set total to 0
+    for each count_key in keys(counts)
+        expect collections.field(counts, count_key) to be 1
+        set total to total + collections.field(counts, count_key)
+    end
+    expect total to be 3
+    set repeated to B.ngram_counts(["keys", "keys", "keys"], 2, {separator: "::"})
+    expect length(keys(repeated)) to be 1
+    expect collections.field(repeated, keys(repeated)[0]) to be 2
+    set repeated_proto to B.ngram_counts(["__proto__", "__proto__", "__proto__"], 2, {separator: "::"})
+    expect length(keys(repeated_proto)) to be 1
+    expect collections.field(repeated_proto, keys(repeated_proto)[0]) to be 2
+    set encoded_again to B.ngram_counts(["keys", "__proto__", "constructor", "toString"], 2, {separator: "::"})
+    expect length(keys(encoded_again)) to be 3
+    expect math.abs(B.bleu_score("keys __proto__ constructor toString", "keys __proto__ constructor toString") - 1) < 0.000000001 to be yes
+end
+
+test "ai_bleu_score slice8 review: ngram_counts supports more than 4096 output fields"
+    import ai_bleu_score to B
+    set tokens to []
+    set index to 0
+    while index < 4097
+        set tokens to push(tokens, "t" + to_text(index))
+        set index to index + 1
+    end
+    set wide to B.ngram_counts(tokens, 1)
+    expect length(keys(wide)) to be 4097
+    expect collections.field(wide, "t4096") to be 1
+    expect length(keys(B.ngram_counts(["a", "b", "c"], 1))) to be 3
+end
+
+test "ai_bleu_score slice8 review: distinct long tokens hit split-scan budget"
+    import ai_bleu_score to B
+    set unit_parts to []
+    set index to 0
+    while index < 900
+        append("unit_parts", "abcdefghij")
+        set index to index + 1
+    end
+    set unit to text.join(unit_parts, "")
+    expect length(unit) to be 9000
+    set tokens to []
+    set index to 0
+    while index < 100
+        append("tokens", unit + to_text(index))
+        set index to index + 1
+    end
+    set sep_chunk to "0123456789"
+    set sep_power to 1
+    while sep_power < 1000
+        set sep_chunk to sep_chunk + sep_chunk
+        set sep_power to sep_power * 2
+    end
+    expect length(sep_chunk) to be 10240
+    set sep_parts to []
+    set index to 0
+    while index < 60
+        append("sep_parts", sep_chunk)
+        set index to index + 1
+    end
+    set wide_separator to text.join(sep_parts, "")
+    expect length(wide_separator) to be 614400
+    set scan_hit to no
+    try
+        B.ngram_counts(tokens, 2, {separator: wide_separator})
+    catch error of Runtime problem
+        expect contains(to_text(problem.message), "ai_bleu_score:") to be yes
+        set scan_hit to yes
+    end
+    expect scan_hit to be yes
+end
+
+test "ai_bleu_score slice8 review: repeated separator scan is memoized"
+    import ai_bleu_score to B
+    set chunk_parts to []
+    set index to 0
+    while index < 100
+        append("chunk_parts", "abcdefghij")
+        set index to index + 1
+    end
+    set token to text.join(chunk_parts, "")
+    set tokens to []
+    set index to 0
+    while index < 200
+        append("tokens", token)
+        set index to index + 1
+    end
+    set repeated to B.ngram_counts(tokens, 2, {separator: "::"})
+    expect length(keys(repeated)) to be 1
+    expect collections.field(repeated, keys(repeated)[0]) to be 199
+    set mixed to B.ngram_counts(["x::y", "z", "x::y"], 2, {separator: "::"})
+    expect length(keys(mixed)) to be 2
+    set values to []
+    for each mixed_key in keys(mixed)
+        append("values", collections.field(mixed, mixed_key))
+    end
+    set total_mixed to 0
+    for each mixed_value in values
+        set total_mixed to total_mixed + mixed_value
+    end
+    expect total_mixed to be 2
+end
+
+test "ai_bleu_score slice8 review: option text prevalidated before folding or splitting"
+    import ai_bleu_score to B
+    set units to []
+    set index to 0
+    while index < 1000
+        append("units", "S moothing ")
+        set index to index + 1
+    end
+    set chunk to text.join(units, "")
+    set chunks to []
+    set index to 0
+    while index < 100
+        append("chunks", chunk)
+        set index to index + 1
+    end
+    set oversized to text.join(chunks, "")
+    expect length(oversized) > 1000000 to be yes
+    set smoothing_hit to no
+    try
+        B.bleu_score("a", "a", {smoothing: oversized})
+    catch error of Runtime problem
+        expect contains(to_text(problem.message), "ai_bleu_score:") to be yes
+        set smoothing_hit to yes
+    end
+    expect smoothing_hit to be yes
+    set weights_hit to no
+    try
+        B.bleu_score("a b", "a b", {max_n: 2, weights: oversized})
+    catch error of Runtime problem
+        expect contains(to_text(problem.message), "ai_bleu_score:") to be yes
+        set weights_hit to yes
+    end
+    expect weights_hit to be yes
+    expect math.abs(B.bleu_score("a b", "a b", {max_n: 2, weights: "1,0"}) - 1) < 0.000000001 to be yes
+    expect math.abs(B.bleu_score("a", "a", {max_n: 1, smoothing: " FLOOR "}) - 1) < 0.000000001 to be yes
+end

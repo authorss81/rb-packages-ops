@@ -1,0 +1,239 @@
+// Slice 34 review hardening: stopword list-token delimiter smuggling fails
+// closed above the 8-piece expansion bound, 18-codepoint NFKD compatibility
+// expansions are capped incrementally and charged against normalization and
+// stopword comparison budgets, snapshot loops capture mutable list lengths,
+// and rank_corpus validates options before any corpus snapshot work.
+test "slice34: stopword list-token smuggling fails closed above eight pieces"
+    import ai_bm25_rank to B
+    // Exactly eight pieces are expanded and filtered through the normal policy.
+    expect B.tokenize(["a b c d e f g h"], {stopwords: ["a"]}) to be ["b", "c", "d", "e", "f", "g", "h"]
+    expect B.tokenize(["1 a 3 4 5 6 7 8"], {stopwords: ["1"], keep_numbers: no}) to be ["a"]
+    // Nine pieces must fail closed instead of falling back to the unsplit token.
+    set caught to no
+    set message to ""
+    try
+        B.tokenize(["a b c d e f g h i"], {stopwords: ["a"]})
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "at most 8 delimiter-separated pieces") to be yes
+    // Text input remains tokenized before stopword filtering, so nine words
+    // still filter normally through the text splitter.
+    expect B.tokenize("a b c d e f g h i", {stopwords: ["a"]}) to be ["b", "c", "d", "e", "f", "g", "h", "i"]
+    // The same list-token fail-closed rule applies to term_freq and corpus docs.
+    set term_caught to no
+    try
+        B.term_freq(["a b c d e f g h i"], {stopwords: ["a"]})
+    catch problem
+        set term_caught to yes
+    end
+    expect term_caught to be yes
+    set corpus_caught to no
+    try
+        B.rank_corpus("b", [["a b c d e f g h i"]], {stopwords: ["a"]})
+    catch problem
+        set corpus_caught to yes
+    end
+    expect corpus_caught to be yes
+end
+test "slice34: 18-codepoint compatibility expansion is capped and budgeted"
+    import ai_bm25_rank to B
+    set fdfa to "\uFDFA"
+    set folded to "صلى الله عليه وسلم"
+    expect length(folded) to be 18
+    // Compatibility expansion introduces ASCII-space delimiters; tokenization
+    // must re-split them and apply min_length/keep_numbers/stopwords per piece
+    // for both text and pre-tokenized list input.
+    expect B.tokenize(fdfa, {lowercase: no}) to be ["صلى", "الله", "عليه", "وسلم"]
+    expect B.tokenize([fdfa], {lowercase: no}) to be ["صلى", "الله", "عليه", "وسلم"]
+    expect B.tokenize(fdfa) to be ["صلى", "الله", "عليه", "وسلم"]
+    expect B.tokenize([fdfa]) to be ["صلى", "الله", "عليه", "وسلم"]
+    expect B.tokenize(fdfa, {stopwords: ["الله"]}) to be ["صلى", "عليه", "وسلم"]
+    expect B.tokenize([fdfa], {stopwords: ["الله"]}) to be ["صلى", "عليه", "وسلم"]
+    expect B.tokenize("صلى الله عليه وسلم", {stopwords: ["الله"]}) to be ["صلى", "عليه", "وسلم"]
+    expect B.tokenize(fdfa, {min_length: 4}) to be ["الله", "عليه", "وسلم"]
+    expect B.tokenize([fdfa], {min_length: 4}) to be ["الله", "عليه", "وسلم"]
+    expect B.tokenize(fdfa, {min_length: 4, stopwords: ["الله"]}) to be ["عليه", "وسلم"]
+    expect B.tokenize([fdfa], {min_length: 4, stopwords: ["الله"]}) to be ["عليه", "وسلم"]
+    // Two concatenated FDFA letters expand to seven pieces (four words each,
+    // with the touching boundary joining وسلم and صلى); three expand to ten
+    // pieces and must fail closed rather than bypassing the piece bound.
+    expect length(B.tokenize(fdfa + fdfa)) to be 7
+    expect length(B.tokenize([fdfa + fdfa])) to be 7
+    set piece_caught to no
+    set piece_message to ""
+    try
+        B.tokenize([fdfa + fdfa + fdfa])
+    catch error of Runtime problem
+        set piece_caught to yes
+        set piece_message to to_text(problem.message)
+    end
+    expect piece_caught to be yes
+    expect contains(piece_message, "at most 8 delimiter-separated pieces") to be yes
+    // A maximum-size raw token would expand to 73,728 code points; the
+    // compatibility fold must reject it at the incremental 16,384 cap without
+    // allocating the full intermediate expansion.
+    set long_fdfa to fdfa
+    while length(long_fdfa) < 4096
+        set long_fdfa to long_fdfa + long_fdfa
+    end
+    set long_fdfa to text.slice(long_fdfa, 0, 4096)
+    expect length(long_fdfa) to be 4096
+    set cap_caught to no
+    set cap_message to ""
+    try
+        B.tokenize([long_fdfa], {lowercase: no})
+    catch error of Runtime problem
+        set cap_caught to yes
+        set cap_message to to_text(problem.message)
+    end
+    expect cap_caught to be yes
+    expect contains(cap_message, "normalized text must contain at most 16384 characters") to be yes
+    // Each 4096-char FDFA token charges the true 18-codepoint expansion bound:
+    // 4096 * (4 + 32 + 18*3) = 368,640 ops, so 21 tokens fit under 8,000,000
+    // while 22 tokens fail the normalization budget before folding begins.
+    set expanded_tokens to []
+    set index to 0
+    while index < 22
+        append("expanded_tokens", long_fdfa)
+        set index to index + 1
+    end
+    set work_caught to no
+    set work_message to ""
+    try
+        B.tokenize(expanded_tokens, {lowercase: no})
+    catch error of Runtime problem
+        set work_caught to yes
+        set work_message to to_text(problem.message)
+    end
+    expect work_caught to be yes
+    expect contains(work_message, "text normalization requires more than 8000000 character operations") to be yes
+end
+test "slice34: stopword comparison byte budget uses the 18-codepoint byte bound"
+    import ai_bm25_rank to B
+    set fdfa to "\uFDFA"
+    set allah_lig to "\uFDF2"
+    // FDF2 has no NFKD whitespace delimiter and expands 4x to Arabic letters.
+    // A 3,500-char stopword normalizes to 14,000 code points / 28,000 UTF-8
+    // bytes. Add 255 short stopwords so stop_cost is 9.
+    set long_stop_raw to allah_lig
+    while length(long_stop_raw) < 3500
+        set long_stop_raw to long_stop_raw + long_stop_raw
+    end
+    set long_stop_raw to text.slice(long_stop_raw, 0, 3500)
+    set stops to [long_stop_raw]
+    set index to 0
+    while index < 255
+        append("stops", "s" + to_text(index))
+        set index to index + 1
+    end
+    // Each 410-char raw token has a 410*72 = 29,520-byte normalized bound,
+    // yielding at least 13 * (1 + 29,000) > 383,000 byte comparisons per
+    // token. 167 tokens exceed 64,000,000 while normalization stays at 6.16M.
+    set raw_token to fdfa
+    while length(raw_token) < 410
+        set raw_token to raw_token + raw_token
+    end
+    set raw_token to text.slice(raw_token, 0, 410)
+    set tokens to []
+    set index to 0
+    while index < 167
+        append("tokens", raw_token)
+        set index to index + 1
+    end
+    set caught to no
+    set message to ""
+    try
+        B.term_freq(tokens, {stopwords: stops, lowercase: no})
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "stopword filtering requires more than 64000000 byte comparisons") to be yes
+end
+test "slice34: mutable input lists are isolated by per-call snapshots"
+    import ai_bm25_rank to B
+    set tokens to ["a", "b", "a"]
+    set stops to ["b"]
+    set first to B.term_freq(tokens, {stopwords: stops, lowercase: no})
+    expect keys(first) to be ["a"]
+    expect collections.field(first, "a") to be 2
+    // Mutating caller aliases after the call does not retroactively change the
+    // already produced result, and the next call snapshots the new contents.
+    append("tokens", "c")
+    append("tokens", "b")
+    append("stops", "a")
+    expect keys(first) to be ["a"]
+    expect collections.field(first, "a") to be 2
+    set second to B.term_freq(tokens, {stopwords: stops, lowercase: no})
+    expect keys(second) to be ["c"]
+    expect collections.field(second, "c") to be 1
+    // Stopword list mutations between calls are likewise observed per call.
+    set sw to ["x"]
+    expect B.tokenize(["x", "y"], {stopwords: sw, lowercase: no}) to be ["y"]
+    append("sw", "y")
+    expect B.tokenize(["x", "y"], {stopwords: sw, lowercase: no}) to be []
+    // Corpus nested lists are deep-copied for ranking results and snapshots.
+    set doc to ["cat"]
+    set corpus to [doc]
+    set ranked to B.rank_corpus("cat", corpus)
+    expect length(ranked) to be 1
+    append("doc", "dog")
+    append("corpus", ["cat"])
+    expect ranked[0].document to be ["cat"]
+    expect length(ranked) to be 1
+end
+test "slice34: rank_corpus validates options before corpus snapshot work"
+    import ai_bm25_rank to B
+    // Invalid k1 must fail before the malformed/non-list corpus error, matching
+    // score_doc's option validation precedence.
+    set caught to no
+    set message to ""
+    try
+        B.rank_corpus("cat", "not-a-list", {k1: -1})
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "k1 must not be negative") to be yes
+    expect contains(message, "corpus must be a list") to be no
+    // The same holds for an oversized corpus payload when another option is bad.
+    set big to "a"
+    while length(big) < 4097
+        set big to big + big
+    end
+    set big to text.slice(big, 0, 4097)
+    set option_caught to no
+    set option_message to ""
+    try
+        B.rank_corpus("cat", [[big]], {limit: 1.5})
+    catch error of Runtime problem
+        set option_caught to yes
+        set option_message to to_text(problem.message)
+    end
+    expect option_caught to be yes
+    expect contains(option_message, "limit must be a whole number") to be yes
+    expect contains(option_message, "4096") to be no
+end
+test "slice34: .rb and .rbl module sources stay byte-identical and harden FDFA"
+    import ai_bm25_rank to B
+    // Both extension variants are generated from the same canonical source;
+    // behavioral parity is pinned here through the canonical import while the
+    // repository copy step keeps src/ai_bm25_rank.rb identical to the .rbl.
+    set fdfa to "\uFDFA"
+    expect B.tokenize([fdfa], {stopwords: ["الله"], min_length: 4}) to be ["عليه", "وسلم"]
+    set counts to B.term_freq([fdfa, "الله"], {stopwords: ["الله"], lowercase: no})
+    expect keys(counts) to be ["صلى", "عليه", "وسلم"]
+    expect collections.field(counts, "صلى") to be 1
+    set caught to no
+    try
+        B.tokenize([fdfa + fdfa + fdfa])
+    catch problem
+        set caught to yes
+    end
+    expect caught to be yes
+end
