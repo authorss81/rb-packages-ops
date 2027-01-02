@@ -1,0 +1,179 @@
+test "slice39 fix330 exact key interning keeps hundreds of distinct keys and paths separate"
+    import data_toml_parse as T
+    set lines to []
+    set i to 0
+    while i < 320
+        append("lines", "key_" + to_text(i) + " = " + to_text(i))
+        set i to i + 1
+    end
+    // Include same-length and near-prefix keys that exercise the interned
+    // exact key identity and prefix namespace bookkeeping together.
+    append("lines", "key_319_x = 9001")
+    append("lines", "\"key.320\" = 9002")
+    append("lines", "\"é_key\" = 9003")
+    append("lines", "\"\" = 9004")
+    set doc to T.parse_toml(text.join(lines, "\n") + "\n")
+    expect length(T.toml_table_keys(doc)) to be 324
+    for each index in [0, 1, 2, 17, 255, 318, 319]
+        expect T.toml_get(doc, "key_" + to_text(index)) to be index
+    end
+    expect T.toml_get(doc, "key_319_x") to be 9001
+    expect T.toml_get(doc, ["key.320"]) to be 9002
+    expect T.toml_get(doc, "key.320") to be 9002
+    expect T.toml_get(doc, "é_key") to be 9003
+    expect T.toml_get(doc, "") to be 9004
+    // Distinct sibling table paths must never alias through interned IDs.
+    set tables to T.parse_toml("[a.b]\nx = 1\n[a.c]\nx = 2\n[a.b.d]\ny = 3\n[a.c.d]\ny = 4\n")
+    expect T.toml_get(tables, "a.b.x") to be 1
+    expect T.toml_get(tables, "a.c.x") to be 2
+    expect T.toml_get(tables, "a.b.d.y") to be 3
+    expect T.toml_get(tables, "a.c.d.y") to be 4
+    set keys_ab to T.toml_table_keys(tables, "a.b")
+    expect contains(keys_ab, "x") to be yes
+    expect contains(keys_ab, "d") to be yes
+    expect contains(keys_ab, "y") to be no
+    // Exact duplicate detection still rejects real duplicates after many
+    // distinct keys have been interned on both sides of the collision space.
+    set duplicate_rejected to no
+    try
+        T.parse_toml("key_1 = 1\nkey_2 = 2\nkey_1 = 3\n")
+    catch error of Runtime failure
+        set duplicate_rejected to yes
+    end
+    expect duplicate_rejected to be yes
+    set conflict_rejected to no
+    try
+        T.parse_toml("[a.b]\nx = 1\n[a]\nb = 2\n")
+    catch error of Runtime failure
+        set conflict_rejected to yes
+    end
+    expect conflict_rejected to be yes
+    expect T.toml_get(T.parse_toml("after = 77\n"), "after") to be 77
+end
+
+test "slice39 fix330 atomic host guard rejects simulated concurrent holder safely"
+    import data_toml_parse as T
+    set probe to T._dtp_guard_probe()
+    // The guard probe must never disclose the host lock path or any
+    // filesystem-path-shaped value; only booleans and counters are public.
+    expect contains(keys(probe), "lock_path") to be no
+    expect contains(keys(probe), "lock_file") to be no
+    for each probe_key in keys(probe)
+        set probe_value to collections.field(probe, probe_key)
+        if is_text(probe_value) then
+            expect contains(probe_value, "/") to be no
+        end
+    end
+    expect probe.lock_exists to be no
+    expect probe.owner to be 0
+    // Hostile guessable pre-creation attempts against legacy/shared lock
+    // paths must neither block public calls nor be touched by the module.
+    set precreated to []
+    for each guess in ["/tmp/data_toml_parse_guard.lock", "/tmp/data_toml_parse_guard_precreated.lock"]
+        set created to no
+        try
+            set created to files.create_exclusive(guess, "hostile precreation")
+        catch precreate_error
+            set created to no
+        end
+        if created is yes then
+            append("precreated", guess)
+        end
+        set live to T.parse_toml("ok = 1\n")
+        expect T.toml_get(live, "ok") to be 1
+        expect T.toml_stringify({ok: 2}) to be "ok = 2"
+    end
+    for each kept in precreated
+        expect files.exists(kept) to be yes
+        files.delete(kept)
+    end
+    // Releasing a second process is impossible without the private path;
+    // normal and failed calls always release their own lock file.
+    set doc to T.parse_toml("ok = 1\n")
+    expect T.toml_get(doc, "ok") to be 1
+    expect T._dtp_guard_probe().lock_exists to be no
+    set failed to no
+    try
+        T.parse_toml("bad = [1, 2\n")
+    catch error of Runtime failure
+        set failed to yes
+    end
+    expect failed to be yes
+    expect T._dtp_guard_probe().lock_exists to be no
+    expect T._dtp_guard_probe().owner to be 0
+    expect T._dtp_guard_probe().races to be 0
+    expect T.toml_get(T.parse_toml("after = 2\n"), "after") to be 2
+end
+
+test "slice39 fix330 spawned concurrent public calls serialize without state corruption"
+    import data_toml_parse as T
+    set workers to []
+    set worker_count to 4
+    set worker_index to 0
+    while worker_index < worker_count
+        set worker to to (wid)
+            set ok_count to 0
+            set busy_count to 0
+            set bad_count to 0
+            set round to 0
+            while round < 6
+                try
+                    set doc to T.parse_toml("id = " + to_text(wid) + "\nround = " + to_text(round) + "\n[child]\nvalue = " + to_text(round) + "\nlist = [1, 2, 3]\n")
+                    if T.toml_get(doc, "id") is wid and T.toml_get(doc, "child.value") is round and T.toml_get(doc, ["child", "list", 2]) is 3 then
+                        set rendered to T.toml_stringify(doc)
+                        if contains(rendered, "id = " + to_text(wid)) and contains(rendered, "[child]") then
+                            set ok_count to ok_count + 1
+                        else
+                            set bad_count to bad_count + 1
+                        end
+                    else
+                        set bad_count to bad_count + 1
+                    end
+                catch error of Runtime failure
+                    if contains(failure.message, "concurrent or reentrant") then
+                        set busy_count to busy_count + 1
+                    else
+                        set bad_count to bad_count + 1
+                    end
+                end
+                try
+                    set table to {owner: wid, round: round}
+                    set table_keys to T.toml_table_keys(table)
+                    if T.toml_get(table, "owner") is wid and contains(table_keys, "round") then
+                        set ok_count to ok_count + 1
+                    else
+                        set bad_count to bad_count + 1
+                    end
+                catch error of Runtime failure
+                    if contains(failure.message, "concurrent or reentrant") then
+                        set busy_count to busy_count + 1
+                    else
+                        set bad_count to bad_count + 1
+                    end
+                end
+                set round to round + 1
+            end
+            give back {ok: ok_count, busy: busy_count, bad: bad_count}
+        end
+        append("workers", spawn worker(worker_index))
+        set worker_index to worker_index + 1
+    end
+    set total_ok to 0
+    set total_bad to 0
+    for each task in workers
+        set result to await task
+        expect result.ok is greater than 0 to be yes
+        expect result.bad to be 0
+        set total_ok to total_ok + result.ok
+        set total_bad to total_bad + result.bad
+    end
+    expect total_ok is greater than 0 to be yes
+    expect total_bad to be 0
+    set probe to T._dtp_guard_probe()
+    expect probe.owner to be 0
+    expect probe.lock_exists to be no
+    expect probe.races to be 0
+    expect probe.busy to be no
+    expect probe.init_busy to be no
+    expect T.toml_get(T.parse_toml("final = 42\n"), "final") to be 42
+end
