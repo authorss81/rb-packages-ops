@@ -1,0 +1,278 @@
+// Regression coverage for review findings on registry/cursor cleanup,
+// atomic detach/registration rollback, cursor type/kind confusion, and
+// bounded token handling.
+
+test "read_all_vints revokes its cursor on every malformed-input failure"
+    import media_ebml_varint to E
+    set step to 0
+    while step < 160
+        set caught to no
+        set message to ""
+        try
+            E.read_all_vints([0], {scope: "rav-failure"})
+        catch error of Runtime failure
+            set caught to yes
+            set message to to_text(failure.message)
+        end
+        expect caught to be yes
+        expect contains(message, "media_ebml_varint:") to be yes
+        expect contains(message, "zero-length marker") to be yes
+        set step to step + 1
+    end
+    // Repeated malformed calls must not exhaust the 128-cursor scope limit.
+    set cursor to E.vint_cursor([128, 129], {scope: "rav-failure"})
+    set first to E.cursor_next(cursor)
+    expect first.record.value to be 0
+    expect E.release_cursor(cursor).released to be yes
+    // Valid single-pass decode still frees its temporary cursor.
+    set step to 0
+    while step < 140
+        expect length(E.read_all_vints([128, 129], {scope: "rav-valid"})) to be 2
+        set step to step + 1
+    end
+    set recovery to E.vint_cursor([128], {scope: "rav-valid"})
+    expect E.release_cursor(recovery).released to be yes
+end
+
+test "failed detach and failed registration preserve all live handles"
+    import media_ebml_varint to E
+    set original to E.buffer_view([128, 129], {scope: "detach-atomic"})
+    set keeper to E.buffer_view([191, 192], {scope: "detach-atomic"})
+    set keep_original_token to original.token
+    set keep_keeper_token to keeper.token
+    // A failed detach attempt must leave the old handle and unrelated
+    // same-scope handles completely intact. Cursor handles are rejected
+    // before any registry mutation.
+    set cursor to E.vint_cursor([128], {scope: "detach-atomic"})
+    set caught to no
+    set message to ""
+    try
+        E.detach_view(cursor)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "cursor") to be yes
+    expect original.token is keep_original_token to be yes
+    expect keeper.token is keep_keeper_token to be yes
+    expect E.verify_view(original).ok to be yes
+    expect E.verify_view(keeper).ok to be yes
+    expect E.read_vint(original, 0) to be 0
+    expect E.read_vint(keeper, 0) to be 63
+    // A registration rejected during validation must not evict any live
+    // handle in the target scope.
+    set scope_views to []
+    set step to 0
+    while step < 62
+        append("scope_views", E.buffer_view([128], {scope: "evict-atomic"}))
+        set step to step + 1
+    end
+    set anchor to E.buffer_view([129], {scope: "evict-atomic"})
+    expect length(scope_views) to be 62
+    set caught to no
+    try
+        E.buffer_view([130], {scope: nothing})
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    expect E.verify_view(scope_views[0]).ok to be yes
+    expect E.verify_view(anchor).ok to be yes
+    expect E.release_cursor(cursor).released to be yes
+    // A subsequent detach succeeds and revokes only the old token.
+    set detached to E.detach_view(original)
+    expect detached.detached to be yes
+    expect detached.token is not original.token to be yes
+    expect E.verify_view(original).ok to be no
+    expect E.read_vint(detached, 0) to be 0
+    for each item in scope_views
+        expect E.release_view(item).released to be yes
+    end
+    expect E.release_view(anchor).released to be yes
+    expect E.release_view(keeper).released to be yes
+    expect E.release_view(detached).released to be yes
+end
+
+test "live cursor handles validate through is_unknown_size"
+    import media_ebml_varint to E
+    set unknown_cursor to E.vint_cursor([255], {scope: "cursor-unknown-size"})
+    expect E.is_unknown_size(unknown_cursor) to be yes
+    set known_cursor to E.vint_cursor([128], {scope: "cursor-unknown-size"})
+    expect E.is_unknown_size(known_cursor) to be no
+    set stepped_cursor to E.vint_cursor([128, 255], {scope: "cursor-unknown-size"})
+    set first_step to E.cursor_next(stepped_cursor)
+    expect E.is_unknown_size(first_step.cursor) to be yes
+    // Cursor schema contradictions still fail closed.
+    set bad_done to {
+        kind: "media_ebml_varint.buffer_view",
+        view: yes,
+        validated: yes,
+        immutable: yes,
+        cursor: yes,
+        cursor_kind: "size",
+        scope: "cursor-unknown-size",
+        session: "cursor-unknown-size",
+        length: 1,
+        size: 1,
+        offset: 0,
+        start: 0,
+        lenient: yes,
+        allow_unknown: no,
+        max_id_length: 4,
+        done: yes,
+        binding: unknown_cursor.binding,
+        token: unknown_cursor.token,
+        view_token: unknown_cursor.token,
+        handle: unknown_cursor.token
+    }
+    set caught to no
+    try
+        E.is_unknown_size(bad_done)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    expect E.release_cursor(unknown_cursor).released to be yes
+    expect E.release_cursor(known_cursor).released to be yes
+    expect E.release_cursor(stepped_cursor).released to be yes
+end
+
+test "cursor tokens and plain view tokens cannot be type-confused"
+    import media_ebml_varint to E
+    set view to E.buffer_view([128, 129], {scope: "type-confusion"})
+    set cursor to E.vint_cursor([128, 129], {scope: "type-confusion"})
+    // Plain view token forged into a cursor-shaped record.
+    set forged_cursor to {
+        kind: "media_ebml_varint.buffer_view",
+        view: yes,
+        validated: yes,
+        immutable: yes,
+        cursor: yes,
+        cursor_kind: "size",
+        scope: "type-confusion",
+        session: "type-confusion",
+        length: 2,
+        size: 2,
+        offset: 0,
+        start: 0,
+        lenient: yes,
+        allow_unknown: no,
+        max_id_length: 4,
+        done: no,
+        binding: view.binding,
+        token: view.token,
+        view_token: view.token,
+        handle: view.token
+    }
+    set caught to no
+    set message to ""
+    try
+        E.cursor_next(forged_cursor)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "not a cursor handle") to be yes
+    // Real cursor token with swapped cursor_kind.
+    set swapped_kind to {
+        kind: "media_ebml_varint.buffer_view",
+        view: yes,
+        validated: yes,
+        immutable: yes,
+        cursor: yes,
+        cursor_kind: "element_id",
+        scope: "type-confusion",
+        session: "type-confusion",
+        length: 2,
+        size: 2,
+        offset: 0,
+        start: 0,
+        lenient: yes,
+        allow_unknown: no,
+        max_id_length: 4,
+        done: no,
+        binding: cursor.binding,
+        token: cursor.token,
+        view_token: cursor.token,
+        handle: cursor.token
+    }
+    set caught to no
+    set message to ""
+    try
+        E.cursor_next(swapped_kind)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "cursor kind contradicts") to be yes
+    // Cursor tokens cannot be released through the view release API.
+    set caught to no
+    set message to ""
+    try
+        E.release_view(cursor)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "cursor handle") to be yes
+    expect E.cursor_next(cursor).record.value to be 0
+    // Plain view tokens cannot be released through release_cursor.
+    set caught to no
+    set message to ""
+    try
+        E.release_cursor(view)
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "not a cursor handle") to be yes
+    expect E.read_vint(view, 0) to be 0
+    expect E.release_cursor(cursor).released to be yes
+    expect E.release_view(view).released to be yes
+end
+
+test "oversized caller tokens are rejected before hashing and registry scan"
+    import media_ebml_varint to E
+    set view to E.buffer_view([128, 129], {scope: "token-bounds"})
+    set huge_token to ""
+    set step to 0
+    while step < 40
+        set huge_token to huge_token + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        set step to step + 1
+    end
+    expect length(huge_token) > 256 to be yes
+    set caught to no
+    set message to ""
+    try
+        E.release_view({
+            kind: "media_ebml_varint.buffer_view",
+            scope: "token-bounds",
+            token: huge_token
+        })
+    catch error of Runtime failure
+        set caught to yes
+        set message to to_text(failure.message)
+    end
+    expect caught to be yes
+    expect contains(message, "maximum token length") to be yes
+    set caught to no
+    try
+        E.read_vint({
+            kind: "media_ebml_varint.buffer_view",
+            scope: "token-bounds",
+            token: huge_token,
+            length: 2,
+            data: [128, 129]
+        }, 0)
+    catch error of Runtime failure
+        set caught to yes
+    end
+    expect caught to be yes
+    expect E.read_vint(view, 0) to be 0
+    expect E.release_view(view).released to be yes
+end

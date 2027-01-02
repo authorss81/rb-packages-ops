@@ -1,0 +1,1479 @@
+module sys_macaddr
+    constant _sm_hex to "0123456789abcdef"
+    constant _sm_colon to ":"
+    constant _sm_hyphen to "-"
+    constant _sm_dot to "."
+    // Longest valid notation is an eight-octet colon-separated address
+    // (8 * 2 hex digits + 7 separators = 23 characters), so any longer text
+    // can be rejected in O(1) before scanning or splitting the input.
+    constant _SM_MAX_TEXT_LENGTH to 23
+    // Error details embed at most this many input characters and bytes, so an
+    // oversized value is truncated before it is converted to bytes.
+    constant _SM_MAX_ESCAPE_CHARS to 80
+    constant _SM_MAX_ESCAPE_BYTES to 80
+    constant _SM_MAX_DECIMAL_TEXT to 48
+    constant _SM_MAX_DECIMAL_DIGITS to 38
+    // Bound raw decimal text before the grammar scan so hostile callers cannot
+    // force unbounded character-by-character work through the helper.
+    constant _SM_MAX_DECIMAL_RAW_TEXT to 512
+    constant _sm_zero_decimal to decimal.from_text("0")
+    constant _sm_255_decimal to decimal.from_text("255")
+    // Only these bytes are emitted verbatim by _sm_escape. Everything else,
+    // including space and every shell/logfmt/JSON/CSV delimiter, becomes \xNN.
+    constant _sm_escape_safe_ascii to "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-+/"
+    // Bounded, package-owned-style label alphabet. Direct helper callers may
+    // pass arbitrary labels; anything outside this safe alphabet or longer than
+    // the cap is replaced before it can be concatenated into an error detail.
+    constant _sm_label_safe_ascii to "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz _-"
+    constant _SM_MAX_LABEL_LENGTH to 32
+    // Structured results may only report codes this package actually raises.
+    constant _sm_known_codes to "invalid_type empty_input invalid_length invalid_group mixed_separator invalid_hex invalid_byte out_of_range internal_error"
+
+    to _sm_known_code(code)
+        if not is_text(code) then
+            give back no
+        end
+        for each sm_kc_candidate in text.split(_sm_known_codes, " ")
+            if code is sm_kc_candidate then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to _sm_escape(value)
+        if not is_text(value) then
+            give back "non_text"
+        end
+        // Bound the input before allocating its byte form. Direct helper calls
+        // can pass arbitrarily long text, so slicing first keeps the allocation
+        // proportional to the escape limit rather than to the input. Every
+        // slice/encode step is guarded so astral, combining, surrogate, or
+        // malformed text never causes error conversion itself to throw.
+        set sm_e_text to value
+        set sm_e_slice_ok to yes
+        try
+            if length(sm_e_text) > _SM_MAX_ESCAPE_CHARS then
+                set sm_e_text to text.slice(sm_e_text, 0, _SM_MAX_ESCAPE_CHARS)
+            end
+        catch sm_e_slice_problem
+            set sm_e_slice_ok to no
+        end
+        if sm_e_slice_ok is no then
+            give back "unencodable"
+        end
+        set sm_e_bytes to nothing
+        try
+            set sm_e_bytes to bytes.from_text(sm_e_text)
+        catch sm_e_text_problem
+            set sm_e_bytes to nothing
+        end
+        if sm_e_bytes is nothing then
+            // A host that slices inside a surrogate pair can leave a scalar
+            // fragment at the truncation boundary. Shorten by whole characters
+            // (bounded by the escape limit) rather than throwing or emitting
+            // a split scalar.
+            set sm_e_retry to length(sm_e_text) - 1
+            while sm_e_retry > 0 and sm_e_bytes is nothing
+                try
+                    set sm_e_bytes to bytes.from_text(text.slice(sm_e_text, 0, sm_e_retry))
+                catch sm_e_retry_problem
+                    set sm_e_bytes to nothing
+                end
+                set sm_e_retry to sm_e_retry - 1
+            end
+        end
+        if sm_e_bytes is nothing then
+            give back "unencodable"
+        end
+        set sm_e_limit to length(sm_e_bytes)
+        if sm_e_limit > _SM_MAX_ESCAPE_BYTES then
+            set sm_e_limit to _SM_MAX_ESCAPE_BYTES
+        end
+        set sm_e_out to []
+        set sm_e_index to 0
+        while sm_e_index < sm_e_limit
+            set sm_e_byte to sm_e_bytes[sm_e_index]
+            // Escape control bytes plus JSON, line-log, CSV, logfmt, and
+            // shell delimiter bytes (including space and every shell
+            // metacharacter) so error details stay safe even when a consumer
+            // echoes them into delimited records.
+            set sm_e_safe to no
+            if sm_e_byte >= 32 and sm_e_byte <= 126 then
+                if text.contains(_sm_escape_safe_ascii, bytes.text([sm_e_byte])) then
+                    set sm_e_safe to yes
+                end
+            end
+            if sm_e_safe is yes then
+                set sm_e_out to push(sm_e_out, sm_e_byte)
+            else
+                set sm_e_high to math.floor(sm_e_byte / 16)
+                set sm_e_low to sm_e_byte % 16
+                set sm_e_out to push(sm_e_out, 92)
+                set sm_e_out to push(sm_e_out, 120)
+                if sm_e_high < 10 then
+                    set sm_e_out to push(sm_e_out, 48 + sm_e_high)
+                else
+                    set sm_e_out to push(sm_e_out, 87 + sm_e_high)
+                end
+                if sm_e_low < 10 then
+                    set sm_e_out to push(sm_e_out, 48 + sm_e_low)
+                else
+                    set sm_e_out to push(sm_e_out, 87 + sm_e_low)
+                end
+            end
+            set sm_e_index to sm_e_index + 1
+        end
+        set sm_e_result to nothing
+        try
+            set sm_e_result to bytes.text(sm_e_out)
+        catch sm_e_result_problem
+            give back "unencodable"
+        end
+        give back sm_e_result
+    end
+
+    to _sm_token_safe_code(code)
+        // Failure codes may only be package-owned known codes. Unknown,
+        // malformed, or attacker-supplied codes normalize to internal_error.
+        if _sm_known_code(code) then
+            give back code
+        end
+        give back "internal_error"
+    end
+
+    to _sm_sanitize_line_text(value)
+        // Direct failure details use the same strict allowlist as structured
+        // records: only ASCII letters, digits, and ._-+/ stay literal. Every
+        // delimiter, quote, colon, equals sign, backslash, angle bracket,
+        // whitespace, control, and non-ASCII byte becomes \xNN.
+        give back _sm_escape(value)
+    end
+
+    to _sm_fail_closed(message)
+        // Independent fail-closed primitive chain. Each operation is a
+        // separate host-guaranteed failure mode (Type failure on slicing a
+        // non-text value, numeric failure on flooring nothing, and conversion
+        // failure on a non-numeric string). If a future host makes `to_number`
+        // return NaN instead of raising, the earlier independent primitives
+        // still abort before any value can be returned. The final give-back is
+        // reachable only in a host where all primitives fail to raise; it is a
+        // text guard marker, never a number, so callers cannot mistake a
+        // coercion result for a parsed address.
+        set sm_fc_slice to text.slice(nothing, 0, 1)
+        set sm_fc_floor to math.floor(nothing)
+        set sm_fc_number to to_number("x" + message)
+        set sm_fc_discard to length(sm_fc_slice) + length(sm_fc_floor) + sm_fc_number
+        if is_number(sm_fc_discard) then
+            set sm_fc_discard to sm_fc_discard - sm_fc_discard
+        end
+        give back "sys_macaddr: internal_error: fail-closed guard"
+    end
+
+    to _sm_raise(message)
+        // Single abort path for every rejection. `to_number` on non-numeric
+        // text is a language-guaranteed Runtime failure (not a removable
+        // assertion), and embedding the structured message preserves it as a
+        // substring of the host failure text. The leading "x" makes the
+        // conversion fail even if a caller supplies numeric-looking text.
+        // If the conversion unexpectedly returns instead of raising, the
+        // independent primitive chain in _sm_fail_closed still aborts.
+        set sm_raise_text to "sys_macaddr: internal_error: fail-closed guard"
+        if is_text(message) then
+            set sm_raise_text to message
+        end
+        set sm_raise_converted to to_number("x" + sm_raise_text)
+        give back _sm_fail_closed(sm_raise_text)
+    end
+
+    to _sm_fail(code, detail)
+        set sm_fail_code to _sm_token_safe_code(code)
+        set sm_fail_detail to _sm_sanitize_line_text(detail)
+        set sm_fail_detail to _sm_truncate_escaped_tokens(sm_fail_detail, _SM_MAX_ESCAPE_CHARS)
+        if sm_fail_detail is "" then
+            set sm_fail_detail to "empty"
+        end
+        set sm_fail_message to "sys_macaddr: " + sm_fail_code + ": " + sm_fail_detail
+        give back _sm_raise(sm_fail_message)
+    end
+
+    to _sm_fail_record(result)
+        // Raise the single unified error string produced by _sm_error_record
+        // without re-escaping its already-escaped detail field.
+        set sm_fr_error to result.error
+        if not is_text(sm_fr_error) or sm_fr_error is "" then
+            set sm_fr_code to _sm_token_safe_code(result.code)
+            set sm_fr_detail to result.detail
+            if not is_text(sm_fr_detail) or sm_fr_detail is "" then
+                set sm_fr_detail to "empty"
+            end
+            set sm_fr_error to "sys_macaddr: " + sm_fr_code + ": " + sm_fr_detail
+        end
+        give back _sm_raise(sm_fr_error)
+    end
+
+    to _sm_truncate_escaped_tokens(value, max_chars)
+        // Truncate escaped text only between whole tokens so a bounded
+        // detail can never end in a dangling backslash or partial \xNN.
+        if not is_text(value) then
+            give back "unencodable"
+        end
+        set sm_tt_total to length(value)
+        set sm_tt_out to ""
+        set sm_tt_index to 0
+        while sm_tt_index < sm_tt_total
+            set sm_tt_char to text.slice(value, sm_tt_index, 1)
+            set sm_tt_step to 1
+            if sm_tt_char is "\\" then
+                set sm_tt_step to 4
+                if sm_tt_index + sm_tt_step > sm_tt_total then
+                    give back sm_tt_out
+                end
+                if text.slice(value, sm_tt_index + 1, 1) is not "x" then
+                    give back sm_tt_out
+                end
+            end
+            if length(sm_tt_out) + sm_tt_step > max_chars then
+                give back sm_tt_out
+            end
+            set sm_tt_out to sm_tt_out + text.slice(value, sm_tt_index, sm_tt_step)
+            set sm_tt_index to sm_tt_index + sm_tt_step
+        end
+        give back sm_tt_out
+    end
+
+    to _sm_error_record(code, detail)
+        // Single constructor and single shape for every structured failure:
+        // {ok, value, code, detail, error}. Codes are allowlisted and detail is
+        // escaped exactly once, then truncated only at whole escape-token
+        // boundaries. Throwing APIs raise this same record's error field.
+        set sm_er_code to _sm_token_safe_code(code)
+        set sm_er_detail to _sm_escape(detail)
+        set sm_er_detail to _sm_truncate_escaped_tokens(sm_er_detail, _SM_MAX_ESCAPE_CHARS)
+        if sm_er_detail is "" then
+            set sm_er_detail to "empty"
+        end
+        give back {ok: no, value: nothing, code: sm_er_code, detail: sm_er_detail, error: "sys_macaddr: " + sm_er_code + ": " + sm_er_detail}
+    end
+
+    to _sm_result_error(message)
+        // Exception text is untrusted. It is sanitized into the detail field
+        // but can never select a structured error code; only package-owned
+        // validation paths may produce codes other than internal_error. Only
+        // already-text payloads are accepted directly; non-text values use a
+        // fixed fallback marker so hostile containers, byte strings, or hostile
+        // scale decimals are never materialized by an unbounded to_text call.
+        set sm_re_text to "error_message_unavailable"
+        if is_text(message) then
+            set sm_re_text to message
+        end
+        // Use the same bounded five-field structured record as all other
+        // non-throwing failures (single five-field shape, 80-char detail cap).
+        give back _sm_error_record("internal_error", sm_re_text)
+    end
+
+    to _sm_problem_result(problem)
+        // Extract and normalize an exception payload without trusting its
+        // type, field access, or conversion. Static fallback keeps the
+        // never-throw contract even for hostile payloads.
+        set sm_prm_message to "error_message_unavailable"
+        try
+            set sm_prm_message to problem.message
+        catch sm_prm_access_problem
+            set sm_prm_message to "error_message_unavailable"
+        end
+        set sm_prm_result to nothing
+        try
+            set sm_prm_result to _sm_result_error(sm_prm_message)
+        catch sm_prm_record_problem
+            set sm_prm_result to nothing
+        end
+        if sm_prm_result is nothing then
+            set sm_prm_result to _sm_error_record("internal_error", "error_handling_failed")
+        end
+        // _sm_result_error already returns the unified escaped record, so copy
+        // its fields into one fresh five-field record without re-escaping.
+        set sm_prm_code to _sm_token_safe_code(sm_prm_result.code)
+        set sm_prm_detail to sm_prm_result.detail
+        if not is_text(sm_prm_detail) or sm_prm_detail is "" then
+            set sm_prm_detail to "error_message_unavailable"
+        end
+        give back {ok: no, value: nothing, code: sm_prm_code, detail: sm_prm_detail, error: "sys_macaddr: " + sm_prm_code + ": " + sm_prm_detail}
+    end
+
+    to _sm_guard_result(action)
+        // Untyped catch covers the complete Redblue failure taxonomy, including
+        // future host-introduced kinds (Error, Runtime, Io, Limit, Assert,
+        // Type, Panic, ...), so the never-throw contract is host-independent.
+        set sm_gr_result to nothing
+        try
+            set sm_gr_result to action()
+        catch error
+            set sm_gr_result to _sm_problem_result(error)
+        end
+        if sm_gr_result is nothing then
+            set sm_gr_result to _sm_error_record("internal_error", "error_handling_failed")
+        end
+        give back sm_gr_result
+    end
+
+    to _sm_nibble_result(character)
+        // Non-throwing structured form so callers nested inside a guard do not
+        // downgrade a precise invalid_hex failure into internal_error.
+        give back _sm_guard_result(to ()
+            if not is_text(character) then
+                give back _sm_error_record("invalid_type", "hexadecimal digit must be text")
+            end
+            if length(character) is not 1 then
+                give back _sm_error_record("invalid_hex", "expected exactly one hexadecimal digit")
+            end
+            if not text.contains("0123456789abcdefABCDEF", character) then
+                give back _sm_error_record("invalid_hex", "character \"" + character + "\" is not a hexadecimal digit")
+            end
+            set sm_n_index to text.index_of(_sm_hex, text.lowercase(character))
+            if sm_n_index is nothing then
+                give back _sm_error_record("invalid_hex", "character \"" + character + "\" is not a hexadecimal digit")
+            end
+            if not is_number(sm_n_index) then
+                give back _sm_error_record("internal_error", "hexadecimal digit lookup produced an invalid value")
+            end
+            if sm_n_index < 0 or sm_n_index > 15 then
+                give back _sm_error_record("internal_error", "hexadecimal digit lookup produced an invalid value")
+            end
+            give back {ok: yes, value: sm_n_index, code: nothing, detail: nothing, error: nothing}
+        end)
+    end
+
+    to _sm_nibble(character)
+        set sm_n_result to _sm_nibble_result(character)
+        if not sm_n_result.ok then
+            give back _sm_fail_record(sm_n_result)
+        end
+        give back sm_n_result.value
+    end
+
+    to _sm_pair_value(pair)
+        set sm_pv_result to _sm_guard_result(to ()
+            if not is_text(pair) then
+                give back _sm_error_record("invalid_type", "octet must be text")
+            end
+            if length(pair) is not 2 then
+                give back _sm_error_record("invalid_group", "octet \"" + pair + "\" must contain exactly two hexadecimal digits")
+            end
+            set sm_pv_high_result to _sm_nibble_result(text.slice(pair, 0, 1))
+            if not sm_pv_high_result.ok then
+                give back sm_pv_high_result
+            end
+            set sm_pv_low_result to _sm_nibble_result(text.slice(pair, 1, 1))
+            if not sm_pv_low_result.ok then
+                give back sm_pv_low_result
+            end
+            give back {ok: yes, value: sm_pv_high_result.value * 16 + sm_pv_low_result.value, code: nothing, detail: nothing, error: nothing}
+        end)
+        if not sm_pv_result.ok then
+            give back _sm_fail_record(sm_pv_result)
+        end
+        give back sm_pv_result.value
+    end
+
+    to _sm_bounded_label(label)
+        // Bound and whitelist a label before any string concatenation so a
+        // huge or hostile direct-call label cannot force a large allocation.
+        if not is_text(label) then
+            give back "value"
+        end
+        if length(label) < 1 or length(label) > _SM_MAX_LABEL_LENGTH then
+            give back "value"
+        end
+        set sm_bl_index to 0
+        while sm_bl_index < length(label)
+            set sm_bl_char to text.slice(label, sm_bl_index, 1)
+            if text.index_of(_sm_label_safe_ascii, sm_bl_char) is nothing then
+                give back "value"
+            end
+            set sm_bl_index to sm_bl_index + 1
+        end
+        give back label
+    end
+
+    to _sm_length_detail(label, actual)
+        // Only called after the length guard proves actual exceeds the cap.
+        // Keep the full actual length token inside the 80-character escaped
+        // detail cap: compact wording is used when the legacy phrasing plus a
+        // long count would otherwise be truncated before the count.
+        set sm_ld_label to _sm_bounded_label(label)
+        set sm_ld_actual_text to to_text(actual)
+        if length(sm_ld_actual_text) > 3 or length(sm_ld_label) > 11 then
+            give back sm_ld_label + " max " + to_text(_SM_MAX_TEXT_LENGTH) + " chars, got " + sm_ld_actual_text
+        end
+        give back sm_ld_label + " must be at most " + to_text(_SM_MAX_TEXT_LENGTH) + " characters, got " + sm_ld_actual_text
+    end
+
+    to _sm_separator_result(value)
+        set sm_sr_colon to text.contains(value, _sm_colon)
+        set sm_sr_hyphen to text.contains(value, _sm_hyphen)
+        set sm_sr_dot to text.contains(value, _sm_dot)
+        set sm_sr_count to 0
+        set sm_sr_found to ""
+        if sm_sr_colon then
+            set sm_sr_count to sm_sr_count + 1
+            set sm_sr_found to _sm_colon
+        end
+        if sm_sr_hyphen then
+            set sm_sr_count to sm_sr_count + 1
+            set sm_sr_found to _sm_hyphen
+        end
+        if sm_sr_dot then
+            set sm_sr_count to sm_sr_count + 1
+            set sm_sr_found to _sm_dot
+        end
+        if sm_sr_count > 1 then
+            give back _sm_error_record("mixed_separator", "use exactly one of colon, hyphen, or dot separators")
+        end
+        give back {ok: yes, value: sm_sr_found}
+    end
+
+    to _sm_text_validate_core(value, label)
+        // Every validation core is internally guarded so direct callers (and
+        // future refactors) can never escape with a raw host exception.
+        give back _sm_guard_result(to ()
+            set sm_tv_label to _sm_bounded_label(label)
+            if not is_text(value) then
+                give back _sm_error_record("invalid_type", sm_tv_label + " must be text")
+            end
+            if length(value) is 0 then
+                give back _sm_error_record("empty_input", sm_tv_label + " must not be empty")
+            end
+            if length(value) > _SM_MAX_TEXT_LENGTH then
+                give back _sm_error_record("invalid_length", _sm_length_detail(sm_tv_label, length(value)))
+            end
+            set sm_tv_sep_result to _sm_separator_result(value)
+            if not sm_tv_sep_result.ok then
+                give back sm_tv_sep_result
+            end
+            set sm_tv_separator to sm_tv_sep_result.value
+            set sm_tv_parts to []
+            if sm_tv_separator is "" then
+                if length(value) is not 12 and length(value) is not 16 then
+                    give back _sm_error_record("invalid_length", "expected 12 or 16 hexadecimal digits, got " + to_text(length(value)))
+                end
+                set sm_tv_index to 0
+                while sm_tv_index < length(value)
+                    set sm_tv_char to text.slice(value, sm_tv_index, 1)
+                    if text.index_of("0123456789abcdefABCDEF", sm_tv_char) is nothing then
+                        give back _sm_error_record("invalid_hex", "character \"" + sm_tv_char + "\" is not a hexadecimal digit")
+                    end
+                    set sm_tv_index to sm_tv_index + 1
+                end
+                set sm_tv_index to 0
+                while sm_tv_index < length(value)
+                    set sm_tv_parts to push(sm_tv_parts, text.lowercase(text.slice(value, sm_tv_index, 2)))
+                    set sm_tv_index to sm_tv_index + 2
+                end
+            else
+                if text.slice(value, 0, 1) is sm_tv_separator then
+                    give back _sm_error_record("invalid_group", "address must not start with a separator")
+                end
+                if text.slice(value, length(value) - 1, 1) is sm_tv_separator then
+                    give back _sm_error_record("invalid_group", "address must not end with a separator")
+                end
+                if text.contains(value, sm_tv_separator + sm_tv_separator) then
+                    give back _sm_error_record("invalid_group", "address must not contain an empty group between separators")
+                end
+                set sm_tv_groups to text.split(value, sm_tv_separator)
+                if length(sm_tv_groups) < 1 then
+                    give back _sm_error_record("invalid_group", "separated address must contain at least one group")
+                end
+                set sm_tv_group_length to length(sm_tv_groups[0])
+                if sm_tv_separator is _sm_dot then
+                    // Cisco dot notation uses four hex digits per group.
+                    // Three groups are EUI-48; four groups are deliberately
+                    // accepted and documented as an EUI-64 extension.
+                    if sm_tv_group_length is not 4 then
+                        give back _sm_error_record("invalid_group", "dot-separated addresses must use four hexadecimal digits per group")
+                    end
+                else
+                    if sm_tv_group_length is not 2 then
+                        give back _sm_error_record("invalid_group", "separated addresses must use two hexadecimal digits per group")
+                    end
+                end
+                set sm_tv_group_count to length(sm_tv_groups)
+                set sm_tv_octets to sm_tv_group_count * sm_tv_group_length / 2
+                if sm_tv_group_length is 2 then
+                    if sm_tv_group_count is not 6 and sm_tv_group_count is not 8 then
+                        give back _sm_error_record("invalid_length", "expected 6 or 8 octets, got " + to_text(sm_tv_octets))
+                    end
+                else
+                    if sm_tv_group_count is not 3 and sm_tv_group_count is not 4 then
+                        give back _sm_error_record("invalid_length", "expected 6 or 8 octets, got " + to_text(sm_tv_octets))
+                    end
+                end
+                set sm_tv_index to 0
+                while sm_tv_index < sm_tv_group_count
+                    if length(sm_tv_groups[sm_tv_index]) is not sm_tv_group_length then
+                        give back _sm_error_record("invalid_group", "separated groups must all have the same length")
+                    end
+                    set sm_tv_index to sm_tv_index + 1
+                end
+                for each sm_tv_group in sm_tv_groups
+                    set sm_tv_offset to 0
+                    while sm_tv_offset < sm_tv_group_length
+                        set sm_tv_char to text.slice(sm_tv_group, sm_tv_offset, 1)
+                        if text.index_of("0123456789abcdefABCDEF", sm_tv_char) is nothing then
+                            give back _sm_error_record("invalid_hex", "character \"" + sm_tv_char + "\" is not a hexadecimal digit")
+                        end
+                        set sm_tv_offset to sm_tv_offset + 1
+                    end
+                end
+                for each sm_tv_group in sm_tv_groups
+                    set sm_tv_offset to 0
+                    while sm_tv_offset < sm_tv_group_length
+                        set sm_tv_parts to push(sm_tv_parts, text.lowercase(text.slice(sm_tv_group, sm_tv_offset, 2)))
+                        set sm_tv_offset to sm_tv_offset + 2
+                    end
+                end
+            end
+            // Canonical post-condition parity with the throwing parser: every
+            // part must be exactly two lowercase hexadecimal digits and the joined
+            // value must have the canonical 17/23-character length. Never report
+            // ok with a non-canonical value even if slicing or a helper diverged.
+            if length(sm_tv_parts) is not 6 and length(sm_tv_parts) is not 8 then
+                give back _sm_error_record("internal_error", "canonical parser produced an invalid octet count")
+            end
+            set sm_tv_part_index to 0
+            while sm_tv_part_index < length(sm_tv_parts)
+                set sm_tv_part to sm_tv_parts[sm_tv_part_index]
+                if not is_text(sm_tv_part) or length(sm_tv_part) is not 2 then
+                    give back _sm_error_record("internal_error", "canonical parser produced an invalid octet")
+                end
+                if text.index_of(_sm_hex, text.slice(sm_tv_part, 0, 1)) is nothing or text.index_of(_sm_hex, text.slice(sm_tv_part, 1, 1)) is nothing then
+                    give back _sm_error_record("internal_error", "canonical parser produced a non-hexadecimal octet")
+                end
+                set sm_tv_part_index to sm_tv_part_index + 1
+            end
+            set sm_tv_result to text.join(sm_tv_parts, _sm_colon)
+            if length(sm_tv_result) is not 17 and length(sm_tv_result) is not 23 then
+                give back _sm_error_record("internal_error", "canonical parser produced an invalid canonical length")
+            end
+            give back {ok: yes, value: sm_tv_result}
+        end)
+    end
+
+    // Internal validator wrapper: never throws, even for hostile text values
+    // that make the host reject slicing or length computation.
+    to _sm_text_validate(value, label)
+        give back _sm_text_validate_core(value, label)
+    end
+
+    to _sm_canonical(value, label)
+        // Single source of truth: the throwing parser delegates to the same
+        // non-throwing validator used by parse_result/try_parse so the two
+        // APIs can never drift apart. _sm_text_validate never throws, so
+        // validation failures stay sanitized and keep their exact code.
+        set sm_c_result to _sm_text_validate(value, label)
+        if not sm_c_result.ok then
+            give back _sm_fail_record(sm_c_result)
+        end
+        give back sm_c_result.value
+    end
+
+    // Returns the exact decimal text, or nothing when the value is not a
+    // finite, plain-decimal representation with a bounded number of digits.
+    // Exponent forms and non-finite values are rejected without conversion.
+    // Strips insignificant leading integer zeros and trailing fractional zeros
+    // before applying the length and significant-digit caps. This keeps the
+    // DoS caps from rejecting exact values that merely carry zero padding.
+    to _sm_decimal_normalize_text(raw_text)
+        if not is_text(raw_text) then
+            give back nothing
+        end
+        set sm_dn_length to length(raw_text)
+        if sm_dn_length < 1 or sm_dn_length > _SM_MAX_DECIMAL_RAW_TEXT then
+            give back nothing
+        end
+        set sm_dn_index to 0
+        set sm_dn_digits to 0
+        set sm_dn_dots to 0
+        set sm_dn_signs to 0
+        set sm_dn_dot to nothing
+        while sm_dn_index < sm_dn_length
+            set sm_dn_char to text.slice(raw_text, sm_dn_index, 1)
+            if text.index_of("0123456789", sm_dn_char) is not nothing then
+                set sm_dn_digits to sm_dn_digits + 1
+            else if sm_dn_char is "." then
+                set sm_dn_dots to sm_dn_dots + 1
+                if sm_dn_dots is 1 then
+                    set sm_dn_dot to sm_dn_index
+                end
+            else if sm_dn_char is "-" and sm_dn_index is 0 then
+                set sm_dn_signs to sm_dn_signs + 1
+            else
+                give back nothing
+            end
+            set sm_dn_index to sm_dn_index + 1
+        end
+        if sm_dn_dots > 1 or sm_dn_signs > 1 or sm_dn_digits < 1 then
+            give back nothing
+        end
+        // Reject a trailing decimal point: it is not canonical plain-decimal
+        // text (for example "1." must not normalize to "1").
+        if sm_dn_dot is not nothing and sm_dn_dot is sm_dn_length - 1 then
+            give back nothing
+        end
+        set sm_dn_negative to no
+        set sm_dn_int_start to 0
+        if text.slice(raw_text, 0, 1) is "-" then
+            set sm_dn_negative to yes
+            set sm_dn_int_start to 1
+        end
+        set sm_dn_int_end to sm_dn_length
+        if sm_dn_dot is not nothing then
+            set sm_dn_int_end to sm_dn_dot
+        end
+        set sm_dn_int_scan to sm_dn_int_start
+        set sm_dn_trim_leading to yes
+        while sm_dn_int_scan < sm_dn_int_end and sm_dn_trim_leading is yes
+            if text.slice(raw_text, sm_dn_int_scan, 1) is "0" then
+                set sm_dn_int_scan to sm_dn_int_scan + 1
+            else
+                set sm_dn_trim_leading to no
+            end
+        end
+        set sm_dn_int_text to text.slice(raw_text, sm_dn_int_scan, sm_dn_int_end - sm_dn_int_scan)
+        set sm_dn_frac_text to ""
+        if sm_dn_dot is not nothing then
+            set sm_dn_frac_start to sm_dn_dot + 1
+            set sm_dn_frac_end to sm_dn_length
+            set sm_dn_trim_trailing to yes
+            while sm_dn_frac_end > sm_dn_frac_start and sm_dn_trim_trailing is yes
+                if text.slice(raw_text, sm_dn_frac_end - 1, 1) is "0" then
+                    set sm_dn_frac_end to sm_dn_frac_end - 1
+                else
+                    set sm_dn_trim_trailing to no
+                end
+            end
+            set sm_dn_frac_text to text.slice(raw_text, sm_dn_frac_start, sm_dn_frac_end - sm_dn_frac_start)
+        end
+        if sm_dn_int_text is "" then
+            set sm_dn_int_text to "0"
+        end
+        set sm_dn_all_zero to no
+        if sm_dn_int_text is "0" and sm_dn_frac_text is "" then
+            set sm_dn_all_zero to yes
+        end
+        set sm_dn_significant to length(sm_dn_int_text) + length(sm_dn_frac_text)
+        if sm_dn_int_text is "0" and sm_dn_frac_text is not "" then
+            // A leading zero before the point carries no magnitude.
+            set sm_dn_significant to sm_dn_significant - 1
+        end
+        if sm_dn_significant > _SM_MAX_DECIMAL_DIGITS then
+            give back nothing
+        end
+        set sm_dn_result to sm_dn_int_text
+        if sm_dn_frac_text is not "" then
+            set sm_dn_result to sm_dn_result + "." + sm_dn_frac_text
+        end
+        if sm_dn_negative is yes and sm_dn_all_zero is no then
+            set sm_dn_result to "-" + sm_dn_result
+        end
+        if length(sm_dn_result) > _SM_MAX_DECIMAL_TEXT then
+            give back nothing
+        end
+        give back sm_dn_result
+    end
+
+    // Exact whole-decimal conversion via bounded integer comparisons. Never
+    // calls decimal.to_text on the caller-supplied decimal, so an enormous
+    // fractional scale on a whole value cannot materialize unbounded text.
+    to _sm_decimal_integer_text(value)
+        if type_of(value) is not "decimal" then
+            give back nothing
+        end
+        // Reject unordered/NaN decimals up front: a quiet NaN is not equal to
+        // itself and every ordered range comparison against it is false.
+        set sm_di_self_equal to no
+        try
+            if value is value then
+                set sm_di_self_equal to yes
+            end
+        catch sm_di_self_problem
+            give back nothing
+        end
+        if sm_di_self_equal is no then
+            give back nothing
+        end
+        // Require an explicit range proof instead of trusting that "neither
+        // < nor >" means in-range (which fails open for unordered decimals).
+        set sm_di_in_range to no
+        try
+            if value is _sm_zero_decimal or value is _sm_255_decimal then
+                set sm_di_in_range to yes
+            else if value > _sm_zero_decimal and value < _sm_255_decimal then
+                set sm_di_in_range to yes
+            end
+        catch sm_di_range_problem
+            give back nothing
+        end
+        if sm_di_in_range is no then
+            give back nothing
+        end
+        set sm_di_low to 0
+        set sm_di_high to 255
+        while sm_di_low <= sm_di_high
+            set sm_di_mid to math.floor((sm_di_low + sm_di_high) / 2)
+            set sm_di_mid_decimal to nothing
+            try
+                set sm_di_mid_decimal to decimal.from_text(to_text(sm_di_mid))
+            catch sm_di_mid_problem
+                give back nothing
+            end
+            if sm_di_mid_decimal is nothing then
+                give back nothing
+            end
+            // Explicit equality proof: only return the midpoint when the
+            // value is actually equal to it. If both `<` and `>` are false
+            // without equality (unordered decimal), fail closed as nothing.
+            set sm_di_cmp to nothing
+            try
+                if value is sm_di_mid_decimal then
+                    set sm_di_cmp to 0
+                else if value < sm_di_mid_decimal then
+                    set sm_di_cmp to -1
+                else if value > sm_di_mid_decimal then
+                    set sm_di_cmp to 1
+                end
+            catch sm_di_cmp_problem
+                give back nothing
+            end
+            if sm_di_cmp is nothing then
+                give back nothing
+            end
+            if sm_di_cmp is 0 then
+                give back to_text(sm_di_mid)
+            else if sm_di_cmp < 0 then
+                set sm_di_high to sm_di_mid - 1
+            else
+                set sm_di_low to sm_di_mid + 1
+            end
+        end
+        give back nothing
+    end
+
+    // Validate text grammar and range before accepting a whole-number text.
+    to _sm_decimal_whole_text_from_text(value)
+        if not is_text(value) then
+            give back nothing
+        end
+        set sm_wt_norm to _sm_decimal_normalize_text(value)
+        if sm_wt_norm is nothing then
+            give back nothing
+        end
+        if length(sm_wt_norm) < 1 or length(sm_wt_norm) > 3 then
+            give back nothing
+        end
+        set sm_wt_index to 0
+        while sm_wt_index < length(sm_wt_norm)
+            set sm_wt_char to text.slice(sm_wt_norm, sm_wt_index, 1)
+            if text.index_of("0123456789", sm_wt_char) is nothing then
+                give back nothing
+            end
+            set sm_wt_index to sm_wt_index + 1
+        end
+        set sm_wt_number to nothing
+        try
+            set sm_wt_number to to_number(sm_wt_norm)
+        catch sm_wt_number_problem
+            give back nothing
+        end
+        if not is_number(sm_wt_number) then
+            give back nothing
+        end
+        if sm_wt_number < 0 or sm_wt_number > 255 then
+            give back nothing
+        end
+        if sm_wt_number is not math.floor(sm_wt_number) then
+            give back nothing
+        end
+        give back to_text(math.floor(sm_wt_number))
+    end
+
+    // True only when the value is an exact whole number in 0..255. Decimal
+    // values are proven via bounded integer comparisons; text is validated
+    // against decimal grammar and range rather than accepting non-decimal text.
+    to _sm_decimal_is_whole(value)
+        if type_of(value) is "decimal" then
+            if _sm_decimal_integer_text(value) is nothing then
+                give back no
+            end
+            give back yes
+        end
+        if _sm_decimal_whole_text_from_text(value) is nothing then
+            give back no
+        end
+        give back yes
+    end
+
+    // Returns the exact whole-number decimal text, or nothing when the value is
+    // not a finite, in-range whole decimal. Magnitude and integrality are
+    // proven by comparisons against small integer decimals only; the original
+    // decimal is never converted to text, so hostile fractional scales cannot
+    // trigger unbounded decimal.to_text expansion.
+    to _sm_decimal_text(value)
+        if type_of(value) is not "decimal" then
+            give back nothing
+        end
+        set sm_dt_text to _sm_decimal_integer_text(value)
+        if sm_dt_text is nothing then
+            give back nothing
+        end
+        set sm_dt_norm to _sm_decimal_whole_text_from_text(sm_dt_text)
+        if sm_dt_norm is nothing then
+            give back nothing
+        end
+        give back sm_dt_norm
+    end
+
+    to _sm_octet_index_text(index)
+        // Bound and validate the octet position before any numeric-to-text
+        // conversion so direct callers cannot force unbounded decimal/text
+        // materialization or trigger a host conversion error.
+        set sm_oit_text to "many"
+        if is_number(index) then
+            set sm_oit_ok to yes
+            try
+                if index is not index then
+                    set sm_oit_ok to no
+                else if index < 0 or index > 254 then
+                    set sm_oit_ok to no
+                else if index is not math.floor(index) then
+                    set sm_oit_ok to no
+                end
+            catch sm_oit_problem
+                set sm_oit_ok to no
+            end
+            if sm_oit_ok is yes then
+                try
+                    set sm_oit_text to to_text(index + 1)
+                catch sm_oit_text_problem
+                    set sm_oit_text to "many"
+                end
+            end
+        end
+        give back sm_oit_text
+    end
+
+    to _sm_byte_value_result(value, index)
+        // Non-throwing validation used by parse_result and the throwing byte
+        // wrapper. Decimal comparisons are guarded so a hostile decimal that
+        // raises from < or > becomes a structured invalid_byte error.
+        set sm_bvr_index_text to _sm_octet_index_text(index)
+        if value is yes or value is no then
+            give back _sm_error_record("invalid_byte", "octet " + sm_bvr_index_text + " must be a whole number from 0 to 255")
+        end
+        if type_of(value) is "decimal" then
+            set sm_bvr_self_equal to no
+            set sm_bvr_compare_ok to yes
+            try
+                if value is value then
+                    set sm_bvr_self_equal to yes
+                end
+            catch sm_bvr_self_problem
+                set sm_bvr_compare_ok to no
+            end
+            if sm_bvr_compare_ok is no or sm_bvr_self_equal is no then
+                give back _sm_error_record("invalid_byte", "octet " + sm_bvr_index_text + " must be a whole number from 0 to 255")
+            end
+            set sm_bvr_in_range to no
+            set sm_bvr_ordered_ok to no
+            try
+                if value is _sm_zero_decimal or value is _sm_255_decimal then
+                    set sm_bvr_in_range to yes
+                    set sm_bvr_ordered_ok to yes
+                else if value > _sm_zero_decimal and value < _sm_255_decimal then
+                    set sm_bvr_in_range to yes
+                    set sm_bvr_ordered_ok to yes
+                else if value < _sm_zero_decimal or value > _sm_255_decimal then
+                    set sm_bvr_in_range to no
+                    set sm_bvr_ordered_ok to yes
+                end
+            catch sm_bvr_range_problem
+                set sm_bvr_compare_ok to no
+            end
+            if sm_bvr_compare_ok is no or sm_bvr_ordered_ok is no then
+                give back _sm_error_record("invalid_byte", "octet " + sm_bvr_index_text + " must be a whole number from 0 to 255")
+            end
+            if sm_bvr_in_range is no then
+                give back _sm_error_record("out_of_range", "octet " + sm_bvr_index_text + " must be in the range 0 to 255")
+            end
+            if not _sm_decimal_is_whole(value) then
+                give back _sm_error_record("invalid_byte", "octet " + sm_bvr_index_text + " must be a whole number from 0 to 255")
+            end
+            set sm_bvr_text to _sm_decimal_text(value)
+            if sm_bvr_text is nothing then
+                give back _sm_error_record("invalid_byte", "octet " + sm_bvr_index_text + " must be a whole number from 0 to 255")
+            end
+            set sm_bvr_number to to_number(sm_bvr_text)
+            if not is_number(sm_bvr_number) then
+                give back _sm_error_record("internal_error", "decimal octet conversion produced an invalid value")
+            end
+            if sm_bvr_number < 0 or sm_bvr_number > 255 then
+                give back _sm_error_record("internal_error", "decimal octet conversion produced an invalid value")
+            end
+            if sm_bvr_number is not math.floor(sm_bvr_number) then
+                give back _sm_error_record("internal_error", "decimal octet conversion produced an invalid value")
+            end
+            if sm_bvr_number <= 0 then
+                give back {ok: yes, value: 0}
+            end
+            give back {ok: yes, value: math.floor(sm_bvr_number)}
+        end
+        if not is_number(value) then
+            give back _sm_error_record("invalid_byte", "octet " + sm_bvr_index_text + " must be a whole number from 0 to 255")
+        end
+        if value is not value then
+            give back _sm_error_record("invalid_byte", "octet " + sm_bvr_index_text + " must be a whole number from 0 to 255")
+        end
+        if value < 0 or value > 255 then
+            give back _sm_error_record("out_of_range", "octet " + sm_bvr_index_text + " must be in the range 0 to 255")
+        end
+        if value is not math.floor(value) then
+            give back _sm_error_record("invalid_byte", "octet " + sm_bvr_index_text + " must be a whole number from 0 to 255")
+        end
+        if value is 0 then
+            give back {ok: yes, value: 0}
+        end
+        give back {ok: yes, value: math.floor(value)}
+    end
+
+    to _sm_byte_value(value, index)
+        set sm_bv_result to _sm_byte_value_result(value, index)
+        if not sm_bv_result.ok then
+            give back _sm_fail_record(sm_bv_result)
+        end
+        give back sm_bv_result.value
+    end
+
+    to _sm_bytes_validate_core(values, label)
+        // Guarded for the same single-source-of-truth contract as the text
+        // validator core.
+        give back _sm_guard_result(to ()
+            set sm_bvl_label to _sm_bounded_label(label)
+            if not is_list(values) then
+                give back _sm_error_record("invalid_type", sm_bvl_label + " must be text or a list of octets")
+            end
+            if length(values) is not 6 and length(values) is not 8 then
+                give back _sm_error_record("invalid_length", "expected 6 or 8 octets, got " + to_text(length(values)))
+            end
+            set sm_bvl_parts to []
+            set sm_bvl_index to 0
+            while sm_bvl_index < length(values)
+                set sm_bvl_result to _sm_byte_value_result(values[sm_bvl_index], sm_bvl_index)
+                if not sm_bvl_result.ok then
+                    give back sm_bvl_result
+                end
+                set sm_bvl_byte to sm_bvl_result.value
+                set sm_bvl_hex to text.slice(_sm_hex, math.floor(sm_bvl_byte / 16), 1) + text.slice(_sm_hex, sm_bvl_byte % 16, 1)
+                set sm_bvl_parts to push(sm_bvl_parts, sm_bvl_hex)
+                set sm_bvl_index to sm_bvl_index + 1
+            end
+            if length(sm_bvl_parts) is not length(values) or (length(sm_bvl_parts) is not 6 and length(sm_bvl_parts) is not 8) then
+                give back _sm_error_record("internal_error", "byte conversion produced an invalid octet count")
+            end
+            give back {ok: yes, value: text.join(sm_bvl_parts, _sm_colon)}
+        end)
+    end
+
+    // Internal validator wrapper: never throws for hostile containers or values.
+    to _sm_bytes_validate(values, label)
+        give back _sm_bytes_validate_core(values, label)
+    end
+
+    to _sm_canonical_from_bytes(values, label)
+        // Single source of truth with _sm_bytes_validate.
+        set sm_cb_result to _sm_bytes_validate(values, label)
+        if not sm_cb_result.ok then
+            give back _sm_fail_record(sm_cb_result)
+        end
+        give back sm_cb_result.value
+    end
+
+    to _sm_to_bytes(value, label)
+        set sm_tb_label to _sm_bounded_label(label)
+        set sm_tb_canonical to ""
+        if is_text(value) then
+            set sm_tb_canonical to _sm_canonical(value, sm_tb_label)
+        else if is_list(value) then
+            set sm_tb_canonical to _sm_canonical_from_bytes(value, sm_tb_label)
+        else
+            _sm_fail("invalid_type", sm_tb_label + " must be text or a list of octets")
+        end
+        set sm_tb_parts to text.split(sm_tb_canonical, _sm_colon)
+        if length(sm_tb_parts) is not 6 and length(sm_tb_parts) is not 8 then
+            _sm_fail("internal_error", "byte conversion produced an invalid octet count")
+        end
+        set sm_tb_bytes to []
+        for each sm_tb_part in sm_tb_parts
+            set sm_tb_part_value to _sm_pair_value(sm_tb_part)
+            if sm_tb_part_value < 0 or sm_tb_part_value > 255 then
+                _sm_fail("internal_error", "byte conversion produced an out-of-range octet")
+            end
+            set sm_tb_bytes to push(sm_tb_bytes, sm_tb_part_value)
+        end
+        if length(sm_tb_bytes) is not length(sm_tb_parts) then
+            _sm_fail("internal_error", "byte conversion produced an incomplete list")
+        end
+        give back sm_tb_bytes
+    end
+
+    to _sm_try_bytes(value)
+        set sm_try_result to nothing
+        set sm_try_ok to yes
+        try
+            set sm_try_result to _sm_to_bytes(value, "MAC address")
+        catch sm_try_problem
+            set sm_try_ok to no
+        end
+        if sm_try_ok is no then
+            give back nothing
+        end
+        give back sm_try_result
+    end
+
+    to _sm_canonical_or_bytes(value)
+        if is_text(value) then
+            give back _sm_canonical(value, "MAC address")
+        end
+        if is_list(value) then
+            give back _sm_canonical_from_bytes(value, "MAC address")
+        end
+        _sm_fail("invalid_type", "MAC address must be text or a list of octets")
+    end
+
+    to parse_mac(value)
+        give back _sm_canonical_or_bytes(value)
+    end
+
+    to format_mac(value)
+        if is_text(value) then
+            give back _sm_canonical(value, "MAC address")
+        end
+        if is_list(value) then
+            give back _sm_canonical_from_bytes(value, "MAC address")
+        end
+        _sm_fail("invalid_type", "MAC address must be text or a list of octets")
+    end
+
+    to normalize_mac(value)
+        give back _sm_canonical_or_bytes(value)
+    end
+
+    to to_bytes(value)
+        give back _sm_to_bytes(value, "MAC address")
+    end
+
+    to is_multicast(value)
+        set sm_im_bytes to _sm_try_bytes(value)
+        if sm_im_bytes is nothing then
+            give back no
+        end
+        if sm_im_bytes[0] % 2 is 1 then
+            give back yes
+        end
+        give back no
+    end
+
+    to is_local(value)
+        set sm_il_bytes to _sm_try_bytes(value)
+        if sm_il_bytes is nothing then
+            give back no
+        end
+        if math.floor(sm_il_bytes[0] / 2) % 2 is 1 then
+            give back yes
+        end
+        give back no
+    end
+
+    to is_unicast(value)
+        set sm_iu_bytes to _sm_try_bytes(value)
+        if sm_iu_bytes is nothing then
+            give back no
+        end
+        // Strictly the I/G bit definition: a clear I/G bit is reported as
+        // unicast. The all-zero address is therefore unicast by bit semantics
+        // even though it is not a usable assigned address; use is_zero to
+        // distinguish it from an ordinary unicast identifier.
+        if sm_iu_bytes[0] % 2 is 1 then
+            give back no
+        end
+        give back yes
+    end
+
+    to is_broadcast(value)
+        set sm_ib_bytes to _sm_try_bytes(value)
+        if sm_ib_bytes is nothing then
+            give back no
+        end
+        // Broadcast is a 48-bit MAC concept; an eight-octet all-ones EUI-64
+        // value is not a broadcast address.
+        if length(sm_ib_bytes) is not 6 then
+            give back no
+        end
+        for each sm_ib_byte in sm_ib_bytes
+            if sm_ib_byte is not 255 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to is_zero(value)
+        set sm_iz_bytes to _sm_try_bytes(value)
+        if sm_iz_bytes is nothing then
+            give back no
+        end
+        for each sm_iz_byte in sm_iz_bytes
+            if sm_iz_byte is not 0 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to is_eui64(value)
+        set sm_ie_bytes to _sm_try_bytes(value)
+        if sm_ie_bytes is nothing then
+            give back no
+        end
+        if length(sm_ie_bytes) is 8 then
+            give back yes
+        end
+        give back no
+    end
+
+    to is_eui48(value)
+        set sm_i48_bytes to _sm_try_bytes(value)
+        if sm_i48_bytes is nothing then
+            give back no
+        end
+        if length(sm_i48_bytes) is 6 then
+            give back yes
+        end
+        give back no
+    end
+
+    // Non-throwing structured parse result: {ok: yes, value: canonical, ...}
+    // or {ok: no, value: nothing, code, detail, error}. Callers can distinguish
+    // malformed input from a missing/false value without relying on exceptions.
+    to _sm_parse_result_unguarded(value)
+        set sm_pr_result to nothing
+        if is_text(value) then
+            set sm_pr_result to _sm_text_validate(value, "MAC address")
+        else if is_list(value) then
+            set sm_pr_result to _sm_bytes_validate(value, "MAC address")
+        else
+            set sm_pr_result to _sm_error_record("invalid_type", "MAC address must be text or a list of octets")
+        end
+        if not sm_pr_result.ok then
+            set sm_pr_code to sm_pr_result.code
+            set sm_pr_detail to sm_pr_result.detail
+            set sm_pr_error to sm_pr_result.error
+            give back {ok: no, value: nothing, code: sm_pr_code, detail: sm_pr_detail, error: sm_pr_error}
+        end
+        give back {ok: yes, value: sm_pr_result.value, code: nothing, detail: nothing, error: nothing}
+    end
+
+    to parse_result(value)
+        // parse_result must never throw, even if a host rejects malformed
+        // text during slicing or conversion. Any unexpected host failure is
+        // normalized through the guarded structured error path.
+        set sm_pr_guarded to _sm_guard_result(to ()
+            give back _sm_parse_result_unguarded(value)
+        end)
+        give back sm_pr_guarded
+    end
+
+    // Returns canonical text or nothing when the input is invalid.
+    to try_parse(value)
+        set sm_tp_result to parse_result(value)
+        if sm_tp_result.ok then
+            give back sm_tp_result.value
+        end
+        give back nothing
+    end
+
+    // Compares canonical octets rather than raw text, so differently formatted
+    // text and octet lists for the same address compare equal.
+    //
+    // SECURITY: this comparison is variable-time. It returns as soon as a byte
+    // differs (and immediately on a length mismatch), so it must only be used
+    // for public MAC/EUI identifiers. Do not use it to compare secrets,
+    // authentication tokens, or other confidential values. It is also
+    // two-valued: malformed input returns `no`, indistinguishable from a
+    // valid mismatch. Use parse_result first when invalid-vs-unequal matters.
+    to equal_mac(left, right)
+        set sm_eq_left to _sm_try_bytes(left)
+        if sm_eq_left is nothing then
+            give back no
+        end
+        set sm_eq_right to _sm_try_bytes(right)
+        if sm_eq_right is nothing then
+            give back no
+        end
+        if length(sm_eq_left) is not length(sm_eq_right) then
+            give back no
+        end
+        set sm_eq_index to 0
+        while sm_eq_index < length(sm_eq_left)
+            if sm_eq_left[sm_eq_index] is not sm_eq_right[sm_eq_index] then
+                give back no
+            end
+            set sm_eq_index to sm_eq_index + 1
+        end
+        give back yes
+    end
+
+    // Tri-state classification: malformed input returns nothing, which is
+    // distinct from any valid negative flag. Valid input returns a record with
+    // all predicate results and parsed octets.
+    to classify(value)
+        set sm_cl_bytes to _sm_try_bytes(value)
+        if sm_cl_bytes is nothing then
+            give back nothing
+        end
+        set sm_cl_multicast to no
+        if sm_cl_bytes[0] % 2 is 1 then
+            set sm_cl_multicast to yes
+        end
+        set sm_cl_local to no
+        if math.floor(sm_cl_bytes[0] / 2) % 2 is 1 then
+            set sm_cl_local to yes
+        end
+        set sm_cl_broadcast to no
+        if length(sm_cl_bytes) is 6 then
+            set sm_cl_all_ones to yes
+            for each sm_cl_octet in sm_cl_bytes
+                if sm_cl_octet is not 255 then
+                    set sm_cl_all_ones to no
+                end
+            end
+            set sm_cl_broadcast to sm_cl_all_ones
+        end
+        set sm_cl_zero to yes
+        for each sm_cl_octet in sm_cl_bytes
+            if sm_cl_octet is not 0 then
+                set sm_cl_zero to no
+            end
+        end
+        set sm_cl_kind to "mac48"
+        set sm_cl_eui64 to no
+        if length(sm_cl_bytes) is 8 then
+            set sm_cl_kind to "eui64"
+            set sm_cl_eui64 to yes
+        end
+        give back {ok: yes, kind: sm_cl_kind, octets: sm_cl_bytes, multicast: sm_cl_multicast, unicast: not sm_cl_multicast, local: sm_cl_local, locally_administered: sm_cl_local, universally_administered: not sm_cl_local, broadcast: sm_cl_broadcast, zero: sm_cl_zero, eui48: not sm_cl_eui64, eui64: sm_cl_eui64}
+    end
+
+    // Phase 1 of the fixed-width octet comparator: public shape/type
+    // validation and normalization into eight slots. It accepts numeric
+    // octets only: exact whole numbers in 0..255. Decimal values are rejected
+    // because converting them requires value-dependent comparisons. For every
+    // valid numeric octet normalization is the same arithmetic expression
+    // (`value + 0`) with no zero special case and no per-byte early return;
+    // all validity predicates are accumulated and checked only after the
+    // public-width loop. Padding to eight slots depends only on the public
+    // width (6 or 8), never on secret octet values. Malformed input can still
+    // be rejected in variable time.
+    to _sm_octet_pad_unguarded(values)
+        if not is_list(values) then
+            give back nothing
+        end
+        set sm_op_width to length(values)
+        if sm_op_width is not 6 and sm_op_width is not 8 then
+            give back nothing
+        end
+        set sm_op_slots to []
+        set sm_op_bad to no
+        set sm_op_index to 0
+        while sm_op_index < sm_op_width
+            set sm_op_value to values[sm_op_index]
+            if type_of(sm_op_value) is not "number" then
+                set sm_op_bad to yes
+            else
+                set sm_op_nan to sm_op_value is not sm_op_value
+                set sm_op_too_low to sm_op_value < 0
+                set sm_op_too_high to sm_op_value > 255
+                set sm_op_fractional to sm_op_value is not math.floor(sm_op_value)
+                if sm_op_nan or sm_op_too_low or sm_op_too_high or sm_op_fractional then
+                    set sm_op_bad to yes
+                end
+                // Pure arithmetic normalization: identical control flow for
+                // 0x00, 0x01, and 0xff.
+                set sm_op_bytes to sm_op_value + 0
+                set sm_op_slots to push(sm_op_slots, sm_op_bytes)
+            end
+            set sm_op_index to sm_op_index + 1
+        end
+        while sm_op_index < 8
+            set sm_op_slots to push(sm_op_slots, 0)
+            set sm_op_index to sm_op_index + 1
+        end
+        if sm_op_bad is yes or length(sm_op_slots) is not 8 then
+            give back nothing
+        end
+        give back {ok: yes, slots: sm_op_slots, width: sm_op_width}
+    end
+
+    to _sm_octet_pad(values)
+        // Guard the whole public validation/normalization pass so hostile
+        // host values can never escape as an exception.
+        set sm_op_guarded to nothing
+        try
+            set sm_op_guarded to _sm_octet_pad_unguarded(values)
+        catch sm_op_problem
+            set sm_op_guarded to nothing
+        end
+        give back sm_op_guarded
+    end
+
+    // Phase 2 of the fixed-width octet comparator: a genuinely branchless
+    // fixed eight-slot fold over normalized octets and public widths. There
+    // are no per-byte conditionals, lookups, or validator calls in this
+    // function. Squared differences avoid even an abs branch; the only final
+    // decision is made by the caller after the fold returns.
+    to _sm_octet_fold_unguarded(left_slots, right_slots, left_width, right_width)
+        set sm_of_width_delta to left_width - right_width
+        set sm_of_diff to sm_of_width_delta * sm_of_width_delta
+        set sm_of_index to 0
+        while sm_of_index < 8
+            set sm_of_delta to left_slots[sm_of_index] - right_slots[sm_of_index]
+            set sm_of_diff to sm_of_diff + sm_of_delta * sm_of_delta
+            set sm_of_index to sm_of_index + 1
+        end
+        give back sm_of_diff
+    end
+
+    to _sm_octet_fold(left_slots, right_slots, left_width, right_width)
+        // Internal seam hardening: validate both shapes and strict numeric
+        // operands (including NaN/self-equality and finite/integer proof) before
+        // entering the fixed eight-slot arithmetic fold. The entire validation
+        // and fold is wrapped so hostile comparisons or math.floor can never
+        // escape as an exception; any invalid operand fails closed as nothing.
+        set sm_of_result to nothing
+        try
+            set sm_of_ok to yes
+            if not is_list(left_slots) or not is_list(right_slots) then
+                set sm_of_ok to no
+            else if length(left_slots) is not 8 or length(right_slots) is not 8 then
+                set sm_of_ok to no
+            else if type_of(left_width) is not "number" or type_of(right_width) is not "number" then
+                set sm_of_ok to no
+            else if left_width is not left_width or right_width is not right_width then
+                set sm_of_ok to no
+            else if left_width < 6 or left_width > 8 or right_width < 6 or right_width > 8 then
+                set sm_of_ok to no
+            else if (left_width is not 6 and left_width is not 8) or (right_width is not 6 and right_width is not 8) then
+                set sm_of_ok to no
+            else if left_width is not math.floor(left_width) or right_width is not math.floor(right_width) then
+                set sm_of_ok to no
+            end
+            if sm_of_ok is yes then
+                set sm_of_check to 0
+                while sm_of_check < 8
+                    set sm_of_l to left_slots[sm_of_check]
+                    set sm_of_r to right_slots[sm_of_check]
+                    if type_of(sm_of_l) is not "number" or type_of(sm_of_r) is not "number" then
+                        set sm_of_ok to no
+                    else if sm_of_l is not sm_of_l or sm_of_r is not sm_of_r then
+                        set sm_of_ok to no
+                    else if sm_of_l < 0 or sm_of_l > 255 or sm_of_r < 0 or sm_of_r > 255 then
+                        set sm_of_ok to no
+                    else if sm_of_l is not math.floor(sm_of_l) or sm_of_r is not math.floor(sm_of_r) then
+                        set sm_of_ok to no
+                    end
+                    set sm_of_check to sm_of_check + 1
+                end
+            end
+            if sm_of_ok is yes then
+                set sm_of_result to _sm_octet_fold_unguarded(left_slots, right_slots, left_width, right_width)
+            end
+        catch sm_of_problem
+            set sm_of_result to nothing
+        end
+        give back sm_of_result
+    end
+
+    // Constant-time comparison for fixed-width numeric octet lists (6 or 8
+    // exact whole numbers in 0..255, e.g. the `octets` field from classify()).
+    // Decimal octets are rejected fail-closed to keep normalization
+    // value-independent. Public shape/type validation and normalization
+    // (_sm_octet_pad) is performed first; for valid numeric octets it uses a
+    // value-independent arithmetic normalizer with no zero fast path, and is
+    // variable-time only on malformed input. The comparison itself runs the
+    // validated fixed branchless eight-slot arithmetic fold (_sm_octet_fold)
+    // with no early return per byte; equal_octets_constant_time only makes one
+    // final decision on the accumulated difference. Callers with
+    // attacker-controlled or secret text MUST still validate/parse out of band
+    // before passing octets.
+    to equal_octets_constant_time(left, right)
+        set sm_eoc_left to _sm_octet_pad(left)
+        if sm_eoc_left is nothing then
+            give back no
+        end
+        set sm_eoc_right to _sm_octet_pad(right)
+        if sm_eoc_right is nothing then
+            give back no
+        end
+        set sm_eoc_diff to _sm_octet_fold(sm_eoc_left.slots, sm_eoc_right.slots, sm_eoc_left.width, sm_eoc_right.width)
+        if sm_eoc_diff is nothing then
+            give back no
+        end
+        if sm_eoc_diff is 0 then
+            give back yes
+        end
+        give back no
+    end
+
+    // Strict numeric octet-only alias. Text forms and decimal octets are
+    // rejected with `no` so no variable-time parsing or normalization hides
+    // behind a constant-time name. Use equal_octets_constant_time directly or
+    // equal_normalized_constant_time when inputs are already public text/list
+    // forms.
+    to equal_constant_time(left, right)
+        give back equal_octets_constant_time(left, right)
+    end
+
+    // Convenience wrapper that accepts text or octet-list forms. PARSING AND
+    // NORMALIZATION (including any decimal-to-byte conversion) ARE
+    // VARIABLE-TIME (content-dependent validation, early returns on invalid
+    // input); only the comparison of normalized numeric octets is
+    // constant-time. It is two-valued like equal_mac: malformed input returns
+    // `no`, indistinguishable from a valid mismatch; call parse_result first
+    // to distinguish invalid input from unequal addresses. Suitable when
+    // inputs are public or parse timing is
+    // acceptable. For secret/attacker-controlled values, parse first and call
+    // equal_octets_constant_time on numeric octets.
+    to equal_normalized_constant_time(left, right)
+        set sm_enc_left to _sm_try_bytes(left)
+        if sm_enc_left is nothing then
+            give back no
+        end
+        set sm_enc_right to _sm_try_bytes(right)
+        if sm_enc_right is nothing then
+            give back no
+        end
+        give back equal_octets_constant_time(sm_enc_left, sm_enc_right)
+    end
+
+    // Deprecated backwards-compatible alias for equal_mac. Also variable-time;
+    // use equal_octets_constant_time or equal_normalized_constant_time for
+    // security-sensitive comparisons.
+    to equal(left, right)
+        give back equal_mac(left, right)
+    end
+
+    // Documented public API. Redblue currently treats `export` as advisory:
+    // internal `_sm_*` helpers remain reachable if imported directly, so they
+    // are unsupported implementation details and package tests exercise only
+    // the public functions listed here.
+    export parse_mac, format_mac, is_multicast, is_local, is_unicast, normalize_mac, to_bytes, is_broadcast, is_zero, is_eui64, is_eui48, equal, equal_mac, equal_constant_time, equal_normalized_constant_time, equal_octets_constant_time, classify, try_parse, parse_result
+end

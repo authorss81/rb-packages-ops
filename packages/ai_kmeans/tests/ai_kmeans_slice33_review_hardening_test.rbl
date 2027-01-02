@@ -1,0 +1,231 @@
+// Slice 33: final review hardening for ai_kmeans (pkg-ai-158).
+// Covers field-name-only option schema validation against adversarial values,
+// fit budget preflight/value-budget threading, and whitelist-safe sentinels.
+
+test "key-schema validation ignores deep and wide values under allowed keys"
+    import ai_kmeans to K
+    set deep_left to [1]
+    set deep_right to [2]
+    set depth to 0
+    while depth < 4000
+        set deep_left to [deep_left]
+        set deep_right to [deep_right]
+        set depth to depth + 1
+    end
+    set deep_scan to K._akm_key_scan({tolerance: deep_left, seed: deep_right})
+    expect deep_scan.status to be "ok"
+    expect deep_scan.names to be ["tolerance", "seed"]
+
+    // Divergent deep values under duplicate aliases must be rejected by the
+    // bounded value walker, never by structural key-probe record equality.
+    set deep_caught to no
+    set deep_message to ""
+    try
+        K.kmeans_fit([[0]], 1, {centroids: deep_left, initial_centroids: deep_right})
+    catch error of Runtime failure
+        set deep_caught to yes
+        set deep_message to failure.message
+    end
+    expect deep_caught to be yes
+    expect contains(deep_message, "ai_kmeans: ") to be yes
+    expect length(deep_message) < 220 to be yes
+
+    // Build a wide alternate record used as an untrusted value under an
+    // allowlisted option key. Key validation must inspect only the outer key.
+    set names to []
+    set values to []
+    set index to 0
+    while index < 3000
+        set names to push(names, "nested_secret_" + to_text(index))
+        set values to push(values, index)
+        set index to index + 1
+    end
+    set wide_value to collections.namedtuple(names, values)
+    set wide_scan to K._akm_key_scan({tolerance: wide_value})
+    expect wide_scan.status to be "ok"
+    expect wide_scan.names to be ["tolerance"]
+
+    set single_caught to no
+    set single_message to ""
+    try
+        K.kmeans_fit([[0]], 1, {tolerance: wide_value})
+    catch error of Runtime failure
+        set single_caught to yes
+        set single_message to failure.message
+    end
+    expect single_caught to be yes
+    expect contains(single_message, "tolerance must be a number") to be yes
+    expect contains(single_message, "nested_secret_") to be no
+    expect length(single_message) < 180 to be yes
+
+    set pair_caught to no
+    set pair_message to ""
+    try
+        K.kmeans_fit([[0]], 1, {centroids: wide_value, initial_centroids: wide_value})
+    catch error of Runtime failure
+        set pair_caught to yes
+        set pair_message to failure.message
+    end
+    expect pair_caught to be yes
+    expect contains(pair_message, "record rejected") to be yes
+    expect contains(pair_message, "nested_secret_") to be no
+    expect length(pair_message) < 200 to be yes
+
+    // A wide list value is likewise not traversed during option key checks.
+    set wide_list to []
+    set index to 0
+    while index < 3000
+        set wide_list to push(wide_list, index)
+        set index to index + 1
+    end
+    set list_scan to K._akm_key_scan({seed: wide_list, tolerance: deep_left})
+    expect list_scan.status to be "ok"
+    expect list_scan.names to be ["tolerance", "seed"]
+end
+
+test "budgeted fit preflights raw points before validation and copies"
+    import ai_kmeans to K
+    // Two one-dimensional points cost 20 to validate; limit 12 fails from the
+    // O(1) raw shape probe before scanning the malformed trailing coordinate.
+    set bad_points to [[0], ["bad"]]
+    set caught to no
+    set message to ""
+    try
+        K._akm_kmeans_fit_budgeted(bad_points, 1, {init: "first"}, 12)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "ai_kmeans: kmeans_fit exceeds the maximum work budget") to be yes
+    expect contains(message, "each point must be a non-empty list of numbers") to be no
+
+    // With enough budget the same malformed point reaches normal validation.
+    set malformed_caught to no
+    set malformed_message to ""
+    try
+        K._akm_kmeans_fit_budgeted(bad_points, 1, {init: "first"}, 21)
+    catch error of Runtime failure
+        set malformed_caught to yes
+        set malformed_message to failure.message
+    end
+    expect malformed_caught to be yes
+    expect contains(malformed_message, "each point must be a non-empty list of numbers") to be yes
+end
+
+test "budgeted fit caps option alias value budget by caller limit"
+    import ai_kmeans to K
+    set points to [[0]]
+    // Points validation = 1 * (2*1 + 6) + 4 = 12; fixed option probe charge
+    // = 64 * 8 + 128 = 640. At 652 the remaining value allowance is zero.
+    set huge to []
+    set index to 0
+    while index < 12000
+        set huge to push(huge, index % 7)
+        set index to index + 1
+    end
+    set caught to no
+    set message to ""
+    try
+        K._akm_kmeans_fit_budgeted(points, 1, {max_iterations: huge, max_iter: huge}, 652)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "alias comparison exceeds the maximum work budget") to be yes
+    expect contains(message, "conflict") to be no
+    expect contains(message, "whole number") to be no
+    expect length(message) < 220 to be yes
+
+    // Giving the alias comparison a few nodes lets it finish and reach the
+    // normal whole-number validation failure instead of a budget error.
+    set normalized_caught to no
+    set normalized_message to ""
+    try
+        K._akm_kmeans_fit_budgeted(points, 1, {max_iterations: [1], max_iter: [1]}, 700)
+    catch error of Runtime failure
+        set normalized_caught to yes
+        set normalized_message to failure.message
+    end
+    expect normalized_caught to be yes
+    expect contains(normalized_message, "max_iterations must be a whole number") to be yes
+    expect contains(normalized_message, "exceeds the maximum work budget") to be no
+
+    // A tiny limit below points + fixed option charge rejects before the
+    // option scan and never performs unbounded alias work.
+    set tiny_caught to no
+    set tiny_message to ""
+    try
+        K._akm_kmeans_fit_budgeted(points, 1, {max_iterations: huge, max_iter: huge}, 651)
+    catch error of Runtime failure
+        set tiny_caught to yes
+        set tiny_message to failure.message
+    end
+    expect tiny_caught to be yes
+    expect contains(tiny_message, "kmeans_fit exceeds the maximum work budget") to be yes
+    expect contains(tiny_message, "alias comparison") to be no
+
+    // Small duplicate numeric option aliases remain accepted and are charged
+    // into the cumulative budget before initialization/iterations.
+    set model to K._akm_kmeans_fit_budgeted(points, 1, {max_iterations: 2, max_iter: 2, tolerance: 0.001, tol: 0.001, init: "first"}, 5000)
+    expect model.k to be 1
+    expect model.iterations >= 1 to be yes
+end
+
+test "sanitized sentinels and hostile labels contain no shell metacharacters"
+    import ai_kmeans to K
+    set shell_chars to "<>|&;$()`\\\"'"
+    set cases to [
+        {evil: "label"},
+        yes,
+        nothing,
+        "<script>&|;\n\t",
+        "ok\nlabel\twith<angle>&pipe"
+    ]
+    set messages to []
+    for each bad_label in cases
+        set caught to no
+        set message to ""
+        try
+            K._akm_int("bad", bad_label)
+        catch error of Runtime failure
+            set caught to yes
+            set message to failure.message
+        end
+        expect caught to be yes
+        expect contains(message, "ai_kmeans: ") to be yes
+        set messages to push(messages, message)
+    end
+    expect contains(messages[0], "[non-text] must be a whole number") to be yes
+    expect contains(messages[1], "[non-text] must be a whole number") to be yes
+    expect contains(messages[2], "[non-text] must be a whole number") to be yes
+    expect contains(messages[3], "?script?") to be yes
+    expect contains(messages[3], "must be a whole number") to be yes
+    expect contains(messages[4], "ok?label?with?angle") to be yes
+    expect contains(messages[4], "must be a whole number") to be yes
+    for each msg in messages
+        expect contains(msg, "<") to be no
+        expect contains(msg, ">") to be no
+        expect contains(msg, "|") to be no
+        expect contains(msg, "&") to be no
+        expect contains(msg, ";") to be no
+        expect contains(msg, "$") to be no
+        expect contains(msg, "\n") to be no
+        expect contains(msg, "\t") to be no
+    end
+
+    // Non-text sentinels also stay safe when routed through _akm_charge.
+    set charge_caught to no
+    set charge_message to ""
+    try
+        K._akm_charge(K._akm_budget(10), 11, {evil: "label"})
+    catch error of Runtime failure
+        set charge_caught to yes
+        set charge_message to failure.message
+    end
+    expect charge_caught to be yes
+    expect contains(charge_message, "ai_kmeans: [non-text] exceeds the maximum work budget") to be yes
+    expect contains(charge_message, "<") to be no
+    expect contains(charge_message, ">") to be no
+end
