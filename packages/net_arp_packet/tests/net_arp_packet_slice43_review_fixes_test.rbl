@@ -1,0 +1,742 @@
+// Slice 43 review fixes for net_arp_packet (pkg-fix-331).
+// Adds the missing adversarial coverage for:
+// - UTF-8 chunk boundaries with 4-byte astral characters and NUL/control text
+// - text payloads exactly at and over the 65535-byte frame/text caps
+// - unambiguous pad/pad_frame boolean-vs-number control semantics and
+//   boolean `padding` rejection
+// - symmetric arp/payload alias validation under matching vs non-ARP
+//   EtherTypes (the ARP-vs-EtherType contract)
+// - record field access lockstep at the 128-field cap, including nested
+//   aliased-record comparisons
+//
+// Note on lone surrogates: Redblue rejects surrogate escapes such as
+// "\uD800" at lexing time and exposes no code-unit-to-text constructor, so a
+// lone surrogate string cannot be constructed from source in this runtime.
+// The encoder's chunk retry path is therefore exercised portably by placing
+// astral characters (which are surrogate pairs in UTF-16 runtimes and single
+// code points here) exactly across NPA_TEXT_CHUNK_SIZE boundaries.
+
+test "unicode chunk boundaries encode astral and control text faithfully"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set emoji to "😀"
+
+    set a4095 to ""
+    set piece to "a"
+    set remaining to 4095
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set a4095 to a4095 + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    expect length(a4095) to be 4095
+    set a4096 to a4095 + "a"
+
+    // Astral characters straddling the 4096 code-unit (and byte) chunk
+    // boundary in every position: ending exactly at the boundary, starting at
+    // it, and spanning it.
+    set straddle_texts to [
+        a4095 + emoji,
+        a4095 + emoji + "b",
+        a4096 + emoji,
+        a4096 + emoji + emoji,
+        a4095 + emoji + a4095 + emoji
+    ]
+    set expected_lengths to [4099, 4100, 4100, 4104, 8198]
+    set index to 0
+    while index < length(straddle_texts)
+        set frame to net_arp_packet.build_ethernet({
+            destination_mac: mac_t,
+            source_mac: mac_s,
+            ethertype: 34915,
+            payload: straddle_texts[index]
+        })
+        set parsed to net_arp_packet.parse_ethernet(frame)
+        expect parsed.valid to be yes
+        expect parsed.payload_length to be expected_lengths[index]
+        expect length(parsed.payload) to be expected_lengths[index]
+        set index to index + 1
+    end
+    set s0 to net_arp_packet.parse_ethernet(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: straddle_texts[0]})).payload
+    expect s0[4094] to be 97
+    expect s0[4095] to be 240
+    expect s0[4096] to be 159
+    expect s0[4097] to be 152
+    expect s0[4098] to be 128
+    set s1 to net_arp_packet.parse_ethernet(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: straddle_texts[1]})).payload
+    expect s1[4095] to be 240
+    expect s1[4098] to be 128
+    expect s1[4099] to be 98
+    set s2 to net_arp_packet.parse_ethernet(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: straddle_texts[2]})).payload
+    expect s2[4095] to be 97
+    expect s2[4096] to be 240
+    expect s2[4099] to be 128
+    set s3 to net_arp_packet.parse_ethernet(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: straddle_texts[3]})).payload
+    expect s3[4096] to be 240
+    expect s3[4100] to be 240
+    expect s3[4103] to be 128
+    set s4 to net_arp_packet.parse_ethernet(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: straddle_texts[4]})).payload
+    expect s4[4095] to be 240
+    expect s4[4099] to be 97
+    expect s4[8194] to be 240
+    expect s4[8197] to be 128
+
+    // NUL and C0/DEL control characters are encoded byte-for-byte (never
+    // stripped) and round-trip through the opaque payload path.
+    set control_text to "A\u0000B\u0001C\u001FD\u007FE"
+    set control_bytes to [65, 0, 66, 1, 67, 31, 68, 127, 69]
+    set control_frame to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 34915,
+        payload: control_text
+    })
+    expect length(control_frame) to be 14 + 9
+    set control_parsed to net_arp_packet.parse_ethernet(control_frame)
+    expect control_parsed.valid to be yes
+    expect control_parsed.payload to be control_bytes
+
+    // A multi-chunk all-astral payload (1500 x 4 bytes) crosses chunk
+    // boundaries with no ASCII anchors.
+    set many_emoji to ""
+    set chunk to emoji
+    set count to 1500
+    while count > 0
+        if count % 2 is 1 then
+            set many_emoji to many_emoji + chunk
+        end
+        set count to math.floor(count / 2)
+        if count > 0 then
+            set chunk to chunk + chunk
+        end
+    end
+    expect length(many_emoji) to be 1500
+    set astral_frame to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 34915,
+        payload: many_emoji
+    })
+    expect length(astral_frame) to be 14 + 6000
+    set astral_parsed to net_arp_packet.parse_ethernet(astral_frame)
+    expect astral_parsed.valid to be yes
+    expect astral_parsed.payload_length to be 6000
+    expect astral_parsed.payload[0] to be 240
+    expect astral_parsed.payload[5999] to be 128
+
+    // Padded astral payload still ends at the requested frame length and
+    // re-encodes identically byte for byte on a rebuild.
+    set padded_astral to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 34915,
+        payload: a4095 + emoji,
+        pad: yes
+    })
+    // pad: yes is a minimum request: a frame already longer than 60 bytes
+    // is left unchanged (never truncated).
+    expect length(padded_astral) to be 4113
+    set padded_parsed to net_arp_packet.parse_ethernet(padded_astral)
+    expect padded_parsed.valid to be yes
+    expect padded_parsed.payload[4095] to be 240
+    expect padded_parsed.payload[4098] to be 128
+    expect padded_parsed.padding_length to be 0
+end
+
+test "text payload cap accepts the exact frame boundary and rejects oversize"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+
+    // Largest text payload that still fits the 65535-byte Ethernet cap:
+    // 65535 - 14 header bytes = 65521 bytes.
+    set max_payload to ""
+    set piece to "a"
+    set remaining to 65521
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set max_payload to max_payload + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    expect length(max_payload) to be 65521
+    set max_frame to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 34915,
+        payload: max_payload
+    })
+    expect length(max_frame) to be 65535
+    set max_parsed to net_arp_packet.parse_ethernet(max_frame)
+    expect max_parsed.valid to be yes
+    expect max_parsed.payload_length to be 65521
+
+    // One byte over the frame cap is rejected.
+    set over_frame_payload to ""
+    set piece to "a"
+    set remaining to 65522
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set over_frame_payload to over_frame_payload + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    set caught to no
+    try
+        net_arp_packet.build_ethernet({
+            destination_mac: mac_t,
+            source_mac: mac_s,
+            ethertype: 34915,
+            payload: over_frame_payload
+        })
+    catch frame_cap_error
+        set caught to yes
+    end
+    expect caught to be yes
+
+    // Exactly 65535 bytes of text is still rejected once framing is added,
+    // while 65536 bytes of text trips the text encoder cap itself.
+    set long_payload to ""
+    set piece to "a"
+    set remaining to 65535
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set long_payload to long_payload + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    set caught to no
+    try
+        net_arp_packet.build_ethernet({
+            destination_mac: mac_t,
+            source_mac: mac_s,
+            ethertype: 34915,
+            payload: long_payload
+        })
+    catch text_cap_frame_error
+        set caught to yes
+    end
+    expect caught to be yes
+    set over_text_payload to ""
+    set piece to "a"
+    set remaining to 65536
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set over_text_payload to over_text_payload + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    set caught to no
+    try
+        net_arp_packet.build_ethernet({
+            destination_mac: mac_t,
+            source_mac: mac_s,
+            ethertype: 34915,
+            payload: over_text_payload
+        })
+    catch text_cap_error
+        set caught to yes
+    end
+    expect caught to be yes
+
+    // Character count under the cap but encoded byte count over it: 16384
+    // astral characters are 65536 UTF-8 bytes and must still be rejected
+    // before any frame is produced.
+    set many_emoji to ""
+    set chunk to "😀"
+    set count to 16384
+    while count > 0
+        if count % 2 is 1 then
+            set many_emoji to many_emoji + chunk
+        end
+        set count to math.floor(count / 2)
+        if count > 0 then
+            set chunk to chunk + chunk
+        end
+    end
+    expect length(many_emoji) to be 16384
+    set caught to no
+    try
+        net_arp_packet.build_ethernet({
+            destination_mac: mac_t,
+            source_mac: mac_s,
+            ethertype: 34915,
+            payload: many_emoji
+        })
+    catch astral_cap_error
+        set caught to yes
+    end
+    expect caught to be yes
+
+    // 16383 astral characters + 3 ASCII = 65535 encoded bytes: passes the
+    // text encoder exactly at its limit, then fails the 14-byte frame cap.
+    set astral_edge to ""
+    set chunk to "😀"
+    set count to 16383
+    while count > 0
+        if count % 2 is 1 then
+            set astral_edge to astral_edge + chunk
+        end
+        set count to math.floor(count / 2)
+        if count > 0 then
+            set chunk to chunk + chunk
+        end
+    end
+    set astral_edge to astral_edge + "abc"
+    expect length(astral_edge) to be 16386
+    set caught to no
+    try
+        net_arp_packet.build_ethernet({
+            destination_mac: mac_t,
+            source_mac: mac_s,
+            ethertype: 34915,
+            payload: astral_edge
+        })
+    catch astral_frame_cap_error
+        set caught to yes
+    end
+    expect caught to be yes
+
+end
+
+test "pad and padding controls have one unambiguous meaning"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set base to {
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 34915,
+        payload: [1, 2, 3]
+    }
+    expect length(net_arp_packet.build_ethernet(base)) to be 17
+
+    // Canonical agreement accepted: yes == 60 and explicit mins equal.
+    set good_pad_yes to net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: yes})
+    expect length(good_pad_yes) to be 60
+    expect length(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad_frame: yes})) to be 60
+    expect length(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: yes, min_length: 60})) to be 60
+    expect length(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad_frame: yes, pad_to: 60})) to be 60
+    expect length(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: yes, pad_frame: 60})) to be 60
+    expect length(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: 60, pad_frame: yes})) to be 60
+    expect length(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: 42})) to be 42
+    expect length(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: no})) to be 17
+    expect length(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: 0})) to be 17
+    expect length(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: no, min_length: 0})) to be 17
+    expect length(net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: 0, pad_frame: no})) to be 17
+
+    // Booleans and numbers must never disagree silently.
+    for each bad in [
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: yes, min_length: 40},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad_frame: yes, min_length: 40},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: 0, min_length: 60},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: 42, min_length: 60},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: yes, pad_frame: 42},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: yes, pad_frame: no},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: no, min_length: 60},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: 60, pad_frame: no},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: -0.5},
+        {destination_mac: mac_t, source_mac: mac_s, ethertype: 34915, payload: [1, 2, 3], pad: 65535.5}
+    ]
+        set caught to no
+        try
+            net_arp_packet.build_ethernet(bad)
+        catch pad_contradiction_error
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+
+    // The same contradictions must also fail closed through the validator
+    // paths (checksum_valid / is_gratuitous_arp), not only the builder.
+    set arp to net_arp_packet.build_arp({
+        opcode: 1,
+        sender_mac: mac_s,
+        sender_ip: [10, 0, 0, 2],
+        target_mac: mac_t,
+        target_ip: [10, 0, 0, 2]
+    })
+    set padded to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 2054,
+        payload: arp,
+        min_length: 60
+    })
+    for each bad_meta in [
+        {pad: yes, min_length: 40},
+        {pad_frame: yes, pad_to: 40},
+        {pad: 0, min_length: 60},
+        {pad: yes, pad_frame: 42},
+        {pad: 42, min_length: 60}
+    ]
+        set meta_record to {
+            destination_mac: mac_t,
+            source_mac: mac_s,
+            ethertype: 2054,
+            payload: arp,
+            raw: padded
+        }
+        for each meta_name in keys(bad_meta)
+            if meta_name is "pad" then
+                set meta_record.pad to bad_meta.pad
+            end
+            if meta_name is "pad_frame" then
+                set meta_record.pad_frame to bad_meta.pad_frame
+            end
+            if meta_name is "min_length" then
+                set meta_record.min_length to bad_meta.min_length
+            end
+            if meta_name is "pad_to" then
+                set meta_record.pad_to to bad_meta.pad_to
+            end
+        end
+        expect net_arp_packet.checksum_valid(meta_record) to be no
+        expect net_arp_packet.is_gratuitous_arp(meta_record) to be no
+        set caught to no
+        try
+            net_arp_packet.build_ethernet(meta_record)
+        catch meta_contradiction_error
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+
+    // The boolean `padding` metadata alias is never a byte list or count;
+    // yes/no must be rejected instead of being treated as truthy padding.
+    for each bool_padding in [yes, no]
+        set bad_padding_record to {
+            destination_mac: mac_t,
+            source_mac: mac_s,
+            ethertype: 2054,
+            payload: arp,
+            raw: padded,
+            padding: bool_padding
+        }
+        expect net_arp_packet.checksum_valid(bad_padding_record) to be no
+        expect net_arp_packet.is_gratuitous_arp(bad_padding_record) to be no
+        set caught to no
+        try
+            net_arp_packet.build_ethernet(bad_padding_record)
+        catch bool_padding_error
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+
+    // A correct zero padding byte list remains accepted for contrast.
+    set good_padding_record to {
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 2054,
+        payload: arp,
+        raw: padded,
+        padding: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+    expect net_arp_packet.checksum_valid(good_padding_record) to be yes
+    expect length(net_arp_packet.build_ethernet(good_padding_record)) to be 60
+end
+
+test "arp and payload aliases validate symmetrically across EtherTypes"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set ip_s to [10, 0, 0, 2]
+    set ip_t to [10, 0, 0, 1]
+    set arp_record to net_arp_packet.parse_arp(net_arp_packet.build_arp({
+        opcode: 1,
+        sender_mac: mac_s,
+        sender_ip: ip_s,
+        target_mac: mac_t,
+        target_ip: ip_t
+    }), "bare")
+    set arp_bytes to net_arp_packet.build_arp(arp_record)
+    set rarp_bytes to net_arp_packet.build_arp({
+        opcode: 3,
+        sender_mac: mac_s,
+        sender_ip: ip_s,
+        target_mac: mac_t,
+        target_ip: ip_t
+    })
+
+    // Under a matching EtherType, both aliases build the same frame.
+    set via_payload to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 2054,
+        payload: arp_bytes
+    })
+    set via_arp to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 2054,
+        arp: arp_bytes
+    })
+    set via_payload_record to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 2054,
+        payload: arp_record
+    })
+    expect via_payload to be via_arp
+    expect via_payload to be via_payload_record
+    expect length(via_payload) to be 42
+    set rarp_via_payload to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 32821,
+        payload: rarp_bytes
+    })
+    set rarp_via_arp to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 32821,
+        arp: rarp_bytes
+    })
+    expect rarp_via_payload to be rarp_via_arp
+    expect length(rarp_via_payload) to be 42
+
+    // With no EtherType both aliases infer ARP identically.
+    expect net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, payload: arp_bytes}) to be net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, arp: arp_bytes})
+
+    // Resolved ARP-vs-EtherType contract under explicit non-ARP EtherTypes:
+    // - typed ARP inputs (`arp` alias values and ARP-looking payload records)
+    //   contradict the EtherType and are rejected by the builder;
+    // - a raw `payload` byte list under an explicit EtherType stays opaque
+    //   wire bytes (builders emit it, validators still report it invalid ARP).
+    // The asymmetry is confined to raw bytes vs typed ARP records/aliases;
+    // both raw bytes-alias directions and mixed record+bytes directions are
+    // validated symmetrically below.
+    set opaque_arp_bytes to chain(arp_bytes, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    for each bad_type in [2048, 34525, 34915]
+        for each typed_key in ["arp", "record_arp", "record_payload"]
+            set typed_record to {destination_mac: mac_t, source_mac: mac_s, ethertype: bad_type}
+            if typed_key is "arp" then
+                set typed_record.arp to arp_bytes
+            else if typed_key is "record_arp" then
+                set typed_record.arp to arp_record
+            else
+                set typed_record.payload to arp_record
+            end
+            expect net_arp_packet.checksum_valid(typed_record) to be no
+            expect net_arp_packet.is_gratuitous_arp(typed_record) to be no
+            set caught to no
+            try
+                net_arp_packet.build_ethernet(typed_record)
+            catch typed_bad_type_error
+                set caught to yes
+            end
+            expect caught to be yes
+        end
+        // Raw payload bytes remain opaque under an explicit EtherType.
+        set raw_record to {destination_mac: mac_t, source_mac: mac_s, ethertype: bad_type, payload: opaque_arp_bytes}
+        expect net_arp_packet.checksum_valid(raw_record) to be no
+        expect net_arp_packet.is_gratuitous_arp(raw_record) to be no
+        set opaque_frame to net_arp_packet.build_ethernet(raw_record)
+        expect length(opaque_frame) to be 14 + 40
+        expect net_arp_packet.parse_ethernet(opaque_frame).ethertype to be bad_type
+        // A normal IPv4/IPv6 payload whose first bytes are not an ARP header
+        // stays accepted under its own EtherType.
+        set plain_payload to [69, 0, 0, 20, 0, 1, 0, 0, 64, 6, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1]
+        if bad_type is 34525 then
+            set plain_payload to [96, 0, 0, 0, 0, 0, 0, 0, 64, 58, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        end
+        if bad_type is not 34915 then
+            set ok_frame to net_arp_packet.build_ethernet({
+                destination_mac: mac_t,
+                source_mac: mac_s,
+                ethertype: bad_type,
+                payload: plain_payload
+            })
+            expect net_arp_packet.parse_ethernet(ok_frame).valid to be yes
+        end
+    end
+
+    // Conflicting aliases are rejected; agreeing record+bytes aliases work.
+    set caught to no
+    try
+        net_arp_packet.build_ethernet({destination_mac: mac_t, source_mac: mac_s, ethertype: 2054, arp: arp_bytes, payload: [1, 2, 3]})
+    catch conflicting_alias_error
+        set caught to yes
+    end
+    expect caught to be yes
+    set agreeing to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 2054,
+        arp: arp_record,
+        payload: arp_bytes
+    })
+    expect agreeing to be via_payload
+    // Mixed record+bytes aliases are symmetric: payload-as-record with
+    // arp-as-bytes validates and builds identically to the reverse direction.
+    set agreeing_reverse to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        ethertype: 2054,
+        arp: arp_bytes,
+        payload: arp_record
+    })
+    expect agreeing_reverse to be via_payload
+    // The byte side of a mixed pair may only add zero padding.
+    set caught to no
+    try
+        net_arp_packet.build_ethernet({
+            destination_mac: mac_t,
+            source_mac: mac_s,
+            ethertype: 2054,
+            arp: [1] + arp_bytes,
+            payload: arp_record
+        })
+    catch mixed_prefix_error
+        set caught to yes
+    end
+    expect caught to be yes
+
+    // Boolean or malformed aliases are rejected for both names.
+    for each alias_key in ["arp", "payload"]
+        set malformed_record to {destination_mac: mac_t, source_mac: mac_s, ethertype: 2054}
+        if alias_key is "arp" then
+            set malformed_record.arp to yes
+        else
+            set malformed_record.payload to yes
+        end
+        expect net_arp_packet.checksum_valid(malformed_record) to be no
+        expect net_arp_packet.is_gratuitous_arp(malformed_record) to be no
+        set caught to no
+        try
+            net_arp_packet.build_ethernet(malformed_record)
+        catch malformed_alias_error
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+
+    // Oversized arp-only and payload-only text aliases both defer to the
+    // builder's size diagnostic instead of being treated asymmetrically.
+    set huge_alias_text to ""
+    set piece to "a"
+    set remaining to 65536
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set huge_alias_text to huge_alias_text + piece
+        end
+        set remaining to math.floor(remaining / 2)
+        if remaining > 0 then
+            set piece to piece + piece
+        end
+    end
+    for each alias_key in ["arp", "payload"]
+        set huge_record to {destination_mac: mac_t, source_mac: mac_s, ethertype: 2054}
+        if alias_key is "arp" then
+            set huge_record.arp to huge_alias_text
+        else
+            set huge_record.payload to huge_alias_text
+        end
+        expect net_arp_packet.checksum_valid(huge_record) to be no
+        set caught to no
+        try
+            net_arp_packet.build_ethernet(huge_record)
+        catch huge_alias_error
+            set caught to yes
+        end
+        expect caught to be yes
+    end
+end
+
+test "record field access stays in lockstep at the 128-field cap"
+    import net_arp_packet
+    set mac_s to [0, 1, 2, 3, 8, 0]
+    set mac_t to [6, 7, 8, 9, 10, 11]
+    set ip_s to [10, 0, 0, 2]
+    set ip_t to [10, 0, 0, 2]
+
+    set names128 to ["opcode", "sender_mac", "sender_ip", "target_mac", "target_ip"]
+    set values128 to [1, mac_s, ip_s, mac_t, ip_t]
+    set index to 0
+    while index < 123
+        set names128 to push(names128, "f" + to_text(index))
+        set values128 to push(values128, index)
+        set index to index + 1
+    end
+    set at_cap to collections.namedtuple(names128, values128)
+    expect length(keys(at_cap)) to be 128
+    expect length(values(at_cap)) to be 128
+    expect length(net_arp_packet.build_arp(at_cap)) to be 28
+    expect net_arp_packet.checksum_valid(at_cap) to be yes
+    expect net_arp_packet.is_gratuitous_arp(at_cap) to be yes
+
+    // Nested aliased record comparison walks 128 fields in key/value lockstep.
+    set nested_ok to net_arp_packet.build_ethernet({
+        destination_mac: mac_t,
+        source_mac: mac_s,
+        arp: at_cap,
+        payload: at_cap
+    })
+    expect length(nested_ok) to be 42
+    expect net_arp_packet.parse_ethernet(nested_ok).valid to be yes
+
+    // Differing only in the last extra field must fail record comparison.
+    set other_values to []
+    set index to 0
+    set differing_index to 122
+    while index < length(values128)
+        if index is differing_index then
+            set other_values to push(other_values, 999999)
+        else
+            set other_values to push(other_values, values128[index])
+        end
+        set index to index + 1
+    end
+    set other_at_cap to collections.namedtuple(names128, other_values)
+    expect net_arp_packet.checksum_valid({arp: at_cap, payload: other_at_cap}) to be no
+    set caught to no
+    try
+        net_arp_packet.build_ethernet({
+            destination_mac: mac_t,
+            source_mac: mac_s,
+            arp: at_cap,
+            payload: other_at_cap
+        })
+    catch differing_fields_error
+        set caught to yes
+    end
+    expect caught to be yes
+
+    // 129 fields exceed the cap and fail closed everywhere.
+    set over_cap to collections.namedtuple(push(names128, "overflow"), push(values128, 128))
+    expect length(keys(over_cap)) to be 129
+    expect net_arp_packet.checksum_valid(over_cap) to be no
+    expect net_arp_packet.is_gratuitous_arp(over_cap) to be no
+    set caught to no
+    try
+        net_arp_packet.build_arp(over_cap)
+    catch cap_error
+        set caught to yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        net_arp_packet.build_ethernet(over_cap)
+    catch ethernet_cap_error
+        set caught to yes
+    end
+    expect caught to be yes
+end

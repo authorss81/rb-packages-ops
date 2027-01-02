@@ -1,0 +1,171 @@
+// Review slice 12 closing tests: exported helper seams must bound work before
+// conversion, reject limb carry truncation, authenticate nonce-generator
+// entropy provenance, expose process-bound tracker state, and keep tracked
+// seal result shapes consistent with the non-tracked seal result API.
+
+test "_cp_convert_measured enforces framing cap before text conversion"
+    import crypto_chacha20_poly1305 to C
+    // Build 65537 ASCII chars (one over the 64 KiB framing ceiling) without
+    // relying on a slow byte-list conversion.
+    set chunk to "a"
+    set ascii to ""
+    set remaining to 65537
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set ascii to ascii + chunk
+        end
+        set chunk to chunk + chunk
+        set remaining to math.floor(remaining / 2)
+    end
+    expect length(ascii) to be 65537
+    set over_framing to C._cp_convert_measured(ascii, "data", "invalid_data", 65536, "too long")
+    expect is_record(over_framing) to be yes
+    expect over_framing.ok to be no
+    expect over_framing.error_code to be "length_limit"
+    // Multibyte text is capped by measured UTF-8 byte length before conversion.
+    set emoji to ""
+    set half to "😀"
+    set remaining to 1025
+    while remaining > 0
+        if remaining % 2 is 1 then
+            set emoji to emoji + half
+        end
+        set half to half + half
+        set remaining to math.floor(remaining / 2)
+    end
+    set over_bytes to C._cp_convert_measured(emoji, "data", "invalid_data", 4096, "too many bytes")
+    expect over_bytes.ok to be no
+    expect over_bytes.error_code to be "length_limit"
+    // Byte-list cap also trips before conversion.
+    set oversized_list to []
+    set index to 0
+    while index < 17
+        set oversized_list to push(oversized_list, 0)
+        set index to index + 1
+    end
+    set over_list to C._cp_convert_measured(oversized_list, "data", "invalid_data", 16, "too many bytes")
+    expect over_list.ok to be no
+    expect over_list.error_code to be "length_limit"
+    // Valid inputs and malformed control parameters keep existing semantics.
+    expect C._cp_convert_measured("abc", "data", "invalid_data", 10, "too long") to be bytes.from_text("abc")
+    expect C._cp_convert_measured("abc", "data", "invalid_data", -1, "too long").error_code to be "invalid_data"
+    expect C._cp_convert_measured([256], "data", "invalid_data", 10, "too long").error_code to be "invalid_data"
+end
+
+test "_cp_bn_add rejects carry-out instead of truncating limbs"
+    import crypto_chacha20_poly1305 to C
+    set small_sum to C._cp_bn_add([1, 2], [3, 4])
+    expect length(small_sum) to be 11
+    expect small_sum[0] to be 4
+    expect small_sum[1] to be 6
+    expect small_sum[2] to be 0
+    // Every limb at the maximum normalized digit produces a top-limb carry
+    // that would be silently dropped without the guard.
+    set max_limbs to []
+    set index to 0
+    while index < 11
+        set max_limbs to push(max_limbs, 8191)
+        set index to index + 1
+    end
+    set carry_add to C._cp_bn_add(max_limbs, [1])
+    expect is_record(carry_add) to be yes
+    expect carry_add.ok to be no
+    expect carry_add.error_code to be "invalid_input"
+    expect contains(carry_add.error, "limb addition carry exceeds width") to be yes
+end
+
+test "nonce generator enforces authenticated OS entropy provenance"
+    import crypto_chacha20_poly1305 to C
+    set gen0 to C.chacha20_poly1305_nonce_generator()
+    set raw_base to [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    set raw_result to C._cp_nonce_generator_step(gen0, raw_base, "ctx")
+    expect raw_result.ok to be no
+    expect raw_result.error_code to be "random_source_failed"
+    expect contains(raw_result.error, "provenance") to be yes
+    expect contains(keys(raw_result), "nonce") to be no
+    set derived to C._cp_nonce_from_uuids([
+        "123e4567-e89b-42d3-a456-426614174000",
+        "223e4567-e89b-42d3-a456-426614174001",
+        "323e4567-e89b-42d3-a456-426614174002"
+    ])
+    expect derived.ok to be yes
+    expect C._cp_nonce_generator_step(gen0, derived, "ctx").error_code to be "random_source_failed"
+    // A minted OS-collection provenance record works, but tampering either the
+    // entropy or the process-bound MAC fails closed.
+    set provenance to C._cp_nonce_raw_from_os_random()
+    expect is_record(provenance) to be yes
+    set ok_step to C._cp_nonce_generator_step(gen0, provenance, "ctx")
+    expect ok_step.ok to be yes
+    expect ok_step.generator.counter to be 1
+    set tampered_entropy to []
+    set index to 0
+    while index < 12
+        set tampered_entropy to push(tampered_entropy, (provenance.nonce[index] + 1) % 256)
+        set index to index + 1
+    end
+    set tampered_provenance to {nonce: tampered_entropy, mac: provenance.mac}
+    expect C._cp_nonce_generator_step(gen0, tampered_provenance, "ctx").error_code to be "random_source_failed"
+    set forged_mac_provenance to {nonce: provenance.nonce, mac: hex.encode([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])}
+    expect C._cp_nonce_generator_step(gen0, forged_mac_provenance, "ctx").error_code to be "random_source_failed"
+    set extra_field_provenance to {nonce: provenance.nonce, mac: provenance.mac, extra: yes}
+    expect C._cp_nonce_generator_step(gen0, extra_field_provenance, "ctx").error_code to be "random_source_failed"
+    // Public stateful generation still works end-to-end.
+    set live to C.chacha20_poly1305_generate_nonce_with_state(gen0)
+    expect live.ok to be yes
+    expect live.generator.counter to be 1
+    expect length(live.nonce) to be 12
+end
+
+test "security profile exposes process-bound tracker state and rejects foreign-key batch flooding"
+    import crypto_chacha20_poly1305 to C
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.nonce_policy.tracker_state_process_bound to be yes
+    expect profile.nonce_policy.tracker_header_mac_bound_to_process_secret to be yes
+    expect profile.nonce_policy.process_bound_tracker_state to be yes
+    expect profile.nonce_policy.generator_state_process_bound to be yes
+    expect profile.nonce_policy.generator_entropy_provenance_authenticated to be yes
+    set victim_key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set attacker_key to hex.decode("1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set fresh_nonce to hex.decode("1112131415161718191a1b1c")
+    set seeded to C.chacha20_poly1305_tracked_seal(C.chacha20_poly1305_nonce_tracker(), victim_key, nonce, "seed", [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect seeded.ok to be yes
+    set flood to C._cp_tracker_register_nonces(seeded.tracker, attacker_key, [fresh_nonce], C.chacha20_poly1305_non_production_acknowledgment())
+    expect flood.ok to be no
+    expect flood.error_code to be "invalid_tracker"
+    expect contains(flood.error, "restricted to keys already present") to be yes
+    // Empty trackers have no bound owning key, so copied fresh handles cannot
+    // be bootstrapped or populated under an unrelated attacker key. Existing
+    // owning keys retain batch registration behavior.
+    set empty_tracker to C.chacha20_poly1305_nonce_tracker()
+    set bootstrapped to C._cp_tracker_register_nonces(empty_tracker, attacker_key, [fresh_nonce], C.chacha20_poly1305_non_production_acknowledgment())
+    expect bootstrapped.ok to be no
+    expect bootstrapped.error_code to be "invalid_tracker"
+    expect contains(bootstrapped.error, "restricted to keys already present") to be yes
+    expect contains(keys(bootstrapped), "tracker") to be no
+    expect length(empty_tracker.entries) to be 0
+    set owned to C._cp_tracker_register_nonces(seeded.tracker, victim_key, [fresh_nonce], C.chacha20_poly1305_non_production_acknowledgment())
+    expect owned.ok to be yes
+    expect length(owned.tracker.entries) to be 2
+end
+
+test "tracked seal result exposes ciphertext and tag consistently with seal_result"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set plain to C.chacha20_poly1305_seal_result(key, nonce, "shape", "aad", C.chacha20_poly1305_non_production_acknowledgment())
+    expect plain.ok to be yes
+    set tracked to C.chacha20_poly1305_tracked_seal_result(C.chacha20_poly1305_nonce_tracker(), key, nonce, "shape", "aad", C.chacha20_poly1305_non_production_acknowledgment())
+    expect tracked.ok to be yes
+    expect contains(keys(tracked), "ciphertext") to be yes
+    expect contains(keys(tracked), "tag") to be yes
+    expect tracked.ciphertext to be plain.ciphertext
+    expect tracked.tag to be plain.tag
+    expect tracked.sealed to be plain.sealed
+    expect length(tracked.tag) to be 16
+    // Error shapes carry the same empty ciphertext/tag fields.
+    set failed to C.chacha20_poly1305_tracked_seal_result(C.chacha20_poly1305_nonce_tracker(), key, nonce, [999], [], C.chacha20_poly1305_non_production_acknowledgment())
+    expect failed.ok to be no
+    expect failed.ciphertext to be []
+    expect failed.tag to be []
+end
