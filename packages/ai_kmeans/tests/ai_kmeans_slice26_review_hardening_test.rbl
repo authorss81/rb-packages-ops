@@ -1,0 +1,188 @@
+// Slice 26: review-hardening regression tests for ai_kmeans (pkg-ai-158).
+// Covers preflight caller-limit rejection before point validation/copying,
+// remaining-budget threading through initialization alias scans, explicit
+// centroid preflight, primitive leaf validation in _akm_same_value_iter, and
+// fail-closed key-scan status: unsupported keys and oversized records are
+// both intentionally collapsed to "too-many" without key enumeration.
+
+test "initialization helpers preflight limits before point validation"
+    import ai_kmeans to K
+    // Raw shape is five 1-dimensional points, so the points validation cost is
+    // 5 * (2 * 1 + 6) + 4 = 44. The last coordinate is malformed, proving the
+    // tiny limit is rejected before validation ever scans it.
+    set bad_points to [[0], [0], [0], [0], ["bad"]]
+    set first_caught to no
+    set farthest_caught to no
+    set pp_caught to no
+    set random_caught to no
+    set core_caught to no
+    try
+        K._akm_initial_first(bad_points, 1, 28)
+    catch error of Runtime failure
+        set first_caught to contains(failure.message, "first initialization exceeds the maximum work budget")
+    end
+    try
+        K._akm_initial_farthest(bad_points, 1, 27)
+    catch error of Runtime failure
+        set farthest_caught to contains(failure.message, "farthest-first initialization exceeds the maximum work budget")
+    end
+    try
+        K._akm_initial_kmeanspp(bad_points, 1, 27)
+    catch error of Runtime failure
+        set pp_caught to contains(failure.message, "kmeans++ initialization exceeds the maximum work budget")
+    end
+    try
+        K._akm_initial_random(bad_points, 1, 32)
+    catch error of Runtime failure
+        set random_caught to contains(failure.message, "random initialization exceeds the maximum work budget")
+    end
+    try
+        K._akm_initial(bad_points, 1, {}, 24)
+    catch error of Runtime failure
+        set core_caught to contains(failure.message, "initialization exceeds the maximum work budget")
+    end
+    expect first_caught to be yes
+    expect farthest_caught to be yes
+    expect pp_caught to be yes
+    expect random_caught to be yes
+    expect core_caught to be yes
+    // Without a tiny caller limit the same malformed point still reports its
+    // normal validation error.
+    set malformed_caught to no
+    try
+        K._akm_initial_first(bad_points, 1)
+    catch error of Runtime failure
+        set malformed_caught to contains(failure.message, "each point must be a non-empty list of numbers")
+    end
+    expect malformed_caught to be yes
+end
+
+test "initialization core subtracts validation and alias work from caller limit"
+    import ai_kmeans to K
+    // Ten 1-dimensional points cost 10 * 8 + 4 = 84 to validate.
+    set points to []
+    set index to 0
+    while index < 10
+        set points to push(points, [0])
+        set index to index + 1
+    end
+    // With the limit equal to points validation alone, no remaining alias
+    // budget exists, so duplicate explicit/mode aliases reject as exceeded
+    // before scanning their values or validating explicit centroids.
+    set alias_caught to no
+    set alias_message to ""
+    try
+        K._akm_initial(points, 1, {centroids: [[0]], init: [[0]]}, 84)
+    catch error of Runtime failure
+        set alias_caught to yes
+        set alias_message to failure.message
+    end
+    expect alias_caught to be yes
+    expect contains(alias_message, "initialization alias comparison exceeds the maximum work budget") to be yes
+    expect contains(alias_message, "explicit initialization") to be no
+    // One unit short of points + centroids + the three alias comparison nodes
+    // still fails the explicit initialization guard; enough passes.
+    set short_caught to no
+    try
+        K._akm_initial(points, 1, {centroids: [[0]], init: [[0]]}, 98)
+    catch error of Runtime failure
+        set short_caught to contains(failure.message, "explicit initialization exceeds the maximum work budget")
+    end
+    expect short_caught to be yes
+    expect K._akm_initial(points, 1, {centroids: [[0]], init: [[0]]}, 99) to be [[0]]
+end
+
+test "explicit centroid validation is preflighted before copying"
+    import ai_kmeans to K
+    set points to [[0], [1]]
+    // Points validation is 2 * 8 + 4 = 20 and the raw explicit centroid shape
+    // (two one-dimensional vectors) is another 20, while the second vector
+    // contains a malformed string coordinate.
+    set bad_centroids to [[0], ["bad"]]
+    set caught to no
+    set message to ""
+    try
+        K._akm_initial(points, 2, {centroids: bad_centroids}, 39)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "ai_kmeans: explicit initialization exceeds the maximum work budget") to be yes
+    // With enough budget, the malformed coordinate is reported normally.
+    set malformed_caught to no
+    try
+        K._akm_initial(points, 2, {centroids: bad_centroids}, 40)
+    catch error of Runtime failure
+        set malformed_caught to contains(failure.message, "initial centroids must be a non-empty list of numbers")
+    end
+    expect malformed_caught to be yes
+    expect K._akm_initial(points, 2, {centroids: [[0], [1]]}, 40) to be [[0], [1]]
+end
+
+test "_akm_same_value_iter validates primitive leaves as finite numbers"
+    import ai_kmeans to K
+    set budget to {remaining: 100, exceeded: no, too_many_keys: no}
+    // Booleans and nothing are non-numeric primitive leaves; any host-injected
+    // NaN/infinity is rejected by the same _akm_is_finite_number guard.
+    for each bad in [yes, no, nothing]
+        set outcome to K._akm_same_value_iter([bad], [bad], budget)
+        expect outcome.equal to be no
+        expect outcome.invalid to be yes
+        expect outcome.status to be "invalid"
+        expect outcome.exceeded to be no
+        expect outcome.too_many_keys to be no
+        set scalar_outcome to K._akm_same_value_iter(bad, bad, budget)
+        expect scalar_outcome.equal to be no
+        expect scalar_outcome.invalid to be yes
+        expect scalar_outcome.status to be "invalid"
+    end
+    set equal_outcome to K._akm_same_value_iter([1, 2], [1, 2], budget)
+    expect equal_outcome.equal to be yes
+    expect equal_outcome.invalid to be no
+    expect equal_outcome.status to be "ok"
+    set different_outcome to K._akm_same_value_iter([1], [2], budget)
+    expect different_outcome.equal to be no
+    expect different_outcome.invalid to be no
+    expect different_outcome.exceeded to be no
+    expect different_outcome.status to be "different"
+    set text_equal to K._akm_same_value_iter(["same"], ["same"], budget)
+    expect text_equal.equal to be yes
+    expect text_equal.invalid to be no
+    set text_different to K._akm_same_value_iter(["left"], ["right"], budget)
+    expect text_different.equal to be no
+    expect text_different.invalid to be no
+    expect text_different.status to be "different"
+end
+
+test "key scan fails closed on unsupported and oversized records without key enumeration"
+    import ai_kmeans to K
+    // The documented contract collapses both unsupported keys and oversized
+    // records to the same fail-closed "too-many" status; distinguishing them
+    // would require enumerating untrusted record keys.
+    set single to collections.namedtuple(["poison_secret"], [1])
+    set single_scan to K._akm_key_scan(single)
+    expect single_scan.status to be "too-many"
+    expect single_scan.names to be []
+    expect K._akm_capped_keys(single) to be nothing
+    expect contains(to_text(single_scan), "poison_secret") to be no
+    set names to []
+    set values to []
+    set index to 0
+    while index < 64
+        set names to push(names, "unknown_" + to_text(index))
+        set values to push(values, index)
+        set index to index + 1
+    end
+    set unsupported_64 to collections.namedtuple(names, values)
+    expect K._akm_key_scan(unsupported_64).status to be "too-many"
+    set names to push(names, "unknown_64")
+    set values to push(values, 64)
+    set oversized_65 to collections.namedtuple(names, values)
+    set oversized_scan to K._akm_key_scan(oversized_65)
+    expect oversized_scan.status to be "too-many"
+    expect oversized_scan.names to be []
+    expect K._akm_capped_keys(oversized_65) to be nothing
+    set valid_scan to K._akm_key_scan({tolerance: 1, seed: 2})
+    expect valid_scan.status to be "ok"
+end
