@@ -1,0 +1,248 @@
+// Review-17 regressions for web_router (pkg-fix-373):
+// bounded valid percent-escape floods, the fail-closed 64-pass traversal
+// boundary, and type-tagged/negative-zero route fingerprint behavior.
+
+test "web_router pkg-fix-373 review17: near-limit valid percent-escape floods stay controlled"
+    import web_router as R
+    to wr373_flood(unit, target_length)
+        set piece to unit
+        while length(piece) < target_length
+            set piece to piece + piece
+        end
+        give back text.slice(piece, 0, target_length)
+    end
+    set router to R.new_router({max_path_length: 1048576, max_pattern_length: 1048576, max_segments: 16384})
+    set router to R.add_route(router, "GET", "/:v", "p")
+
+    // Maximum-size valid escape floods must validate and classify as 413
+    // without hitting the runtime loop ceiling or an unbounded VM scan.
+    for each spec in [["%41", 1048575], ["%2F", 1048575], ["%5C", 1048575], ["%E2%82%AC", 1048572]]
+        set flood_path to "/" + wr373_flood(spec[0], spec[1])
+        set flood_result to R.match_route(router, "GET", flood_path)
+        expect flood_result.matched to be no
+        expect flood_result.status to be 413
+        expect flood_result.budget_exceeded to be yes
+    end
+
+    // A large valid ASCII escape flood below the matching budget still
+    // decodes and matches with the expected capture.
+    set under_path to "/" + wr373_flood("%41", 900000)
+    expect length(under_path) to be 900001
+    set under_result to R.match_route(router, "GET", under_path)
+    expect under_result.status to be 200
+    expect under_result.matched to be yes
+    expect length(under_result.params.v) to be 300000
+end
+
+test "web_router pkg-fix-373 review17: 64/65-layer nested escapes fail closed at the traversal cap"
+    import web_router as R
+    to wr373_nested_escape(hex_digits, layers)
+        set nested to "%" + hex_digits
+        set index to 1
+        while index < layers
+            set nested to "%25" + text.slice(nested, 1, length(nested) - 1)
+            set index to index + 1
+        end
+        give back nested
+    end
+    set router to R.new_router({max_path_length: 1048576, max_pattern_length: 1048576, max_segments: 16})
+    set router to R.add_route(router, "GET", "/:v/:w", "param")
+    for each layers in [64, 65]
+        for each hex_digits in ["2E", "2F", "5C"]
+            set nested to wr373_nested_escape(hex_digits, layers)
+            set match_message to ""
+            try
+                R.match_route(router, "GET", "/" + nested)
+            catch error of Runtime failure
+                set match_message to failure.message
+            end
+            expect text.contains(match_message, "web_router:") to be yes
+            expect text.contains(match_message, "dot segments") to be yes
+
+            set pattern_message to ""
+            try
+                R.add_route(R.new_router(), "GET", "/" + nested, "h")
+            catch error of Runtime failure
+                set pattern_message to failure.message
+            end
+            expect text.contains(pattern_message, "web_router:") to be yes
+            expect text.contains(pattern_message, "dot segments") to be yes
+        end
+    end
+end
+
+test "web_router pkg-fix-373 review17: canonical route fingerprint is type-tagged and -0 aliases 0"
+    import web_router as R
+    // Redblue normalizes -0 to 0 before value comparisons, text/JSON output
+    // and arithmetic, so no distinct -0 state exists to tamper between.
+    expect -0 is 0 to be yes
+    expect to_text(-0) is "0" to be yes
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/typed/:id", {value: 0, count: 1})
+    set released to R.release_router(router)
+
+    set alias_route to released.routes[0]
+    set alias_route.handler to {value: -0, count: 1}
+    set alias_handle to released
+    set alias_handle.routes to [alias_route]
+    set alias_result to R.match_route(alias_handle, "GET", "/typed/7")
+    expect alias_result.status to be 200
+    expect alias_result.handler.value is 0 to be yes
+
+    for each replacement in [
+        {value: "0", count: 1},
+        {value: no, count: 1},
+        {value: nothing, count: 1},
+        {value: [0], count: 1},
+        {value: 0, count: "1"},
+        {value: 0, count: yes},
+        {value: 0, count: [1]}
+    ]
+        set bad_route to released.routes[0]
+        set bad_route.handler to replacement
+        set tampered to released
+        set tampered.routes to [bad_route]
+        set tamper_message to ""
+        try
+            R.match_route(tampered, "GET", "/typed/7")
+        catch error of Runtime failure
+            set tamper_message to failure.message
+        end
+        expect text.contains(tamper_message, "web_router:") to be yes
+        expect text.contains(tamper_message, "routes were modified") to be yes
+    end
+end
+
+test "web_router pkg-fix-373 review17: mixed escapes and raw non-ASCII near the key-budget boundary"
+    import web_router as R
+    set router to R.new_router({max_path_length: 1048576, max_pattern_length: 1048576, max_segments: 16384})
+    set router to R.add_route(router, "GET", "/:v", "param")
+    set router to R.add_route(router, "GET", "/:v/:w", "two")
+    set filler to "a"
+    while length(filler) < 1048576
+        set filler to filler + filler
+    end
+    set accent to bytes.text([195, 169])
+    // Build targets whose raw UTF-8 byte length is exactly limit (or limit+1)
+    // while mixing raw ASCII, raw non-ASCII and percent escapes.
+    to wr373_boundary_target(prefix, suffix, byte_limit)
+        set body_bytes to length(bytes.from_text(suffix))
+        set fill_count to byte_limit - length(bytes.from_text(prefix)) - body_bytes
+        give back prefix + text.slice(filler, 0, fill_count) + suffix
+    end
+
+    // A valid ASCII + raw non-ASCII + dot-escape mix just over the boundary
+    // validates and then classifies as a structured 413 budget result.
+    set over_valid to wr373_boundary_target("/", accent + "%2E", 1000001)
+    expect length(bytes.from_text(over_valid)) to be 1000001
+    set over_result to R.match_route(router, "GET", over_valid)
+    expect over_result.matched to be no
+    expect over_result.status to be 413
+    expect over_result.budget_exceeded to be yes
+
+    // Malformed, compatibility, nested-%25 and traversal mixes around the
+    // same boundary must fail validation rather than the key-budget preflight.
+    set bad_cases to [
+        {suffix: accent + "%2%65", expected: "malformed percent-encoding"},
+        {suffix: accent + "%EF%BC%85%2E", expected: "compatibility path separators"},
+        {suffix: accent + "%25%C2%A0", expected: "percent-encoded control"},
+        {suffix: accent + "/%252E%252E", expected: "dot segments"}
+    ]
+    for each case_spec in bad_cases
+        for each limit in [1000000, 1000001]
+            set target to wr373_boundary_target("/", case_spec.suffix, limit)
+            expect length(bytes.from_text(target)) to be limit
+            set message to ""
+            try
+                R.match_route(router, "GET", target)
+            catch error of Runtime failure
+                set message to failure.message
+            end
+            expect text.contains(message, "web_router:") to be yes
+            expect text.contains(message, case_spec.expected) to be yes
+            expect text.contains(message, "key byte budget") to be no
+        end
+    end
+end
+
+test "web_router pkg-fix-373 review17: raw non-ASCII mixed with %25 crosses the key-budget boundary cleanly"
+    import web_router as R
+    set router to R.new_router({max_path_length: 1048576, max_pattern_length: 1048576, max_segments: 16384})
+    set router to R.add_route(router, "GET", "/:v", "param")
+    set filler to "a"
+    while length(filler) < 1048576
+        set filler to filler + filler
+    end
+    set accent to bytes.text([195, 169])
+    set suffix to accent + "%25%2E"
+    set fill_count to 1000001 - 1 - length(bytes.from_text(suffix))
+    set target to "/" + text.slice(filler, 0, fill_count) + suffix
+    expect length(bytes.from_text(target)) to be 1000001
+    set result to R.match_route(router, "GET", target)
+    expect result.matched to be no
+    expect result.status to be 413
+    expect result.budget_exceeded to be yes
+end
+
+test "web_router pkg-fix-373 review17: live and stale handle verification bounds huge and deep handler payloads"
+    import web_router as R
+    set router to R.new_router({
+        max_routes: 8,
+        max_total_payload_bytes: 1048576,
+        max_total_payload_nodes: 100000,
+        max_total_metadata_bytes: 1048576
+    })
+    set router to R.add_route(router, "GET", "/live/:id", "ok")
+    set stale to router
+    set router to R.add_route(router, "GET", "/next", "next")
+
+    set deep to "leaf"
+    set depth to 0
+    while depth < 80
+        set deep to [deep]
+        set depth to depth + 1
+    end
+    set huge to []
+    set index to 0
+    while index < 5000
+        append("huge", index)
+        set index to index + 1
+    end
+
+    for each replacement in [deep, huge]
+        // Tamper a copy of the live handle route list while preserving its
+        // fingerprint and count: verification must use the bounded walk and
+        // fail closed without an unbounded structural comparison.
+        set live_route to router.routes[0]
+        set live_route.handler to replacement
+        set bad_live to router
+        set bad_live.routes to [live_route]
+        set live_message to ""
+        try
+            R.match_route(bad_live, "GET", "/live/1")
+        catch error of Runtime failure
+            set live_message to failure.message
+        end
+        expect text.contains(live_message, "web_router:") to be yes
+        expect text.contains(live_message, "routes were modified") to be yes
+
+        // Same adversarial route payload on a stale handle whose fingerprint
+        // matches a bounded live-history snapshot.
+        set stale_route to stale.routes[0]
+        set stale_route.handler to replacement
+        set bad_stale to stale
+        set bad_stale.routes to [stale_route]
+        set stale_message to ""
+        try
+            R.match_route(bad_stale, "GET", "/live/1")
+        catch error of Runtime failure
+            set stale_message to failure.message
+        end
+        expect text.contains(stale_message, "web_router:") to be yes
+        expect text.contains(stale_message, "routes were modified") to be yes
+    end
+
+    // Legitimate handles continue to resolve after the adversarial probes.
+    expect R.match_route(router, "GET", "/next").handler to be "next"
+    expect R.match_route(stale, "GET", "/live/1").handler to be "ok"
+end

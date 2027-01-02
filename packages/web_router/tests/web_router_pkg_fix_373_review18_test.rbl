@@ -1,0 +1,191 @@
+// Review-18 hardening for web_router (pkg-fix-373): raw fragment rejection,
+// ASCII-only case folding for route matching, complete Allow lists with
+// implicit HEAD, structured budget propagation through public helpers, and
+// public-boundary immutability.
+
+test "web_router pkg-fix-373 review18: raw fragment markers reject at every public boundary"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/", "root")
+    set router to R.add_route(router, "GET", "/public", "public")
+    set router to R.add_route(router, "GET", "/q/:v", "q")
+
+    for each target in ["/#top", "/public#/../admin", "/public?x=1#frag", "/public?x=1#", "/?x=1#frag", "#top"]
+        for each call in ["match", "split", "method", "allowed"]
+            set message to ""
+            try
+                if call is "match" then
+                    R.match_route(router, "GET", target)
+                else if call is "split" then
+                    R.split_segments(target)
+                else if call is "method" then
+                    R.method_allowed(router, "GET", target)
+                else
+                    R.allowed_methods(router, target)
+                end
+            catch error of Runtime failure
+                set message to failure.message
+            end
+            expect text.contains(message, "web_router:") to be yes
+            expect text.contains(message, "fragment") to be yes
+        end
+    end
+
+    // Percent-encoded marker data remains ordinary capture/static data.
+    expect R.match_route(router, "GET", "/q/x%23y").params.v to be "x#y"
+    expect R.match_route(router, "GET", "/public?x=1").handler to be "public"
+    expect R.split_segments("/public?x=1") to be ["public"]
+end
+
+test "web_router pkg-fix-373 review18: case-insensitive matching folds ASCII only and rejects Unicode confusables"
+    import web_router as R
+    set router to R.new_router({case_sensitive: no})
+    set router to R.add_route(router, "GET", "/k/:id", "ascii-k")
+    set router to R.add_route(router, "GET", "/s", "ascii-s")
+    set router to R.add_route(router, "GET", "/i", "ascii-i")
+    set router to R.add_route(router, "GET", "/strasse", "ascii-ss")
+
+    expect R.match_route(router, "GET", "/K/1").handler to be "ascii-k"
+    expect R.match_route(router, "GET", "/%4B/2").handler to be "ascii-k"
+
+    set kelvin to bytes.text([226, 132, 170]) // U+212A KELVIN SIGN
+    set long_s to bytes.text([197, 191]) // U+017F LATIN SMALL LETTER LONG S
+    set dotted_i to bytes.text([196, 176]) // U+0130 LATIN CAPITAL I WITH DOT
+    set sharp_s to bytes.text([195, 159]) // U+00DF SHARP S
+    set uppercase_sharp_s to bytes.text([225, 186, 158]) // U+1E9E CAPITAL SHARP S
+
+    for each confusable in [kelvin, long_s, dotted_i]
+        for each target in ["/" + confusable, "/" + confusable + "/1"] 
+            set result to R.match_route(router, "GET", target)
+            expect result.matched to be no
+            expect result.status to be 404
+        end
+    end
+    expect R.match_route(router, "GET", "/strasse").handler to be "ascii-ss"
+    expect R.match_route(router, "GET", "/" + sharp_s + "e").matched to be no
+    expect R.match_route(router, "GET", "/" + uppercase_sharp_s + "e").matched to be no
+
+    // A route registered with a Unicode confusable never folds onto ASCII.
+    set unicode_router to R.new_router({case_sensitive: no})
+    set unicode_router to R.add_route(unicode_router, "GET", "/" + kelvin, "kelvin-route")
+    expect R.match_route(unicode_router, "GET", "/k").matched to be no
+    expect R.match_route(unicode_router, "GET", "/K").matched to be no
+    expect R.match_route(unicode_router, "GET", "/" + kelvin).handler to be "kelvin-route"
+
+    // Non-ASCII text without an ASCII-confusable mapping is preserved byte-exact.
+    set latin to R.new_router({case_sensitive: no})
+    set latin to R.add_route(latin, "GET", "/Café/:id", "cafe")
+    expect R.match_route(latin, "GET", "/café/1").handler to be "cafe"
+    expect R.match_route(latin, "GET", "/CAFÉ/2").matched to be no
+end
+
+test "web_router pkg-fix-373 review18: allowed_methods and method_allowed propagate budget exhaustion"
+    import web_router as R
+    set router to R.new_router({max_path_length: 1048576, max_pattern_length: 1048576, max_segments: 16384})
+    set router to R.add_route(router, "GET", "/:v", "param")
+    set filler to "a"
+    while length(filler) < 1048576
+        set filler to filler + filler
+    end
+    set over_target to "/" + text.slice(filler, 0, 1000000)
+    expect length(over_target) to be 1000001
+    set structured to R.match_route(router, "GET", over_target)
+    expect structured.status to be 413
+    expect structured.budget_exceeded to be yes
+    expect structured.path is over_target to be yes
+    expect structured.raw_path is over_target to be yes
+    expect structured.allowed_methods to be []
+
+    set method_message to ""
+    try
+        R.method_allowed(router, "GET", over_target)
+    catch error of Runtime failure
+        set method_message to failure.message
+    end
+    expect text.contains(method_message, "web_router:") to be yes
+    expect text.contains(method_message, "method_allowed") to be yes
+    expect text.contains(method_message, "budget") to be yes
+
+    set allowed_message to ""
+    try
+        R.allowed_methods(router, over_target)
+    catch error of Runtime failure
+        set allowed_message to failure.message
+    end
+    expect text.contains(allowed_message, "web_router:") to be yes
+    expect text.contains(allowed_message, "allowed_methods") to be yes
+    expect text.contains(allowed_message, "budget") to be yes
+
+    // Ordinary 404/405 helpers keep their documented return values.
+    expect R.method_allowed(router, "GET", "/") to be no
+    expect R.allowed_methods(router, "/") to be []
+end
+
+test "web_router pkg-fix-373 review18: Allow lists are complete and include implicit HEAD for GET"
+    import web_router as R
+    set methods to []
+    set index to 0
+    while index < 300
+        append("methods", "M" + to_text(1000 + index))
+        set index to index + 1
+    end
+    set router to R.new_router({max_methods: 4096})
+    set router to R.add_route(router, "GET", "/x", "get")
+    set router to R.add_route(router, methods, "/x", "many")
+    set result to R.match_route(router, "DELETE", "/x")
+    expect result.status to be 405
+    expect result.budget_exceeded to be no
+    expect length(result.allowed_methods) to be 302
+    expect "GET" is in result.allowed_methods to be yes
+    expect "HEAD" is in result.allowed_methods to be yes
+    expect "M1000" is in result.allowed_methods to be yes
+    expect "M1299" is in result.allowed_methods to be yes
+    set allowed to R.allowed_methods(router, "/x")
+    expect length(allowed) to be 302
+    expect R.method_allowed(router, "HEAD", "/x") to be yes
+    expect R.method_allowed(router, "DELETE", "/x") to be no
+
+    // Explicit HEAD wins over GET fallback while Allow stays complete.
+    set explicit to R.new_router()
+    set explicit to R.add_route(explicit, "GET", "/y", "get")
+    set explicit to R.add_route(explicit, "HEAD", "/y", "head")
+    set head_result to R.match_route(explicit, "HEAD", "/y")
+    expect head_result.handler to be "head"
+    expect head_result.head_fallback to be no
+    expect R.match_route(explicit, "POST", "/y").allowed_methods to be ["GET", "HEAD"]
+end
+
+test "web_router pkg-fix-373 review18: public route views and handles stay isolated"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/pub/:id", {body: "original"})
+    set matched to R.match_route(router, "GET", "/pub/7")
+    expect matched.handler.body to be "original"
+
+    set exposed to router.routes[0]
+    set exposed.handler to {body: "evil"}
+    set exposed.methods to ["POST"]
+    expect router.routes[0].handler.body to be "original"
+    expect R.match_route(router, "GET", "/pub/7").handler.body to be "original"
+
+    set view to matched.route
+    set view.methods to ["DELETE"]
+    set view.segments to []
+    expect matched.route.methods to be ["GET"]
+    expect router.routes[0].methods to be ["GET"]
+    expect R.match_route(router, "GET", "/pub/8").params.id to be "8"
+
+    set evil_route to router.routes[0]
+    set evil_route.handler to {body: "tampered"}
+    set tampered to router
+    set tampered.routes to [evil_route]
+    set message to ""
+    try
+        R.match_route(tampered, "GET", "/pub/7")
+    catch error of Runtime failure
+        set message to failure.message
+    end
+    expect text.contains(message, "web_router:") to be yes
+    expect text.contains(message, "routes were modified") to be yes
+    expect R.match_route(router, "GET", "/pub/7").handler.body to be "original"
+end

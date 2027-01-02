@@ -1,0 +1,246 @@
+// Review-21 regressions for web_router (pkg-fix-373): no unvalidated JSON
+// fast path in payload deep-copy, hoisted control replacement bytes, and
+// strictly linear recursive separator detection near the path-length cap.
+
+test "web_router pkg-fix-373 review21: nested payload limits reject through add_route and match_route"
+    import web_router as R
+    import collections as C
+    set router to R.new_router({
+        max_total_payload_bytes: 67108864,
+        max_total_payload_nodes: 1000000
+    })
+
+    // Nested reserved/prototype-pollution keys at several depths.
+    set nested_reserved to {outer: {inner: [{deep: C.namedtuple(["then"], ["x"])}]}}
+    set named_reserved to C.namedtuple(["__proto__"], ["x"])
+    set ctor_reserved to C.namedtuple(["constructor"], ["x"])
+    for each bad in [
+        nested_reserved,
+        {outer: named_reserved},
+        [ctor_reserved],
+        {list: [{__proto__: "x"}]}
+    ]
+        set message to ""
+        try
+            R.add_route(router, "GET", "/reserved", bad)
+        catch error of Runtime failure
+            set message to failure.message
+        end
+        expect text.contains(message, "web_router:") to be yes
+        expect text.contains(message, "reserved field name") to be yes
+        expect R.route_count(router) to be 0
+    end
+
+    // Nested depth beyond the 64-level cap.
+    set deep to "leaf"
+    set depth to 0
+    while depth < 66
+        set deep to [deep]
+        set depth to depth + 1
+    end
+    set depth_message to ""
+    try
+        R.add_route(router, "GET", "/deep", {nested: deep})
+    catch error of Runtime failure
+        set depth_message to failure.message
+    end
+    expect text.contains(depth_message, "web_router:") to be yes
+    expect text.contains(depth_message, "too deeply nested or too large") to be yes
+
+    // Nested aggregate scalar bytes above 1 MiB (17 x 65536 bytes).
+    set chunk to "a"
+    while length(chunk) < 65536
+        set chunk to chunk + chunk
+    end
+    set chunk to text.slice(chunk, 0, 65536)
+    set oversized to []
+    set index to 0
+    while index < 17
+        append("oversized", {part: chunk})
+        set index to index + 1
+    end
+    set scalar_message to ""
+    try
+        R.add_route(router, "GET", "/scalar", {nested: oversized})
+    catch error of Runtime failure
+        set scalar_message to failure.message
+    end
+    expect text.contains(scalar_message, "web_router:") to be yes
+    expect text.contains(scalar_message, "too deeply nested or too large") to be yes
+
+    // Non-finite nested numbers reject whenever the runtime can represent them.
+    for each extreme_text in ["NaN", "Infinity", "-Infinity", "1e999"]
+        set extreme to nothing
+        set parsed to yes
+        try
+            set extreme to to_number(extreme_text)
+        catch error of Runtime failure
+            set parsed to no
+        end
+        if parsed then
+            set number_message to ""
+            try
+                R.add_route(router, "GET", "/nonfinite", {nested: {value: extreme}})
+            catch error of Runtime failure
+                set number_message to failure.message
+            end
+            expect text.contains(number_message, "web_router:") to be yes
+            expect R.route_count(router) to be 0
+        end
+    end
+end
+
+test "web_router pkg-fix-373 review21: nothing survives copies across route views and released paths"
+    import web_router as R
+    set router to R.new_router()
+    set payload to {present: "yes", missing: nothing, items: [nothing, {inner: nothing}]}
+    set router to R.add_route(router, "GET", "/nothing", payload, {tag: "meta", absent: nothing})
+    set matched to R.match_route(router, "GET", "/nothing")
+    expect matched.matched to be yes
+    expect matched.handler.present to be "yes"
+    expect matched.handler.missing is nothing to be yes
+    expect length(matched.handler.items) to be 2
+    expect matched.handler.items[0] is nothing to be yes
+    expect matched.handler.items[1].inner is nothing to be yes
+    expect matched.route.handler.missing is nothing to be yes
+    expect matched.route.name.absent is nothing to be yes
+    expect router.routes[0].handler.missing is nothing to be yes
+    expect router.routes[0].name.absent is nothing to be yes
+
+    // Mutating a returned view must not alter the stored snapshot.
+    set view to R.match_route(router, "GET", "/nothing").handler
+    set view.present to "changed"
+    expect R.match_route(router, "GET", "/nothing").handler.present to be "yes"
+
+    set released to R.release_router(router)
+    set released_match to R.match_route(released, "GET", "/nothing")
+    expect released_match.matched to be yes
+    expect released_match.handler.missing is nothing to be yes
+    expect released_match.handler.items[0] is nothing to be yes
+    expect released_match.route.name.absent is nothing to be yes
+    set derived to R.add_route(released, "GET", "/derived", {value: nothing})
+    set derived_match to R.match_route(derived, "GET", "/derived")
+    expect derived_match.handler.value is nothing to be yes
+end
+
+test "web_router pkg-fix-373 review21: control-character flood rejection stays bounded near max path"
+    import web_router as R
+    import time as T
+    set router to R.new_router({max_path_length: 1048576, max_pattern_length: 1048576, max_segments: 16384})
+    set router to R.add_route(router, "GET", "/:v", "ok")
+    for each unit in ["%01", "%C2%80", "%EF%BB%BF"]
+        set encoded to unit
+        while length(encoded) < 999996
+            set encoded to encoded + encoded
+        end
+        set copies to math.floor(999996 / length(unit))
+        set encoded to text.slice(encoded, 0, copies * length(unit))
+        set target to "/" + encoded
+        expect length(target) <= 1000000 to be yes
+        set started to T.now()
+        set message to ""
+        try
+            R.match_route(router, "GET", target)
+        catch error of Runtime failure
+            set message to failure.message
+        end
+        set finished to T.now()
+        set elapsed to (finished.seconds - started.seconds) + (finished.nanoseconds - started.nanoseconds) / 1000000000
+        expect text.contains(message, "web_router:") to be yes
+        expect elapsed < 5 to be yes
+    end
+    expect R.match_route(router, "GET", "/ok").handler to be "ok"
+end
+
+test "web_router pkg-fix-373 review21: recursive separator scan is linear near max path length"
+    import web_router as R
+    import time as T
+    set router to R.new_router({decode_separators: yes, max_path_length: 1048576, max_pattern_length: 1048576})
+    set router to R.add_route(router, "GET", "/:v", "ok")
+    set flood to "%25%25%25%25%25%25%25%25"
+    while length(flood) < 1048560
+        set flood to flood + flood
+    end
+    set flood to text.slice(flood, 0, 1048560)
+    set target to "/" + flood + "%2f"
+    expect length(target) <= 1048576 to be yes
+    set started to T.now()
+    set timed_out to no
+    set result to nothing
+    try
+        set result to R.match_route(router, "GET", target)
+    catch error of Runtime failure
+        set timed_out to yes
+    end
+    set finished to T.now()
+    set elapsed to (finished.seconds - started.seconds) + (finished.nanoseconds - started.nanoseconds) / 1000000000
+    expect elapsed < 5 to be yes
+    if timed_out is no then
+        expect result.matched to be no
+        expect result.status is 413 or result.status is 404 or result.status is 405 to be yes
+    end
+end
+
+test "web_router pkg-fix-373 review21: nested bad payloads reject across route views and released snapshots"
+    import web_router as R
+    import collections as C
+    set deep to "leaf"
+    set depth to 0
+    while depth < 66
+        set deep to [deep]
+        set depth to depth + 1
+    end
+    set bads to [
+        {outer: {inner: [C.namedtuple(["then"], ["x"])]}},
+        {outer: {inner: [C.namedtuple(["constructor"], ["x"])]}},
+        {outer: deep}
+    ]
+    for each extreme_text in ["NaN", "Infinity", "-Infinity", "1e999"]
+        set extreme to nothing
+        set parsed to yes
+        try
+            set extreme to to_number(extreme_text)
+        catch error of Runtime failure
+            set parsed to no
+        end
+        if parsed then
+            append("bads", {outer: {inner: [extreme]}})
+        end
+    end
+    for each bad in bads
+        set router to R.new_router()
+        set router to R.add_route(router, "GET", "/ok", "ok")
+        expect R.match_route(router, "GET", "/ok").handler to be "ok"
+        set released to R.release_router(router)
+        set tampered_route to released.routes[0]
+        set tampered_route.handler to bad
+        set tampered to released
+        set tampered.routes to [tampered_route]
+        set message to ""
+        try
+            R.match_route(tampered, "GET", "/ok")
+        catch error of Runtime failure
+            set message to failure.message
+        end
+        expect text.contains(message, "web_router:") to be yes
+        expect text.contains(message, "routes were modified") to be yes
+
+        set live_view to R.match_route(router, "GET", "/ok").route
+        set live_view.handler to bad
+        set live_message to ""
+        try
+            R.match_route(router, "GET", "/ok")
+        catch error of Runtime failure
+            set live_message to failure.message
+        end
+        // Mutating an exported route view must never poison the live route.
+        expect text.contains(live_message, "web_router:") to be no
+        expect R.match_route(router, "GET", "/ok").handler to be "ok"
+    end
+    set view_router to R.add_route(R.new_router(), "GET", "/view/:id", {nested: {items: [1]}})
+    set view to R.match_route(view_router, "GET", "/view/1").route
+    set view_handler to view.handler
+    set view_nested to view_handler.nested
+    set view_nested.items to [9]
+    expect R.match_route(view_router, "GET", "/view/1").handler.nested.items[0] to be 1
+end

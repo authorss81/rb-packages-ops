@@ -1,0 +1,291 @@
+// Slice 28 review hardening: sealed global commits, transactional retirement
+// quota retention across large clears, constant-time secret/MAC comparisons,
+// and authenticated recovery after revocation capacity pressure.
+
+test "slice28: direct _mpr_commit_state and _mpr_commit_clock abuse fails closed"
+    import media_ppm_raster to M
+    set owner to M.new_owner()
+    set canvas to M.new_buffer(2, 1, [11, 12, 13], owner)
+    set handle to canvas.handle
+    set default_canvas to M.new_buffer(1, 1, [21, 22, 23])
+    set forged_keys to ["forged", "", owner, handle, "default", "mpr-lifecycle-" + "forged"]
+    for each forged_key in forged_keys
+        set rejected to no
+        set message to ""
+        try
+            M._mpr_commit_state({}, forged_key)
+        catch error of Runtime
+            set rejected to yes
+            set message to to_text(error)
+        end
+        expect rejected to be yes
+        expect text.contains(message, "media_ppm_raster: buffer mutation capability is invalid") to be yes
+        set clock_rejected to no
+        set clock_message to ""
+        try
+            M._mpr_commit_clock({next: {initialized: yes, last_raw_ms: 999999, monotonic_ms: 999999, drift_ms: 0}}, forged_key)
+        catch error of Runtime
+            set clock_rejected to yes
+            set clock_message to to_text(error)
+        end
+        expect clock_rejected to be yes
+        expect text.contains(clock_message, "media_ppm_raster: clock capability is invalid") to be yes
+    end
+    // Missing capability arguments also reject without mutating live state.
+    for each omitted_mode in ["state-none", "clock-none"]
+        set omitted_rejected to no
+        try
+            if omitted_mode is "state-none" then
+                M._mpr_commit_state({})
+            else
+                M._mpr_commit_clock({next: {initialized: yes, last_raw_ms: 1, monotonic_ms: 1, drift_ms: 0}})
+            end
+        catch error of Runtime
+            set omitted_rejected to yes
+        end
+        expect omitted_rejected to be yes
+    end
+    // Malformed states/samples with forged keys never bypass the guard, and
+    // a public failure must not leave a trusted call frame behind.
+    set failed_public to no
+    try
+        M.new_buffer(0, 1, [1, 2, 3], owner)
+    catch error of Runtime
+        set failed_public to yes
+    end
+    expect failed_public to be yes
+    for each bad_state in [nothing, [], {buckets: [], owner_buckets: []}, {buckets: [], owner_buckets: [], total_pixels: 0 - 1, live_buffers: 0, live_owner_scopes: 0, legacy_owner_scopes: 0, retired: [], retired_count: 0, retired_owners: []}]
+        set bad_rejected to no
+        set bad_message to ""
+        try
+            M._mpr_commit_state(bad_state, "forged")
+        catch error of Runtime
+            set bad_rejected to yes
+            set bad_message to to_text(error)
+        end
+        expect bad_rejected to be yes
+        expect text.contains(bad_message, "buffer mutation capability is invalid") to be yes
+    end
+    for each bad_sample in [nothing, {}, {next: nothing}, {next: {initialized: no, last_raw_ms: 0, monotonic_ms: 0, drift_ms: 0}}, {next: {initialized: yes, last_raw_ms: 0 - 1, monotonic_ms: 0, drift_ms: 0}}, {next: {initialized: yes, last_raw_ms: 0, monotonic_ms: 0, drift_ms: 1.5}}]
+        set sample_rejected to no
+        set sample_message to ""
+        try
+            M._mpr_commit_clock(bad_sample, "forged")
+        catch error of Runtime
+            set sample_rejected to yes
+            set sample_message to to_text(error)
+        end
+        expect sample_rejected to be yes
+        expect text.contains(sample_message, "clock capability is invalid") to be yes
+    end
+    // Live buffer state and monotonic clock quota behavior remain intact.
+    expect M.get_pixel(canvas, 1, 0, owner).b to be 13
+    expect M.get_pixel(default_canvas, 0, 0).r to be 21
+    set next_canvas to M.new_buffer(1, 1, [31, 32, 33], owner)
+    expect M.get_pixel(next_canvas, 0, 0, owner).r to be 31
+    M.delete_buffer(next_canvas, owner)
+    M.delete_buffer(canvas, owner)
+    M.clear_buffers(owner)
+end
+
+test "slice28: prior tombstones plus 4,096 live buffers retain every current tombstone"
+    import media_ppm_raster to M
+    set owner to M.new_owner()
+    set prior to M.new_buffer(1, 1, [1, 2, 3], owner)
+    set prior_handle to prior.handle
+    M.delete_buffer(prior, owner)
+    expect M._mpr_handle_is_retired(prior_handle) to be yes
+    set handles to []
+    set index to 0
+    while index < 4096
+        set buffer to M.new_buffer(1, 1, [index % 256, 0, 0], owner)
+        append("handles", buffer.handle)
+        set index to index + 1
+    end
+    // Clearing the owner retires the entire 4096-handle batch while the
+    // pre-existing tombstone is the only entry purged for quota.
+    M.clear_buffers(owner)
+    expect M._mpr_handle_is_retired(handles[0]) to be yes
+    expect M._mpr_handle_is_retired(handles[1]) to be yes
+    expect M._mpr_handle_is_retired(handles[2047]) to be yes
+    expect M._mpr_handle_is_retired(handles[4094]) to be yes
+    expect M._mpr_handle_is_retired(handles[4095]) to be yes
+    set index to 0
+    while index < 4096
+        expect M._mpr_handle_is_retired(handles[index]) to be yes
+        set index to index + 1
+    end
+    // A fresh allocation after the clear still succeeds and is separately
+    // retired, proving the ledger was not corrupted by the batch.
+    set fresh to M.new_buffer(1, 1, [9, 8, 7], owner)
+    expect M.get_pixel(fresh, 0, 0, owner).b to be 7
+    M.delete_buffer(fresh, owner)
+    expect M._mpr_handle_is_retired(fresh.handle) to be yes
+    M.clear_buffers(owner)
+end
+
+test "slice28: constant-time secret comparison and HMAC tag verification semantics"
+    import media_ppm_raster to M
+    to mpr_owner_valid(token)
+        try
+            M.get_pixel({handle: "00000000-0000-0000-0000-000000000000"}, 0, 0, token)
+        catch error of Runtime
+            if text.contains(to_text(error), "unknown buffer") then
+                give back yes
+            end
+            give back no
+        end
+    end
+    set secret to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    expect M._mpr_secret_equal(secret, secret) to be yes
+    expect M._mpr_secret_equal("", "") to be yes
+    expect M._mpr_secret_equal(secret, secret + "x") to be no
+    expect M._mpr_secret_equal(secret + "x", secret) to be no
+    expect M._mpr_secret_equal(secret, "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") to be no
+    expect M._mpr_secret_equal(secret, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee") to be no
+    expect M._mpr_secret_equal(nothing, secret) to be no
+    expect M._mpr_secret_equal(secret, []) to be no
+    expect M._mpr_secret_equal(secret, secret + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") to be no
+    set owner to M.new_owner()
+    expect mpr_owner_valid(owner) to be yes
+    set tag_positions to [9, 10, 13, 14, 18, 19, 23, 24, 32]
+    for each pos in tag_positions
+        set original to text.slice(owner, pos, 1)
+        set replacement to "0"
+        if original is "0" then
+            set replacement to "1"
+        end
+        set forged to text.slice(owner, 0, pos) + replacement + text.slice(owner, pos + 1, 35 - pos)
+        expect forged is not owner to be yes
+        expect mpr_owner_valid(forged) to be no
+        expect mpr_owner_valid(forged) to be no
+    end
+    expect mpr_owner_valid(owner) to be yes
+end
+
+test "slice28: epoch recovery requires a valid unrevoked owner under pressure"
+    import media_ppm_raster to M
+    set owner to M.new_owner()
+    set canvas to M.new_buffer(1, 1, [4, 5, 6], owner)
+    for each bad_owner in [nothing, "", "default", "forged", "00000000-0000-0000-0000-000000000000"]
+        set rejected to no
+        try
+            M.recover_owner_epoch(bad_owner)
+        catch error of Runtime
+            set rejected to yes
+        end
+        expect rejected to be yes
+    end
+    // Without capacity pressure, even a valid capability cannot rotate.
+    set no_pressure_rejected to no
+    set no_pressure_message to ""
+    try
+        M.recover_owner_epoch(owner)
+    catch error of Runtime
+        set no_pressure_rejected to yes
+        set no_pressure_message to to_text(error)
+    end
+    expect no_pressure_rejected to be yes
+    expect text.contains(no_pressure_message, "owner epoch recovery requires capacity pressure") to be yes
+    expect M.get_pixel(canvas, 0, 0, owner).g to be 5
+    M.clear_buffers(owner)
+end
+
+test "slice28: revocation capacity exhaustion is recoverable through authenticated epoch rotation"
+    import media_ppm_raster to M
+    to mpr_owner_valid(token)
+        try
+            M.get_pixel({handle: "00000000-0000-0000-0000-000000000000"}, 0, 0, token)
+        catch error of Runtime
+            if text.contains(to_text(error), "unknown buffer") then
+                give back yes
+            end
+            give back no
+        end
+    end
+    set bystander to M.new_owner()
+    set bystander_canvas to M.new_buffer(1, 1, [10, 20, 30], bystander)
+    // Align the next minted sequence to a fresh 4096-bit page.
+    set probe_owner to M.new_owner()
+    set probe_prefix to text.slice(probe_owner, 0, 8)
+    set probe_seq to 0
+    set parse_i to 0
+    while parse_i < 8
+        set parse_digit to text.index_of("0123456789abcdef", text.slice(probe_prefix, parse_i, 1))
+        set probe_seq to probe_seq * 16 + parse_digit
+        set parse_i to parse_i + 1
+    end
+    set next_seq to probe_seq + 1
+    set discard to 0
+    while next_seq % 4096 is not 0
+        set next_seq to next_seq + 1
+        set discard to discard + 1
+    end
+    set discard_i to 0
+    while discard_i < discard
+        M.new_owner()
+        set discard_i to discard_i + 1
+    end
+    // Fill all 80 revocation pages with one exact bit each.
+    set page_index to 0
+    while page_index < 80
+        set page_token to M.new_owner()
+        M.revoke_owner(page_token)
+        set skip_i to 0
+        while skip_i < 4095
+            M.new_owner()
+            set skip_i to skip_i + 1
+        end
+        set page_index to page_index + 1
+    end
+    set overflow_token to M.new_owner()
+    set overflow_canvas to M.new_buffer(1, 1, [7, 8, 9], overflow_token)
+    set overflow_rejected to no
+    try
+        M.revoke_owner(overflow_token)
+    catch error of Runtime
+        set overflow_rejected to yes
+    end
+    expect overflow_rejected to be yes
+    // Recovery is gated by a valid unrevoked capability and pressure; the
+    // foreground caller can recover with its live capability.
+    set fresh_owner to M.recover_owner_epoch(bystander)
+    expect mpr_owner_valid(bystander) to be no
+    expect mpr_owner_valid(overflow_token) to be no
+    expect mpr_owner_valid(fresh_owner) to be yes
+    // Old live scope/handle was cleared by the epoch reset.
+    set stale_read to no
+    try
+        M.get_pixel(bystander_canvas, 0, 0, bystander)
+    catch error of Runtime
+        set stale_read to yes
+    end
+    expect stale_read to be yes
+    // Fresh epoch has fresh revocation page capacity and accepts new revocations.
+    set fresh_canvas to M.new_buffer(1, 1, [41, 42, 43], fresh_owner)
+    expect M.get_pixel(fresh_canvas, 0, 0, fresh_owner).r to be 41
+    M.revoke_owner(fresh_owner)
+    set revoked_rejected to no
+    set revoked_message to ""
+    try
+        M.new_buffer(1, 1, [1, 2, 3], fresh_owner)
+    catch error of Runtime
+        set revoked_rejected to yes
+        set revoked_message to to_text(error)
+    end
+    expect revoked_rejected to be yes
+    expect text.contains(revoked_message, "owner capability is revoked") to be yes
+    // A second fresh capability still works after recovery+revocation, and
+    // repeated recovery is not available without renewed pressure.
+    set after_owner to M.new_owner()
+    set after_canvas to M.new_buffer(1, 1, [51, 52, 53], after_owner)
+    expect M.get_pixel(after_canvas, 0, 0, after_owner).b to be 53
+    set no_pressure_again to no
+    try
+        M.recover_owner_epoch(after_owner)
+    catch error of Runtime
+        set no_pressure_again to yes
+    end
+    expect no_pressure_again to be yes
+    M.clear_buffers(after_owner)
+end

@@ -1,0 +1,189 @@
+// Review-19 hardening for web_router (pkg-fix-373): bounded live-handle
+// verification for large routers with deep/cyclic tampering, unified
+// fail-closed decode_separators validation, and canonical 413 paths.
+
+test "web_router pkg-fix-373 review19: large live routers verify with bounded comparison and reject deep tampering"
+    import web_router as R
+    set router to R.new_router()
+    set index to 0
+    while index < 80
+        set router to R.add_route(router, "GET", "/r" + to_text(index), "h" + to_text(index))
+        set index to index + 1
+    end
+    // Healthy live handles above the old 64-route threshold match repeatedly
+    // without taking the retired native structural-equality fast path.
+    set round to 0
+    while round < 4
+        for each route_index in [0, 39, 70, 79]
+            set matched to R.match_route(router, "GET", "/r" + to_text(route_index))
+            expect matched.matched to be yes
+            expect matched.status to be 200
+            expect matched.budget_exceeded to be no
+            expect matched.handler to be "h" + to_text(route_index)
+        end
+        set round to round + 1
+    end
+
+    set deep to "leaf"
+    set depth to 0
+    while depth < 120
+        set deep to [deep]
+        set depth to depth + 1
+    end
+    set tampered_routes to []
+    set index to 0
+    while index < 80
+        set item to router.routes[index]
+        if index is 70 then
+            set item.handler to deep
+        end
+        append("tampered_routes", item)
+        set index to index + 1
+    end
+    set tampered to router
+    set tampered.routes to tampered_routes
+    set deep_message to ""
+    try
+        R.match_route(tampered, "GET", "/r70")
+    catch error of Runtime failure
+        set deep_message to failure.message
+    end
+    expect text.contains(deep_message, "web_router:") to be yes
+    expect text.contains(deep_message, "routes were modified") to be yes
+    expect R.match_route(router, "GET", "/r70").handler to be "h70"
+end
+
+test "web_router pkg-fix-373 review19: large live routers reject cyclic payload tampering without hanging"
+    import web_router as R
+    set router to R.new_router()
+    set index to 0
+    while index < 80
+        set router to R.add_route(router, "GET", "/c" + to_text(index), "handler-" + to_text(index))
+        set index to index + 1
+    end
+    set cyclic to []
+    append("cyclic", cyclic)
+    set tampered_routes to []
+    set index to 0
+    while index < 80
+        set item to router.routes[index]
+        if index is 75 then
+            set item.handler to cyclic
+        end
+        append("tampered_routes", item)
+        set index to index + 1
+    end
+    set tampered to router
+    set tampered.routes to tampered_routes
+    expect length(tampered.routes) is length(tampered_routes) to be yes
+    set cyclic_message to ""
+    try
+        R.match_route(tampered, "GET", "/c75")
+    catch error of Runtime failure
+        set cyclic_message to failure.message
+    end
+    expect text.contains(cyclic_message, "web_router:") to be yes
+    expect text.contains(cyclic_message, "routes were modified") to be yes
+    expect R.match_route(router, "GET", "/c75").handler to be "handler-75"
+end
+
+test "web_router pkg-fix-373 review19: over-budget 413 results preserve the canonical path"
+    import web_router as R
+    set router to R.new_router({max_path_length: 1048576, max_pattern_length: 1048576, max_segments: 16384})
+    set router to R.add_route(router, "GET", "/:v/:w", "param")
+    set filler to "a"
+    while length(filler) < 1048576
+        set filler to filler + filler
+    end
+    set prefix to "/a%41b/"
+    set over_target to prefix + text.slice(filler, 0, 1000001 - length(prefix))
+    expect length(over_target) to be 1000001
+    set over_result to R.match_route(router, "GET", over_target)
+    expect over_result.matched to be no
+    expect over_result.status to be 413
+    expect over_result.budget_exceeded to be yes
+    expect over_result.path is over_target to be yes
+    expect over_result.raw_path is over_target to be yes
+    expect text.contains(over_result.reason, "key byte budget") to be yes
+
+    set encoded_target to "/x%2Fy/" + text.slice(filler, 0, 1000001 - 7)
+    expect length(encoded_target) to be 1000001
+    set encoded_result to R.match_route(router, "GET", encoded_target)
+    expect encoded_result.status to be 413
+    expect encoded_result.path is encoded_target to be yes
+end
+
+test "web_router pkg-fix-373 review19: decode_separators rejects escaped separators uniformly across all route kinds"
+    import web_router as R
+    for each options in [{decode_separators: yes}, {decode_separators: yes, case_sensitive: no}]
+        set router to R.new_router(options)
+        set router to R.add_route(router, "GET", "/p/:v", "param")
+        set router to R.add_route(router, "GET", "/o/:v?", "optional")
+        set router to R.add_route(router, "GET", "/w/*rest", "wild")
+        set router to R.add_route(router, "GET", "/s/static", "static")
+        for each suffix in ["a%2Fb", "a%5Cb", "a%2fb", "a%5cb"]
+            for each target in ["/p/" + suffix, "/o/" + suffix, "/w/" + suffix + "/z", "/w/a/b/" + suffix, "/s/" + suffix]
+                set message to ""
+                try
+                    R.match_route(router, "GET", target)
+                catch error of Runtime failure
+                    set message to failure.message
+                end
+                expect text.contains(message, "web_router:") to be yes
+                expect text.contains(message, "separator") to be yes
+                expect text.contains(message, "decode_separators") to be yes
+            end
+        end
+        // Ordinary and double-encoded non-separator percent data still match,
+        // while recursively encoded separators are rejected across all passes.
+        expect R.match_route(router, "GET", "/p/plain").params.v to be "plain"
+        expect R.match_route(router, "GET", "/w/a/b").params.rest to be "a/b"
+        expect R.match_route(router, "GET", "/p/a%2520b").params.v to be "a%20b"
+        expect R.match_route(router, "GET", "/s/static").handler to be "static"
+        for each nested in ["a%252Fb", "a%255Cb", "a%25252Fb", "a%25255Cb"]
+            for each target in ["/p/" + nested, "/o/" + nested, "/w/" + nested + "/z"]
+                set nested_message to ""
+                try
+                    R.match_route(router, "GET", target)
+                catch error of Runtime failure
+                    set nested_message to failure.message
+                end
+                expect text.contains(nested_message, "web_router:") to be yes
+                expect text.contains(nested_message, "separator") to be yes
+                expect text.contains(nested_message, "decode_separators") to be yes
+            end
+        end
+        // Static pattern registration obeys the same fail-closed semantic.
+        for each pattern in ["/z/a%2Fb", "/z/a%5Cb", "/z/a%252Fb", "/z/a%255Cb"]
+            set pattern_message to ""
+            try
+                R.add_route(router, "GET", pattern, "bad")
+            catch error of Runtime failure
+                set pattern_message to failure.message
+            end
+            expect text.contains(pattern_message, "web_router:") to be yes
+            expect text.contains(pattern_message, "separator") to be yes
+        end
+        // Over-budget classification still validates escaped separators first.
+        set over_router to R.new_router({decode_separators: yes, max_path_length: 1048576, max_pattern_length: 1048576, max_segments: 16384})
+        set over_router to R.add_route(over_router, "GET", "/:v", "p")
+        set filler to "a"
+        while length(filler) < 1048576
+            set filler to filler + filler
+        end
+        for each over_encoded in ["%2F", "%5C", "%252F", "%255C"]
+            set over_prefix to "/a" + over_encoded + "b/"
+            set over_target to over_prefix + text.slice(filler, 0, 1000001 - length(over_prefix))
+            expect length(over_target) to be 1000001
+            set over_message to ""
+            try
+                R.match_route(over_router, "GET", over_target)
+            catch error of Runtime failure
+                set over_message to failure.message
+            end
+            expect text.contains(over_message, "web_router:") to be yes
+            expect text.contains(over_message, "separator") to be yes
+            expect text.contains(over_message, "decode_separators") to be yes
+        end
+    end
+end

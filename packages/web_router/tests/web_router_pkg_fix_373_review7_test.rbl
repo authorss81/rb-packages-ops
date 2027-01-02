@@ -1,0 +1,171 @@
+// Review-7 hardening for web_router (pkg-fix-373):
+// nested handler/name mutation must not corrupt live router state, and
+// recursively encoded separators must be rejected when decode_separators is on.
+
+test "web_router pkg-fix-373 review7: nested match handler mutation cannot corrupt live router or later matches"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/items/:id", {kind: "item", meta: {hits: 0, tags: ["a"]}}, "item-route")
+
+    set first to R.match_route(router, "GET", "/items/1")
+    expect first.matched to be yes
+    expect first.handler.meta.hits to be 0
+    expect first.handler.meta.tags[0] to be "a"
+    expect first.route.handler.meta.hits to be 0
+    expect first.route.name to be "item-route"
+
+    // Mutate nested record/list fields in returned handler and route.handler.
+    first.handler.meta.hits = 99
+    first.handler.meta.tags[0] = "mutated"
+    first.handler.kind = "changed"
+    first.route.handler.meta.hits = 77
+    first.route.handler.meta.tags = ["route-mutated"]
+    first.route.name = "renamed"
+
+    // A fresh match must see original handler/name.
+    set second to R.match_route(router, "GET", "/items/2")
+    expect second.handler.kind to be "item"
+    expect second.handler.meta.hits to be 0
+    expect second.handler.meta.tags[0] to be "a"
+    expect second.route.handler.kind to be "item"
+    expect second.route.handler.meta.hits to be 0
+    expect second.route.handler.meta.tags[0] to be "a"
+    expect second.route.name to be "item-route"
+
+    // Re-matching original path also remains pristine.
+    set third to R.match_route(router, "GET", "/items/1")
+    expect third.handler.meta.hits to be 0
+    expect third.handler.meta.tags[0] to be "a"
+    expect third.route.name to be "item-route"
+end
+
+test "web_router pkg-fix-373 review7: nested wildcard handler mutation is isolated"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/files/*rest", {handler: {name: "files", nested: {count: 1}}}, {label: "files"})
+
+    set m1 to R.match_route(router, "GET", "/files/a/b")
+    m1.handler.handler.nested.count = 9
+    m1.handler.handler.name = "broken"
+    m1.route.handler.handler.nested.count = 8
+    m1.route.name.label = "also-bad"
+
+    set m2 to R.match_route(router, "GET", "/files/c")
+    expect m2.handler.handler.name to be "files"
+    expect m2.handler.handler.nested.count to be 1
+    expect m2.route.handler.handler.nested.count to be 1
+    expect m2.route.name.label to be "files"
+end
+
+test "web_router pkg-fix-373 review7: decode_separators rejects recursive encoded separators"
+    import web_router as R
+    set router to R.new_router({decode_separators: yes})
+    set router to R.add_route(router, "GET", "/cap/:v", "cap")
+    set router to R.add_route(router, "GET", "/files/*rest", "files")
+
+    for each encoded in ["%252F", "%252f", "%255C", "%255c", "%25252F", "%25255C"]
+        set rejected_cap to no
+        try
+            R.match_route(router, "GET", "/cap/" + encoded)
+        catch error of Runtime failure
+            set rejected_cap to text.contains(failure.message, "web_router:")
+        end
+        expect rejected_cap to be yes
+
+        set rejected_wild to no
+        try
+            R.match_route(router, "GET", "/files/" + encoded)
+        catch error of Runtime failure
+            set rejected_wild to text.contains(failure.message, "web_router:")
+        end
+        expect rejected_wild to be yes
+    end
+
+    // Valid non-separator double-encoded data still behaves as single-pass decode.
+    set ok to R.match_route(router, "GET", "/cap/a%2520b")
+    expect ok.matched to be yes
+    expect ok.params.v to be "a%20b"
+
+    // Router remains usable after rejections.
+    expect R.match_route(router, "GET", "/cap/hello").params.v to be "hello"
+end
+
+test "web_router pkg-fix-373 review7: decode_separators rejects recursive separators in patterns"
+    import web_router as R
+    set router to R.new_router({decode_separators: yes})
+
+    for each bad in ["/p/%252F", "/p/%255C", "/p/%25252f", "/p/%25255c"]
+        set rejected to no
+        try
+            R.add_route(router, "GET", bad, "bad")
+        catch error of Runtime failure
+            set rejected to text.contains(failure.message, "web_router:")
+        end
+        expect rejected to be yes
+    end
+
+    // Router still accepts valid routes.
+    set router to R.add_route(router, "GET", "/ok/:id", "ok")
+    expect R.match_route(router, "GET", "/ok/1").handler to be "ok"
+end
+
+test "web_router pkg-fix-373 review7: over-budget path still rejects recursive encoded separators when decode_separators is on"
+    import web_router as R
+    // Use a large max_path_length so the request is within path limit but over half key budget.
+    set router to R.new_router({decode_separators: yes, max_path_length: 1048576})
+    set router to R.add_route(router, "GET", "/cap/:v", "cap")
+
+    // Build a > half key-budget path ( > 1,000,000 bytes) that contains a recursive encoded separator.
+    set pad to ""
+    set index to 0
+    while index < 1100
+        set pad to pad + "aaaaaaaaaa"
+        set index to index + 1
+    end
+    set big to pad
+    while length(bytes.from_text(big)) <= 1000500
+        set big to big + pad
+    end
+    set hostile to "/cap/" + big + "%252Ftail"
+    set rejected to no
+    set message to ""
+    try
+        R.match_route(router, "GET", hostile)
+    catch error of Runtime failure
+        set rejected to yes
+        set message to failure.message
+    end
+    expect rejected to be yes
+    expect text.contains(message, "web_router:") to be yes
+    expect text.contains(message, "separator") to be yes
+end
+
+test "web_router pkg-fix-373 review7: parse cache does not share mutable segment records across routes"
+    import web_router as R
+    // Two routers with same case mode parsing same pattern shape should not share mutable segment objects.
+    set r1 to R.new_router()
+    set r2 to R.new_router()
+    set r1 to R.add_route(r1, "GET", "/users/:id", "h1")
+    set r2 to R.add_route(r2, "GET", "/users/:id", "h2")
+
+    // Mutate exposed route view internals via match result (route.segments/param_names).
+    set m1view to R.match_route(r1, "GET", "/users/1")
+    m1view.route.segments[0].value = "MUTATED"
+    m1view.route.segments[1].name = "BROKEN"
+    m1view.route.param_names[0] = "BROKEN"
+
+    // r2 must still match normally.
+    set m2 to R.match_route(r2, "GET", "/users/42")
+    expect m2.matched to be yes
+    expect m2.params.id to be "42"
+    expect m2.route.pattern to be "/users/:id"
+    expect m2.route.segments[0].value to be "users"
+    expect m2.route.segments[1].name to be "id"
+
+    // r1 must still match normally too.
+    set m1 to R.match_route(r1, "GET", "/users/7")
+    expect m1.matched to be yes
+    expect m1.params.id to be "7"
+    expect m1.route.segments[0].value to be "users"
+    expect m1.route.segments[1].name to be "id"
+end

@@ -1,0 +1,368 @@
+// Review-5 regressions for web_router (pkg-fix-373):
+// hard per-request work caps at advertised maxima, NFKC percent lookalikes,
+// keyed cryptographic route index, and Unicode variation selector false positives.
+
+test "web_router pkg-fix-373 review5: max-configured router fails closed on hostile wildcard request"
+    import web_router as R
+    set router to R.new_router({
+        max_pattern_length: 1048576,
+        max_path_length: 1048576,
+        max_segments: 16384,
+        max_params: 4096,
+        max_routes: 65536,
+        max_total_segments: 1048576,
+        max_methods: 4096,
+        max_method_length: 1048576
+    })
+    set index to 0
+    while index < 80
+        set router to R.add_route(router, "GET", "/*rest", "wild-" + to_text(index))
+        set index to index + 1
+    end
+    set segments to []
+    set index to 0
+    while index < 16384
+        set segments to push(segments, "a")
+        set index to index + 1
+    end
+    set hostile to "/" + text.join(segments, "/")
+    // Each of the 20 root catch-all candidates would scan all 16384 request
+    // segments (cost 16386 > 262144/16), so the hard per-request work cap stops
+    // the scan instead of performing >300k segment steps per request. Budget
+    // exhaustion is a structured 413 result, not an uncaught runtime failure.
+    set capped to R.match_route(router, "GET", hostile)
+    expect capped.matched to be no
+    expect capped.status to be 413
+    expect capped.method_allowed to be no
+    expect capped.budget_exceeded to be yes
+    expect text.contains(capped.reason, "byte work budget") to be yes
+    expect length(capped.allowed_methods) to be 0
+    // A valid small request still matches normally at the same configuration.
+    expect R.match_route(router, "GET", "/a/b").handler to be "wild-0"
+end
+
+test "web_router pkg-fix-373 review5: NFKC percent lookalikes reject raw and encoded"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/p/:v", "p")
+    set fullwidth_percent to bytes.text([239, 188, 133])
+    set small_percent to bytes.text([239, 185, 170])
+    for each raw in [fullwidth_percent, small_percent]
+        set capture_message to ""
+        try
+            R.match_route(router, "GET", "/p/a" + raw + "b")
+        catch error of Runtime failure
+            set capture_message to failure.message
+        end
+        expect text.contains(capture_message, "web_router:") to be yes
+        expect text.contains(capture_message, "compatibility path separators") to be yes
+        set pattern_message to ""
+        try
+            R.add_route(router, "GET", "/p/a" + raw + "b", "bad")
+        catch error of Runtime failure
+            set pattern_message to failure.message
+        end
+        expect text.contains(pattern_message, "web_router:") to be yes
+    end
+    for each encoded in ["%EF%BC%85", "%EF%B9%AA"]
+        set match_message to ""
+        try
+            R.match_route(router, "GET", "/p/a" + encoded + "b")
+        catch error of Runtime failure
+            set match_message to failure.message
+        end
+        expect text.contains(match_message, "web_router:") to be yes
+        expect text.contains(match_message, "compatibility path separators") to be yes
+        set encoded_pattern_message to ""
+        try
+            R.add_route(router, "GET", "/p/a" + encoded + "b", "bad")
+        catch error of Runtime failure
+            set encoded_pattern_message to failure.message
+        end
+        expect text.contains(encoded_pattern_message, "web_router:") to be yes
+    end
+    expect R.route_count(router) to be 1
+    expect R.match_route(router, "GET", "/p/plain").params.v to be "plain"
+end
+
+test "web_router pkg-fix-373 review5: variation selectors supplement are accepted as Mn text"
+    import web_router as R
+    set router to R.new_router()
+    set router to R.add_route(router, "GET", "/vs/:v", "vs")
+    for each selector in [bytes.text([243, 160, 132, 128]), bytes.text([243, 160, 132, 129]), bytes.text([243, 160, 135, 175])]
+        set matched to R.match_route(router, "GET", "/vs/a" + selector + "b")
+        expect matched.matched to be yes
+        expect matched.params.v to be "a" + selector + "b"
+    end
+    expect R.match_route(router, "GET", "/vs/%F3%A0%84%80").params.v to be bytes.text([243, 160, 132, 128])
+    set pattern_router to R.add_route(R.new_router(), "GET", "/p/a" + bytes.text([243, 160, 132, 128]) + "b", "vs-pattern")
+    expect R.match_route(pattern_router, "GET", "/p/a" + bytes.text([243, 160, 132, 128]) + "b").handler to be "vs-pattern"
+    // Actual Cf tags at U+E0001 and U+E0020 remain rejected.
+    for each tag_bytes in [bytes.text([243, 160, 128, 129]), bytes.text([243, 160, 128, 160])]
+        set tag_message to ""
+        try
+            R.match_route(router, "GET", "/vs/a" + tag_bytes + "b")
+        catch error of Runtime failure
+            set tag_message to failure.message
+        end
+        expect text.contains(tag_message, "web_router:") to be yes
+    end
+end
+
+test "web_router pkg-fix-373 review5: equal-length legacy dual-polynomial collisions stay isolated"
+    import web_router as R
+    // These 12-byte printable keys all share the same legacy dual-polynomial
+    // residue modulo 2147483647 for both bases 131 and 257, independent of the
+    // process seed. The keyed SHA-256 index must resolve every key correctly.
+    set keys to [
+        "!<eBD0gw5hHb",
+        "!E<QX->vQ{Oz",
+        "$=OGW03uh^P[",
+        "&JrhiJWnPRBl",
+        "(D{nuL8iy7CX",
+        "(O]WcIVuHaIn",
+        ")MgGVJjy6_Ic",
+        ")Qimw+saCuCq",
+        ")V>VjGAxRrP{",
+        "+GpMbLKt_DJO",
+        ",1`]-M7xSTM|",
+        ",Ez=UM_xMBJD",
+        ",I|cv.h`ZXDR",
+        "-P]b},ScdiK_",
+        "-U2KpH!zsfXi",
+        ".1vc40hh<fGt",
+        ".NgRp-ggRgKT",
+        ".S<;cI5~adX^",
+        ".[tm{dZpQICm",
+        "0SRAj,fnJvRV",
+        "1.^B&O+~bFU_",
+        "1^iLhdm{7VJd",
+        "1g@[|aDzSiQ|",
+        "2M[Gv.Gis[SB",
+        "2eJKobX~AgQq",
+        "3T<F},2l}lZO",
+        "3XrRtfNv`;KP",
+        "45UG40GqUiVd",
+        "4RF6p-FpkjZD",
+        "4V|BggbzN9KE",
+        "4_SQ{d9yjLR]",
+        "5(}N94=it=PC",
+        "5<6F;.2t_z]q",
+        "5@lR2hN~BINr",
+        "5PP&c.ZtYhZ9",
+        "5]]AneM}XJRR",
+        "6BxhFJkj=]Hu",
+        "7-h=33<plLWE",
+        "78J&!0Z|;v][",
+        "7>w~_K8axDIl",
+        "8GcW@Ijq5lOw",
+        "8Up7mhB|o-S3",
+        "8dTF|FipKmSW",
+        "92S,-2;wd[^G",
+        "9CbmYJ7hpSPn",
+        "9b^6oG}t9kSL",
+        "9okQz~p}8MKe",
+        ";Cxs`-hXYeJf",
+        "<FWLFJJsV`We",
+        "<JYrg+S[cvQs",
+        "<O.[ZG!rrs^}",
+        "<Zq,nJrsPNT-",
+        "=Da<9K^wD^WZ",
+        "=HcbZ,g_QtQh",
+        "=M8KMH5v`q^r",
+        ">KB;@IIzNo^g",
+        ">SzmXdnl>TIv",
+        "@<t28NSv[AX;",
+        "AGWW`-GarhYV",
+        "BA_!2MR}SP_=",
+        "BEaGS.[e`fYK",
+        "BJ60FJ)|ocfU",
+        "BN8Vg+2d|y`c",
+        "BRnb^eNn_HQd",
+        "B]PKLblz.rWz",
+        "CLBFZ,Fhjw`X",
+        "CPxRQfbrMFQY",
+        "CYOaec9qiYXq",
+        "DJL6M-ZlXu`M",
+        "DWYQXdMuWWXf",
+        "D[[wyEV]dmRt",
+        "D`0`la$tsj_~",
+        "E=t=R1PdwIZ,",
+        "EHV&@.npFs`B",
+        "EUcAKeayEUX[",
+        "EYeglFjaRkRi",
+        "F;~-E2dheGZ!",
+        "FSm1>fu}3SXP",
+        "FWoW_G~e@iR^",
+        "G6}~<KL]eOOu",
+        "GB_,L0OkoXa.",
+        "G^PVfEihJzYk",
+        "HQx]kI_`iNSJ",
+        "HVMF^e-wxK`T",
+        "Higad}pu7ZQy",
+        "I;hm6JKd]^Vw",
+        "ITW6QfA{fI`I",
+        "Iefw}~=lrARp",
+        "JVcLeH^ga]ZL",
+        "J[85Xd,~pZgV",
+        "K;~s=-|TFpPo",
+        "KTm<XIrkO[ZA",
+        "K]DKlFIjknaY",
+        "KjQfw}<sjPYr",
+        "L3{c5M@ctAWX",
+        "L[N;_G]nYlaN",
+        "Lh[Vj~PwXNYg",
+        "MNvBdKSfx@[-",
+        "MYX+RHqrGjaC",
+        "Mjgl~`mcSbSj",
+        "Mo<Uq|;zb_`t",
+        "N<hxP-HRyfXh",
+        "NmFEd}O~P]`i",
+        "OoR[x_ljKqZl",
+        "PASgJ,GYqu_j",
+        "PQk!QKfq^Mb$",
+        "PZB0eH=pz`i<",
+        "Pbzb}cbbjETK",
+        "QD2@0I)tnpli",
+        "QLjrHdNf^UWx",
+        "R=gG0.oaMq_T",
+        "RJtb;ebjLSWm",
+        "RZX6l+n`crc4",
+        "RgeQwbaibT[M",
+        "S5d7(N3p{Bf=",
+        "SQUaBcMmVd^z",
+        "SeoAjcumPR[B",
+        "SnFP~`LllebZ",
+        "TD}hGgCeu8XY",
+        "TO_Q5daqDb^o",
+        "TSawVEjYQxX}",
+        "TlP@qa`pZcbO",
+        "UMiA(euu2`^d",
+        "UV@P<bLtNse|",
+        "UjZ0dbttHabD",
+        "VIhWAfBlmG_[",
+        "VMj}bGKTz]Yi",
+        "WGrG4gVp[E_P",
+        "WKtmUH_Xh[Y^",
+        "WPIVHd-owXfh",
+        "Wdc6pdUoqFc0",
+        "XAF+0.NjftnD",
+        "XNSF;eAseVf]",
+        "XkD5wb@r{Wj=",
+        "YL]6.fUwSTfR",
+        "YU4EBc,vogmj",
+        "YY6kcD5^|}gx",
+        "Y]lwZ~Qh_LXy",
+        "ZJg&!gi{ARfG",
+        "ZNiLBHrcNh`U",
+        "ZRkrc){K[~Zc",
+        "ZS>55d@z]em_",
+        "ZW@[VEIbj{gm",
+        "ZkZ;~Eqbdid5",
+        "[UJKIF]fXygb",
+        "[bWfT}PoW[_{",
+        "]F|BAKgbeKa6",
+        "]J~hb,pJra[D",
+        "]KQ+4g5ytHn@",
+        "]gBUN|OvOjf}",
+        "^eLEA}cz=hfr",
+        "_Kg1;Jfi]Zh8",
+        "_T>@OG=hymoP",
+        "_aK[Z~0qxOgi",
+        "_cV54~w~+ffg",
+        "`Iq!.KzmKXh-",
+        "`RH0BHQlgkoE",
+        "`cWqn`M]scal",
+        "aaaaaaaaaaaa",
+        "aj8pu^8`}thy",
+        "b_kQTbueO_aV",
+        "bhB`h_Ldkrhn",
+        "c>yx1fC]tE^m",
+        "cJ[&AKFk~Np&",
+        "cfLP[``hYphc",
+        "dEZw8d.`~Vez",
+        "dLg<U-cWybj)",
+        "dYtW`dV`xDbB",
+        "ddV@NatlGnhX",
+        "eCdg+eBdlTeo",
+        "eW~GSejdfBb7",
+        "fJEf2c-gvel|",
+        "fQR+O,b^qqq+",
+        "f^_FZcUgpSiD",
+        "fbal{D^O}icR",
+        "gCzm2HsTUf_g",
+        "ge@Eaa@jzdpQ",
+        "hJ[l9F^W_wft",
+        "hO0U,b,nnts~",
+        "hZs&@e}oLOi.",
+        "hcJ5TbTnhbpF",
+        "hgL[uC]VuxjT",
+        "ieVKhDqZcvjI",
+        "ircfs{dcbXbb",
+        "j@bL$g6j{FmR",
+        "jh5$NaSu`qwH",
+        "jpmVf|xgPVbW",
+        "jyDezyOfliio",
+        "kBnb8ISVvZgU",
+        "kwNUmzcjZgid",
+        "l@xR+JgZdXgJ",
+        "lDzxL+pBqnaX",
+        "lXgV$~xo2dey",
+        "luXE`{wnHeiY",
+        "mGYQ2HR]ninW",
+        "m|9DgybqRvpf",
+        "nbT0aFe`rhr,",
+        "noaKl}XiqJjE",
+        "nzC4Zzvu@tp[",
+        "oLD@,GQdfxuY",
+        "oT|rDbvVV]`h",
+        "oYQ[7~DmeZmr",
+        "ovBJs{Cl{[qR",
+        "p[]qK`aY`ngu",
+        "q=v7$L[`sJo-",
+        "qYga>au]Nlgj",
+        "q^<J1}Ct]itt",
+        "q{-9mzBssjxT",
+        "r`H`E_``X}nw",
+        "ry7)`{VwahxI",
+        "sSpgJcVXwQhV",
+        "s^RP8`tdF{nl",
+        "tDm<2-wSfmp2",
+        "tU|}^EsDrebY",
+        "tnkFyai[{Pl+",
+        "uX[VDbU_o`oX",
+        "vIX+,,vZ^|w4",
+        "vVeF7cic]^oM",
+        "vZglXDrKjti[",
+        "v_<UK`@byqve",
+        "vsV5s`hbs_s-",
+        "w]FE>aTfgovZ",
+        "we~wV|yXWTai",
+        "x[P51bhjUmvO",
+        "xl_v]zd[aehv",
+        "yNx<6f^btAp.",
+        "yjifP{x_Ochk",
+        "zUY;=dIe~Rw;",
+        "z`;$+agqM|}Q",
+        "zqJeWycbYtox",
+        "{Sc+0e]ilPw0",
+        "{WeQQFfQyfq>",
+        "{oTUJzwfGrom",
+        "|UoADGzUgdq3",
+        "}i][V|XapWpY",
+        "~ggKI}le^UpN",
+        "~p>Z]zCdzhwf",
+    ]
+    expect length(keys) to be 237
+    set router to R.new_router()
+    for each key in keys
+        set router to R.add_route(router, "GET", "/collide/" + key, "h-" + key)
+    end
+    expect R.route_count(router) to be 237
+    for each key in keys
+        set matched to R.match_route(router, "GET", "/collide/" + key)
+        expect matched.matched to be yes
+        expect matched.handler to be "h-" + key
+    end
+    expect R.match_route(router, "GET", "/collide/missing").status to be 404
+end
