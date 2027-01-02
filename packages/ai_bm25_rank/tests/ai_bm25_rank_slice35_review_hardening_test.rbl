@@ -1,0 +1,133 @@
+// Slice 35 review hardening: raw list delimiter policy equivalence,
+// stopword delimiter re-splitting, single shared comparison budget for
+// stopword sorting+dedup, and cumulative request budgets across score_doc
+// and rank_corpus arguments.
+test "slice35: delimiter list tokens obey active policy like text"
+    import ai_bm25_rank to B
+    set policy to {keep_numbers: no, min_length: 3}
+    expect B.tokenize(["a b"], policy) to be B.tokenize("a b", policy)
+    expect B.tokenize(["abc def"], policy) to be B.tokenize("abc def", policy)
+    expect B.tokenize(["123 456"], {keep_numbers: no}) to be []
+    expect B.tokenize("123 456", {keep_numbers: no}) to be []
+    // Default pre-tokenized atomic whitespace behavior remains intact.
+    expect B.tokenize(["a b"], {lowercase: no}) to be ["a b"]
+    // More than eight pieces still fail closed when list splitting is active.
+    set caught to no
+    try
+        B.tokenize(["aa bb cc dd ee ff gg hh ii"], {min_length: 2})
+    catch error of Runtime problem
+        set caught to yes
+    end
+    expect caught to be yes
+end
+test "slice35: stopword entries with delimiters are re-split"
+    import ai_bm25_rank to B
+    expect B.tokenize("the cat", {stopwords: ["the\u200b"]}) to be ["cat"]
+    expect B.tokenize("foo bar cat", {stopwords: ["foo bar"]}) to be ["cat"]
+    expect B.tokenize(["the", "cat"], {stopwords: ["the\u200b"]}) to be ["cat"]
+    expect B.tokenize(["foo bar", "cat"], {stopwords: ["foo bar"]}) to be ["cat"]
+end
+test "slice35: cumulative request normalization budget is shared"
+    import ai_bm25_rank to B
+    // Three 80,000-character ASCII arguments each cost 320,000 ops. Individually
+    // under 8M, but together 960,000? Use 48 chunks of 4096 = 196,608 chars ->
+    // 786,432 ops each; 11 copies of each argument would exceed 8M, so choose
+    // ~2.8M ops per argument: 170,000 chars -> 680,000 ops; 4 args? Instead use
+    // one query/doc/corpus of ~700,000 ops each and scale using many corpus docs.
+    set chunk to "a"
+    while length(chunk) < 4096
+        set chunk to chunk + chunk
+    end
+    set chunk to text.slice(chunk, 0, 4096)
+    set tokens to []
+    set index to 0
+    while index < 40
+        append("tokens", chunk)
+        set index to index + 1
+    end
+    // 40 * 4096 = 163,840 chars -> 655,360 normalization ops per payload.
+    // Query (40 tokens), document (40 tokens), and 13 corpus copies total
+    // (1 + 1 + 13) * 655,360 = 9,830,400 ops > 8M and must fail closed.
+    set corpus to []
+    set doc_index to 0
+    while doc_index < 13
+        append("corpus", tokens)
+        set doc_index to doc_index + 1
+    end
+    set caught to no
+    set message to ""
+    try
+        B.score_doc(tokens, tokens, corpus)
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "text normalization requires more than 8000000 character operations") to be yes
+    // The same payload split across query and rank corpus is cumulative too.
+    set rc_caught to no
+    try
+        B.rank_corpus(tokens, corpus)
+    catch error of Runtime problem
+        set rc_caught to yes
+    end
+    expect rc_caught to be yes
+end
+test "slice35: cumulative stopword byte budget is shared across arguments"
+    import ai_bm25_rank to B
+    set allah_lig to "\uFDF2"
+    // FDF2 has no NFKD delimiter and expands 4x to Arabic letters: 3,500 raw
+    // chars normalize to 14,000 code points / 28,000 UTF-8 bytes.
+    set long_stop_raw to allah_lig
+    while length(long_stop_raw) < 3500
+        set long_stop_raw to long_stop_raw + long_stop_raw
+    end
+    set long_stop_raw to text.slice(long_stop_raw, 0, 3500)
+    set stops to [long_stop_raw]
+    set index to 0
+    while index < 255
+        append("stops", "s" + to_text(index))
+        set index to index + 1
+    end
+    // Each 410-char token costs about 383,864 stopword byte comparisons.
+    // 60 tokens per argument stays below 64M individually (~23M), while three
+    // arguments together exceed 64M and must fail closed.
+    set raw_piece to "a"
+    while length(raw_piece) < 205
+        set raw_piece to raw_piece + raw_piece
+    end
+    set raw_piece to text.slice(raw_piece, 0, 205)
+    set raw_token to raw_piece + " " + text.slice(raw_piece, 0, 204)
+    set tokens to []
+    set index to 0
+    while index < 60
+        append("tokens", raw_token)
+        set index to index + 1
+    end
+    set caught to no
+    set message to ""
+    try
+        B.score_doc(tokens, tokens, [tokens], {stopwords: stops, lowercase: no})
+    catch error of Runtime problem
+        set caught to yes
+        set message to to_text(problem.message)
+    end
+    expect caught to be yes
+    expect contains(message, "stopword filtering requires more than 64000000 byte comparisons") to be yes
+end
+test "slice35: stopword sort and dedup share one comparison budget"
+    import ai_bm25_rank to B
+    // Long shared-prefix stopwords still work below the single 64M ceiling.
+    set prefix to "a"
+    while length(prefix) < 4000
+        set prefix to prefix + prefix
+    end
+    set prefix to text.slice(prefix, 0, 3900)
+    set stops to []
+    set index to 0
+    while index < 20
+        append("stops", prefix + to_text(1000 + index))
+        set index to index + 1
+    end
+    expect B.tokenize("keep", {stopwords: stops}) to be ["keep"]
+end
