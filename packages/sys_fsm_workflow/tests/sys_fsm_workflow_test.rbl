@@ -1,0 +1,257 @@
+// Comprehensive test suite for sys_fsm_workflow
+
+test "Basic state transitions and start_machine initialization"
+    import sys_fsm_workflow as fsm
+    set m to fsm.create_machine("order_flow", "draft")
+    set m to fsm.add_state(m, "draft", {on_enter: "enter_draft", on_exit: "exit_draft"})
+    set m to fsm.add_state(m, "submitted", {on_enter: "enter_submitted"})
+    set m to fsm.add_state(m, "completed", {terminal: yes, on_enter: "enter_completed"})
+    set m to fsm.add_transition(m, "draft", "submit", "submitted", nothing)
+    set m to fsm.add_transition(m, "submitted", "finish", "completed", nothing)
+
+    set m to fsm.start_machine(m)
+    expect m.current_state to be "draft"
+    expect length(m.hook_log) to be 1
+    expect m.hook_log[0].hook to be "enter_draft"
+
+    set r1 to fsm.send_event(m, "submit", nothing)
+    expect r1.ok to be yes
+    set m to r1.machine
+    expect m.current_state to be "submitted"
+    expect length(m.hook_log) to be 3
+    expect m.hook_log[1].hook to be "exit_draft"
+    expect m.hook_log[2].hook to be "enter_submitted"
+end
+
+test "Hierarchical superstate initial_child descent and is_in_state"
+    import sys_fsm_workflow as fsm
+    set m to fsm.create_machine("payment", "checkout")
+    set m to fsm.add_state(m, "checkout", {initial_child: "billing", on_enter: "enter_checkout", on_exit: "exit_checkout"})
+    set m to fsm.add_state(m, "billing", {parent: "checkout", on_enter: "enter_billing", on_exit: "exit_billing"})
+    set m to fsm.add_state(m, "confirm", {parent: "checkout", on_enter: "enter_confirm", on_exit: "exit_confirm"})
+    set m to fsm.add_state(m, "cancelled", {terminal: yes, on_enter: "enter_cancelled"})
+    set m to fsm.add_transition(m, "billing", "next", "confirm", nothing)
+    set m to fsm.add_transition(m, "checkout", "cancel", "cancelled", nothing)
+
+    set m to fsm.start_machine(m)
+    expect m.current_state to be "billing"
+    expect fsm.is_in_state(m, "checkout") to be yes
+    expect fsm.is_in_state(m, "billing") to be yes
+    expect fsm.is_in_state(m, "confirm") to be no
+
+    // Transition from superstate "checkout" while in child "billing"
+    set r to fsm.send_event(m, "cancel", nothing)
+    expect r.ok to be yes
+    set m to r.machine
+    expect m.current_state to be "cancelled"
+    // Exit order: billing -> checkout -> enter cancelled
+    expect m.hook_log[2].hook to be "exit_billing"
+    expect m.hook_log[3].hook to be "exit_checkout"
+    expect m.hook_log[4].hook to be "enter_cancelled"
+end
+
+test "LCA preserves common ancestor without exiting superstate on sibling transition"
+    import sys_fsm_workflow as fsm
+    set m to fsm.create_machine("editor", "editing")
+    set m to fsm.add_state(m, "editing", {initial_child: "clean", on_enter: "enter_editing", on_exit: "exit_editing"})
+    set m to fsm.add_state(m, "clean", {parent: "editing", on_enter: "enter_clean", on_exit: "exit_clean"})
+    set m to fsm.add_state(m, "dirty", {parent: "editing", on_enter: "enter_dirty", on_exit: "exit_dirty"})
+    set m to fsm.add_transition(m, "clean", "edit", "dirty", nothing)
+
+    set m to fsm.start_machine(m)
+    set r to fsm.send_event(m, "edit", nothing)
+    expect r.ok to be yes
+    set m to r.machine
+    expect m.current_state to be "dirty"
+    // Only enter_editing, enter_clean, exit_clean, enter_dirty (NO exit_editing)
+    expect length(m.hook_log) to be 4
+    expect m.hook_log[2].hook to be "exit_clean"
+    expect m.hook_log[3].hook to be "enter_dirty"
+end
+
+test "Guarded transitions with eq, gt, and, or, not"
+    import sys_fsm_workflow as fsm
+    set m to fsm.create_machine("loan", "review")
+    set m to fsm.add_state(m, "review", nothing)
+    set m to fsm.add_state(m, "approved", {terminal: yes})
+    set m to fsm.add_state(m, "rejected", {terminal: yes})
+
+    set g_approve to {
+        kind: "and",
+        rules: [
+            {kind: "gte", field: "credit_score", value: 700},
+            {kind: "not", rule: {kind: "eq", field: "flagged", value: yes}}
+        ]
+    }
+    set m to fsm.add_transition(m, "review", "decide", "approved", {guard: g_approve, guard_name: "good_credit", priority: 10})
+    set m to fsm.add_transition(m, "review", "decide", "rejected", {guard: {kind: "always"}, guard_name: "fallback", priority: 1})
+
+    set m to fsm.set_context(m, "credit_score", 650)
+    set m to fsm.set_context(m, "flagged", no)
+    set r1 to fsm.send_event(m, "decide", nothing)
+    expect r1.ok to be yes
+    expect r1.machine.current_state to be "rejected"
+
+    set m2 to fsm.set_context(m, "credit_score", 750)
+    set r2 to fsm.send_event(m2, "decide", nothing)
+    expect r2.ok to be yes
+    expect r2.machine.current_state to be "approved"
+end
+
+test "Guard evaluation with or, has_key, truthy, and lt"
+    import sys_fsm_workflow as fsm
+    set ctx to [{k: "vip", v: no}, {k: "balance", v: 40}]
+    set g1 to {
+        kind: "or",
+        rules: [
+            {kind: "truthy", field: "vip"},
+            {kind: "and", rules: [{kind: "has_key", field: "balance"}, {kind: "lt", field: "balance", value: 50}]}
+        ]
+    }
+    expect fsm.eval_guard(g1, ctx) to be yes
+    set ctx2 to [{k: "vip", v: no}, {k: "balance", v: 100}]
+    expect fsm.eval_guard(g1, ctx2) to be no
+end
+
+test "Transition actions mutate context with set_fields and inc_fields"
+    import sys_fsm_workflow as fsm
+    set m to fsm.create_machine("retries", "idle")
+    set m to fsm.add_state(m, "idle", nothing)
+    set m to fsm.add_state(m, "running", nothing)
+    set act to {
+        set_fields: [{k: "last_ev", v: "retry"}],
+        inc_fields: [{k: "attempts", v: 1}],
+        log_tag: "incremented_attempts"
+    }
+    set m to fsm.add_transition(m, "idle", "start", "running", {action: act, action_name: "inc"})
+    set m to fsm.add_transition(m, "running", "retry", "running", {internal: yes, action: act})
+
+    set r1 to fsm.send_event(m, "start", nothing)
+    set m to r1.machine
+    expect fsm.get_context(m, "attempts", 0) to be 1
+    expect fsm.get_context(m, "last_ev", "") to be "retry"
+
+    set r2 to fsm.send_event(m, "retry", nothing)
+    set m to r2.machine
+    expect fsm.get_context(m, "attempts", 0) to be 2
+end
+
+test "Terminal state blocks further transitions"
+    import sys_fsm_workflow as fsm
+    set m to fsm.create_machine("job", "done")
+    set m to fsm.add_state(m, "done", {terminal: yes})
+    set m to fsm.add_transition(m, "done", "restart", "done", nothing)
+    expect fsm.can_transition(m, "restart") to be no
+    set r to fsm.send_event(m, "restart", nothing)
+    expect r.ok to be no
+    expect length(r.machine.history) to be 1
+    expect r.machine.history[0].ok to be no
+end
+
+test "available_events and can_transition respect guards and hierarchy"
+    import sys_fsm_workflow as fsm
+    set m to fsm.create_machine("gate", "locked")
+    set m to fsm.add_state(m, "locked", nothing)
+    set m to fsm.add_state(m, "open", nothing)
+    set m to fsm.add_transition(m, "locked", "unlock", "open", {guard: {kind: "eq", field: "has_key", value: yes}})
+    set m to fsm.add_transition(m, "locked", "alarm", "locked", nothing)
+
+    expect fsm.can_transition(m, "unlock") to be no
+    expect fsm.can_transition(m, "alarm") to be yes
+    set evs to fsm.available_events(m)
+    expect length(evs) to be 1
+    expect evs[0] to be "alarm"
+end
+
+test "validate_machine detects missing parent, cycle, and unreachable states"
+    import sys_fsm_workflow as fsm
+    set m to fsm.create_machine("bad", "a")
+    set m to fsm.add_state(m, "a", {parent: "b"})
+    set m to fsm.add_state(m, "b", {parent: "a"})
+    set m to fsm.add_state(m, "orphan", {parent: "ghost"})
+
+    set v to fsm.validate_machine(m)
+    expect v.ok to be no
+    expect length(v.errors) > 0 to be yes
+    expect length(v.warnings) > 0 to be yes
+end
+
+test "to_dot generates valid Graphviz DOT with guards and terminal shape"
+    import sys_fsm_workflow as fsm
+    import text
+    set m to fsm.create_machine("light", "red")
+    set m to fsm.add_state(m, "red", nothing)
+    set m to fsm.add_state(m, "green", {terminal: yes})
+    set m to fsm.add_transition(m, "red", "go", "green", {guard_name: "clear", action_name: "log"})
+
+    set dot to fsm.to_dot(m)
+    expect text.index_of(dot, "digraph \"light\"") is not nothing to be yes
+    expect text.index_of(dot, "doublecircle") is not nothing to be yes
+    expect text.index_of(dot, "go [clear] / log") is not nothing to be yes
+end
+
+test "history_report and snapshot summarize execution"
+    import sys_fsm_workflow as fsm
+    import text
+    set m to fsm.create_machine("pipe", "init")
+    set m to fsm.add_state(m, "init", nothing)
+    set m to fsm.add_state(m, "done", {terminal: yes})
+    set m to fsm.add_transition(m, "init", "run", "done", nothing)
+    set r to fsm.send_event(m, "run", [{k: "actor", v: "ci"}])
+    set m to r.machine
+    set rep to fsm.history_report(m)
+    expect text.index_of(rep, "init --(run)--> done [OK]") is not nothing to be yes
+    set snap to fsm.snapshot(m)
+    expect text.index_of(snap, "done") is not nothing to be yes
+end
+
+test "reset_machine clears context and history and re-enters initial state"
+    import sys_fsm_workflow as fsm
+    set m to fsm.create_machine("resettable", "s0")
+    set m to fsm.add_state(m, "s0", {on_enter: "enter_s0"})
+    set m to fsm.add_state(m, "s1", nothing)
+    set m to fsm.add_transition(m, "s0", "next", "s1", nothing)
+    set m to fsm.set_context(m, "count", 5)
+    set r to fsm.send_event(m, "next", nothing)
+    set m2 to fsm.reset_machine(r.machine)
+    expect m2.current_state to be "s0"
+    expect length(m2.history) to be 0
+    expect fsm.get_context(m2, "count", -1) to be -1
+    expect length(m2.hook_log) to be 1
+end
+
+test "Unmatched event returns ok no and records rejected history"
+    import sys_fsm_workflow as fsm
+    set m to fsm.create_machine("strict", "idle")
+    set m to fsm.add_state(m, "idle", nothing)
+    set r to fsm.send_event(m, "unknown_event", nothing)
+    expect r.ok to be no
+    expect r.machine.current_state to be "idle"
+    expect length(r.machine.history) to be 1
+    expect r.machine.history[0].ok to be no
+end
+
+test "send_events, state_ancestors, and count_transitions_by_event"
+    import sys_fsm_workflow as fsm
+    set m to fsm.create_machine("multi", "root")
+    set m to fsm.add_state(m, "root", {initial_child: "step1"})
+    set m to fsm.add_state(m, "step1", {parent: "root"})
+    set m to fsm.add_state(m, "step2", {parent: "root"})
+    set m to fsm.add_state(m, "done", {terminal: yes})
+    set m to fsm.add_transition(m, "step1", "go", "step2", nothing)
+    set m to fsm.add_transition(m, "step2", "finish", "done", nothing)
+    set m to fsm.start_machine(m)
+
+    set anc to fsm.state_ancestors(m, "step1")
+    expect length(anc) to be 1
+    expect anc[0] to be "root"
+
+    set seq_res to fsm.send_events(m, ["go", {event: "finish", payload: nothing}])
+    expect seq_res.ok to be yes
+    expect seq_res.processed to be 2
+    expect seq_res.machine.current_state to be "done"
+
+    set counts to fsm.count_transitions_by_event(seq_res.machine)
+    expect length(counts) to be 2
+    expect counts[0].ok_count to be 1
+end
