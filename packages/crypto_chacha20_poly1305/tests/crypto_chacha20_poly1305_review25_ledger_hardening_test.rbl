@@ -1,0 +1,276 @@
+// Review slice 25 adversarial ledger hardening tests:
+// - retired process-secret contract MAC oracle no longer signs caller inputs
+// - ledger mutators reject unauthenticated/forged/unbounded requests
+// - global/per-contract capacity boundaries fail closed
+// - forged record-result inputs fail closed without mutating ledger state
+// - post-registration failed results are recorded and rollback replay blocked
+
+test "retired contract MAC oracle never signs caller-controlled inputs"
+    import crypto_chacha20_poly1305 to C
+    set contract to C.chacha20_poly1305_trusted_store_contract()
+    expect is_record(contract) to be yes
+    expect C._cp_trusted_store_contract_mac(contract.contract_id, contract.capabilities) to be ""
+    expect C._cp_trusted_store_contract_mac("550e8400-e29b-41d4-a716-446655440000", contract.capabilities) to be ""
+    expect C._cp_trusted_store_contract_mac("not-a-uuid", contract.capabilities) to be ""
+    expect C._cp_trusted_store_contract_mac(nothing, contract.capabilities) to be ""
+    expect C._cp_trusted_store_contract_mac(contract.contract_id, "bad") to be ""
+    // Explicit-key helper refuses missing/malformed keys so it cannot be used
+    // as a process-secret signing oracle.
+    expect C._cp_trusted_store_contract_mac_with_key("", contract.contract_id, contract.capabilities) to be ""
+    expect C._cp_trusted_store_contract_mac_with_key("zz", contract.contract_id, contract.capabilities) to be ""
+    expect C._cp_trusted_store_contract_mac_with_key("0000000000000000000000000000000000000000000000000000000000000000", "not-a-uuid", contract.capabilities) to be ""
+    // Self-minted legacy contract is rejected; adapter-bound contract works.
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    expect C.chacha20_poly1305_enforced_tracked_seal(C.chacha20_poly1305_nonce_tracker(), key, nonce, "ok", [], ack, contract).error_code to be "trusted_store_contract_required"
+    set store_state to {version: 0, entries: []}
+    set adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-review25a",
+        capabilities: contract.capabilities,
+        identity: to ()
+            give back "test-store-review25a:v1"
+        end,
+        read: to ()
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end,
+        cas: to (request)
+            if request.expected_version is not store_state.version then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            if request.expected_entries is not store_state.entries then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            set store_state to {version: store_state.version + 1, entries: push(store_state.entries, request.pair)}
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end
+    }
+    set bound to C.chacha20_poly1305_trusted_store_contract_with_adapter(adapter)
+    set live to C.chacha20_poly1305_enforced_tracked_seal(C.chacha20_poly1305_nonce_tracker(), key, nonce, "ok", [], ack, bound)
+    expect live.ok to be yes
+end
+
+test "trusted-store ledger mutators reject unauthenticated and unbounded requests"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set contract to C.chacha20_poly1305_trusted_store_contract()
+    set tracker0 to C.chacha20_poly1305_nonce_tracker()
+    set key_id to C._cp_tracker_key_id(key, ack)
+    set pair to C._cp_trusted_store_pair(contract, tracker0, key_id, hex.encode(nonce))
+    expect pair is not "" to be yes
+    // Direct legacy-string and guessed-auth mutator calls fail closed.
+    expect C._cp_trusted_store_ledger_record(pair) to be no
+    expect C._cp_trusted_store_ledger_record({pair: pair, auth: "not-auth"}) to be no
+    expect C._cp_trusted_store_ledger_record({pair: pair, auth: "0000000000000000000000000000000000000000000000000000000000000000"}) to be no
+    expect C._cp_trusted_store_ledger_record({pair: pair, auth: nothing}) to be no
+    expect C._cp_trusted_store_ledger_record({pair: nothing, auth: "0000000000000000000000000000000000000000000000000000000000000000"}) to be no
+    expect C._cp_trusted_store_ledger_record({pair: pair, auth: "0000000000000000000000000000000000000000000000000000000000000000", extra: yes}) to be no
+    expect C._cp_trusted_store_ledger_record({pair: "x"}) to be no
+    // Contract-id mutator rejects raw text, malformed IDs, and guessed auth.
+    expect C._cp_trusted_store_contract_increment(contract.contract_id) to be no
+    expect C._cp_trusted_store_contract_increment("not-a-uuid") to be no
+    expect C._cp_trusted_store_contract_increment("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") to be no
+    expect C._cp_trusted_store_contract_increment({contract_id: "not-a-uuid", auth: "0000000000000000000000000000000000000000000000000000000000000000"}) to be no
+    expect C._cp_trusted_store_contract_increment({contract_id: contract.contract_id, auth: "0000000000000000000000000000000000000000000000000000000000000000"}) to be no
+    expect C._cp_trusted_store_contract_increment({contract_id: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", auth: "0000000000000000000000000000000000000000000000000000000000000000"}) to be no
+    // Rejected mutations did not poison the ledger: the legitimate nonce
+    // still seals normally under an adapter-bound contract.
+    set store_state to {version: 0, entries: []}
+    set adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-review25b",
+        capabilities: contract.capabilities,
+        identity: to ()
+            give back "test-store-review25b:v1"
+        end,
+        read: to ()
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end,
+        cas: to (request)
+            if request.expected_version is not store_state.version then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            if request.expected_entries is not store_state.entries then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            set store_state to {version: store_state.version + 1, entries: push(store_state.entries, request.pair)}
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end
+    }
+    set bound to C.chacha20_poly1305_trusted_store_contract_with_adapter(adapter)
+    set live to C.chacha20_poly1305_enforced_tracked_seal(tracker0, key, nonce, "ok", [], ack, bound)
+    expect live.ok to be yes
+    expect length(live.tracker.entries) to be 1
+end
+
+test "global and per-contract ledger capacity boundaries fail closed"
+    import crypto_chacha20_poly1305 to C
+    set profile to C.chacha20_poly1305_security_profile()
+    expect profile.nonce_policy.enforced_apis_process_local_rollback_ledger_max to be 4096
+    expect profile.nonce_policy.enforced_apis_process_local_rollback_ledger_global_max to be 4096
+    expect profile.nonce_policy.enforced_apis_process_local_rollback_ledger_max_contracts to be 64
+    expect profile.nonce_policy.enforced_apis_process_local_rollback_ledger_globally_bounded to be yes
+    expect profile.nonce_policy.enforced_apis_process_local_rollback_ledger_mutators_authenticated to be yes
+    expect profile.nonce_policy.trusted_store_contract_mac_oracle_removed to be yes
+    // Global entry cap rejects at exactly 4096 total entries before any work.
+    expect C._cp_trusted_store_ledger_capacity_ok(4095, 0, no, 0).ok to be yes
+    set global_full to C._cp_trusted_store_ledger_capacity_ok(4096, 0, no, 0)
+    expect global_full.ok to be no
+    expect global_full.error_code to be "tracker_limit"
+    // Per-contract cap rejects at exactly 4096 entries for one known contract.
+    expect C._cp_trusted_store_ledger_capacity_ok(0, 4095, yes, 0).ok to be yes
+    set contract_full to C._cp_trusted_store_ledger_capacity_ok(0, 4096, yes, 0)
+    expect contract_full.ok to be no
+    expect contract_full.error_code to be "tracker_limit"
+    // Contract-list cap rejects a new contract at 64 existing, but allows an
+    // already-known contract to continue consuming entries.
+    expect C._cp_trusted_store_ledger_capacity_ok(0, 0, no, 63).ok to be yes
+    set contracts_full to C._cp_trusted_store_ledger_capacity_ok(0, 0, no, 64)
+    expect contracts_full.ok to be no
+    expect contracts_full.error_code to be "tracker_limit"
+    expect C._cp_trusted_store_ledger_capacity_ok(0, 1, yes, 64).ok to be yes
+    // Malformed counts fail closed.
+    expect C._cp_trusted_store_ledger_capacity_ok(nothing, 0, no, 0).ok to be no
+    expect C._cp_trusted_store_ledger_capacity_ok(0, -1, no, 0).ok to be no
+    expect C._cp_trusted_store_ledger_capacity_ok(0, 0, no, 1.5).ok to be no
+end
+
+test "forged record-result seam fails closed without mutating ledger"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce1 to hex.decode("0102030405060708090a0b0c")
+    set nonce2 to hex.decode("1112131415161718191a1b1c")
+    set contract to C.chacha20_poly1305_trusted_store_contract()
+    set store_state to {version: 0, entries: []}
+    set adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-review25c",
+        capabilities: contract.capabilities,
+        identity: to ()
+            give back "test-store-review25c:v1"
+        end,
+        read: to ()
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end,
+        cas: to (request)
+            if request.expected_version is not store_state.version then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            if request.expected_entries is not store_state.entries then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            set store_state to {version: store_state.version + 1, entries: push(store_state.entries, request.pair)}
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end
+    }
+    set bound to C.chacha20_poly1305_trusted_store_contract_with_adapter(adapter)
+    // Forged tracker/result without authentication is rejected.
+    set forged_tracker to {kind: "chacha20_poly1305_nonce_tracker", version: 1, secret: "00", entries: [{key_id: "x", nonce: "y", mac: "z"}], mac: "00"}
+    set forged_result to {ok: yes, ciphertext: [], tag: [], tracker: forged_tracker, error_code: "", error: "", result_mac: "00"}
+    set rejected to C._cp_trusted_store_record_result(forged_result, bound)
+    expect rejected.ok to be no
+    expect rejected.error_code is not "" to be yes
+    // Invalid contract token is rejected before any result processing.
+    expect C._cp_trusted_store_record_result(forged_result, nothing).error_code to be "trusted_store_contract_required"
+    set tampered_contract to {kind: contract.kind, version: contract.version, contract_id: contract.contract_id, capabilities: contract.capabilities, mac: "00"}
+    expect C._cp_trusted_store_record_result(forged_result, tampered_contract).error_code to be "trusted_store_contract_required"
+    // Non-record and malformed results fail closed.
+    expect C._cp_trusted_store_record_result(nothing, bound).error_code to be "invalid_result"
+    expect C._cp_trusted_store_record_result({ok: yes}, bound).error_code to be "invalid_result"
+    expect C._cp_trusted_store_record_result({ok: yes, tracker: forged_tracker, ciphertext: [], tag: [], error_code: "", error: ""}, bound).error_code to be "invalid_result"
+    // An authentic tracked result with its result_mac tampered must be rejected
+    // and must not consume the nonce in the enforced ledger.
+    set raw_tracker to C.chacha20_poly1305_nonce_tracker()
+    set raw_result to C.chacha20_poly1305_tracked_encrypt(raw_tracker, key, nonce1, "raw", [], ack)
+    expect raw_result.ok to be yes
+    expect C._cp_is_canonical_hex(raw_result.result_mac, 64) to be yes
+    set tampered_result to {
+        ok: raw_result.ok,
+        ciphertext: raw_result.ciphertext,
+        tag: raw_result.tag,
+        tracker: raw_result.tracker,
+        error_code: raw_result.error_code,
+        error: raw_result.error,
+        result_mac: "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+    set tampered_out to C._cp_trusted_store_record_result(tampered_result, bound)
+    expect tampered_out.ok to be no
+    expect tampered_out.error_code to be "invalid_result"
+    // Tampering ciphertext while keeping a stale result_mac also fails.
+    set tampered_ct to {
+        ok: yes,
+        ciphertext: [1, 2, 3],
+        tag: raw_result.tag,
+        tracker: raw_result.tracker,
+        error_code: "",
+        error: "",
+        result_mac: raw_result.result_mac
+    }
+    expect C._cp_trusted_store_record_result(tampered_ct, bound).error_code to be "invalid_result"
+    // Rejected forged calls did not poison a fresh authentic enforced call.
+    set fresh_tracker to C.chacha20_poly1305_nonce_tracker()
+    set fresh to C.chacha20_poly1305_enforced_tracked_seal(fresh_tracker, key, nonce2, "fresh", [], ack, bound)
+    expect fresh.ok to be yes
+end
+
+test "failed post-registration results are recorded and rollback replay blocked"
+    import crypto_chacha20_poly1305 to C
+    set ack to C.chacha20_poly1305_non_production_acknowledgment()
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce1 to hex.decode("0102030405060708090a0b0c")
+    set nonce2 to hex.decode("1112131415161718191a1b1c")
+    set legacy_contract to C.chacha20_poly1305_trusted_store_contract()
+    set store_state to {version: 0, entries: []}
+    set adapter to {
+        kind: "chacha20_poly1305_trusted_store_adapter",
+        version: 1,
+        store_id: "test-store-review25d",
+        capabilities: legacy_contract.capabilities,
+        identity: to ()
+            give back "test-store-review25d:v1"
+        end,
+        read: to ()
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end,
+        cas: to (request)
+            if request.expected_version is not store_state.version then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            if request.expected_entries is not store_state.entries then
+                give back {ok: no, version: store_state.version, entries: store_state.entries}
+            end
+            set store_state to {version: store_state.version + 1, entries: push(store_state.entries, request.pair)}
+            give back {ok: yes, version: store_state.version, entries: store_state.entries}
+        end
+    }
+    set contract to C.chacha20_poly1305_trusted_store_contract_with_adapter(adapter)
+    set tracker0 to C.chacha20_poly1305_nonce_tracker()
+    // Invalid plaintext fails inside core encryption AFTER the nonce was
+    // registered, returning an error result carrying the consumed tracker.
+    set failed to C.chacha20_poly1305_enforced_tracked_encrypt(tracker0, key, nonce1, {}, [], ack, contract)
+    expect failed.ok to be no
+    expect failed.error_code is not "" to be yes
+    expect is_record(failed.tracker) to be yes
+    expect length(failed.tracker.entries) to be 1
+    // Rolling back to the pre-call authenticated empty snapshot and replaying
+    // the consumed nonce must now fail through the rollback ledger.
+    set replay to C.chacha20_poly1305_enforced_tracked_seal(tracker0, key, nonce1, "replay", [], ack, contract)
+    expect replay.ok to be no
+    expect replay.error_code to be "nonce_reuse"
+    expect contains(replay.error, "rollback") to be yes
+    // The consumed tracker returned by the failed call can still use a fresh
+    // nonce, and a second failed post-registration call consumes that nonce too.
+    set failed2 to C.chacha20_poly1305_enforced_tracked_seal(failed.tracker, key, nonce2, {}, [], ack, contract)
+    expect failed2.ok to be no
+    expect length(failed2.tracker.entries) to be 2
+    set replay2 to C.chacha20_poly1305_enforced_tracked_encrypt(failed.tracker, key, nonce2, "replay", [], ack, contract)
+    expect replay2.ok to be no
+    expect replay2.error_code to be "nonce_reuse"
+end
