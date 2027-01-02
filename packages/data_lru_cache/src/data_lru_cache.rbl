@@ -1,0 +1,2457 @@
+// data_lru_cache - bounded deterministic LRU cache with hardened handles and
+// explicit validation. Keys are immutable scalars only: finite safe numbers
+// within +/-9007199254740991, text (at most LRU_MAX_KEY_BYTES UTF-8 bytes,
+// compared verbatim without Unicode normalization), yes/no, and nothing.
+// Lists and records are refused as keys. Values are recursively copied on
+// write and read, bounded by depth, total node count, and total UTF-8 bytes,
+// with structural node/key/entry overhead charged to global byte budgets, so
+// callers never alias cached state and oversized values fail atomically.
+import collections
+module data_lru_cache
+
+    // Bind every ambient namespace used in validation, encoding, and security
+    // checks lexically inside the module so caller-scope variables cannot
+    // shadow them. Unqualified ambient builtins are additionally attested by
+    // _lru_ambient_builtins_attested below before any cache can be created.
+    import collections to collections
+    import bytes to bytes
+    import hex to hex
+    import math to math
+    import text to text
+    import list to list
+    import hash to hash
+    import uuid to uuid
+
+    // Private high-entropy seals distinguish genuine module-owned protocol
+    // replies and the runtime closure table from any record a corrupted or
+    // shadowed fiber namespace could fabricate. The locked uuid module is
+    // lexical and unshadowable; module-level values are not exported.
+    set _lru_reply_seal to "reply:" + uuid.generate()
+    set _lru_runtime_seal to "runtime:" + uuid.generate()
+
+    // Record-key enumeration runs through a module-load supervisor fiber so
+    // the ambient `keys()` builtin binding is captured before this module's
+    // public `keys(cache)` wrapper exists or any caller shadow can interfere.
+    // The supervisor owns a resumable worker that catches exceptions around
+    // keys(record) and replies with a validated sentinel record. If the worker
+    // is ever finished/killed, resume fails or the protocol reply is invalid;
+    // the supervisor discards it and respawns a fresh worker for the same
+    // request (explicit sentinel+restart), so failures cannot brick key
+    // enumeration or attestation. Core limitation OOS-006: this runtime has no
+    // lazy/bounded record-key enumeration primitive, so host keys(record)
+    // materializes the complete top-level field-name list before the package
+    // can enforce its caps. The bridges below check field count, per-name
+    // bytes, cumulative bytes, and uniqueness immediately after that single
+    // call and never traverse values.
+    set _lru_keys_supervisor to fiber.spawn(to()
+        set lru_ks_worker to nothing
+        set lru_ks_request to fiber.yield("ready")
+        while yes
+            set lru_ks_reply to {ok: no, names: nothing, seal: _lru_reply_seal}
+            set lru_ks_done to no
+            set lru_ks_attempt to 0
+            while lru_ks_attempt < 2 and lru_ks_done is no
+                if lru_ks_worker is nothing then
+                    try
+                        set lru_ks_worker to fiber.spawn(to()
+                            set lru_kw_record to fiber.yield("ready")
+                            while yes
+                                set lru_kw_reply to {ok: no, names: nothing, seal: _lru_reply_seal}
+                                try
+                                    set lru_kw_names to keys(lru_kw_record)
+                                    set lru_kw_reply to {ok: yes, names: lru_kw_names, seal: _lru_reply_seal}
+                                catch lru_kw_problem
+                                    set lru_kw_reply to {ok: no, names: nothing, seal: _lru_reply_seal}
+                                end
+                                fiber.yield(lru_kw_reply)
+                                set lru_kw_record to fiber.yield("ready")
+                            end
+                        end)
+                    catch lru_ks_spawn_problem
+                        set lru_ks_worker to nothing
+                    end
+                end
+                if lru_ks_worker is not nothing then
+                    try
+                        set lru_ks_ready to fiber.resume(lru_ks_worker)
+                        if is_text(lru_ks_ready) and lru_ks_ready is "ready" then
+                            set lru_ks_candidate to fiber.resume(lru_ks_worker, lru_ks_request)
+                            if is_record(lru_ks_candidate) then
+                                set lru_ks_candidate_ok to nothing
+                                set lru_ks_candidate_names to nothing
+                                set lru_ks_candidate_sealed to no
+                                try
+                                    if lru_ks_candidate.seal is _lru_reply_seal then
+                                        set lru_ks_candidate_sealed to yes
+                                    end
+                                    set lru_ks_candidate_ok to lru_ks_candidate.ok
+                                    set lru_ks_candidate_names to lru_ks_candidate.names
+                                catch lru_ks_cast
+                                    set lru_ks_candidate_ok to no
+                                end
+                                if lru_ks_candidate_sealed is no then
+                                    set lru_ks_worker to nothing
+                                else if lru_ks_candidate_ok is yes and is_list(lru_ks_candidate_names) then
+                                    set lru_ks_reply to {ok: yes, names: lru_ks_candidate_names, seal: _lru_reply_seal}
+                                    set lru_ks_done to yes
+                                else if lru_ks_candidate_ok is no and lru_ks_candidate_names is nothing then
+                                    set lru_ks_done to yes
+                                else
+                                    set lru_ks_worker to nothing
+                                end
+                            else
+                                set lru_ks_worker to nothing
+                            end
+                        else
+                            set lru_ks_worker to nothing
+                        end
+                    catch lru_ks_problem
+                        set lru_ks_worker to nothing
+                    end
+                end
+                set lru_ks_attempt to lru_ks_attempt + 1
+            end
+            fiber.yield(lru_ks_reply)
+            set lru_ks_request to fiber.yield("ready")
+        end
+    end)
+    to _lru_raw_record_keys(record)
+        if _lru_keys_supervisor is nothing then
+            give back nothing
+        end
+        set lru_rkr_ok to no
+        set lru_rkr_result to nothing
+        try
+            set lru_rkr_ready to fiber.resume(_lru_keys_supervisor)
+            if is_text(lru_rkr_ready) and lru_rkr_ready is "ready" then
+                set lru_rkr_reply to fiber.resume(_lru_keys_supervisor, record)
+                if is_record(lru_rkr_reply) then
+                    set lru_rkr_reply_ok to nothing
+                    set lru_rkr_reply_names to nothing
+                    set lru_rkr_reply_sealed to no
+                    try
+                        if lru_rkr_reply.seal is _lru_reply_seal then
+                            set lru_rkr_reply_sealed to yes
+                        end
+                        set lru_rkr_reply_ok to lru_rkr_reply.ok
+                        set lru_rkr_reply_names to lru_rkr_reply.names
+                    catch problem
+                        set lru_rkr_reply_ok to no
+                    end
+                    if lru_rkr_reply_sealed is yes and lru_rkr_reply_ok is yes and is_list(lru_rkr_reply_names) then
+                        set lru_rkr_result to lru_rkr_reply_names
+                        set lru_rkr_ok to yes
+                    end
+                end
+            end
+        catch lru_rkr_problem
+            set lru_rkr_ok to no
+        end
+        if lru_rkr_ok is no then
+            give back nothing
+        end
+        give back lru_rkr_result
+    end
+
+    // Capture native builtin identities at module load time. Runtime
+    // attestation uses non-shadowable `is` comparisons against these lexical
+    // references instead of calling shadowable type_of/to_text. The
+    // map-rejection probe additionally rejects a builtin name that was already
+    // shadowed before this module was imported.
+    set lru_native_type_of to type_of
+    set lru_native_to_text to to_text
+    set lru_native_to_number to to_number
+    set lru_native_length to length
+    set lru_native_hash_sha256 to hash_sha256
+    set lru_native_uuid_generate to uuid_generate
+    set lru_native_is_number to is_number
+    set lru_native_is_list to is_list
+    set lru_native_is_text to is_text
+    set lru_native_is_record to is_record
+    set lru_native_contains to contains
+    set lru_native_replace to replace
+    set lru_native_lowercase to lowercase
+    set lru_native_sort to sort
+    set lru_native_reverse to reverse
+    set lru_native_append to append
+    set lru_native_take to take
+
+    to _lru_captured_builtin_ok(candidate, label)
+        set lru_cbo_ok to no
+        try
+            set lru_cbo_ignored to list.map([0], candidate)
+        catch error of Runtime problem
+            set lru_cbo_expected to "map requires a function, but was given <builtin " + label + ">"
+            if problem.message is lru_cbo_expected then
+                set lru_cbo_ok to yes
+            end
+        end
+        give back lru_cbo_ok
+    end
+
+    set lru_native_builtins_ok to yes
+    if _lru_captured_builtin_ok(lru_native_type_of, "type_of") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_to_text, "to_text") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_to_number, "to_number") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_length, "length") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_hash_sha256, "hash_sha256") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_uuid_generate, "uuid_generate") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_is_number, "is_number") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_is_list, "is_list") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_is_text, "is_text") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_is_record, "is_record") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_contains, "contains") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_replace, "replace") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_lowercase, "lowercase") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_sort, "sort") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_reverse, "reverse") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_append, "append") is no then
+        set lru_native_builtins_ok to no
+    end
+    if _lru_captured_builtin_ok(lru_native_take, "take") is no then
+        set lru_native_builtins_ok to no
+    end
+
+    // Module-private closure table. All helpers, constants, and mutable
+    // registry state are nested inside new_cache and stored here only, so no
+    // internal function, token store, or counter mutation seam is reachable
+    // through the import namespace. Callers can only reach the documented API.
+    // Record-key enumeration is post-materialization bounded: native keys()
+    // returns the full top-level name list first (OOS-006 [BLOCKED_BY_CORE]),
+    // then count/byte/unique checks run before any value is inspected.
+    to _lru_ambient_record_keys(value, max_fields)
+        if not is_record(value) then
+            give back nothing
+        end
+        set lru_ark_names to nothing
+        try
+            set lru_ark_names to _lru_raw_record_keys(value)
+        catch error of Runtime lru_ark_problem
+            give back nothing
+        end
+        if not is_list(lru_ark_names) then
+            give back nothing
+        end
+        if length(lru_ark_names) > max_fields then
+            give back nothing
+        end
+        set lru_ark_seen to collections.defaultdict(nothing)
+        set lru_ark_total_bytes to 0
+        set lru_ark_index to 0
+        while lru_ark_index < length(lru_ark_names)
+            set lru_ark_name to lru_ark_names[lru_ark_index]
+            if not is_text(lru_ark_name) then
+                give back nothing
+            end
+            if length(lru_ark_name) > 65536 then
+                give back nothing
+            end
+            set lru_ark_encoded to nothing
+            try
+                set lru_ark_encoded to bytes.from_text(lru_ark_name)
+            catch error of Runtime lru_ark_problem
+                give back nothing
+            end
+            if not is_list(lru_ark_encoded) then
+                give back nothing
+            end
+            set lru_ark_name_bytes to length(lru_ark_encoded)
+            set lru_ark_total_bytes to lru_ark_total_bytes + lru_ark_name_bytes
+            if lru_ark_total_bytes > 65536 then
+                give back nothing
+            end
+            if collections.get(lru_ark_seen, lru_ark_name).value is not nothing then
+                give back nothing
+            end
+            set lru_ark_seen to collections.put(lru_ark_seen, lru_ark_name, yes)
+            set lru_ark_index to lru_ark_index + 1
+        end
+        give back lru_ark_names
+    end
+
+    // Public RFC 2104 HMAC-SHA256 utility used to audit the keyed-handle
+    // construction. It operates on caller-provided inputs only and never touches
+    // per-cache capability secrets. Inputs are text with explicit UTF-8 byte
+    // caps so callers cannot force unbounded encoding or byte-by-byte work.
+    constant LRU_HMAC_MAX_KEY_BYTES to 4096
+    constant LRU_HMAC_MAX_MESSAGE_BYTES to 65536
+    // Precomputed XOR pad tables keep HMAC-SHA256 pad construction O(64)
+    // without per-byte bit loops on every authenticated cache operation.
+    constant LRU_HMAC_IPAD_TABLE to [
+        54, 55, 52, 53, 50, 51, 48, 49, 62, 63, 60, 61, 58, 59, 56, 57,
+        38, 39, 36, 37, 34, 35, 32, 33, 46, 47, 44, 45, 42, 43, 40, 41,
+        22, 23, 20, 21, 18, 19, 16, 17, 30, 31, 28, 29, 26, 27, 24, 25,
+        6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9,
+        118, 119, 116, 117, 114, 115, 112, 113, 126, 127, 124, 125, 122, 123, 120, 121,
+        102, 103, 100, 101, 98, 99, 96, 97, 110, 111, 108, 109, 106, 107, 104, 105,
+        86, 87, 84, 85, 82, 83, 80, 81, 94, 95, 92, 93, 90, 91, 88, 89,
+        70, 71, 68, 69, 66, 67, 64, 65, 78, 79, 76, 77, 74, 75, 72, 73,
+        182, 183, 180, 181, 178, 179, 176, 177, 190, 191, 188, 189, 186, 187, 184, 185,
+        166, 167, 164, 165, 162, 163, 160, 161, 174, 175, 172, 173, 170, 171, 168, 169,
+        150, 151, 148, 149, 146, 147, 144, 145, 158, 159, 156, 157, 154, 155, 152, 153,
+        134, 135, 132, 133, 130, 131, 128, 129, 142, 143, 140, 141, 138, 139, 136, 137,
+        246, 247, 244, 245, 242, 243, 240, 241, 254, 255, 252, 253, 250, 251, 248, 249,
+        230, 231, 228, 229, 226, 227, 224, 225, 238, 239, 236, 237, 234, 235, 232, 233,
+        214, 215, 212, 213, 210, 211, 208, 209, 222, 223, 220, 221, 218, 219, 216, 217,
+        198, 199, 196, 197, 194, 195, 192, 193, 206, 207, 204, 205, 202, 203, 200, 201
+    ]
+    constant LRU_HMAC_OPAD_TABLE to [
+        92, 93, 94, 95, 88, 89, 90, 91, 84, 85, 86, 87, 80, 81, 82, 83,
+        76, 77, 78, 79, 72, 73, 74, 75, 68, 69, 70, 71, 64, 65, 66, 67,
+        124, 125, 126, 127, 120, 121, 122, 123, 116, 117, 118, 119, 112, 113, 114, 115,
+        108, 109, 110, 111, 104, 105, 106, 107, 100, 101, 102, 103, 96, 97, 98, 99,
+        28, 29, 30, 31, 24, 25, 26, 27, 20, 21, 22, 23, 16, 17, 18, 19,
+        12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3,
+        60, 61, 62, 63, 56, 57, 58, 59, 52, 53, 54, 55, 48, 49, 50, 51,
+        44, 45, 46, 47, 40, 41, 42, 43, 36, 37, 38, 39, 32, 33, 34, 35,
+        220, 221, 222, 223, 216, 217, 218, 219, 212, 213, 214, 215, 208, 209, 210, 211,
+        204, 205, 206, 207, 200, 201, 202, 203, 196, 197, 198, 199, 192, 193, 194, 195,
+        252, 253, 254, 255, 248, 249, 250, 251, 244, 245, 246, 247, 240, 241, 242, 243,
+        236, 237, 238, 239, 232, 233, 234, 235, 228, 229, 230, 231, 224, 225, 226, 227,
+        156, 157, 158, 159, 152, 153, 154, 155, 148, 149, 150, 151, 144, 145, 146, 147,
+        140, 141, 142, 143, 136, 137, 138, 139, 132, 133, 134, 135, 128, 129, 130, 131,
+        188, 189, 190, 191, 184, 185, 186, 187, 180, 181, 182, 183, 176, 177, 178, 179,
+        172, 173, 174, 175, 168, 169, 170, 171, 164, 165, 166, 167, 160, 161, 162, 163
+    ]
+
+    to _hmac_text_bytes(value, limit, label)
+        if not is_text(value) then
+            _hmac_fail(label + " must be text")
+        end
+        if length(value) > limit then
+            _hmac_fail(label + " exceeds " + to_text(limit) + " UTF-8 bytes")
+        end
+        set hmt_encoded to nothing
+        try
+            set hmt_encoded to bytes.from_text(value)
+        catch error of Runtime hmt_problem
+            _hmac_fail(label + " could not be encoded")
+        end
+        if not is_list(hmt_encoded) then
+            _hmac_fail(label + " could not be encoded")
+        end
+        set hmt_length to length(hmt_encoded)
+        if not is_number(hmt_length) or hmt_length < 0 or hmt_length > limit or hmt_length % 1 is not 0 then
+            _hmac_fail(label + " exceeds " + to_text(limit) + " UTF-8 bytes")
+        end
+        give back hmt_encoded
+    end
+
+    to _hmac_fail(reason)
+        set hf_abort to collections.field({}, "data_lru_cache: " + reason)
+        give back text.slice(nothing, 0, 1)
+    end
+
+    to _lru_bootstrap_fail()
+        set lbf_abort to collections.field({}, "data_lru_cache: cache runtime is unavailable")
+        give back nothing
+    end
+
+    // Attest that an unqualified ambient function still resolves to the native
+    // host builtin rather than a caller-scope mock or wrapper. The oracle is
+    // identity (`is`, a language operator) against native builtin values
+    // captured lexically at module build time, never a call to potentially
+    // shadowed type_of/to_text.
+    to _lru_builtin_is_native(candidate, expected_label)
+        if lru_native_builtins_ok is no then
+            give back no
+        end
+        if expected_label is "<builtin type_of>" then
+            give back candidate is lru_native_type_of
+        end
+        if expected_label is "<builtin to_text>" then
+            give back candidate is lru_native_to_text
+        end
+        if expected_label is "<builtin to_number>" then
+            give back candidate is lru_native_to_number
+        end
+        if expected_label is "<builtin length>" then
+            give back candidate is lru_native_length
+        end
+        if expected_label is "<builtin hash_sha256>" then
+            give back candidate is lru_native_hash_sha256
+        end
+        if expected_label is "<builtin uuid_generate>" then
+            give back candidate is lru_native_uuid_generate
+        end
+        if expected_label is "<builtin is_number>" then
+            give back candidate is lru_native_is_number
+        end
+        if expected_label is "<builtin is_list>" then
+            give back candidate is lru_native_is_list
+        end
+        if expected_label is "<builtin is_text>" then
+            give back candidate is lru_native_is_text
+        end
+        if expected_label is "<builtin is_record>" then
+            give back candidate is lru_native_is_record
+        end
+        if expected_label is "<builtin contains>" then
+            give back candidate is lru_native_contains
+        end
+        if expected_label is "<builtin replace>" then
+            give back candidate is lru_native_replace
+        end
+        if expected_label is "<builtin lowercase>" then
+            give back candidate is lru_native_lowercase
+        end
+        if expected_label is "<builtin sort>" then
+            give back candidate is lru_native_sort
+        end
+        if expected_label is "<builtin reverse>" then
+            give back candidate is lru_native_reverse
+        end
+        if expected_label is "<builtin append>" then
+            give back candidate is lru_native_append
+        end
+        if expected_label is "<builtin take>" then
+            give back candidate is lru_native_take
+        end
+        give back no
+    end
+
+    // Lightweight per-HMAC attestation for the arithmetic/hash builtins used
+    // while deriving or verifying capability/checksums.
+    to _lru_hmac_builtins_attested()
+        if _lru_builtin_is_native(type_of, "<builtin type_of>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(to_text, "<builtin to_text>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(length, "<builtin length>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(hash_sha256, "<builtin hash_sha256>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(is_text, "<builtin is_text>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(is_number, "<builtin is_number>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(is_list, "<builtin is_list>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(append, "<builtin append>") is no then
+            give back no
+        end
+        set lru_hba_ok to no
+        try
+            if bytes.from_text("A") is not [65] then
+                give back no
+            end
+            if hex.encode([0, 255]) is not "00ff" then
+                give back no
+            end
+            if hex.decode("00ff") is not [0, 255] then
+                give back no
+            end
+            if math.floor(1.9) is not 1 then
+                give back no
+            end
+            if text.slice("abc", 1, 1) is not "b" then
+                give back no
+            end
+            if collections.field({a: 7}, "a") is not 7 then
+                give back no
+            end
+            set lru_hba_ok to yes
+        catch problem
+            give back no
+        end
+        give back lru_hba_ok
+    end
+
+    // `skip` is a reserved Redblue keyword: it cannot be assigned, redeclared
+    // as a function, or captured as a first-class value, so caller scope has no
+    // syntax that can shadow it. Its behavior is still attested on every
+    // runtime/operation boundary because the iterative clone builder depends on
+    // exact suffix assembly.
+    to _lru_skip_builtin_attested()
+        set lru_sba_ok to no
+        try
+            if skip([1, 2, 3], 1) is not [2, 3] then
+                give back no
+            end
+            if skip([1, 2, 3], 0) is not [1, 2, 3] then
+                give back no
+            end
+            if skip([1, 2, 3], 3) is not [] then
+                give back no
+            end
+            if skip([], 0) is not [] then
+                give back no
+            end
+            set lru_sba_ok to yes
+        catch problem
+            give back no
+        end
+        give back lru_sba_ok
+    end
+
+    // Validate every ambient builtin and namespace operation used in bounds,
+    // crypto, comparison, and value-handling decisions before any sampling or
+    // registry mutation. Explicit module imports above lock namespace bindings;
+    // the deterministic probes additionally verify those bindings still behave
+    // like the native runtime primitives.
+    to _lru_ambient_builtins_attested()
+        if _lru_builtin_is_native(type_of, "<builtin type_of>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(to_text, "<builtin to_text>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(to_number, "<builtin to_number>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(length, "<builtin length>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(hash_sha256, "<builtin hash_sha256>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(uuid_generate, "<builtin uuid_generate>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(is_number, "<builtin is_number>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(is_list, "<builtin is_list>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(is_text, "<builtin is_text>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(is_record, "<builtin is_record>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(contains, "<builtin contains>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(replace, "<builtin replace>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(lowercase, "<builtin lowercase>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(sort, "<builtin sort>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(reverse, "<builtin reverse>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(append, "<builtin append>") is no then
+            give back no
+        end
+        if _lru_builtin_is_native(take, "<builtin take>") is no then
+            give back no
+        end
+        set lru_aba_ok to no
+        try
+            if bytes.from_text("A") is not [65] then
+                give back no
+            end
+            if hash.sha256("abc") is not "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" then
+                give back no
+            end
+            if hash_sha256("abc") is not hash.sha256("abc") then
+                give back no
+            end
+            if hex.encode([0, 15, 255]) is not "000fff" then
+                give back no
+            end
+            if hex.decode("000fff") is not [0, 15, 255] then
+                give back no
+            end
+            if math.floor(1.9) is not 1 then
+                give back no
+            end
+            if math.floor(0 - 1.5) is not 0 - 2 then
+                give back no
+            end
+            if text.slice("abc", 1, 1) is not "b" then
+                give back no
+            end
+            if text.index_of("abc", "b") is not 1 then
+                give back no
+            end
+            if take([1, 2, 3], 2) is not [1, 2] then
+                give back no
+            end
+            if _lru_skip_builtin_attested() is no then
+                give back no
+            end
+            set lru_aba_rec to collections.namedtuple(["a"], [7])
+            if collections.field(lru_aba_rec, "a") is not 7 then
+                give back no
+            end
+            set lru_aba_map to collections.defaultdict(nothing)
+            set lru_aba_map to collections.put(lru_aba_map, "k", 9)
+            set lru_aba_get to collections.get(lru_aba_map, "k")
+            if lru_aba_get.value is not 9 then
+                give back no
+            end
+            set lru_aba_ok to yes
+        catch problem
+            give back no
+        end
+        if lru_aba_ok is no then
+            give back no
+        end
+        set lru_aba_bridge_ok to no
+        try
+            set lru_aba_probe_keys to _lru_ambient_record_keys({ok: 1}, 4)
+            if lru_aba_probe_keys is not ["ok"] then
+                give back no
+            end
+            set lru_aba_bridge_ok to yes
+        catch problem
+            give back no
+        end
+        give back lru_aba_bridge_ok
+    end
+
+    to hmac_sha256(key, message)
+        if _lru_hmac_builtins_attested() is no then
+            _hmac_fail("ambient runtime builtins are not attested")
+        end
+        set hm_key to _hmac_text_bytes(key, LRU_HMAC_MAX_KEY_BYTES, "HMAC key")
+        if length(hm_key) > 64 then
+            set hm_key_digest to hash.sha256(hm_key)
+            if not is_text(hm_key_digest) or length(hm_key_digest) is not 64 then
+                _hmac_fail("HMAC key normalization failed")
+            end
+            set hm_key to hex.decode(hm_key_digest)
+            if not is_list(hm_key) or length(hm_key) is not 32 then
+                _hmac_fail("HMAC key normalization failed")
+            end
+        end
+        set hm_ipad to []
+        set hm_opad to []
+        set hm_index to 0
+        while hm_index < 64
+            set hm_byte to 0
+            if hm_index < length(hm_key) then
+                set hm_byte to math.floor(hm_key[hm_index]) + 0
+            end
+            append("hm_ipad", LRU_HMAC_IPAD_TABLE[hm_byte])
+            append("hm_opad", LRU_HMAC_OPAD_TABLE[hm_byte])
+            set hm_index to hm_index + 1
+        end
+        set hm_message to _hmac_text_bytes(message, LRU_HMAC_MAX_MESSAGE_BYTES, "HMAC message")
+        set hm_msg_index to 0
+        while hm_msg_index < length(hm_message)
+            append("hm_ipad", math.floor(hm_message[hm_msg_index]) + 0)
+            set hm_msg_index to hm_msg_index + 1
+        end
+        set hm_inner to hash.sha256(hm_ipad)
+        if not is_text(hm_inner) or length(hm_inner) is not 64 then
+            _hmac_fail("HMAC inner digest failed")
+        end
+        set hm_inner_bytes to hex.decode(hm_inner)
+        if not is_list(hm_inner_bytes) or length(hm_inner_bytes) is not 32 then
+            _hmac_fail("HMAC inner digest failed")
+        end
+        set hm_outer_index to 0
+        while hm_outer_index < 32
+            append("hm_opad", math.floor(hm_inner_bytes[hm_outer_index]) + 0)
+            set hm_outer_index to hm_outer_index + 1
+        end
+        set hm_result to hash.sha256(hm_opad)
+        if not is_text(hm_result) or length(hm_result) is not 64 then
+            _hmac_fail("HMAC digest failed")
+        end
+        give back hm_result
+    end
+
+    to _lru_build_runtime()
+        constant LRU_MAX_CAPACITY to 4096
+        constant LRU_MAX_CACHES to 256
+        constant LRU_MAX_GLOBAL_ENTRIES to 1024
+        constant LRU_MAX_GLOBAL_BYTES to 2097152
+        constant LRU_MAX_KEY_BYTES to 1024
+        constant LRU_MAX_VALUE_DEPTH to 128
+        constant LRU_MAX_VALUE_NODES to 4096
+        constant LRU_MAX_VALUE_BYTES to 65536
+        // Maximum structural overhead (node, record-key, and container slots)
+        // permitted for one value. Shared by clone, measure, and handle shape
+        // validation so all three enforce the same budget model.
+        constant LRU_MAX_VALUE_STRUCTURAL_BYTES to 163840
+        constant LRU_MAX_SAFE_ID to 9007199254740991
+        // Keep authenticated counters and the mutation epoch well below the
+        // IEEE-754 exact integer boundary (2^53 - 1) so increments and published
+        // handle snapshots never lose precision or wrap into invalid handles.
+        constant LRU_MAX_COUNTER to 9007199254730000
+        constant LRU_STRUCTURAL_NODE_BYTES to 24
+        constant LRU_STRUCTURAL_KEY_BYTES to 16
+        constant LRU_STRUCTURAL_ENTRY_BYTES to 16
+        // Capability secrets require at least 256 bits (32 raw bytes) of fresh
+        // host CSPRNG material per cache and reject cross-cache sample reuse.
+        constant LRU_ENTROPY_SAMPLE_COUNT to 4
+        constant LRU_ENTROPY_MIN_RAW_BYTES to 64
+        constant LRU_ENTROPY_MIN_DISTINCT_BYTES to 36
+        constant LRU_ENTROPY_MAX_BYTE_FREQUENCY to 12
+        constant LRU_ENTROPY_MAX_PAIR_DUPLICATES to 6
+        constant LRU_ENTROPY_MAX_ADJACENT_EQUAL to 16
+        constant LRU_ENTROPY_MAX_ADJACENT_NEAR to 24
+        constant LRU_MAX_ENTROPY_HISTORY to 1024
+        constant LRU_ENTROPY_HISTORY_BATCH to 512
+        // Handles are fixed-arity authenticated capabilities. All mutable
+        // observation fields live only in the registry and are exposed through
+        // the authenticated `stats()` snapshot, never on handles.
+        constant LRU_HANDLE_FIELDS to ["id", "checksum", "capacity", "revision"]
+
+        set _lru_stores to collections.defaultdict(nothing)
+        set _lru_next_id to 1
+        // Cross-call entropy sample history: repeated UUID samples from a weak
+        // or deterministic host source are rejected across cache creations.
+        set _lru_seen_entropy_samples to collections.defaultdict(nothing)
+        set _lru_seen_entropy_order to []
+        set _lru_seen_entropy_count to 0
+
+        to _lru_record_keys(value, max_fields)
+            if not is_record(value) then
+                _lru_fail("record keys require a record")
+            end
+            if not _lru_is_whole_in_range(max_fields, 0, LRU_MAX_VALUE_NODES) then
+                _lru_fail("record field budget is invalid")
+            end
+            set lru_rk_names to _lru_ambient_record_keys(value, max_fields)
+            if not is_list(lru_rk_names) then
+                _lru_fail("data_lru_cache: value exceeds " + to_text(LRU_MAX_VALUE_NODES) + " nodes; data_lru_cache: value nesting exceeds " + to_text(LRU_MAX_VALUE_DEPTH) + "; data_lru_cache: value exceeds " + to_text(LRU_MAX_VALUE_BYTES) + " UTF-8 bytes; data_lru_cache: value record key exceeds " + to_text(LRU_MAX_VALUE_BYTES) + " UTF-8 bytes")
+            end
+            if length(lru_rk_names) > max_fields then
+                _lru_fail("value exceeds " + to_text(LRU_MAX_VALUE_NODES) + " nodes")
+            end
+            set lru_rk_seen to collections.defaultdict(nothing)
+            for each lru_rk_name in lru_rk_names
+                if not is_text(lru_rk_name) then
+                    _lru_fail("record fields could not be inspected")
+                end
+                if collections.get(lru_rk_seen, lru_rk_name).value is not nothing then
+                    _lru_fail("value record keys must be unique")
+                end
+                set lru_rk_seen to collections.put(lru_rk_seen, lru_rk_name, yes)
+            end
+            give back lru_rk_names
+        end
+
+
+        // Dedicated verified record constructor. The ambient runtime may reject
+        // or mis-handle unusual, reserved, empty, or Unicode field names; the
+        // exact key list must round-trip before the record is accepted.
+        to _lru_fail(reason)
+            // Assert-independent fail-closed path: missing record-field lookup is
+            // an unconditional runtime failure even when assertions are disabled.
+            set lru_message to "data_lru_cache: failure"
+            if is_text(reason) then
+                if text.contains(reason, "data_lru_cache:") then
+                    set lru_message to reason
+                else
+                    set lru_message to "data_lru_cache: " + reason
+                end
+            end
+            set lru_abort_field to collections.field({}, lru_message)
+            give back text.slice(nothing, 0, 1)
+        end
+
+        to _lru_make_record(names, values)
+            if not is_list(names) or not is_list(values) then
+                _lru_fail("value record fields must be lists")
+            end
+            if length(names) is not length(values) then
+                _lru_fail("value record fields and values must have equal length")
+            end
+            set lru_mr_seen_names to collections.defaultdict(nothing)
+            for each lru_mr_name in names
+                if not is_text(lru_mr_name) then
+                    _lru_fail("value record key must be text")
+                end
+                if collections.get(lru_mr_seen_names, lru_mr_name).value is not nothing then
+                    _lru_fail("value record keys must be unique")
+                end
+                set lru_mr_seen_names to collections.put(lru_mr_seen_names, lru_mr_name, yes)
+            end
+            set lru_mr_record to nothing
+            try
+                set lru_mr_record to collections.namedtuple(names, values)
+            catch error of Runtime problem
+                _lru_fail("value record keys are not supported by this runtime")
+            end
+            if not is_record(lru_mr_record) then
+                _lru_fail("value record could not be reconstructed safely")
+            end
+            // Verify the exact key-list round-trip before probing any field.
+            set lru_mr_seen_keys to _lru_ambient_record_keys(lru_mr_record, length(names))
+            if not is_list(lru_mr_seen_keys) then
+                _lru_fail("value record could not be reconstructed safely")
+            end
+            if length(lru_mr_seen_keys) is not length(names) then
+                _lru_fail("value record could not be reconstructed safely")
+            end
+            set lru_mr_key_idx to 0
+            while lru_mr_key_idx < length(names)
+                if not is_text(lru_mr_seen_keys[lru_mr_key_idx]) or lru_mr_seen_keys[lru_mr_key_idx] is not names[lru_mr_key_idx] then
+                    _lru_fail("value record could not be reconstructed safely")
+                end
+                set lru_mr_key_idx to lru_mr_key_idx + 1
+            end
+            set lru_mr_idx to 0
+            while lru_mr_idx < length(names)
+                set lru_mr_probe to nothing
+                try
+                    set lru_mr_probe to collections.field(lru_mr_record, names[lru_mr_idx])
+                catch error of Runtime problem
+                    _lru_fail("value record could not be reconstructed safely")
+                end
+                if lru_mr_probe is not values[lru_mr_idx] then
+                    _lru_fail("value record could not be reconstructed safely")
+                end
+                set lru_mr_idx to lru_mr_idx + 1
+            end
+            give back lru_mr_record
+        end
+
+        to _lru_is_finite_number(value)
+            if not is_number(value) then
+                give back no
+            end
+            set lru_fin_finite_ok to no
+            try
+                if value is value then
+                    if value - value is 0 then
+                        set lru_fin_finite_ok to yes
+                    end
+                end
+            catch problem
+                give back no
+            end
+            give back lru_fin_finite_ok
+        end
+
+        to _lru_is_whole_in_range(value, minimum, maximum)
+            if not _lru_is_finite_number(value) then
+                give back no
+            end
+            if value < minimum or value > maximum then
+                give back no
+            end
+            set lru_wir_whole_ok to no
+            try
+                if value % 1 is 0 then
+                    set lru_wir_whole_ok to yes
+                end
+            catch problem
+                give back no
+            end
+            give back lru_wir_whole_ok
+        end
+
+        to _lru_valid_capacity(capacity)
+            give back _lru_is_whole_in_range(capacity, 1, LRU_MAX_CAPACITY)
+        end
+
+        to _lru_text_byte_length(value, limit, label)
+            if not is_text(value) then
+                _lru_fail(label + " must be text")
+            end
+            // UTF-8 never uses fewer bytes than code points, so reject obviously
+            // over-limit text before conversion.
+            if length(value) > limit then
+                _lru_fail(label + " exceeds " + to_text(limit) + " UTF-8 bytes")
+            end
+            set lru_tbl_encoded to nothing
+            try
+                set lru_tbl_encoded to bytes.from_text(value)
+            catch problem
+                _lru_fail(label + " could not be encoded as UTF-8")
+            end
+            if not is_list(lru_tbl_encoded) then
+                _lru_fail(label + " could not be encoded as UTF-8")
+            end
+            set lru_tbl_byte_count to length(lru_tbl_encoded)
+            if not _lru_is_finite_number(lru_tbl_byte_count) or lru_tbl_byte_count < 0 or lru_tbl_byte_count % 1 is not 0 then
+                _lru_fail(label + " could not be encoded as UTF-8")
+            end
+            if lru_tbl_byte_count > limit then
+                _lru_fail(label + " exceeds " + to_text(limit) + " UTF-8 bytes")
+            end
+            give back lru_tbl_byte_count
+        end
+
+        to _lru_normalize_key(key)
+            set lru_nk_kind to type_of(key)
+            if lru_nk_kind is "text" then
+                _lru_text_byte_length(key, LRU_MAX_KEY_BYTES, "key text")
+                give back key
+            end
+            if lru_nk_kind is "number" then
+                if not _lru_is_finite_number(key) then
+                    _lru_fail("key number must be finite")
+                end
+                if key > LRU_MAX_SAFE_ID or key < 0 - LRU_MAX_SAFE_ID then
+                    _lru_fail("key number must be within +/-" + to_text(LRU_MAX_SAFE_ID))
+                end
+                // Canonicalize negative zero and numeric representation.
+                give back key + 0
+            end
+            if lru_nk_kind is "yes/no" or lru_nk_kind is "nothing" then
+                give back key
+            end
+            _lru_fail("key must be a finite number, text, boolean, or nothing")
+            give back nothing
+        end
+
+        // Type-tagged internal map key. Host map equality/coercion semantics
+        // never see raw booleans, numbers, text, or nothing, so cross-type
+        // aliasing such as 1/yes, 0/no, ""/nothing, or "1"/1 is impossible.
+        // The tag is injective over normalized keys: raw public keys remain
+        // unchanged in entries/order/observations, while the hosted map is
+        // keyed only by this distinct text token.
+        to _lru_key_token(key)
+            set lru_kt_kind to type_of(key)
+            if lru_kt_kind is "text" then
+                give back "t:" + key
+            end
+            if lru_kt_kind is "number" then
+                give back "n:" + _lru_number_text(key)
+            end
+            if lru_kt_kind is "yes/no" then
+                if key is yes then
+                    give back "b:1"
+                end
+                give back "b:0"
+            end
+            if lru_kt_kind is "nothing" then
+                give back "z:"
+            end
+            _lru_fail("key must be a finite number, text, boolean, or nothing")
+            give back "invalid:"
+        end
+
+        to _lru_number_text(value)
+            if not _lru_is_finite_number(value) then
+                _lru_fail("value number is not finite")
+            end
+            if value is 0 then
+                give back "0"
+            end
+            // Whole values are rendered with an exact bounded integer-digit
+            // canonicalizer so equivalent spellings (1, 1.0, 1e0, etc.) always
+            // produce the same token regardless of host float formatting.
+            if value % 1 is 0 then
+                if not _lru_is_whole_in_range(value, 0 - LRU_MAX_SAFE_ID, LRU_MAX_SAFE_ID) then
+                    _lru_fail("value number is outside the canonical safe range")
+                end
+                set lru_nt_negative to value < 0
+                set lru_nt_remaining to value
+                if lru_nt_negative then
+                    set lru_nt_remaining to 0 - lru_nt_remaining
+                end
+                set lru_nt_digits to ""
+                set lru_nt_alphabet to "0123456789"
+                while lru_nt_remaining > 0
+                    set lru_nt_digit to lru_nt_remaining % 10
+                    if not _lru_is_whole_in_range(lru_nt_digit, 0, 9) then
+                        _lru_fail("value number could not be canonicalized")
+                    end
+                    set lru_nt_digits to text.slice(lru_nt_alphabet, lru_nt_digit, 1) + lru_nt_digits
+                    set lru_nt_remaining to math.floor(lru_nt_remaining / 10)
+                end
+                if length(lru_nt_digits) is 0 then
+                    give back "0"
+                end
+                if lru_nt_negative then
+                    give back "-" + lru_nt_digits
+                end
+                give back lru_nt_digits
+            end
+            // Non-whole values use the host's shortest round-tripping text, but
+            // only after verifying that parsing it back yields the exact same
+            // numeric value and re-renders identically.
+            set lru_nt_text to to_text(value)
+            if not is_text(lru_nt_text) or length(lru_nt_text) < 1 or length(lru_nt_text) > 512 then
+                _lru_fail("value number could not be canonicalized")
+            end
+            set lru_nt_roundtrip to nothing
+            try
+                set lru_nt_roundtrip to to_number(lru_nt_text)
+            catch problem
+                _lru_fail("value number could not be canonicalized")
+            end
+            if not _lru_is_finite_number(lru_nt_roundtrip) or lru_nt_roundtrip is not value then
+                _lru_fail("value number could not be canonicalized")
+            end
+            if to_text(lru_nt_roundtrip) is not lru_nt_text then
+                _lru_fail("value number could not be canonicalized")
+            end
+            give back lru_nt_text
+        end
+
+        // Returns both the detached clone and the UTF-8 payload byte count so
+        // global storage accounting uses the exact validated value size.
+        to _lru_clone_measured(value)
+            set lru_cl_work to [["visit", value, 0]]
+            set lru_cl_names_stack to []
+            set lru_cl_results to []
+            set lru_cl_node_count to 0
+            set lru_cl_byte_count to 0
+            set lru_cl_structural_bytes to 0
+            while length(lru_cl_work) > 0
+                set lru_cl_top to length(lru_cl_work) - 1
+                set lru_cl_task to lru_cl_work[lru_cl_top]
+                set lru_cl_work to take(lru_cl_work, lru_cl_top)
+                set lru_cl_kind to lru_cl_task[0]
+                if lru_cl_kind is "visit" then
+                    set lru_cl_item to lru_cl_task[1]
+                    set lru_cl_depth to lru_cl_task[2]
+                    if lru_cl_depth > LRU_MAX_VALUE_DEPTH then
+                        _lru_fail("value nesting exceeds " + to_text(LRU_MAX_VALUE_DEPTH))
+                    end
+                    set lru_cl_node_count to lru_cl_node_count + 1
+                    if lru_cl_node_count > LRU_MAX_VALUE_NODES then
+                        _lru_fail("value exceeds " + to_text(LRU_MAX_VALUE_NODES) + " nodes")
+                    end
+                    set lru_cl_structural_bytes to lru_cl_structural_bytes + LRU_STRUCTURAL_NODE_BYTES
+                    if lru_cl_structural_bytes > LRU_MAX_VALUE_STRUCTURAL_BYTES then
+                        _lru_fail("value exceeds " + to_text(LRU_MAX_VALUE_STRUCTURAL_BYTES) + " structural bytes")
+                    end
+                    if is_list(lru_cl_item) then
+                        set lru_cl_count to length(lru_cl_item)
+                        if lru_cl_count > LRU_MAX_VALUE_NODES - lru_cl_node_count then
+                            _lru_fail("value exceeds " + to_text(LRU_MAX_VALUE_NODES) + " nodes")
+                        end
+                        append("lru_cl_work", ["build_list", lru_cl_count])
+                        set lru_cl_idx to lru_cl_count - 1
+                        while lru_cl_idx >= 0
+                            append("lru_cl_work", ["visit", lru_cl_item[lru_cl_idx], lru_cl_depth + 1])
+                            set lru_cl_idx to lru_cl_idx - 1
+                        end
+                    else if is_record(lru_cl_item) then
+                        set lru_cl_names to _lru_record_keys(lru_cl_item, LRU_MAX_VALUE_NODES - lru_cl_node_count)
+                        set lru_cl_count to length(lru_cl_names)
+                        if lru_cl_count > LRU_MAX_VALUE_NODES - lru_cl_node_count then
+                            _lru_fail("value exceeds " + to_text(LRU_MAX_VALUE_NODES) + " nodes")
+                        end
+                        append("lru_cl_names_stack", lru_cl_names)
+                        append("lru_cl_work", ["build_record", lru_cl_count])
+                        set lru_cl_idx to lru_cl_count - 1
+                        while lru_cl_idx >= 0
+                            set lru_cl_name to lru_cl_names[lru_cl_idx]
+                            if not is_text(lru_cl_name) then
+                                _lru_fail("value record key must be text")
+                            end
+                            set lru_cl_key_bytes to _lru_text_byte_length(lru_cl_name, LRU_MAX_VALUE_BYTES, "value record key")
+                            if lru_cl_key_bytes > LRU_MAX_VALUE_BYTES - lru_cl_byte_count then
+                                _lru_fail("value exceeds " + to_text(LRU_MAX_VALUE_BYTES) + " UTF-8 bytes")
+                            end
+                            set lru_cl_byte_count to lru_cl_byte_count + lru_cl_key_bytes
+                            set lru_cl_structural_bytes to lru_cl_structural_bytes + LRU_STRUCTURAL_KEY_BYTES
+                            if lru_cl_structural_bytes > LRU_MAX_VALUE_STRUCTURAL_BYTES then
+                                _lru_fail("value exceeds " + to_text(LRU_MAX_VALUE_STRUCTURAL_BYTES) + " structural bytes")
+                            end
+                            set lru_cl_field_value to collections.field(lru_cl_item, lru_cl_name)
+                            append("lru_cl_work", ["visit", lru_cl_field_value, lru_cl_depth + 1])
+                            set lru_cl_idx to lru_cl_idx - 1
+                        end
+                    else if is_text(lru_cl_item) then
+                        set lru_cl_item_bytes to _lru_text_byte_length(lru_cl_item, LRU_MAX_VALUE_BYTES, "value text")
+                        if lru_cl_item_bytes > LRU_MAX_VALUE_BYTES - lru_cl_byte_count then
+                            _lru_fail("value exceeds " + to_text(LRU_MAX_VALUE_BYTES) + " UTF-8 bytes")
+                        end
+                        set lru_cl_byte_count to lru_cl_byte_count + lru_cl_item_bytes
+                        append("lru_cl_results", lru_cl_item)
+                    else if lru_cl_item is nothing then
+                        append("lru_cl_results", nothing)
+                    else if type_of(lru_cl_item) is "yes/no" then
+                        append("lru_cl_results", lru_cl_item)
+                    else if is_number(lru_cl_item) then
+                        if not _lru_is_finite_number(lru_cl_item) then
+                            _lru_fail("value numbers must be finite")
+                        end
+                        // Preserve stored numeric values verbatim (including
+                        // negative zero); only keys follow key canonicalization.
+                        append("lru_cl_results", lru_cl_item)
+                    else
+                        _lru_fail("value contains an unsupported type")
+                    end
+                else if lru_cl_kind is "build_list" then
+                    set lru_cl_count to lru_cl_task[1]
+                    set lru_cl_result_len to length(lru_cl_results)
+                    set lru_cl_values to skip(lru_cl_results, lru_cl_result_len - lru_cl_count)
+                    set lru_cl_results to take(lru_cl_results, lru_cl_result_len - lru_cl_count)
+                    append("lru_cl_results", lru_cl_values)
+                else if lru_cl_kind is "build_record" then
+                    set lru_cl_count to lru_cl_task[1]
+                    set lru_cl_names_top to length(lru_cl_names_stack) - 1
+                    set lru_cl_names to lru_cl_names_stack[lru_cl_names_top]
+                    set lru_cl_names_stack to take(lru_cl_names_stack, lru_cl_names_top)
+                    set lru_cl_result_len to length(lru_cl_results)
+                    set lru_cl_values to skip(lru_cl_results, lru_cl_result_len - lru_cl_count)
+                    set lru_cl_results to take(lru_cl_results, lru_cl_result_len - lru_cl_count)
+                    set lru_cl_record to _lru_make_record(lru_cl_names, lru_cl_values)
+                    append("lru_cl_results", lru_cl_record)
+                else
+                    _lru_fail("internal clone task was invalid")
+                end
+            end
+            if length(lru_cl_results) is not 1 then
+                _lru_fail("internal clone task was invalid")
+            end
+            give back {value: lru_cl_results[0], bytes: lru_cl_byte_count + lru_cl_structural_bytes}
+        end
+
+        // Iterative clone with explicit depth, node, and UTF-8 byte budgets.
+        // Redblue module functions cannot recurse, so this uses an explicit stack.
+        // Records are recursively rebuilt rather than trusted to assignment.
+        to _lru_clone(value)
+            give back _lru_clone_measured(value).value
+        end
+
+        to _lru_next_counter(value, label)
+            if not _lru_is_whole_in_range(value, 0, LRU_MAX_COUNTER) then
+                _lru_fail("cache " + label + " is out of range")
+            end
+            if value >= LRU_MAX_COUNTER then
+                _lru_fail("cache " + label + " limit reached")
+            end
+            set lru_nctr_next to value + 1
+            if not _lru_is_whole_in_range(lru_nctr_next, 0, LRU_MAX_COUNTER) then
+                _lru_fail("cache " + label + " limit reached")
+            end
+            give back lru_nctr_next
+        end
+
+        // Validate canonical UUID v4 textual form. Format validation is only
+        // an input check; it is never treated as proof of cryptographic
+        // entropy. Raw bytes are extracted from the host CSPRNG samples and
+        // cross-call repetition is tracked separately below.
+        to _lru_uuid_is_strong(candidate)
+            if not is_text(candidate) then
+                give back no
+            end
+            if length(candidate) is not 36 then
+                give back no
+            end
+            if text.slice(candidate, 8, 1) is not "-" then
+                give back no
+            end
+            if text.slice(candidate, 13, 1) is not "-" then
+                give back no
+            end
+            if text.slice(candidate, 18, 1) is not "-" then
+                give back no
+            end
+            if text.slice(candidate, 23, 1) is not "-" then
+                give back no
+            end
+            set lru_us_hex to "0123456789abcdefABCDEF"
+            set lru_us_index to 0
+            while lru_us_index < 36
+                if lru_us_index is not 8 and lru_us_index is not 13 and lru_us_index is not 18 and lru_us_index is not 23 then
+                    set lru_us_char to text.slice(candidate, lru_us_index, 1)
+                    if text.index_of(lru_us_hex, lru_us_char) is nothing then
+                        give back no
+                    end
+                end
+                set lru_us_index to lru_us_index + 1
+            end
+            if text.slice(candidate, 14, 1) is not "4" then
+                give back no
+            end
+            set lru_us_variant to text.slice(candidate, 19, 1)
+            if lru_us_variant is not "8" and lru_us_variant is not "9" and lru_us_variant is not "a" and lru_us_variant is not "b" and lru_us_variant is not "A" and lru_us_variant is not "B" then
+                give back no
+            end
+            give back yes
+        end
+
+        // Extract the 16 raw host-generated bytes from a validated UUIDv4
+        // sample. Returns nothing for malformed/weak samples or bad bytes.
+        to _lru_uuid_raw_bytes(candidate)
+            if _lru_uuid_is_strong(candidate) is no then
+                give back nothing
+            end
+            set lru_urb_compact to text.replace(text.lowercase(candidate), "-", "")
+            if not is_text(lru_urb_compact) or length(lru_urb_compact) is not 32 then
+                give back nothing
+            end
+            set lru_urb_decoded to nothing
+            try
+                set lru_urb_decoded to hex.decode(lru_urb_compact)
+            catch problem
+                give back nothing
+            end
+            if not is_list(lru_urb_decoded) or length(lru_urb_decoded) is not 16 then
+                give back nothing
+            end
+            set lru_urb_index to 0
+            while lru_urb_index < 16
+                set lru_urb_byte to lru_urb_decoded[lru_urb_index]
+                if not _lru_is_whole_in_range(lru_urb_byte, 0, 255) then
+                    give back nothing
+                end
+                set lru_urb_index to lru_urb_index + 1
+            end
+            give back lru_urb_decoded
+        end
+
+        // Attest that the runtime's native host CSPRNG binding is intact.
+        // A caller-scope function or variable shadowing uuid_generate changes
+        // its reflected kind from "builtin" to "function" and is rejected
+        // before any sample is consumed, so a mocked predictable-but-unique
+        // UUID source can never become a capability secret.
+        to _lru_host_csprng_attested()
+            give back _lru_builtin_is_native(uuid_generate, "<builtin uuid_generate>")
+        end
+
+        // Bounded statistical entropy-health screen over the raw UUID bytes.
+        // This rejects degenerate predictable sequences (counters, fixed
+        // prefixes, repeated blocks, constant/near-constant byte streams)
+        // with negligible false-positive probability on genuine CSPRNG output.
+        // Statistical screening is not a proof of unpredictability; the
+        // native builtin attestation above supplies the host trust anchor.
+        to _lru_entropy_health_problem(raw)
+            if not is_list(raw) then
+                give back "entropy bytes are not a list"
+            end
+            set lru_ehp_len to length(raw)
+            if lru_ehp_len < LRU_ENTROPY_MIN_RAW_BYTES then
+                give back "entropy bytes are too short"
+            end
+            if lru_ehp_len % 8 is not 0 then
+                give back "entropy bytes are not block aligned"
+            end
+            set lru_ehp_index to 0
+            while lru_ehp_index < lru_ehp_len
+                if not _lru_is_whole_in_range(raw[lru_ehp_index], 0, 255) then
+                    give back "entropy byte is invalid"
+                end
+                set lru_ehp_index to lru_ehp_index + 1
+            end
+            // Sorting in the host gives a linear diversity/frequency screen
+            // without per-byte map insertions.
+            set lru_ehp_sorted to list.sort(raw)
+            set lru_ehp_distinct to 1
+            set lru_ehp_run to 1
+            set lru_ehp_max_freq to 1
+            set lru_ehp_index to 1
+            while lru_ehp_index < lru_ehp_len
+                if lru_ehp_sorted[lru_ehp_index] is lru_ehp_sorted[lru_ehp_index - 1] then
+                    set lru_ehp_run to lru_ehp_run + 1
+                    if lru_ehp_run > lru_ehp_max_freq then
+                        set lru_ehp_max_freq to lru_ehp_run
+                    end
+                else
+                    set lru_ehp_distinct to lru_ehp_distinct + 1
+                    set lru_ehp_run to 1
+                end
+                set lru_ehp_index to lru_ehp_index + 1
+            end
+            if lru_ehp_distinct < LRU_ENTROPY_MIN_DISTINCT_BYTES then
+                give back "byte diversity is too low"
+            end
+            if lru_ehp_max_freq > LRU_ENTROPY_MAX_BYTE_FREQUENCY then
+                give back "a byte value repeats too often"
+            end
+            set lru_ehp_equal_adjacent to 0
+            set lru_ehp_near_adjacent to 0
+            set lru_ehp_index to 1
+            while lru_ehp_index < lru_ehp_len
+                set lru_ehp_left to raw[lru_ehp_index - 1]
+                set lru_ehp_right to raw[lru_ehp_index]
+                if lru_ehp_left is lru_ehp_right then
+                    set lru_ehp_equal_adjacent to lru_ehp_equal_adjacent + 1
+                end
+                set lru_ehp_diff to lru_ehp_right - lru_ehp_left
+                if lru_ehp_diff < 0 then
+                    set lru_ehp_diff to 0 - lru_ehp_diff
+                end
+                if lru_ehp_diff <= 1 then
+                    set lru_ehp_near_adjacent to lru_ehp_near_adjacent + 1
+                end
+                set lru_ehp_index to lru_ehp_index + 1
+            end
+            if lru_ehp_equal_adjacent > LRU_ENTROPY_MAX_ADJACENT_EQUAL then
+                give back "too many adjacent equal bytes"
+            end
+            if lru_ehp_near_adjacent > LRU_ENTROPY_MAX_ADJACENT_NEAR then
+                give back "too many adjacent near-equal bytes"
+            end
+            // Sort 16-bit pairs to detect repeated counter/block patterns.
+            set lru_ehp_pairs to []
+            set lru_ehp_index to 0
+            while lru_ehp_index < lru_ehp_len
+                append("lru_ehp_pairs", raw[lru_ehp_index] * 256 + raw[lru_ehp_index + 1])
+                set lru_ehp_index to lru_ehp_index + 2
+            end
+            set lru_ehp_sorted_pairs to list.sort(lru_ehp_pairs)
+            set lru_ehp_pair_duplicates to 0
+            set lru_ehp_index to 1
+            while lru_ehp_index < length(lru_ehp_sorted_pairs)
+                if lru_ehp_sorted_pairs[lru_ehp_index] is lru_ehp_sorted_pairs[lru_ehp_index - 1] then
+                    set lru_ehp_pair_duplicates to lru_ehp_pair_duplicates + 1
+                end
+                set lru_ehp_index to lru_ehp_index + 1
+            end
+            if lru_ehp_pair_duplicates > LRU_ENTROPY_MAX_PAIR_DUPLICATES then
+                give back "16-bit byte pairs repeat"
+            end
+            give back nothing
+        end
+
+        // Derive a per-cache 256-bit secret from fresh raw host CSPRNG bytes
+        // (four distinct UUIDv4 samples = 64 raw bytes, minimum 64 accepted).
+        // The runtime exposes no separate raw-byte CSPRNG primitive beyond
+        // uuid_generate(); the native builtin binding is attested above, all
+        // samples are structurally validated, statistical entropy health is
+        // screened, and repeated samples across cache creation history are
+        // rejected before consuming a cache id or registry slot. Wall-clock
+        // time is intentionally not mixed in because it is not secret.
+        to _lru_derive_token(cache_id, capacity)
+            if _lru_ambient_builtins_attested() is no then
+                _hmac_fail("host CSPRNG entropy health/attestation check failed: ambient runtime builtins are not attested")
+            end
+            if _lru_host_csprng_attested() is no then
+                _lru_fail("host CSPRNG entropy health/attestation check failed: uuid_generate host builtin binding is not attested")
+            end
+            set lru_dt_raw to []
+            set lru_dt_seen to []
+            set lru_dt_index to 0
+            while lru_dt_index < LRU_ENTROPY_SAMPLE_COUNT
+                set lru_dt_sample to nothing
+                try
+                    set lru_dt_sample to uuid.generate()
+                catch problem
+                    _lru_fail("host CSPRNG uuid_generate() is required for cache capability tokens")
+                end
+                if not is_text(lru_dt_sample) or _lru_uuid_is_strong(lru_dt_sample) is no then
+                    _lru_fail("host CSPRNG uuid_generate() returned a weak sample")
+                end
+                set lru_dt_raw_sample to _lru_uuid_raw_bytes(lru_dt_sample)
+                if not is_list(lru_dt_raw_sample) or length(lru_dt_raw_sample) is not 16 then
+                    _lru_fail("host CSPRNG uuid_generate() returned a weak sample")
+                end
+                set lru_dt_key to hex.encode(lru_dt_raw_sample)
+                if not is_text(lru_dt_key) or length(lru_dt_key) is not 32 then
+                    _lru_fail("host CSPRNG uuid_generate() returned a weak sample")
+                end
+                if lru_dt_key is in lru_dt_seen then
+                    _lru_fail("host CSPRNG uuid_generate() repeated a sample")
+                end
+                if collections.get(_lru_seen_entropy_samples, lru_dt_key).value is not nothing then
+                    _lru_fail("host CSPRNG uuid_generate() repeated a sample across cache creation")
+                end
+                append("lru_dt_seen", lru_dt_key)
+                set lru_dt_byte_index to 0
+                while lru_dt_byte_index < length(lru_dt_raw_sample)
+                    append("lru_dt_raw", lru_dt_raw_sample[lru_dt_byte_index])
+                    set lru_dt_byte_index to lru_dt_byte_index + 1
+                end
+                set lru_dt_index to lru_dt_index + 1
+            end
+            if length(lru_dt_raw) < LRU_ENTROPY_MIN_RAW_BYTES then
+                _lru_fail("host CSPRNG did not provide at least " + to_text(LRU_ENTROPY_MIN_RAW_BYTES) + " raw bytes")
+            end
+            set lru_dt_health_problem to _lru_entropy_health_problem(lru_dt_raw)
+            if is_text(lru_dt_health_problem) then
+                _lru_fail("host CSPRNG entropy health/attestation check failed: " + lru_dt_health_problem)
+            end
+            for each lru_dt_key in lru_dt_seen
+                set _lru_seen_entropy_samples to collections.put(_lru_seen_entropy_samples, lru_dt_key, yes)
+                append("_lru_seen_entropy_order", lru_dt_key)
+                set _lru_seen_entropy_count to _lru_seen_entropy_count + 1
+            end
+            // Bounded rolling replay window: prune the oldest samples in one
+            // bounded batch instead of ever exhausting history and bricking new_cache.
+            if _lru_seen_entropy_count > LRU_MAX_ENTROPY_HISTORY then
+                set lru_dt_keep_count to LRU_MAX_ENTROPY_HISTORY - LRU_ENTROPY_HISTORY_BATCH
+                if lru_dt_keep_count < LRU_ENTROPY_SAMPLE_COUNT then
+                    set lru_dt_keep_count to LRU_ENTROPY_SAMPLE_COUNT
+                end
+                set lru_dt_drop_count to _lru_seen_entropy_count - lru_dt_keep_count
+                set lru_dt_pruned_order to []
+                set lru_dt_pruned_map to collections.defaultdict(nothing)
+                set lru_dt_prune_idx to lru_dt_drop_count
+                while lru_dt_prune_idx < _lru_seen_entropy_count
+                    set lru_dt_keep_key to _lru_seen_entropy_order[lru_dt_prune_idx]
+                    append("lru_dt_pruned_order", lru_dt_keep_key)
+                    set lru_dt_pruned_map to collections.put(lru_dt_pruned_map, lru_dt_keep_key, yes)
+                    set lru_dt_prune_idx to lru_dt_prune_idx + 1
+                end
+                set _lru_seen_entropy_order to lru_dt_pruned_order
+                set _lru_seen_entropy_samples to lru_dt_pruned_map
+                set _lru_seen_entropy_count to length(lru_dt_pruned_order)
+            end
+            set lru_dt_accum to hash.sha256("lru-token-v6|" + to_text(cache_id) + "|" + to_text(capacity) + "|raw|" + hex.encode(lru_dt_raw))
+            give back hash.sha256(lru_dt_accum + "|rawbytes|" + hex.encode(lru_dt_raw))
+        end
+
+        // The checksum authenticates the complete fixed-arity handle payload:
+        // capability identity, the monotonic mutation epoch, and the handle
+        // issuance revision under the per-cache secret key. Mutable observation
+        // fields are not part of handles; stats() exposes them separately.
+        to _lru_handle_checksum(cache_id, capacity, epoch, revision, token)
+            if not is_text(token) or length(token) is not 64 then
+                _lru_fail("cache token is invalid")
+            end
+            if not _lru_is_whole_in_range(cache_id, 1, LRU_MAX_SAFE_ID) then
+                _lru_fail("cache id is invalid")
+            end
+            if not _lru_valid_capacity(capacity) then
+                _lru_fail("cache capacity is invalid")
+            end
+            if not _lru_is_whole_in_range(epoch, 0, LRU_MAX_COUNTER) then
+                _lru_fail("cache epoch is invalid")
+            end
+            if not _lru_is_whole_in_range(revision, 0, LRU_MAX_COUNTER) then
+                _lru_fail("cache revision is invalid")
+            end
+            set lru_hc_payload to "lru-cache-v5|id=" + _lru_number_text(cache_id)
+            set lru_hc_payload to lru_hc_payload + "|capacity=" + _lru_number_text(capacity)
+            set lru_hc_payload to lru_hc_payload + "|epoch=" + _lru_number_text(epoch)
+            set lru_hc_payload to lru_hc_payload + "|revision=" + _lru_number_text(revision)
+            give back hmac_sha256(token, lru_hc_payload)
+        end
+
+        to _lru_constant_time_equal(left, right)
+            // Fixed-width comparator for 64-byte hex checksums. Both operands
+            // are length-checked before this call; the loop has no per-index
+            // bounds branches and always executes all 64 byte comparisons.
+            if not is_text(left) or not is_text(right) then
+                give back no
+            end
+            if length(left) is not 64 or length(right) is not 64 then
+                give back no
+            end
+            set lru_cte_left_bytes to nothing
+            set lru_cte_right_bytes to nothing
+            try
+                set lru_cte_left_bytes to bytes.from_text(left)
+                set lru_cte_right_bytes to bytes.from_text(right)
+            catch problem
+                give back no
+            end
+            if not is_list(lru_cte_left_bytes) or not is_list(lru_cte_right_bytes) then
+                give back no
+            end
+            if length(lru_cte_left_bytes) is not 64 or length(lru_cte_right_bytes) is not 64 then
+                give back no
+            end
+            set lru_cte_difference to 0
+            set lru_cte_idx to 0
+            while lru_cte_idx < 64
+                set lru_cte_byte_delta to lru_cte_left_bytes[lru_cte_idx] - lru_cte_right_bytes[lru_cte_idx]
+                set lru_cte_difference to lru_cte_difference + lru_cte_byte_delta * lru_cte_byte_delta
+                set lru_cte_idx to lru_cte_idx + 1
+            end
+            give back lru_cte_difference is 0
+        end
+
+        to _lru_map_find(entries, key)
+            set lru_mf_found to collections.get(entries, _lru_key_token(key))
+            if lru_mf_found.value is nothing then
+                give back nothing
+            end
+            give back lru_mf_found.value
+        end
+
+        to _lru_map_without(entries, key)
+            set lru_mw_token to _lru_key_token(key)
+            set lru_mw_kept to collections.defaultdict(nothing)
+            for each pair in entries.entries
+                if pair[0] is not lru_mw_token then
+                    set lru_mw_kept to collections.put(lru_mw_kept, pair[0], pair[1])
+                end
+            end
+            give back lru_mw_kept
+        end
+
+        to _lru_key_equal(left, right)
+            // Compare the type tag before any host `is` equality so cross-type
+            // coercions such as yes/1, no/0, and nothing/"" cannot make the
+            // order list disagree with the tokenized entry map.
+            set lru_ke_left_kind to type_of(left)
+            if lru_ke_left_kind is not type_of(right) then
+                give back no
+            end
+            if lru_ke_left_kind is "number" then
+                give back left is right
+            end
+            if lru_ke_left_kind is "text" then
+                give back left is right
+            end
+            if lru_ke_left_kind is "yes/no" then
+                give back left is right
+            end
+            if lru_ke_left_kind is "nothing" then
+                give back left is right
+            end
+            give back no
+        end
+
+        to _lru_order_without(order, key)
+            set lru_ow_kept to []
+            for each item in order
+                if _lru_key_equal(item, key) is no then
+                    append("lru_ow_kept", item)
+                end
+            end
+            give back lru_ow_kept
+        end
+
+        to _lru_handle(state)
+            set lru_h_handle to {
+                id: state.id,
+                checksum: "",
+                capacity: state.capacity,
+                revision: state.revision
+            }
+            set lru_h_handle.checksum to _lru_handle_checksum(state.id, state.capacity, state.epoch, state.revision, state.token)
+            give back lru_h_handle
+        end
+
+        to _lru_require_ambient_attested()
+            if _lru_ambient_builtins_attested() is no then
+                _lru_fail("host CSPRNG entropy health/attestation check failed: ambient runtime builtins are not attested")
+            end
+            give back yes
+        end
+
+        to _lru_core_lookup(cache)
+            _lru_require_ambient_attested()
+            if not is_record(cache) then
+                _lru_fail("invalid or forged cache handle")
+            end
+            // Fixed-arity handles carry only authenticated scalar capability
+            // fields. Probe the four fixed fields directly, validate each scalar
+            // bound, then reject extra/missing/renamed fields with bounded record
+            // equality. This never calls keys() on the untrusted handle and never
+            // traverses caller-controlled container metadata, so forged wide
+            // handles cannot allocate unbounded key lists and authentic handle
+            // operations do no O(value-size) work.
+            set lru_l_probe_id to nothing
+            set lru_l_probe_checksum to nothing
+            set lru_l_probe_capacity to nothing
+            set lru_l_probe_revision to nothing
+            try
+                set lru_l_probe_id to cache.id
+                set lru_l_probe_checksum to cache.checksum
+                set lru_l_probe_capacity to cache.capacity
+                set lru_l_probe_revision to cache.revision
+            catch problem
+                _lru_fail("invalid or forged cache handle")
+            end
+            if not _lru_is_whole_in_range(lru_l_probe_id, 1, LRU_MAX_SAFE_ID) then
+                _lru_fail("invalid or forged cache handle")
+            end
+            if not _lru_is_whole_in_range(lru_l_probe_capacity, 1, LRU_MAX_CAPACITY) then
+                _lru_fail("invalid or forged cache handle")
+            end
+            if not _lru_is_whole_in_range(lru_l_probe_revision, 0, LRU_MAX_COUNTER) then
+                _lru_fail("invalid or forged cache handle")
+            end
+            if not is_text(lru_l_probe_checksum) then
+                _lru_fail("invalid or forged cache handle")
+            end
+            set lru_l_checksum_length to 0
+            try
+                set lru_l_checksum_length to length(lru_l_probe_checksum)
+            catch problem
+                _lru_fail("invalid or forged cache handle")
+            end
+            if lru_l_checksum_length is not 64 then
+                _lru_fail("invalid or forged cache handle")
+            end
+            // Compare the record against a four-scalar canonical shape by
+            // direct field probes. No keys() enumeration or field traversal of
+            // extra/cyclic/wide payloads occurs: extra or renamed fields make
+            // record equality false without touching their values.
+            set lru_l_canonical to {
+                id: lru_l_probe_id,
+                checksum: lru_l_probe_checksum,
+                capacity: lru_l_probe_capacity,
+                revision: lru_l_probe_revision
+            }
+            if cache is not lru_l_canonical then
+                _lru_fail("invalid or forged cache handle")
+            end
+            set lru_l_slot to collections.get(_lru_stores, lru_l_probe_id)
+            set lru_l_state to lru_l_slot.value
+            if not is_record(lru_l_state) then
+                _lru_fail("invalid or forged cache handle")
+            end
+            set lru_l_token to nothing
+            set lru_l_state_id to nothing
+            set lru_l_state_epoch to nothing
+            set lru_l_state_revision to nothing
+            set lru_l_state_capacity to nothing
+            try
+                set lru_l_token to lru_l_state.token
+                set lru_l_state_id to lru_l_state.id
+                set lru_l_state_epoch to lru_l_state.epoch
+                set lru_l_state_revision to lru_l_state.revision
+                set lru_l_state_capacity to lru_l_state.capacity
+            catch problem
+                _lru_fail("invalid or forged cache handle")
+            end
+            if not is_text(lru_l_token) or length(lru_l_token) is not 64 then
+                _lru_fail("invalid or forged cache handle")
+            end
+            if not is_number(lru_l_state_id) or lru_l_state_id is not lru_l_probe_id then
+                _lru_fail("invalid or forged cache handle")
+            end
+            if not _lru_valid_capacity(lru_l_state_capacity) or lru_l_state_capacity is not lru_l_probe_capacity then
+                _lru_fail("invalid or forged cache handle")
+            end
+            if not _lru_is_whole_in_range(lru_l_state_epoch, 0, LRU_MAX_COUNTER) then
+                _lru_fail("invalid or forged cache handle")
+            end
+            if not _lru_is_whole_in_range(lru_l_state_revision, 0, LRU_MAX_COUNTER) then
+                _lru_fail("invalid or forged cache handle")
+            end
+            if lru_l_probe_revision > lru_l_state_revision then
+                _lru_fail("invalid or forged cache handle")
+            end
+            set lru_l_expected to nothing
+            try
+                set lru_l_expected to _lru_handle_checksum(lru_l_state_id, lru_l_state_capacity, lru_l_state_epoch, lru_l_probe_revision, lru_l_token)
+            catch problem
+                _lru_fail("invalid or forged cache handle")
+            end
+            if not _lru_constant_time_equal(lru_l_probe_checksum, lru_l_expected) then
+                _lru_fail("invalid or forged cache handle")
+            end
+            give back lru_l_state
+        end
+
+        to _lru_key_bytes(key)
+            if is_text(key) then
+                give back _lru_text_byte_length(key, LRU_MAX_KEY_BYTES, "key text")
+            end
+            give back 16
+        end
+
+        // Charge retained observation metadata exactly once using cached byte
+        // measurements carried alongside each retained reference. No operation
+        // re-traverses or re-encodes cached values; metadata updates are O(1).
+        // Presence flags keep user key/value `nothing` distinct from an absent
+        // observation sentinel. Evicted metadata is always retained outside
+        // entries; live last_key/last_value are charged only when they no
+        // longer reference an entry (for example, a miss key), and duplicate
+        // references to the same evicted observation are not billed twice.
+        to _lru_state_metadata_bytes(has_eviction, last_evicted_key, last_evicted_key_bytes, last_evicted_value_bytes, has_last_key, last_key, last_key_bytes, has_last_value, last_value_bytes, entries)
+            if not _lru_is_whole_in_range(last_evicted_key_bytes, 0, LRU_MAX_GLOBAL_BYTES) then
+                _lru_fail("cache metadata size is inconsistent")
+            end
+            if not _lru_is_whole_in_range(last_evicted_value_bytes, 0, LRU_MAX_GLOBAL_BYTES) then
+                _lru_fail("cache metadata size is inconsistent")
+            end
+            if not _lru_is_whole_in_range(last_key_bytes, 0, LRU_MAX_GLOBAL_BYTES) then
+                _lru_fail("cache metadata size is inconsistent")
+            end
+            if not _lru_is_whole_in_range(last_value_bytes, 0, LRU_MAX_GLOBAL_BYTES) then
+                _lru_fail("cache metadata size is inconsistent")
+            end
+            set lru_smb_total to 0
+            if has_eviction then
+                set lru_smb_total to lru_smb_total + last_evicted_key_bytes + last_evicted_value_bytes
+            end
+            if has_last_key then
+                set lru_smb_in_entries to no
+                if is_record(entries) then
+                    if _lru_map_find(entries, last_key) is not nothing then
+                        set lru_smb_in_entries to yes
+                    end
+                end
+                if lru_smb_in_entries is no then
+                    set lru_smb_duplicate_eviction to no
+                    if has_eviction then
+                        // Type-tagged comparison: cross-kind scalars such as
+                        // yes/1, no/0, and ""/nothing are distinct keys and
+                        // must never share one metadata charge.
+                        if _lru_key_equal(last_key, last_evicted_key) then
+                            set lru_smb_duplicate_eviction to yes
+                        end
+                    end
+                    if lru_smb_duplicate_eviction is no then
+                        // Charge the retained key bytes for both live
+                        // observations (hits) and miss observations. Retained
+                        // miss keys share the global byte budget; if charging
+                        // them would exceed it, the operation fails atomically.
+                        set lru_smb_total to lru_smb_total + last_key_bytes
+                        if has_last_value then
+                            set lru_smb_total to lru_smb_total + last_value_bytes
+                        end
+                    end
+                end
+            end
+            if not _lru_is_whole_in_range(lru_smb_total, 0, LRU_MAX_GLOBAL_BYTES) then
+                _lru_fail("cache metadata budget is inconsistent")
+            end
+            give back lru_smb_total
+        end
+
+        to _lru_entry_bytes_from_state(state)
+            if not _lru_is_whole_in_range(state.meta_bytes, 0, LRU_MAX_GLOBAL_BYTES) then
+                _lru_fail("cache index is inconsistent")
+            end
+            if not _lru_is_whole_in_range(state.bytes, 0, LRU_MAX_GLOBAL_BYTES) then
+                _lru_fail("cache index is inconsistent")
+            end
+            if state.meta_bytes > state.bytes then
+                _lru_fail("cache index is inconsistent")
+            end
+            give back state.bytes - state.meta_bytes
+        end
+
+        // Check aggregate live entries and payload bytes across every registered
+        // cache before mutating the registry. `exclude_id` names the cache being
+        // replaced so its old state is not double-charged against its next state.
+        to _lru_check_global_budget(exclude_id, next)
+            set lru_cgb_entries to length(next.order)
+            if not _lru_is_whole_in_range(next.bytes, 0, LRU_MAX_SAFE_ID) then
+                _lru_fail("cache accounting is inconsistent")
+            end
+            if not _lru_is_whole_in_range(next.meta_bytes, 0, LRU_MAX_SAFE_ID) or next.meta_bytes > next.bytes then
+                _lru_fail("cache accounting is inconsistent")
+            end
+            set lru_cgb_bytes to next.bytes
+            for each pair in _lru_stores.entries
+                if pair[0] is not exclude_id then
+                    set lru_cgb_entries to lru_cgb_entries + length(pair[1].order)
+                    if not _lru_is_whole_in_range(pair[1].bytes, 0, LRU_MAX_SAFE_ID) then
+                        _lru_fail("cache accounting is inconsistent")
+                    end
+                    set lru_cgb_bytes to lru_cgb_bytes + pair[1].bytes
+                end
+            end
+            if lru_cgb_entries > LRU_MAX_GLOBAL_ENTRIES then
+                _lru_fail("global entry budget exceeded (max " + to_text(LRU_MAX_GLOBAL_ENTRIES) + ")")
+            end
+            if lru_cgb_bytes > LRU_MAX_GLOBAL_BYTES then
+                _lru_fail("global byte budget exceeded (max " + to_text(LRU_MAX_GLOBAL_BYTES) + ")")
+            end
+        end
+
+        // Compare-and-commit: verify the registry still holds the exact revision
+        // and epoch observed by _lru_core_lookup before publishing the next
+        // state. Redblue executes module calls single-threaded, and this guard
+        // additionally turns any reentrant or host-interleaved stale commit into
+        // a fail-closed error instead of a lost update.
+        to _lru_commit(current, next)
+            if not is_record(next) then
+                _lru_fail("cache state is invalid")
+            end
+            if current is nothing then
+                if not _lru_is_whole_in_range(next.revision, 0, 0) then
+                    _lru_fail("cache state revision is inconsistent")
+                end
+                if collections.get(_lru_stores, next.id).value is not nothing then
+                    _lru_fail("cache state changed during operation; retry")
+                end
+            else
+                set lru_cm_stored to collections.get(_lru_stores, current.id).value
+                if not is_record(lru_cm_stored) then
+                    _lru_fail("cache state changed during operation; retry")
+                end
+                set lru_cm_same to no
+                try
+                    if lru_cm_stored.id is current.id then
+                        if lru_cm_stored.revision is current.revision then
+                            if lru_cm_stored.epoch is current.epoch then
+                                set lru_cm_same to yes
+                            end
+                        end
+                    end
+                catch problem
+                    set lru_cm_same to no
+                end
+                if lru_cm_same is no then
+                    _lru_fail("cache state changed during operation; retry")
+                end
+                if not _lru_is_whole_in_range(current.revision, 0, LRU_MAX_COUNTER) then
+                    _lru_fail("cache state revision is inconsistent")
+                end
+                if not _lru_is_whole_in_range(next.revision, current.revision + 1, LRU_MAX_COUNTER) then
+                    _lru_fail("cache state revision is inconsistent")
+                end
+                if next.id is not current.id or next.epoch < current.epoch then
+                    _lru_fail("cache state revision is inconsistent")
+                end
+            end
+            _lru_check_global_budget(next.id, next)
+            set _lru_stores to collections.put(_lru_stores, next.id, next)
+            give back next
+        end
+
+        to _lru_evict_state(current)
+            if length(current.order) is 0 then
+                give back current
+            end
+            set lru_es_victim_key to current.order[0]
+            set lru_es_victim to _lru_map_find(current.entries, lru_es_victim_key)
+            if lru_es_victim is nothing then
+                _lru_fail("cache index is inconsistent")
+            end
+            set lru_es_victim_bytes to lru_es_victim.bytes
+            if not _lru_is_whole_in_range(lru_es_victim_bytes, 0, LRU_MAX_GLOBAL_BYTES) then
+                _lru_fail("cache index is inconsistent")
+            end
+            set lru_es_entry_bytes to _lru_entry_bytes_from_state(current)
+            if lru_es_victim_bytes > lru_es_entry_bytes then
+                _lru_fail("cache index is inconsistent")
+            end
+            set lru_es_next_epoch to _lru_next_counter(current.epoch, "mutation counter")
+            set lru_es_next_evictions to _lru_next_counter(current.evictions, "eviction counter")
+            set lru_es_victim_value_bytes to lru_es_victim.value_bytes
+            if not _lru_is_whole_in_range(lru_es_victim_value_bytes, 0, LRU_MAX_GLOBAL_BYTES) or lru_es_victim_value_bytes > lru_es_victim_bytes then
+                _lru_fail("cache index is inconsistent")
+            end
+            set lru_es_victim_key_bytes to _lru_key_bytes(lru_es_victim_key) + LRU_STRUCTURAL_KEY_BYTES
+            set lru_es_next_entries to _lru_map_without(current.entries, lru_es_victim_key)
+            set lru_es_next_order to _lru_order_without(current.order, lru_es_victim_key)
+            set lru_es_next_meta to _lru_state_metadata_bytes(yes, lru_es_victim_key, lru_es_victim_key_bytes, lru_es_victim_value_bytes, current.has_last_key, current.last_key, current.last_key_bytes, current.has_last_value, current.last_value_bytes, lru_es_next_entries)
+            set lru_es_next_bytes to lru_es_entry_bytes - lru_es_victim_bytes + lru_es_next_meta
+            set lru_es_next_revision to _lru_next_counter(current.revision, "mutation revision")
+            give back {
+                id: current.id,
+                token: current.token,
+                checksum: current.checksum,
+                revision: lru_es_next_revision,
+                epoch: lru_es_next_epoch,
+                bytes: lru_es_next_bytes,
+                meta_bytes: lru_es_next_meta,
+                capacity: current.capacity,
+                entries: lru_es_next_entries,
+                order: lru_es_next_order,
+                hits: current.hits,
+                misses: current.misses,
+                evictions: lru_es_next_evictions,
+                has_eviction: yes,
+                last_evicted_key: lru_es_victim_key,
+                last_evicted_key_bytes: lru_es_victim_key_bytes,
+                last_evicted_value: lru_es_victim.value,
+                last_evicted_value_bytes: lru_es_victim_value_bytes,
+                has_last_key: current.has_last_key,
+                last_key: current.last_key,
+                last_key_bytes: current.last_key_bytes,
+                has_last_value: current.has_last_value,
+                last_value: current.last_value,
+                last_value_bytes: current.last_value_bytes,
+                last_hit: current.last_hit
+            }
+        end
+
+        to _lru_impl_new_cache(capacity)
+            if _lru_ambient_builtins_attested() is no then
+                _lru_fail("host CSPRNG entropy health/attestation check failed: ambient runtime builtins are not attested")
+            end
+            if not _lru_valid_capacity(capacity) then
+                _lru_fail("capacity must be a whole number from 1 to " + to_text(LRU_MAX_CAPACITY))
+            end
+            if length(_lru_stores.entries) >= LRU_MAX_CACHES then
+                _lru_fail("cache registry is full; delete unused caches first")
+            end
+            if _lru_next_id > LRU_MAX_SAFE_ID then
+                _lru_fail("cache id space is exhausted")
+            end
+            set lru_nc_cache_id to _lru_next_id
+            set lru_nc_token to _lru_derive_token(lru_nc_cache_id, capacity)
+            set lru_nc_checksum to _lru_handle_checksum(lru_nc_cache_id, capacity, 0, 0, lru_nc_token)
+            set lru_nc_state to {
+                id: lru_nc_cache_id,
+                token: lru_nc_token,
+                checksum: lru_nc_checksum,
+                revision: 0,
+                epoch: 0,
+                bytes: 0,
+                meta_bytes: 0,
+                capacity: capacity,
+                entries: collections.defaultdict(nothing),
+                order: [],
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+                has_eviction: no,
+                last_evicted_key: nothing,
+                last_evicted_key_bytes: 0,
+                last_evicted_value: nothing,
+                last_evicted_value_bytes: 0,
+                has_last_key: no,
+                last_key: nothing,
+                last_key_bytes: 0,
+                has_last_value: no,
+                last_value: nothing,
+                last_value_bytes: 0,
+                last_hit: no
+            }
+            // Build the complete authenticated handle before consuming the id and
+            // committing the registry entry so failures leave no partial state.
+            set lru_nc_handle to _lru_handle(lru_nc_state)
+            _lru_commit(nothing, lru_nc_state)
+            set _lru_next_id to lru_nc_cache_id + 1
+            give back lru_nc_handle
+        end
+
+        to _lru_key_promotes_on_get(key)
+            // Every normalized scalar key participates in LRU ordering on a
+            // hit, including falsy values (no, 0, "", and nothing).
+            if key is nothing then
+                give back yes
+            end
+            set lru_kpg_kind to type_of(key)
+            if lru_kpg_kind is "yes/no" or lru_kpg_kind is "number" or lru_kpg_kind is "text" then
+                give back yes
+            end
+            give back no
+        end
+
+        to _lru_impl_get(cache, key)
+            _lru_require_ambient_attested()
+            set lru_g_current to _lru_core_lookup(cache)
+            set key to _lru_normalize_key(key)
+            set lru_g_key_bytes to _lru_key_bytes(key) + LRU_STRUCTURAL_KEY_BYTES
+            set lru_g_found to _lru_map_find(lru_g_current.entries, key)
+            if lru_g_found is nothing then
+                set lru_g_next_misses to _lru_next_counter(lru_g_current.misses, "miss counter")
+                set lru_g_entry_bytes to _lru_entry_bytes_from_state(lru_g_current)
+                set lru_g_miss_meta to _lru_state_metadata_bytes(lru_g_current.has_eviction, lru_g_current.last_evicted_key, lru_g_current.last_evicted_key_bytes, lru_g_current.last_evicted_value_bytes, yes, key, lru_g_key_bytes, no, 0, lru_g_current.entries)
+                set lru_g_miss_revision to _lru_next_counter(lru_g_current.revision, "mutation revision")
+                set lru_g_next to {
+                    id: lru_g_current.id,
+                    token: lru_g_current.token,
+                    checksum: lru_g_current.checksum,
+                    revision: lru_g_miss_revision,
+                    epoch: lru_g_current.epoch,
+                    bytes: lru_g_entry_bytes + lru_g_miss_meta,
+                    meta_bytes: lru_g_miss_meta,
+                    capacity: lru_g_current.capacity,
+                    entries: lru_g_current.entries,
+                    order: lru_g_current.order,
+                    hits: lru_g_current.hits,
+                    misses: lru_g_next_misses,
+                    evictions: lru_g_current.evictions,
+                    has_eviction: lru_g_current.has_eviction,
+                    last_evicted_key: lru_g_current.last_evicted_key,
+                    last_evicted_key_bytes: lru_g_current.last_evicted_key_bytes,
+                    last_evicted_value: lru_g_current.last_evicted_value,
+                    last_evicted_value_bytes: lru_g_current.last_evicted_value_bytes,
+                    has_last_key: yes,
+                    last_key: key,
+                    last_key_bytes: lru_g_key_bytes,
+                    has_last_value: no,
+                    last_value: nothing,
+                    last_value_bytes: 0,
+                    last_hit: no
+                }
+                _lru_commit(lru_g_current, lru_g_next)
+                give back nothing
+            end
+            set lru_g_next_hits to _lru_next_counter(lru_g_current.hits, "hit counter")
+            // One detached result clone is enough; internal state keeps the
+            // already-detached stored value reference.
+            set lru_g_result to _lru_clone(lru_g_found.value)
+            if _lru_key_promotes_on_get(key) then
+                set lru_g_next_order to _lru_order_without(lru_g_current.order, key)
+                append("lru_g_next_order", key)
+            else
+                set lru_g_next_order to lru_g_current.order
+            end
+            set lru_g_entry_bytes to _lru_entry_bytes_from_state(lru_g_current)
+            set lru_g_found_value_bytes to lru_g_found.value_bytes
+            if not _lru_is_whole_in_range(lru_g_found_value_bytes, 0, LRU_MAX_GLOBAL_BYTES) or lru_g_found_value_bytes > lru_g_found.bytes then
+                _lru_fail("cache index is inconsistent")
+            end
+            set lru_g_hit_meta to _lru_state_metadata_bytes(lru_g_current.has_eviction, lru_g_current.last_evicted_key, lru_g_current.last_evicted_key_bytes, lru_g_current.last_evicted_value_bytes, yes, key, lru_g_key_bytes, yes, lru_g_found_value_bytes, lru_g_current.entries)
+            set lru_g_hit_revision to _lru_next_counter(lru_g_current.revision, "mutation revision")
+            set lru_g_next to {
+                id: lru_g_current.id,
+                token: lru_g_current.token,
+                checksum: lru_g_current.checksum,
+                revision: lru_g_hit_revision,
+                epoch: lru_g_current.epoch,
+                bytes: lru_g_entry_bytes + lru_g_hit_meta,
+                meta_bytes: lru_g_hit_meta,
+                capacity: lru_g_current.capacity,
+                entries: lru_g_current.entries,
+                order: lru_g_next_order,
+                hits: lru_g_next_hits,
+                misses: lru_g_current.misses,
+                evictions: lru_g_current.evictions,
+                has_eviction: lru_g_current.has_eviction,
+                last_evicted_key: lru_g_current.last_evicted_key,
+                last_evicted_key_bytes: lru_g_current.last_evicted_key_bytes,
+                last_evicted_value: lru_g_current.last_evicted_value,
+                last_evicted_value_bytes: lru_g_current.last_evicted_value_bytes,
+                has_last_key: yes,
+                last_key: key,
+                last_key_bytes: lru_g_key_bytes,
+                has_last_value: yes,
+                last_value: lru_g_found.value,
+                last_value_bytes: lru_g_found_value_bytes,
+                last_hit: yes
+            }
+            // Produce the detached return value before the registry commit so no
+            // clone/allocation failure can occur after state has changed.
+            _lru_commit(lru_g_current, lru_g_next)
+            give back lru_g_result
+        end
+
+        to _lru_impl_put(cache, key, value)
+            _lru_require_ambient_attested()
+            set lru_p_current to _lru_core_lookup(cache)
+            set key to _lru_normalize_key(key)
+            set lru_p_key_bytes to _lru_key_bytes(key)
+            set lru_p_key_meta_bytes to lru_p_key_bytes + LRU_STRUCTURAL_KEY_BYTES
+            set lru_p_cloned to _lru_clone_measured(value)
+            set lru_p_stored_value to lru_p_cloned.value
+            set lru_p_value_bytes to lru_p_cloned.bytes
+            set lru_p_entry_bytes to lru_p_key_bytes + lru_p_value_bytes + LRU_STRUCTURAL_ENTRY_BYTES
+            set lru_p_old_entry to _lru_map_find(lru_p_current.entries, key)
+            set lru_p_old_bytes to 0
+            set lru_p_current_entry_bytes to _lru_entry_bytes_from_state(lru_p_current)
+            if lru_p_old_entry is not nothing then
+                set lru_p_old_bytes to lru_p_old_entry.bytes
+                if not _lru_is_whole_in_range(lru_p_old_bytes, 0, LRU_MAX_GLOBAL_BYTES) or lru_p_old_bytes > lru_p_current_entry_bytes then
+                    _lru_fail("cache index is inconsistent")
+                end
+            end
+            set lru_p_next_order to _lru_order_without(lru_p_current.order, key)
+            append("lru_p_next_order", key)
+            set lru_p_next_epoch to _lru_next_counter(lru_p_current.epoch, "mutation counter")
+            set lru_p_next_entries to collections.put(lru_p_current.entries, _lru_key_token(key), {key: key, value: lru_p_stored_value, bytes: lru_p_entry_bytes, value_bytes: lru_p_value_bytes})
+            set lru_p_next_meta to _lru_state_metadata_bytes(lru_p_current.has_eviction, lru_p_current.last_evicted_key, lru_p_current.last_evicted_key_bytes, lru_p_current.last_evicted_value_bytes, yes, key, lru_p_key_meta_bytes, yes, lru_p_value_bytes, lru_p_next_entries)
+            set lru_p_next_revision to _lru_next_counter(lru_p_current.revision, "mutation revision")
+            set lru_p_next to {
+                id: lru_p_current.id,
+                token: lru_p_current.token,
+                checksum: lru_p_current.checksum,
+                revision: lru_p_next_revision,
+                epoch: lru_p_next_epoch,
+                bytes: lru_p_current_entry_bytes - lru_p_old_bytes + lru_p_entry_bytes + lru_p_next_meta,
+                meta_bytes: lru_p_next_meta,
+                capacity: lru_p_current.capacity,
+                entries: lru_p_next_entries,
+                order: lru_p_next_order,
+                hits: lru_p_current.hits,
+                misses: lru_p_current.misses,
+                evictions: lru_p_current.evictions,
+                has_eviction: lru_p_current.has_eviction,
+                last_evicted_key: lru_p_current.last_evicted_key,
+                last_evicted_key_bytes: lru_p_current.last_evicted_key_bytes,
+                last_evicted_value: lru_p_current.last_evicted_value,
+                last_evicted_value_bytes: lru_p_current.last_evicted_value_bytes,
+                has_last_key: yes,
+                last_key: key,
+                last_key_bytes: lru_p_key_meta_bytes,
+                has_last_value: yes,
+                last_value: lru_p_stored_value,
+                last_value_bytes: lru_p_value_bytes,
+                last_hit: lru_p_current.last_hit
+            }
+            while length(lru_p_next.order) > lru_p_current.capacity
+                set lru_p_next to _lru_evict_state(lru_p_next)
+            end
+            // Build and authenticate the returned handle before the single
+            // registry commit, then budget-check and commit atomically.
+            set lru_p_handle to _lru_handle(lru_p_next)
+            _lru_commit(lru_p_current, lru_p_next)
+            give back lru_p_handle
+        end
+
+        to _lru_impl_evict(cache)
+            _lru_require_ambient_attested()
+            set lru_e_current to _lru_core_lookup(cache)
+            if length(lru_e_current.order) is 0 then
+                give back _lru_handle(lru_e_current)
+            end
+            set lru_e_next to _lru_evict_state(lru_e_current)
+            set lru_e_handle to _lru_handle(lru_e_next)
+            _lru_commit(lru_e_current, lru_e_next)
+            give back lru_e_handle
+        end
+
+        to _lru_impl_size(cache)
+            _lru_require_ambient_attested()
+            give back length(_lru_core_lookup(cache).order)
+        end
+
+        to _lru_impl_peek(cache, key)
+            _lru_require_ambient_attested()
+            set lru_pk_current to _lru_core_lookup(cache)
+            set key to _lru_normalize_key(key)
+            set lru_pk_found to _lru_map_find(lru_pk_current.entries, key)
+            if lru_pk_found is nothing then
+                give back nothing
+            end
+            give back _lru_clone(lru_pk_found.value)
+        end
+
+        to _lru_impl_contains_key(cache, key)
+            _lru_require_ambient_attested()
+            set lru_ck_current to _lru_core_lookup(cache)
+            set key to _lru_normalize_key(key)
+            give back _lru_map_find(lru_ck_current.entries, key) is not nothing
+        end
+
+        to _lru_impl_clear(cache)
+            _lru_require_ambient_attested()
+            set lru_clr_current to _lru_core_lookup(cache)
+            set lru_clr_next_epoch to _lru_next_counter(lru_clr_current.epoch, "mutation counter")
+            set lru_clr_next_revision to _lru_next_counter(lru_clr_current.revision, "mutation revision")
+            set lru_clr_next to {
+                id: lru_clr_current.id,
+                token: lru_clr_current.token,
+                checksum: lru_clr_current.checksum,
+                revision: lru_clr_next_revision,
+                epoch: lru_clr_next_epoch,
+                bytes: 0,
+                meta_bytes: 0,
+                capacity: lru_clr_current.capacity,
+                entries: collections.defaultdict(nothing),
+                order: [],
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+                has_eviction: no,
+                last_evicted_key: nothing,
+                last_evicted_key_bytes: 0,
+                last_evicted_value: nothing,
+                last_evicted_value_bytes: 0,
+                has_last_key: no,
+                last_key: nothing,
+                last_key_bytes: 0,
+                has_last_value: no,
+                last_value: nothing,
+                last_value_bytes: 0,
+                last_hit: no
+            }
+            set lru_clr_handle to _lru_handle(lru_clr_next)
+            _lru_commit(lru_clr_current, lru_clr_next)
+            give back lru_clr_handle
+        end
+
+        to _lru_impl_stats(cache)
+            _lru_require_ambient_attested()
+            set lru_st_current to _lru_core_lookup(cache)
+            give back {
+                capacity: lru_st_current.capacity,
+                size: length(lru_st_current.order),
+                hits: lru_st_current.hits,
+                misses: lru_st_current.misses,
+                evictions: lru_st_current.evictions,
+                has_eviction: lru_st_current.has_eviction,
+                last_evicted_key: _lru_clone(lru_st_current.last_evicted_key),
+                last_evicted_value: _lru_clone(lru_st_current.last_evicted_value),
+                last_key: _lru_clone(lru_st_current.last_key),
+                last_value: _lru_clone(lru_st_current.last_value),
+                last_hit: lru_st_current.last_hit
+            }
+        end
+
+        to _lru_impl_capacity(cache)
+            _lru_require_ambient_attested()
+            give back _lru_core_lookup(cache).capacity
+        end
+
+        to _lru_impl_delete_cache(cache)
+            _lru_require_ambient_attested()
+            set lru_dc_current to _lru_core_lookup(cache)
+            // Deletion authenticates the handle against the live cache epoch and
+            // per-cache token (via _lru_core_lookup). Observation-only revision
+            // advances from get() do not invalidate an otherwise same-epoch
+            // authenticated handle for deletion.
+            set lru_dc_stored to collections.get(_lru_stores, lru_dc_current.id).value
+            if not is_record(lru_dc_stored) then
+                _lru_fail("cache state changed during operation; retry")
+            end
+            set lru_dc_same to no
+            try
+                if lru_dc_stored.id is lru_dc_current.id then
+                    if lru_dc_stored.revision is lru_dc_current.revision then
+                        if lru_dc_stored.epoch is lru_dc_current.epoch then
+                            set lru_dc_same to yes
+                        end
+                    end
+                end
+            catch problem
+                set lru_dc_same to no
+            end
+            if lru_dc_same is no then
+                _lru_fail("cache state changed during operation; retry")
+            end
+            set lru_dc_kept to collections.defaultdict(nothing)
+            for each pair in _lru_stores.entries
+                if pair[0] is not lru_dc_current.id then
+                    set lru_dc_kept to collections.put(lru_dc_kept, pair[0], pair[1])
+                end
+            end
+            set _lru_stores to lru_dc_kept
+            give back yes
+        end
+
+        to _lru_impl_cache_keys(cache)
+            set lru_k_current to _lru_core_lookup(cache)
+            set lru_k_names to []
+            for each lru_k_entry in lru_k_current.order
+                append("lru_k_names", lru_k_entry)
+            end
+            give back lru_k_names
+        end
+
+        to _lru_impl_keys(cache)
+            give back _lru_impl_cache_keys(cache)
+        end
+        give back {
+            kind: "data_lru_cache_runtime_v1",
+            seal: _lru_runtime_seal,
+            new_cache: _lru_impl_new_cache,
+            get: _lru_impl_get,
+            put: _lru_impl_put,
+            evict: _lru_impl_evict,
+            size: _lru_impl_size,
+            peek: _lru_impl_peek,
+            contains_key: _lru_impl_contains_key,
+            keys: _lru_impl_keys,
+            cache_keys: _lru_impl_cache_keys,
+            clear: _lru_impl_clear,
+            stats: _lru_impl_stats,
+            capacity: _lru_impl_capacity,
+            delete_cache: _lru_impl_delete_cache
+        }
+    end
+
+    to _lru_debug_state()
+        set dbg_keys to _lru_ambient_record_keys({ok: 1}, 4)
+        set dbg_raw to _lru_raw_record_keys({ok: 1})
+        give back {
+            cbo: lru_native_builtins_ok,
+            capture_type: _lru_captured_builtin_ok(lru_native_type_of, "type_of"),
+            sk: _lru_skip_builtin_attested(),
+            hashok: hash_sha256("abc") is hash.sha256("abc"),
+            dbg_keys: dbg_keys,
+            dbg_raw: dbg_raw,
+            seal: _lru_reply_seal,
+            ambient: _lru_ambient_builtins_attested()
+        }
+    end
+
+    // Persistent lazy runtime cell. Redblue module bindings assigned inside
+    // exported functions do not survive across calls, so the runtime closure
+    // table is stored in a module-load fiber whose suspended frame preserves
+    // closure state. It is built on the first API call only after ambient
+    // builtin attestation; a pre-call shadowed builtin fails closed before any
+    // table or capability exists.
+    set _lru_runtime_fiber to fiber.spawn(to()
+        set lru_rf_command to fiber.yield("ready")
+        set lru_rf_runtime to nothing
+        while yes
+            set lru_rf_reply to lru_rf_runtime
+            if is_record(lru_rf_command) then
+                if lru_rf_command.op is "store" then
+                    set lru_rf_runtime to lru_rf_command.runtime
+                    set lru_rf_reply to yes
+                end
+            end
+            fiber.yield(lru_rf_reply)
+            set lru_rf_command to fiber.yield("ready")
+        end
+    end)
+
+    to new_cache(capacity)
+        set lru_boot_runtime to _lru_ensure_runtime()
+        set lru_dispatch to lru_boot_runtime.new_cache
+        give back lru_dispatch(capacity)
+    end
+
+    to entropy_contract()
+        give back {
+            source: "host uuid_generate() builtin (runtime getrandom-backed binding)",
+            native_binding_attestation: "all ambient builtins used in validation/security (including uuid_generate, hash_sha256, length, to_number, sort, type_of, to_text, is_*, and record keys) are attested as native builtins and namespaces are lexically imported before sampling or registry use; caller-scope shadowing fails closed",
+            samples_per_cache: 4,
+            raw_bytes_per_cache: 64,
+            min_raw_bytes: 64,
+            format_validation: ["canonical_v4_uuid_shape", "distinct_samples"],
+            health_screening: "bounded O(n log n) statistical screening rejects low byte diversity, excessive byte frequency, adjacent equal/near-equal bytes, and excess repeated 16-bit pairs",
+            cross_call_replay_rejection: yes,
+            entropy_history_limit: 1024,
+            entropy_history_policy: "bounded rolling replay window pruned in batches; never fails exhausted",
+            health_is_entropy_proof: no,
+            fail_closed: yes,
+            derivation: "SHA-256 domain-separated derivation over raw samples, cache id, and capacity; handle checksums use HMAC-SHA256 under the per-cache token"
+        }
+    end
+
+    to _lru_runtime_is_valid(runtime)
+        set lru_rv_ok to no
+        if not is_record(runtime) then
+            give back no
+        end
+        try
+            if runtime.seal is _lru_runtime_seal then
+                if runtime.kind is "data_lru_cache_runtime_v1" then
+                    set lru_rv_ok to yes
+                end
+            end
+        catch problem
+            give back no
+        end
+        give back lru_rv_ok
+    end
+
+    to _lru_ensure_runtime()
+        set lru_er_ready to nothing
+        set lru_er_runtime to nothing
+        try
+            set lru_er_ready to fiber.resume(_lru_runtime_fiber)
+            if lru_er_ready is "ready" then
+                set lru_er_runtime to fiber.resume(_lru_runtime_fiber, "get")
+            end
+        catch error of Runtime lru_er_problem
+            set lru_er_runtime to nothing
+        end
+        if _lru_runtime_is_valid(lru_er_runtime) is no then
+            if _lru_ambient_builtins_attested() is no then
+                _hmac_fail("host CSPRNG entropy health/attestation check failed: ambient runtime builtins are not attested")
+            end
+            set lru_er_built to nothing
+            try
+                set lru_er_built to _lru_build_runtime()
+            catch error of Runtime lru_er_build_problem
+                set lru_er_built to nothing
+            end
+            if _lru_runtime_is_valid(lru_er_built) is no then
+                _lru_bootstrap_fail()
+            end
+            set lru_er_stored to no
+            try
+                set lru_er_ready to fiber.resume(_lru_runtime_fiber)
+                if lru_er_ready is "ready" then
+                    set lru_er_stored_reply to fiber.resume(_lru_runtime_fiber, {op: "store", runtime: lru_er_built})
+                    if lru_er_stored_reply is yes then
+                        set lru_er_stored to yes
+                    end
+                end
+            catch error of Runtime lru_er_store_problem
+                set lru_er_stored to no
+            end
+            if lru_er_stored is no then
+                _lru_bootstrap_fail()
+            end
+            set lru_er_runtime to lru_er_built
+        end
+        if _lru_runtime_is_valid(lru_er_runtime) is no then
+            _lru_bootstrap_fail()
+        end
+        give back lru_er_runtime
+    end
+
+    to get(cache, key)
+        set lru_boot_runtime to _lru_ensure_runtime()
+        set lru_dispatch to lru_boot_runtime.get
+        give back lru_dispatch(cache, key)
+    end
+
+    to put(cache, key, value)
+        set lru_boot_runtime to _lru_ensure_runtime()
+        set lru_dispatch to lru_boot_runtime.put
+        give back lru_dispatch(cache, key, value)
+    end
+
+    to evict(cache)
+        set lru_boot_runtime to _lru_ensure_runtime()
+        set lru_dispatch to lru_boot_runtime.evict
+        give back lru_dispatch(cache)
+    end
+
+    to size(cache)
+        set lru_boot_runtime to _lru_ensure_runtime()
+        set lru_dispatch to lru_boot_runtime.size
+        give back lru_dispatch(cache)
+    end
+
+    to peek(cache, key)
+        set lru_boot_runtime to _lru_ensure_runtime()
+        set lru_dispatch to lru_boot_runtime.peek
+        give back lru_dispatch(cache, key)
+    end
+
+    to contains_key(cache, key)
+        set lru_boot_runtime to _lru_ensure_runtime()
+        set lru_dispatch to lru_boot_runtime.contains_key
+        give back lru_dispatch(cache, key)
+    end
+
+    to cache_keys(cache)
+        set lru_boot_runtime to _lru_ensure_runtime()
+        set lru_dispatch to lru_boot_runtime.cache_keys
+        give back lru_dispatch(cache)
+    end
+
+    to clear(cache)
+        set lru_boot_runtime to _lru_ensure_runtime()
+        set lru_dispatch to lru_boot_runtime.clear
+        give back lru_dispatch(cache)
+    end
+
+    to stats(cache)
+        set lru_boot_runtime to _lru_ensure_runtime()
+        set lru_dispatch to lru_boot_runtime.stats
+        give back lru_dispatch(cache)
+    end
+
+    to capacity(cache)
+        set lru_boot_runtime to _lru_ensure_runtime()
+        set lru_dispatch to lru_boot_runtime.capacity
+        give back lru_dispatch(cache)
+    end
+
+    to delete_cache(cache)
+        set lru_boot_runtime to _lru_ensure_runtime()
+        set lru_dispatch to lru_boot_runtime.delete_cache
+        give back lru_dispatch(cache)
+    end
+
+    to keys(cache)
+        set lru_boot_runtime to _lru_ensure_runtime()
+        set lru_dispatch to lru_boot_runtime.keys
+        give back lru_dispatch(cache)
+    end
+
+    // Internal record-key enumeration goes through the isolated helper module,
+    // so exporting this cache-keys function cannot shadow the ambient builtin.
+    export new_cache, get, put, evict, size, peek, contains_key, keys, cache_keys, clear, stats, capacity, delete_cache, hmac_sha256, entropy_contract, _lru_debug_state
+end

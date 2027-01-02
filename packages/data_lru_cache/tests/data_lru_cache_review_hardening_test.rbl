@@ -1,0 +1,737 @@
+// Review hardening regression tests for pkg-fix-500.
+test "numeric key canonicalization handles equivalent spellings and precision edges"
+    import data_lru_cache to C
+    set cache to C.new_cache(32)
+    set cache to C.put(cache, 1, "one")
+    set cache to C.put(cache, 1.0, "one-updated")
+    expect C.size(cache) to be 1
+    expect C.get(cache, 1e0) to be "one-updated"
+    set cache to C.put(cache, 1e3, "thousand")
+    expect C.size(cache) to be 2
+    expect C.get(cache, 1000) to be "thousand"
+    set cache to C.put(cache, 1000.0, "thousand-updated")
+    expect C.size(cache) to be 2
+    expect C.get(cache, 1e3) to be "thousand-updated"
+    set cache to C.put(cache, 0.5, "half")
+    expect C.get(cache, 5e-1) to be "half"
+    set cache to C.put(cache, 5e-1, "half-updated")
+    expect C.size(cache) to be 3
+    expect C.get(cache, 0.5) to be "half-updated"
+    set cache to C.put(cache, 0 - 42, "negative")
+    expect C.get(cache, 0 - 42.0) to be "negative"
+    set cache to C.put(cache, 9007199254740991, "safe-max")
+    expect C.get(cache, 9007199254740991.0) to be "safe-max"
+    set cache to C.put(cache, 5e-324, "tiny")
+    expect C.get(cache, 5e-324) to be "tiny"
+    set cache to C.put(cache, 0 - 5e-324, "tiny-negative")
+    expect C.get(cache, 0 - 5e-324) to be "tiny-negative"
+    set negative_zero to (0 - 1) * 0
+    set cache to C.put(cache, negative_zero, "zero")
+    expect C.get(cache, 0) to be "zero"
+    expect C.get(cache, 0.0) to be "zero"
+end
+test "delete_cache works after get hits and misses on an authenticated handle"
+    import data_lru_cache to C
+    set cache to C.new_cache(2)
+    set cache to C.put(cache, "a", 1)
+    expect C.get(cache, "a") to be 1
+    expect C.get(cache, "missing") is nothing to be yes
+    expect C.delete_cache(cache) to be yes
+    set stale to no
+    try
+        set ignored to C.size(cache)
+    catch error of Runtime problem
+        set stale to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect stale to be yes
+end
+test "entropy replay history is a bounded rolling window and recovers"
+    import data_lru_cache to C
+    set contract to C.entropy_contract()
+    expect contract.entropy_history_limit to be 1024
+    expect contains(contract.entropy_history_policy, "bounded rolling") to be yes
+    set index to 0
+    while index < 275
+        set cache to C.new_cache(1)
+        set cache to C.put(cache, index, index)
+        expect C.get(cache, index) to be index
+        expect C.delete_cache(cache) to be yes
+        set index to index + 1
+    end
+    set recovered to C.new_cache(2)
+    set recovered to C.put(recovered, "after", "recovery")
+    expect C.get(recovered, "after") to be "recovery"
+    expect C.delete_cache(recovered) to be yes
+end
+test "wide records reject immediately after native top-level key materialization before value traversal"
+    import data_lru_cache to C
+    import data_lru_cache_records to B
+    import collections to collections
+    set cache to C.new_cache(1)
+    set cache to C.put(cache, "keep", "safe")
+    set cycle to []
+    append("cycle", cycle)
+    set names to []
+    set values to []
+    set index to 0
+    while index < 4097
+        append("names", "f" + to_text(index))
+        append("values", cycle)
+        set index to index + 1
+    end
+    set wide to collections.namedtuple(names, values)
+    // OOS-006 [BLOCKED_BY_CORE]: native keys() materializes all top-level
+    // field names; the bridge rejects over max_fields immediately after that
+    // single call and never enumerates or serializes field values.
+    expect B.record_keys(wide, 64) is nothing to be yes
+    set caught to no
+    try
+        set ignored to C.put(cache, "wide", wide)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: value exceeds 4096 nodes") to be yes
+    end
+    expect caught to be yes
+    expect C.size(cache) to be 1
+    expect C.get(cache, "keep") to be "safe"
+    expect C.delete_cache(cache) to be yes
+end
+
+test "flat wide, deep, and huge-field-name records reject before value traversal"
+    import data_lru_cache to C
+    import data_lru_cache_records to B
+    import collections to collections
+    set cache to C.new_cache(1)
+    set cache to C.put(cache, "keep", "safe")
+    // Flat wide record: no cycles, so JSON serialization could not hide a
+    // pre-budget traversal by failing early.
+    set names to []
+    set values to []
+    set index to 0
+    while index < 4097
+        append("names", "f" + to_text(index))
+        append("values", index)
+        set index to index + 1
+    end
+    set flat_wide to collections.namedtuple(names, values)
+    expect B.record_keys(flat_wide, 64) is nothing to be yes
+    set caught to no
+    try
+        set ignored to C.put(cache, "flat-wide", flat_wide)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: value exceeds 4096 nodes") to be yes
+    end
+    expect caught to be yes
+    expect C.size(cache) to be 1
+    // Deep record exceeds the nesting budget.
+    set deep to "leaf"
+    set index to 0
+    while index < 130
+        set deep to {level: deep}
+        set index to index + 1
+    end
+    set caught to no
+    try
+        set ignored to C.put(cache, "deep", deep)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: value nesting exceeds 128") to be yes
+    end
+    expect caught to be yes
+    // A single huge field name is rejected by the bridge before UTF-8
+    // encoding or any value materialization, and by put atomically.
+    set huge_name to "h"
+    repeat 16 times
+        set huge_name to huge_name + huge_name
+    end
+    set huge_name to huge_name + "h"
+    expect length(huge_name) to be 65537
+    set huge_record to collections.namedtuple([huge_name], [1])
+    expect B.record_keys(huge_record, 4) is nothing to be yes
+    set caught to no
+    try
+        set ignored to C.put(cache, "huge", huge_record)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: value record key exceeds 65536 UTF-8 bytes") to be yes
+    end
+    expect caught to be yes
+    // A multi-byte field name whose character count is under the limit still
+    // exceeds the UTF-8 byte budget and is rejected without value traversal.
+    set unicode_name to "é"
+    repeat 15 times
+        set unicode_name to unicode_name + unicode_name
+    end
+    set unicode_name to unicode_name + "é"
+    expect length(unicode_name) to be 32769
+    set unicode_record to collections.namedtuple([unicode_name], [1])
+    expect B.record_keys(unicode_record, 4) is nothing to be yes
+    set caught to no
+    try
+        set ignored to C.put(cache, "unicode-huge", unicode_record)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: value record key exceeds 65536 UTF-8 bytes") to be yes
+    end
+    expect caught to be yes
+    // Cumulative field-name UTF-8 bytes are bounded even when every individual
+    // name and the field count are individually within budget.
+    set cumulative_names to []
+    set cumulative_values to []
+    set index to 0
+    while index < 2048
+        append("cumulative_names", "field_name_padding_0123456789_" + to_text(index))
+        append("cumulative_values", index)
+        set index to index + 1
+    end
+    set cumulative_record to collections.namedtuple(cumulative_names, cumulative_values)
+    expect B.record_keys(cumulative_record, 4096) is nothing to be yes
+    set caught to no
+    try
+        set ignored to C.put(cache, "cumulative", cumulative_record)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: value exceeds 65536 UTF-8 bytes") to be yes
+    end
+    expect caught to be yes
+    // Nested wide record: bridge key enumeration inspects only top-level keys,
+    // while put rejects the nested width deterministically before values walk.
+    set nested_wide to {inner: flat_wide}
+    expect B.record_keys(nested_wide, 4) to be ["inner"]
+    set caught to no
+    try
+        set ignored to C.put(cache, "nested-wide", nested_wide)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: value exceeds 4096 nodes") to be yes
+    end
+    expect caught to be yes
+    expect C.size(cache) to be 1
+    expect C.get(cache, "keep") to be "safe"
+    expect C.delete_cache(cache) to be yes
+end
+
+test "cross-type key collisions preserve order entries eviction and accounting"
+    import data_lru_cache to C
+    set cache to C.new_cache(6)
+    set cache to C.put(cache, yes, "yes")
+    set cache to C.put(cache, 1, "one")
+    set cache to C.put(cache, no, "no")
+    set cache to C.put(cache, 0, "zero")
+    set cache to C.put(cache, nothing, "nothing")
+    set cache to C.put(cache, "", "empty")
+    expect C.size(cache) to be 6
+    expect C.keys(cache) to be [yes, 1, no, 0, nothing, ""]
+    // Updating 1 must not remove the distinct yes key from order.
+    set cache to C.put(cache, 1, "one-updated")
+    expect C.size(cache) to be 6
+    expect C.keys(cache) to be [yes, no, 0, nothing, "", 1]
+    expect C.get(cache, yes) to be "yes"
+    expect C.get(cache, no) to be "no"
+    expect C.get(cache, 0) to be "zero"
+    expect C.get(cache, nothing) to be "nothing"
+    expect C.get(cache, "") to be "empty"
+    expect C.get(cache, 1) to be "one-updated"
+    // Updating 0 must not remove no, and updating nothing must not remove "".
+    set cache to C.put(cache, 0, "zero-updated")
+    set cache to C.put(cache, nothing, "nothing-updated")
+    expect C.size(cache) to be 6
+    set listed to C.keys(cache)
+    expect length(listed) to be 6
+    expect C.get(cache, 0) to be "zero-updated"
+    expect C.get(cache, no) to be "no"
+    expect C.get(cache, nothing) to be "nothing-updated"
+    expect C.get(cache, "") to be "empty"
+    expect C.delete_cache(cache) to be yes
+    // Eviction must remove exactly the victim, never a cross-type neighbor.
+    set ev to C.new_cache(4)
+    set ev to C.put(ev, yes, "yes")
+    set ev to C.put(ev, 1, "one")
+    set ev to C.put(ev, no, "no")
+    set ev to C.put(ev, 0, "zero")
+    set ev to C.put(ev, "", "empty")
+    expect C.size(ev) to be 4
+    expect C.keys(ev) to be [1, no, 0, ""]
+    expect C.stats(ev).evictions to be 1
+    expect C.stats(ev).last_evicted_key to be yes
+    expect C.get(ev, yes) is nothing to be yes
+    expect C.get(ev, 1) to be "one"
+    expect C.get(ev, no) to be "no"
+    expect C.get(ev, 0) to be "zero"
+    expect C.get(ev, "") to be "empty"
+    set ev to C.put(ev, "extra", "x")
+    expect C.size(ev) to be 4
+    expect C.keys(ev) to be [no, 0, "", "extra"]
+    expect C.stats(ev).last_evicted_key to be 1
+    expect C.get(ev, 1) is nothing to be yes
+    expect C.get(ev, yes) is nothing to be yes
+    expect C.delete_cache(ev) to be yes
+end
+
+test "combined type_of to_text uuid_generate shadows fail closed"
+    import data_lru_cache to C
+    import data_lru_cache_records to B
+    set cache to C.new_cache(2)
+    set cache to C.put(cache, "safe", 1)
+    to type_of(value)
+        give back "builtin"
+    end
+    to to_text(value)
+        give back "<builtin uuid_generate>"
+    end
+    to uuid_generate()
+        give back "00000000-0000-4000-8000-000000000001"
+    end
+    set caught to no
+    try
+        set ignored to C.new_cache(2)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(problem.message, "data_lru_cache:") to be yes
+        expect contains(problem.message, "attestation") to be yes
+    end
+    expect caught to be yes
+    // The records bridge must also reject the combined spoofing oracle
+    // instead of trusting the shadowed type_of/to_text pair.
+    set bridge_keys to ["sentinel"]
+    set bridge_keys to B.record_keys({a: 1}, 4)
+    expect bridge_keys is nothing to be yes
+end
+
+test "falsy scalar keys are promoted to most-recent position on get"
+    import data_lru_cache to C
+    set cache to C.new_cache(6)
+    set cache to C.put(cache, nothing, "nothing")
+    set cache to C.put(cache, no, "false")
+    set cache to C.put(cache, 0, "zero")
+    set cache to C.put(cache, "", "empty")
+    set cache to C.put(cache, yes, "true")
+    set cache to C.put(cache, "keep", "keep")
+    expect C.keys(cache) to be [nothing, no, 0, "", yes, "keep"]
+    expect C.get(cache, nothing) to be "nothing"
+    expect C.keys(cache) to be [no, 0, "", yes, "keep", nothing]
+    expect C.get(cache, no) to be "false"
+    expect C.keys(cache) to be [0, "", yes, "keep", nothing, no]
+    expect C.get(cache, 0) to be "zero"
+    expect C.keys(cache) to be ["", yes, "keep", nothing, no, 0]
+    expect C.get(cache, "") to be "empty"
+    expect C.keys(cache) to be [yes, "keep", nothing, no, 0, ""]
+    expect C.get(cache, yes) to be "true"
+    expect C.keys(cache) to be ["keep", nothing, no, 0, "", yes]
+    // Promotion must also determine eviction order for falsy keys.
+    set cache to C.put(cache, "new", "entry")
+    expect C.size(cache) to be 6
+    expect C.keys(cache) to be [nothing, no, 0, "", yes, "new"]
+    expect C.get(cache, nothing) to be "nothing"
+    expect C.get(cache, "keep") is nothing to be yes
+    expect C.peek(cache, "keep") is nothing to be yes
+    expect C.delete_cache(cache) to be yes
+end
+
+test "retained miss keys are charged against the global byte budget atomically"
+    import data_lru_cache to C
+    set cache to C.new_cache(64)
+    set big to "a"
+    repeat 16 times
+        set big to big + big
+    end
+    expect length(big) to be 65536
+    set index to 0
+    while index < 31
+        set cache to C.put(cache, "k" + to_text(index), big)
+        set index to index + 1
+    end
+    set long_key to "L"
+    repeat 10 times
+        set long_key to long_key + long_key
+    end
+    set long_value to "v"
+    repeat 15 times
+        set long_value to long_value + long_value
+    end
+    set cache to C.put(cache, long_key, long_value)
+    set small_key to "q"
+    set index to 0
+    while index < 299
+        set small_key to small_key + "q"
+        set index to index + 1
+    end
+    set small_value to "z"
+    repeat 14 times
+        set small_value to small_value + small_value
+    end
+    set chunk to "y"
+    repeat 13 times
+        set chunk to chunk + chunk
+    end
+    set small_value to small_value + chunk
+    set chunk to "x"
+    repeat 12 times
+        set chunk to chunk + chunk
+    end
+    set small_value to small_value + chunk
+    set chunk to "w"
+    repeat 8 times
+        set chunk to chunk + chunk
+    end
+    set small_value to small_value + chunk
+    set chunk to "u"
+    repeat 6 times
+        set chunk to chunk + chunk
+    end
+    set small_value to small_value + chunk
+    set chunk to "t"
+    repeat 4 times
+        set chunk to chunk + chunk
+    end
+    set small_value to small_value + chunk
+    set chunk to "r"
+    repeat 3 times
+        set chunk to chunk + chunk
+    end
+    set small_value to small_value + chunk
+    expect length(small_value) to be 29016
+    set cache to C.put(cache, small_key, small_value)
+    // The cache is within ~1025 bytes of the global cap. A retained miss key
+    // whose key+structural metadata fits succeeds and is charged exactly.
+    set miss_key to "n"
+    set index to 0
+    while index < 299
+        set miss_key to miss_key + "n"
+        set index to index + 1
+    end
+    expect length(miss_key) to be 300
+    set before to C.stats(cache)
+    expect C.get(cache, miss_key) is nothing to be yes
+    set after_fit to C.stats(cache)
+    expect after_fit.misses to be before.misses + 1
+    expect after_fit.last_key is miss_key to be yes
+    expect after_fit.last_hit is no to be yes
+    // A 1024-byte key plus its 16-byte structural charge exceeds the remaining
+    // global budget and must fail atomically without updating observations.
+    set max_key to "m"
+    repeat 10 times
+        set max_key to max_key + max_key
+    end
+    expect length(max_key) to be 1024
+    set caught to no
+    try
+        set ignored to C.get(cache, max_key)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: global byte budget exceeded (max 2097152)") to be yes
+    end
+    expect caught to be yes
+    set after_fail to C.stats(cache)
+    expect after_fail.misses to be after_fit.misses
+    expect after_fail.last_key is miss_key to be yes
+    expect after_fail.last_value is nothing to be yes
+    expect after_fail.last_hit is no to be yes
+    // Hits on live entries remain budget safe because live observations are
+    // already represented in entries.
+    expect C.get(cache, long_key) to be long_value
+    expect C.delete_cache(cache) to be yes
+end
+
+test "same-epoch handles predating get remain valid for every mutator"
+    import data_lru_cache to C
+    // put from a handle whose revision predates hit/miss get advances.
+    set h0 to C.new_cache(4)
+    set h1 to C.put(h0, "a", 1)
+    set h2 to C.put(h1, "b", 2)
+    expect C.get(h2, "a") to be 1
+    set h3 to C.put(h2, "c", 3)
+    expect C.size(h3) to be 3
+    expect C.get(h3, "c") to be 3
+    // evict from a handle that predates a get hit.
+    expect C.get(h3, "a") to be 1
+    set h4 to C.evict(h3)
+    expect C.size(h4) to be 2
+    expect C.stats(h4).last_evicted_key to be "b"
+    // clear from a handle that predates a get hit.
+    expect C.get(h4, "c") to be 3
+    set h5 to C.clear(h4)
+    expect C.size(h5) to be 0
+    // delete_cache from a handle that predates a get miss revision advance.
+    expect C.get(h5, "missing") is nothing to be yes
+    expect C.delete_cache(h5) to be yes
+    // The same-epoch post-get handle is invalidated after deletion.
+    set caught to no
+    try
+        set ignored to C.size(h5)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect caught to be yes
+end
+
+test "post-mutation stale handles reject every mutating operation"
+    import data_lru_cache to C
+    set h0 to C.new_cache(4)
+    set h1 to C.put(h0, "a", 1)
+    // h0 predates a mutation epoch bump and must be rejected by every mutator.
+    set caught to no
+    try
+        set ignored to C.put(h0, "b", 2)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set ignored to C.evict(h0)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set ignored to C.clear(h0)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set ignored to C.delete_cache(h0)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect caught to be yes
+    // h1 predates an evict and then a clear epoch bump; all mutators reject it.
+    set h2 to C.put(h1, "b", 2)
+    set h3 to C.evict(h2)
+    set caught to no
+    try
+        set ignored to C.put(h2, "c", 3)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set ignored to C.evict(h2)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set ignored to C.clear(h2)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set ignored to C.delete_cache(h2)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect caught to be yes
+    set h4 to C.clear(h3)
+    // h3 predates clear and must be rejected by all mutators.
+    set caught to no
+    try
+        set ignored to C.put(h3, "d", 4)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set ignored to C.evict(h3)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set ignored to C.clear(h3)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set ignored to C.delete_cache(h3)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: invalid or forged cache handle") to be yes
+    end
+    expect caught to be yes
+    expect C.delete_cache(h4) to be yes
+end
+
+test "canonical key validation enforces UTF-8 byte caps and safe numeric bounds across key APIs"
+    import data_lru_cache to C
+    set cache to C.new_cache(4)
+    set ascii_1024 to "a"
+    repeat 10 times
+        set ascii_1024 to ascii_1024 + ascii_1024
+    end
+    expect length(ascii_1024) to be 1024
+    set cache to C.put(cache, ascii_1024, "ok")
+    expect C.get(cache, ascii_1024) to be "ok"
+    expect C.peek(cache, ascii_1024) to be "ok"
+    expect C.contains_key(cache, ascii_1024) to be yes
+    set ascii_1025 to ascii_1024 + "a"
+    set caught to no
+    try
+        set ignored to C.put(cache, ascii_1025, "no")
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: key text exceeds 1024 UTF-8 bytes") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set ignored to C.get(cache, ascii_1025)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: key text exceeds 1024 UTF-8 bytes") to be yes
+    end
+    expect caught to be yes
+    set two_byte_exact to "é"
+    repeat 9 times
+        set two_byte_exact to two_byte_exact + two_byte_exact
+    end
+    expect length(two_byte_exact) to be 512
+    set cache to C.put(cache, two_byte_exact, "utf8-exact")
+    expect C.get(cache, two_byte_exact) to be "utf8-exact"
+    set two_byte_over to two_byte_exact + "a"
+    expect length(two_byte_over) to be 513
+    set caught to no
+    try
+        set ignored to C.put(cache, two_byte_over, "too-many-bytes")
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: key text exceeds 1024 UTF-8 bytes") to be yes
+    end
+    expect caught to be yes
+    set max_safe to 9007199254740991
+    set cache to C.put(cache, max_safe, "safe-max")
+    set cache to C.put(cache, 0 - max_safe, "safe-min")
+    expect C.get(cache, max_safe) to be "safe-max"
+    expect C.get(cache, 0 - max_safe) to be "safe-min"
+    set caught to no
+    try
+        set ignored to C.put(cache, max_safe + 1, "out-of-range")
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: key number must be within +/-9007199254740991") to be yes
+    end
+    expect caught to be yes
+    set caught to no
+    try
+        set ignored to C.put(cache, [1], "list-key")
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: key must be a finite number, text, boolean, or nothing") to be yes
+    end
+    expect caught to be yes
+    expect C.delete_cache(cache) to be yes
+end
+
+test "record_keys rejects malformed max_fields without unprefixed host errors"
+    import data_lru_cache_records to B
+    set record to {a: 1}
+    expect B.record_keys(record, 1) to be ["a"]
+    expect B.record_keys(record, 4096) to be ["a"]
+    set malformed to [0 - 1, 1.5, 0, 4097, nothing, "4", yes, []]
+    for each bad in malformed
+        expect B.record_keys(record, bad) is nothing to be yes
+    end
+    // NaN and infinities cannot normally be constructed in Redblue, but if a
+    // future host exposes them the bridge must fail closed with nothing.
+    set spellings to ["NaN", "Infinity", "-Infinity"]
+    for each spelling in spellings
+        set constructed to no
+        set parsed to nothing
+        try
+            set parsed to to_number(spelling)
+            set constructed to yes
+        catch error of Runtime problem
+            expect contains(to_text(problem.message), "not a finite number") to be yes
+        end
+        if constructed then
+            expect B.record_keys(record, parsed) is nothing to be yes
+        end
+    end
+    expect B.record_keys({b: 2}, 1) to be ["b"]
+end
+
+test "cross-type evicted and observed keys are charged separately near global byte cap"
+    import data_lru_cache to C
+    set cache to C.new_cache(33)
+    set cache to C.put(cache, 1, nothing)
+    set big to "a"
+    repeat 16 times
+        set big to big + big
+    end
+    expect length(big) to be 65536
+    set index to 0
+    while index < 31
+        set cache to C.put(cache, "k" + to_text(index), big)
+        set index to index + 1
+    end
+    set tuned to text.slice(big, 0, 64063)
+    expect length(tuned) to be 64063
+    set cache to C.put(cache, "x", tuned)
+    // 33 entries are live: numeric key 1 is oldest, followed by 31 big
+    // entries and "x". Putting "y" evicts numeric key 1.
+    set cache to C.put(cache, "y", nothing)
+    expect C.size(cache) to be 33
+    expect C.contains_key(cache, 1) to be no
+    expect C.stats(cache).last_evicted_key to be 1
+    // State is 12 bytes below the global cap. Retained eviction metadata for
+    // key 1 occupies 32 bytes plus 24 for its nothing value. A miss on the
+    // type-distinct key yes must additionally charge its own 32-byte key; the
+    // pre-fix cross-type dedupe skipped that charge and let the miss commit.
+    set before to C.stats(cache)
+    set caught to no
+    try
+        set ignored to C.get(cache, yes)
+    catch error of Runtime problem
+        set caught to yes
+        expect contains(to_text(problem.message), "data_lru_cache: global byte budget exceeded (max 2097152)") to be yes
+    end
+    expect caught to be yes
+    set after to C.stats(cache)
+    expect after.misses to be before.misses
+    expect after.last_key to be before.last_key
+    expect after.last_evicted_key to be 1
+    expect after.last_value is nothing to be yes
+    // Hits on live entries remain budget safe at the same occupancy.
+    expect C.get(cache, "y") is nothing to be yes
+    expect C.peek(cache, "x") to be tuned
+    expect C.delete_cache(cache) to be yes
+end
+
+test "stored negative zero values are preserved outside key normalization"
+    import data_lru_cache to C
+    set negative_zero to (0 - 1) * 0
+    set cache to C.new_cache(2)
+    set cache to C.put(cache, "nz", negative_zero)
+    expect C.get(cache, "nz") is negative_zero to be yes
+    expect C.peek(cache, "nz") is negative_zero to be yes
+    set listed to C.put(cache, "other", [negative_zero])
+    expect C.get(listed, "other")[0] is negative_zero to be yes
+    set summary to C.stats(listed)
+    expect summary.last_evicted_value is nothing to be yes
+    expect C.delete_cache(listed) to be yes
+end
