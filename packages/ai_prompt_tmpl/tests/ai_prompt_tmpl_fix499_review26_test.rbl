@@ -1,0 +1,194 @@
+test "fix499 review26: boolean and number scalar costs match exact JSON serialization"
+    import ai_prompt_tmpl
+    // Exact JSON serialization costs including list punctuation and separators:
+    // children 319 + brackets 2 + three ", " separators 6 = 327.
+    set mixed to [yes, no, 0, 1e308]
+    expect ai_prompt_tmpl.estimate_tokens(mixed, {chars_per_token: 1}) to be 327
+    set rendered_one to ai_prompt_tmpl.render("<<v>>", {v: [1e308]})
+    expect length(rendered_one) to be 311
+    expect ai_prompt_tmpl.estimate_tokens([1e308], {chars_per_token: 1}) to be 311
+
+    // 42,000 true/0 entries include exact list brackets and ", " separators:
+    // 2 + 168,000 + 83,998 = 252,000 / 2 + 42,000 + 83,998 = 126,000.
+    set booleans to []
+    set zeros to []
+    set index to 0
+    while index < 42000
+        append("booleans", yes)
+        append("zeros", 0)
+        set index to index + 1
+    end
+    expect ai_prompt_tmpl.estimate_tokens(booleans, {chars_per_token: 1}) to be 252000
+    expect ai_prompt_tmpl.estimate_tokens(zeros, {chars_per_token: 1}) to be 126000
+
+    // 1e308 expands to 309 JSON chars (the old floor would undercharge small
+    // numbers); 3,237 of them exceed the 1M char cap and must fail closed.
+    set nums to []
+    set index to 0
+    while index < 3237
+        append("nums", 1e308)
+        set index to index + 1
+    end
+    set caught_estimate to no
+    set estimate_message to ""
+    try
+        set ignored to ai_prompt_tmpl.estimate_tokens(nums)
+    catch error of Runtime failure
+        set caught_estimate to yes
+        set estimate_message to failure.message
+    end
+    expect caught_estimate to be yes
+    expect contains(estimate_message, "ai_prompt_tmpl: value is too large to estimate safely") to be yes
+end
+
+test "fix499 review26: >100k shared-prefix and identical keys compare and look up exactly"
+    import ai_prompt_tmpl
+    // Build a 100,001-byte ASCII prefix (past the old 100,000 compare/key cap).
+    set prefix to "a"
+    set index to 0
+    while index < 17
+        set prefix to prefix + prefix
+        set index to index + 1
+    end
+    set prefix to text.slice(prefix, 0, 100001)
+    expect length(prefix) to be 100001
+    set name_a to prefix + "a"
+    set name_b to prefix + "b"
+    // Keys sharing >100k prefix sort and validate without spurious refusal.
+    set record_two to collections.namedtuple([name_b, name_a], ["B", "A"])
+    expect ai_prompt_tmpl.render("<<z>>", record_two) to be "<<z>>"
+    // Repeating the >100k name twice exercises token sort/dedup (equal keys)
+    // and long-key lookup/grouping in one bounded scan.
+    set long_template to "<<" + name_a + ">><<" + name_a + ">>"
+    expect ai_prompt_tmpl.render(long_template, record_two) to be "AA"
+
+    // 65,536-byte batch boundary also compares correctly.
+    set mid_prefix to text.slice(prefix, 0, 65535)
+    set mid_a to mid_prefix + "a"
+    set mid_b to mid_prefix + "b"
+    expect length(mid_a) to be 65536
+    set record_mid to collections.namedtuple([mid_b, mid_a], ["B", "A"])
+    expect ai_prompt_tmpl.render("<<z>>", record_mid) to be "<<z>>"
+end
+
+test "fix499 review26: exact lookup work charging catches shared-prefix amplification"
+    import ai_prompt_tmpl
+    // 128 keys sharing a 4,000-byte prefix (512k total key chars, under the
+    // 1M record key budget): binary-search lookups inspect ~4,000 common bytes
+    // at each of ~7 steps. Exact byte charging (no /8 discount) makes 36
+    // occurrences exceed MAX_LOOKUP_WORK; the old /8 accounting hid this work
+    // behind the cap.
+    set prefix to "w"
+    set index to 0
+    while index < 12
+        set prefix to prefix + prefix
+        set index to index + 1
+    end
+    set prefix to text.slice(prefix, 0, 4000)
+    set names to []
+    set values to []
+    set index to 0
+    while index < 128
+        append("names", prefix + "k" + to_text(index))
+        append("values", "v" + to_text(index))
+        set index to index + 1
+    end
+    set record to collections.namedtuple(names, values)
+    set long_name to prefix + "k0"
+    set tokens to []
+    set index to 0
+    while index < 36
+        append("tokens", "<<" + long_name + ">>")
+        set index to index + 1
+    end
+    set caught to no
+    set message to ""
+    try
+        set ignored to ai_prompt_tmpl.render(join(tokens, ""), record)
+    catch error of Runtime failure
+        set caught to yes
+        set message to failure.message
+    end
+    expect caught to be yes
+    expect contains(message, "ai_prompt_tmpl: template variable lookup work exceeded safe limit") to be yes
+end
+
+test "fix499 review26: optional-field contract handles missing and malformed records"
+    import ai_prompt_tmpl
+    // Ordinary missing fields remain absent under the exact runtime contract.
+    expect ai_prompt_tmpl.render("<<missing>>", {present: "x"}) to be "<<missing>>"
+    expect ai_prompt_tmpl.render("Hi", {}, {missing: "keep"}) to be "Hi"
+    expect ai_prompt_tmpl.estimate_tokens({content: "hello"}) to be 5
+    expect ai_prompt_tmpl.format_chat([{role: "user", content: "ok"}], "plain") to be "user: ok"
+    // Malformed/hidden record probes still fail closed with package messages,
+    // never misclassifying a non-missing runtime error as absent.
+    set hidden to collections.namedtuple(["", "role", "content"], ["evil", "user", "hi"])
+    set caught_hidden to no
+    set hidden_message to ""
+    try
+        set ignored to ai_prompt_tmpl.format_chat([hidden], "plain")
+    catch error of Runtime failure
+        set caught_hidden to yes
+        set hidden_message to failure.message
+    end
+    expect caught_hidden to be yes
+    expect contains(hidden_message, "ai_prompt_tmpl: chat message record contains unsupported fields or too many fields") to be yes
+    set malformed_variables to collections.namedtuple(["", "ok"], ["hidden", "yes"])
+    set caught_malformed to no
+    set malformed_message to ""
+    try
+        set ignored to ai_prompt_tmpl.render("<<ok>>", malformed_variables)
+    catch error of Runtime failure
+        set caught_malformed to yes
+        set malformed_message to failure.message
+    end
+    expect caught_malformed to be yes
+    expect contains(malformed_message, "ai_prompt_tmpl: render variables record contains unsupported fields or too many fields") to be yes
+end
+
+test "fix499 review26: record field cap exact 4096/4097 boundary and template cap"
+    import ai_prompt_tmpl
+    // Host admission contract: 4096 fields accepted when within other caps,
+    // 4097 fails closed with a stable package refusal.
+    set names to []
+    set values to []
+    set index to 0
+    while index < 4096
+        append("names", "k" + to_text(index))
+        append("values", "x")
+        set index to index + 1
+    end
+    set ok_record to collections.namedtuple(names, values)
+    expect ai_prompt_tmpl.render("<<k0>>/<<k4095>>", ok_record) to be "x/x"
+    append("names", "k4096")
+    append("values", "x")
+    set over_record to collections.namedtuple(names, values)
+    set caught_over to no
+    set over_message to ""
+    try
+        set ignored to ai_prompt_tmpl.render("<<k0>>", over_record)
+    catch error of Runtime failure
+        set caught_over to yes
+        set over_message to failure.message
+    end
+    expect caught_over to be yes
+    expect contains(over_message, "ai_prompt_tmpl: render variables record contains unsupported fields or too many fields") to be yes
+    // One byte over the 1,000,000 template cap fails closed before scanning.
+    set chunk to "x"
+    set index to 0
+    while index < 20
+        set chunk to chunk + chunk
+        set index to index + 1
+    end
+    set over_template to text.slice(chunk, 0, 1000001)
+    set caught_template to no
+    set template_message to ""
+    try
+        set ignored to ai_prompt_tmpl.extract_vars(over_template)
+    catch error of Runtime failure
+        set caught_template to yes
+        set template_message to failure.message
+    end
+    expect caught_template to be yes
+    expect contains(template_message, "ai_prompt_tmpl: template is too large to process safely") to be yes
+end
