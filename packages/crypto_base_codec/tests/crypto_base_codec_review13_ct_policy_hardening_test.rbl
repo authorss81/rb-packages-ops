@@ -1,0 +1,832 @@
+// Review 13 adversarial hardening: tightening-only limit scopes, callback
+// mutation isolation, fixed-length constant-time comparison contract, and
+// branchless/no-secret-indexed constant-time validator implementation.
+
+test "review13: limit scopes and set_limits cannot widen a tightened policy"
+    import crypto_base_codec to C
+    to cbc_r13_raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            if contains(failure.message, "crypto_base_codec:") then
+                give back yes
+            end
+            give back no
+        end
+        give back no
+    end
+    C.reset_limits()
+    set defaults to C.get_limits()
+    set tight to C.set_limits({max_encode_bytes: 16, max_encoded_b64: 24, max_encoded_b32: 32, max_encoded_hex: 32, max_encoded: 40, max_decoded: 16, chunk_size: 8, preflight_chunk_size: 4, max_option_length: 8, max_option_depth: 2})
+    expect tight.max_encode_bytes to be 16
+    // Re-applying equal values is a no-op tightening, not a widening error.
+    expect C.set_limits({max_encode_bytes: 16}).max_encode_bytes to be 16
+    // Any individual field above the active value is rejected and state is
+    // left unchanged.
+    expect cbc_r13_raises(to
+        C.set_limits({max_encode_bytes: 17})
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.set_limits({max_encoded_b64: 25})
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.set_limits({max_encoded_b32: 33})
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.set_limits({max_encoded_hex: 33})
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.set_limits({max_encoded: 41})
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.set_limits({max_decoded: 17})
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.set_limits({chunk_size: 9})
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.set_limits({preflight_chunk_size: 5})
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.set_limits({max_option_length: 9})
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.set_limits({max_option_depth: 3})
+    end) to be yes
+    expect C.get_limits() to be tight
+    // Nested with_limits may only tighten the captured outer policy.
+    expect cbc_r13_raises(to
+        C.with_limits({max_encode_bytes: 8}, to
+            give back C.with_limits({max_encode_bytes: 9}, to
+                give back 1
+            end)
+        end)
+    end) to be yes
+    expect C.get_limits() to be tight
+    set nested to C.with_limits({max_encode_bytes: 8}, to
+        set inner to C.with_limits({max_encode_bytes: 4}, to
+            give back C.get_limits().max_encode_bytes
+        end)
+        give back [inner, C.get_limits().max_encode_bytes]
+    end)
+    expect nested to be [4, 8]
+    expect C.get_limits() to be tight
+    // limit_context starts from defaults and rejects values above defaults.
+    expect C.limit_context({max_encode_bytes: 16}).max_encode_bytes to be 16
+    expect cbc_r13_raises(to
+        C.limit_context({max_encode_bytes: 1000001})
+    end) to be yes
+    expect C.reset_limits() to be defaults
+end
+
+test "review13: callback reset/set limits cannot escape or reduce isolation"
+    import crypto_base_codec to C
+    to cbc_r13_raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            if contains(failure.message, "crypto_base_codec:") then
+                give back yes
+            end
+            give back no
+        end
+        give back no
+    end
+    C.reset_limits()
+    set defaults to C.get_limits()
+    // Inside a scoped callback reset_limits restores the captured scope base,
+    // never process defaults, and set_limits remains tightening-only.
+    set scoped_seen to C.with_limits({max_encode_bytes: 8}, to
+        expect cbc_r13_raises(to
+            C.set_limits({max_encode_bytes: 9})
+        end) to be yes
+        set tightened to C.set_limits({max_encode_bytes: 4})
+        expect tightened.max_encode_bytes to be 4
+        set reset_base to C.reset_limits()
+        expect reset_base.max_encode_bytes to be 8
+        expect C.get_limits().max_encode_bytes to be 8
+        give back C.get_limits().max_encode_bytes
+    end)
+    expect scoped_seen to be 8
+    expect C.get_limits() to be defaults
+    // Explicit callback scopes install their tightened policy as the active
+    // module policy for the callback; all mutations are bounded and cannot
+    // escape when the callback exits.
+    set outer_global to C.set_limits({max_encode_bytes: 12})
+    set explicit_result to C.with_limit_context({max_encode_bytes: 2}, to (ctx)
+        expect C.get_limits().max_encode_bytes to be 2
+        // Default calls inside the callback are bounded by the installed
+        // context even without threading ctx explicitly.
+        expect cbc_r13_raises(to
+            C.encode_hex("abcd")
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.encode_hex("abcd", nothing, ctx)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.set_limits({max_encode_bytes: 13})
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.set_limits({max_encode_bytes: 6})
+        end) to be yes
+        set local_tight to C.set_limits({max_encode_bytes: 1})
+        expect local_tight.max_encode_bytes to be 1
+        expect C.get_limits().max_encode_bytes to be 1
+        set reset_base to C.reset_limits()
+        expect reset_base.max_encode_bytes to be 2
+        expect C.get_limits().max_encode_bytes to be 2
+        expect ctx.max_encode_bytes to be 2
+        give back C.encode_hex("ab", nothing, ctx)
+    end)
+    expect explicit_result to be "6162"
+    expect C.get_limits().max_encode_bytes to be 12
+    // with_limit_policy also installs the explicit policy for default calls
+    // inside its callback and restores the outer module state on exit.
+    set policy to C.limit_context({max_encode_bytes: 2})
+    set policy_result to C.with_limit_policy(policy, to (ctx)
+        expect C.get_limits().max_encode_bytes to be 2
+        expect cbc_r13_raises(to
+            C.encode_b64("abcd")
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.set_limits({max_encode_bytes: 5})
+        end) to be yes
+        set ignored to C.set_limits({max_encode_bytes: 1})
+        expect C.get_limits().max_encode_bytes to be 1
+        set reset_base to C.reset_limits()
+        expect reset_base.max_encode_bytes to be 2
+        expect ctx.max_encode_bytes to be 2
+        give back C.encode_hex("ab", nothing, ctx)
+    end)
+    expect policy_result to be "6162"
+    expect C.get_limits().max_encode_bytes to be 12
+    expect policy.max_encode_bytes to be 2
+    // Callback mutation of its received record never alters module state.
+    set arg_mutation to C.with_limits({max_encode_bytes: 8}, to (ctx)
+        set ctx.max_encode_bytes to 1
+        expect C.get_limits().max_encode_bytes to be 8
+        give back C.get_limits().max_encode_bytes
+    end)
+    expect arg_mutation to be 8
+    expect C.get_limits().max_encode_bytes to be 12
+    expect C.reset_limits() to be defaults
+end
+
+test "review13: constant-time comparison contract is fixed-length byte-only"
+    import crypto_base_codec to C
+    to cbc_r13_raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            if contains(failure.message, "crypto_base_codec:") then
+                give back yes
+            end
+            give back no
+        end
+        give back no
+    end
+    expect C.constant_time_eq([], []) to be yes
+    expect C.constant_time_bytes_eq([], []) to be yes
+    expect C.constant_time_eq_bytes([], []) to be yes
+    set all_bytes to []
+    set index to 0
+    while index < 256
+        append("all_bytes", index)
+        set index to index + 1
+    end
+    expect C.constant_time_eq(all_bytes, all_bytes) to be yes
+    set flipped to []
+    set index to 0
+    while index < 256
+        if index is 255 then
+            append("flipped", 254)
+        else
+            append("flipped", index)
+        end
+        set index to index + 1
+    end
+    expect C.constant_time_eq(all_bytes, flipped) to be no
+    expect C.constant_time_eq_bytes(all_bytes, flipped) to be no
+    // Unequal lengths and text/mixed shapes are shape errors outside the
+    // fixed-length timing contract and fail closed before comparison.
+    expect cbc_r13_raises(to
+        C.constant_time_eq([1, 2], [1, 2, 3])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_bytes_eq([1, 2], [1])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_eq_bytes([1, 2], [1])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_eq("ab", "ab")
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_eq([97, 98], "ab")
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_eq([1, 256], [1, 256])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_eq([1, 1.5], [1, 1.5])
+    end) to be yes
+    // Explicit fixed-length timing policy: length/shape errors are not
+    // constant-time, while equal-length valid byte lists take fixed work.
+    // Legacy mixed/text behavior stays under the explicit best-effort name.
+    expect C.best_effort_eq("ab", "ab") to be yes
+    expect C.best_effort_eq("ab", [97, 98]) to be yes
+    expect C.best_effort_eq("ab", "abc") to be no
+    // Sub-epsilon fractions, negative fractions, huge integers, strings,
+    // booleans, and other non-byte shapes never participate in equality.
+    expect cbc_r13_raises(to
+        C.constant_time_eq([1e-19], [0])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_eq([1e-200], [0])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_eq([1e-300], [0])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_eq([5e-324], [0])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_eq([-1e-300], [0])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_bytes_eq([1e-200, 0], [1, 0])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_eq_bytes([9007199254740992], [0])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_eq([1.5], [1])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_eq(["NaN"], ["NaN"])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_eq(["Infinity"], ["Infinity"])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_bytes_eq([yes], [yes])
+    end) to be yes
+    // Negative zero normalizes to byte zero like other whole-number input.
+    expect C.constant_time_eq([-0.0], [0]) to be yes
+    expect C.encode_hex([-0.0]) to be "00"
+    // Non-finite values are either blocked by the runtime before a value can
+    // exist, or must be rejected by every public codec/comparison boundary
+    // with the exact package diagnostic. Track construction explicitly so this
+    // suite records a runtime skip instead of claiming coverage it never ran.
+    to cbc_r13_nonfinite_contained(producer)
+        set produced to nothing
+        set constructed to no
+        try
+            set produced to producer()
+            set constructed to yes
+        catch error of Runtime failure
+            set constructed to no
+        end
+        if constructed is no then
+            give back "refused"
+        end
+        try
+            set escaped_value to C.encode_hex([produced])
+            give back "escaped"
+        catch error of Runtime failure
+            expect failure.message to be "crypto_base_codec: byte at index 0 must be a whole number from 0 to 255"
+        end
+        try
+            set escaped_value to C.constant_time_eq([produced], [0])
+            give back "escaped"
+        catch error of Runtime failure
+            expect failure.message to be "crypto_base_codec: fixed comparison input must be a list of byte values"
+        end
+        give back "contained"
+    end
+    set nonfinite_results to [
+        cbc_r13_nonfinite_contained(to 0.0 / 0.0 end),
+        cbc_r13_nonfinite_contained(to 1.0 / 0.0 end),
+        cbc_r13_nonfinite_contained(to -1.0 / 0.0 end),
+        cbc_r13_nonfinite_contained(to to_number("NaN") end),
+        cbc_r13_nonfinite_contained(to to_number("Infinity") end),
+        cbc_r13_nonfinite_contained(to to_number("1e9999") end),
+        cbc_r13_nonfinite_contained(to math.sqrt(-1) end),
+        cbc_r13_nonfinite_contained(to math.pow(10, 309) end)
+    ]
+    set constructed_count to 0
+    for each result in nonfinite_results
+        expect contains(["contained", "refused"], result) to be yes
+        if result is "contained" then
+            set constructed_count to constructed_count + 1
+        end
+    end
+    if constructed_count is 0 then
+        // Explicit runtime skip: this runtime refuses to construct non-finite
+        // numbers, so the library boundary is unreachable here.
+        expect nonfinite_results to be ["refused", "refused", "refused", "refused", "refused", "refused", "refused", "refused"]
+    else
+        expect constructed_count to be 8
+    end
+    // Non-number shapes that merely spell non-finite names are rejected too.
+    expect cbc_r13_raises(to
+        C.encode_hex(["NaN"])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.encode_hex(["Infinity"])
+    end) to be yes
+end
+
+test "review13: exact numeric validation rejects sub-epsilon, nonfinite, and huge values"
+    import crypto_base_codec to C
+    to cbc_r13_exact_raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            if contains(failure.message, "crypto_base_codec:") then
+                give back yes
+            end
+            give back no
+        end
+        give back no
+    end
+    C.reset_limits()
+    set defaults to C.get_limits()
+    set huge to 9007199254740992 * 1000000000000
+    set bad_byte_values to [1.5, 1e-19, 1e-200, 5e-324, -1e-300, -1, 256, 9007199254740992, huge]
+    for each bad in bad_byte_values
+        expect cbc_r13_exact_raises(to
+            C.encode_hex([bad])
+        end) to be yes
+        expect cbc_r13_exact_raises(to
+            C.encode_b64([bad])
+        end) to be yes
+        expect cbc_r13_exact_raises(to
+            C.constant_time_eq([bad], [bad])
+        end) to be yes
+    end
+    set bad_limit_values to [1.5, 1e-19, 1e-200, 5e-324, -1e-300, -1, 0, 9007199254740992, huge]
+    for each bad in bad_limit_values
+        expect cbc_r13_exact_raises(to
+            C.set_limits({max_encode_bytes: bad})
+        end) to be yes
+        expect cbc_r13_exact_raises(to
+            C.set_limits({max_encoded: bad})
+        end) to be yes
+        expect C.get_limits() to be defaults
+    end
+    expect cbc_r13_exact_raises(to
+        C.set_limits({max_encode_bytes: 0.0})
+    end) to be yes
+    expect cbc_r13_exact_raises(to
+        C.set_limits({max_encode_bytes: -0.0})
+    end) to be yes
+    expect cbc_r13_exact_raises(to
+        C.set_limits({max_encode_bytes: yes})
+    end) to be yes
+    expect cbc_r13_exact_raises(to
+        C.encode_hex(["NaN"])
+    end) to be yes
+    expect cbc_r13_exact_raises(to
+        C.encode_hex(["Infinity"])
+    end) to be yes
+    expect C.get_limits() to be defaults
+    // Successful byte-list and fixed-length behavior remains unchanged at
+    // exact numeric boundaries.
+    expect C.encode_hex([-0.0, 127, 255]) to be "007fff"
+    expect C.constant_time_eq([0, 1, 255], [0, 1, 255]) to be yes
+    expect cbc_r13_exact_raises(to
+        C.constant_time_eq([1e-19], [0])
+    end) to be yes
+end
+
+test "review13: constant-time validators match regular validators on adversarial inputs"
+    import crypto_base_codec to C
+    to cbc_r13_raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            if contains(failure.message, "crypto_base_codec:") then
+                give back yes
+            end
+            give back no
+        end
+        give back no
+    end
+    // Differential body: every byte-list validator agrees with its regular
+    // text validator in lenient and strict modes across valid symbols,
+    // malformed padding/alphabets, and group-length boundaries.
+    set b64_texts to ["", "AA==", "AA", "AAA=", "AAAA", "AAA", "AAAAA", "A", "Zg==", "Zg", "Zh", "Zg=", "Zg===", "Z=g=", "+/8=", "-_8", "Zg==\n", " Zg", "Zg "]
+    for each piece in b64_texts
+        set codes to bytes.from_text(piece)
+        for each strict in [no, yes]
+            expect C.constant_time_is_valid_b64(codes, strict) to be C.is_valid_b64(piece, strict)
+            expect C.constant_time_is_valid_base64(codes, strict) to be C.is_valid_base64(piece, strict)
+        end
+    end
+    set b64url_texts to ["", "AA", "AA==", "AAA", "AAA=", "AAAA", "A", "AAAAA", "Zg", "Zg==", "Zg===", "Z=g=", "-_8", "+/8=", "Zh", "Zg\n"]
+    for each piece in b64url_texts
+        set codes to bytes.from_text(piece)
+        for each strict in [no, yes]
+            expect C.constant_time_is_valid_b64url(codes, strict) to be C.is_valid_b64url(piece, strict)
+            expect C.constant_time_is_valid_base64url(codes, strict) to be C.is_valid_base64url(piece, strict)
+        end
+    end
+    set b32_texts to ["", "MY======", "MY", "MZXW6===", "MZXW6", "MZXW6YTBOI======", "my======", "MZ======", "MY=====", "M", "MY=======", "M1======", "MY======" + "\n", " MY======"]
+    for each piece in b32_texts
+        set codes to bytes.from_text(piece)
+        for each strict in [no, yes]
+            expect C.constant_time_is_valid_b32(codes, strict) to be C.is_valid_b32(piece, strict)
+            expect C.constant_time_is_valid_base32(codes, strict) to be C.is_valid_base32(piece, strict)
+        end
+    end
+    set b32hex_texts to ["", "CO======", "CO", "CPNMU===", "CPNMU", "CPNMUOJ1E8======", "co======", "CW======", "CO=====", "C", "CO=======", "CW======" + "\n", " CO======"]
+    for each piece in b32hex_texts
+        set codes to bytes.from_text(piece)
+        for each strict in [no, yes]
+            expect C.constant_time_is_valid_b32hex(codes, strict) to be C.is_valid_b32hex(piece, strict)
+            expect C.constant_time_is_valid_base32hex(codes, strict) to be C.is_valid_base32hex(piece, strict)
+        end
+    end
+    set hex_texts to ["", "00", "0f", "0F", "ff", "FF", "0000", "0", "000", "FG", "0g", "0x00", "00 11", "00\n", "00\r\n"]
+    for each piece in hex_texts
+        set codes to bytes.from_text(piece)
+        for each strict in [no, yes]
+            expect C.constant_time_is_valid_hex(codes, strict) to be C.is_valid_hex(piece, strict)
+            expect C.constant_time_is_valid_base16(codes, strict) to be C.is_valid_base16(piece, strict)
+        end
+    end
+    // Every non-byte element class fails closed with package diagnostics
+    // instead of reaching arithmetic/mask classification.
+    set invalid_lists to [[1.5], [1e-19], [1e-200], [5e-324], [-1e-300], [-1], [256], [9007199254740992], [yes], [nothing], ["48"]]
+    for each bad in invalid_lists
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_b64(bad, no)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_b64url(bad, no)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_b32(bad, no)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_b32hex(bad, no)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_hex(bad, no)
+        end) to be yes
+    end
+    expect cbc_r13_raises(to
+        C.constant_time_is_valid_b64("Zg==")
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_is_valid_hex(42)
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.constant_time_is_valid_hex([48, 48], "bad")
+    end) to be yes
+    // Public numeric byte-boundary behavior covers the same exact boundary
+    // cases without referencing unexported implementation helpers.
+    expect C.encode_hex([0, 255]) to be "00ff"
+    expect C.encode_hex([-0.0]) to be "00"
+    expect C.encode_b64([0]) to be "AA=="
+    expect C.encode_b64url([255]) to be "_w"
+    expect C.encode_b32([0]) to be "AA======"
+    expect C.encode_b32hex([255]) to be "VS======"
+    expect cbc_r13_raises(to
+        C.encode_hex([1e-200])
+    end) to be yes
+    expect cbc_r13_raises(to
+        C.encode_b64url([9007199254740992])
+    end) to be yes
+    expect C.is_valid_hex("00ff") to be yes
+    expect C.is_valid_hex("00FF", yes) to be no
+    expect C.constant_time_is_valid_hex(bytes.from_text("00ff"), yes) to be yes
+    expect C.constant_time_is_valid_hex(bytes.from_text("00FF"), yes) to be no
+    expect C.constant_time_is_valid_b64(bytes.from_text("Zg=="), no) to be yes
+    expect C.constant_time_is_valid_b32(bytes.from_text("MY======"), yes) to be yes
+    // Over-cap encoded inputs fail closed with package errors for every codec
+    // and alias, under both lenient and strict modes. An oversized list whose
+    // tail is malformed must still raise rather than being masked as `no`.
+    set cap_policy to C.limit_context({max_encoded: 4, max_encode_bytes: 4, max_encoded_b64: 4, max_encoded_b32: 4, max_encoded_hex: 4, max_decoded: 4})
+    for each strict in [no, yes]
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_b64([65, 65, 65, 65, 65], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_b64url([65, 65, 65, 65, 65], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_b32([65, 65, 65, 65, 65], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_b32hex([65, 65, 65, 65, 65], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_hex([48, 48, 48, 48, 48], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_base64([65, 65, 65, 65, 65], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_base64url([65, 65, 65, 65, 65], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_base32([65, 65, 65, 65, 65], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_base32hex([65, 65, 65, 65, 65], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_base16([48, 48, 48, 48, 48], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_b64([65, 65, 65, 65, 1.5], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_b64url([65, 65, 65, 65, 256], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_b32([65, 65, 65, 65, "A"], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_b32hex([65, 65, 65, 65, nothing], strict, cap_policy)
+        end) to be yes
+        expect cbc_r13_raises(to
+            C.constant_time_is_valid_hex([48, 48, 48, 48, -1], strict, cap_policy)
+        end) to be yes
+    end
+    // Exactly at the cap remains accepted and shape-validated normally.
+    expect C.constant_time_is_valid_hex([48, 48, 48, 48], no, cap_policy) to be yes
+    expect C.constant_time_is_valid_b64([90, 103, 61, 61], no, cap_policy) to be yes
+    expect C.constant_time_is_valid_hex([48, 48, 48, 108], no, cap_policy) to be no
+end
+
+test "review13: constant-time validators match explicit truth tables and independent oracle"
+    import crypto_base_codec to C
+    // Independent reference implementation of the RFC 4648 structural rules,
+    // written from the specification rather than calling is_valid_* or the
+    // package's table helpers. It validates canonical trailing bits, exact or
+    // optional padding per API mode, alphabet membership, and case policy.
+    to cbc_r13_ref_digit(code, kind)
+        if kind is "b64" then
+            if code >= 65 and code <= 90 then give back code - 65 end
+            if code >= 97 and code <= 122 then give back code - 71 end
+            if code >= 48 and code <= 57 then give back code + 4 end
+            if code is 43 or code is 47 then give back 62 end
+            give back -1
+        end
+        if kind is "b64url" then
+            if code >= 65 and code <= 90 then give back code - 65 end
+            if code >= 97 and code <= 122 then give back code - 71 end
+            if code >= 48 and code <= 57 then give back code + 4 end
+            if code is 45 or code is 95 then give back 62 end
+            give back -1
+        end
+        if kind is "b32" then
+            if code >= 65 and code <= 90 then give back code - 65 end
+            if code >= 97 and code <= 122 then give back code - 97 end
+            if code >= 50 and code <= 55 then give back code - 24 end
+            give back -1
+        end
+        if code >= 48 and code <= 57 then give back code - 48 end
+        if code >= 65 and code <= 86 then give back code - 55 end
+        if code >= 97 and code <= 118 then give back code - 87 end
+        give back -1
+    end
+    to cbc_r13_ref_valid(code_bytes, kind, strict, max_enc, max_dec)
+        set n to length(code_bytes)
+        if n > max_enc then give back no end
+        set bits to 6
+        set group to 4
+        set default_pad to 1
+        if kind is "b64url" then
+            set default_pad to 0
+        else if kind is "b32" or kind is "b32hex" then
+            set bits to 5
+            set group to 8
+        end
+        set symbols to 0
+        set pad to 0
+        set seen_pad to no
+        set case_bad to no
+        set last_digit to 0
+        set index to 0
+        while index < n
+            set code to code_bytes[index]
+            if code is 61 then
+                set seen_pad to yes
+                set pad to pad + 1
+            else
+                if seen_pad is yes then give back no end
+                set digit to cbc_r13_ref_digit(code, kind)
+                if digit < 0 then give back no end
+                if kind is "b32" or kind is "b32hex" then
+                    if code >= 97 and code <= 122 then set case_bad to yes end
+                end
+                set last_digit to digit
+                set symbols to symbols + 1
+            end
+            set index to index + 1
+        end
+        if strict is yes and case_bad is yes then give back no end
+        set remainder to symbols % group
+        set required to 0
+        if remainder is not 0 then set required to group - remainder end
+        if pad > 0 then
+            if pad is not required then give back no end
+            if (symbols + pad) % group is not 0 then give back no end
+        end
+        if strict is yes then
+            if default_pad is 1 then
+                if pad is not required then give back no end
+            else
+                if pad is not 0 then give back no end
+            end
+        end
+        set leftover to (symbols * bits) % 8
+        if leftover >= bits then give back no end
+        if math.floor(symbols * bits / 8) > max_dec then give back no end
+        if leftover > 0 then
+            set pow2 to [1, 2, 4, 8, 16, 32, 64, 128, 256]
+            if last_digit % pow2[leftover] is not 0 then give back no end
+        end
+        give back yes
+    end
+    to cbc_r13_ref_hex(code_bytes, strict, max_enc, max_dec)
+        set n to length(code_bytes)
+        if n > max_enc then give back no end
+        if n % 2 is not 0 then give back no end
+        if math.floor(n / 2) > max_dec then give back no end
+        set index to 0
+        while index < n
+            set code to code_bytes[index]
+            if code >= 48 and code <= 57 then
+                set index to index + 1
+                // continue
+            else if code >= 97 and code <= 102 then
+                set index to index + 1
+            else if strict is no and code >= 65 and code <= 70 then
+                set index to index + 1
+            else
+                give back no
+            end
+        end
+        give back yes
+    end
+    to cbc_r13_ct_check(piece, kind, strict, expected, max_enc, max_dec)
+        set codes to bytes.from_text(piece)
+        set actual to no
+        set alias_actual to no
+        if kind is "b64" then
+            set actual to C.constant_time_is_valid_b64(codes, strict)
+            set alias_actual to C.constant_time_is_valid_base64(codes, strict)
+        else if kind is "b64url" then
+            set actual to C.constant_time_is_valid_b64url(codes, strict)
+            set alias_actual to C.constant_time_is_valid_base64url(codes, strict)
+        else if kind is "b32" then
+            set actual to C.constant_time_is_valid_b32(codes, strict)
+            set alias_actual to C.constant_time_is_valid_base32(codes, strict)
+        else if kind is "b32hex" then
+            set actual to C.constant_time_is_valid_b32hex(codes, strict)
+            set alias_actual to C.constant_time_is_valid_base32hex(codes, strict)
+        else
+            set actual to C.constant_time_is_valid_hex(codes, strict)
+            set alias_actual to C.constant_time_is_valid_base16(codes, strict)
+        end
+        set reference to no
+        if kind is "hex" then
+            set reference to cbc_r13_ref_hex(codes, strict, max_enc, max_dec)
+        else
+            set reference to cbc_r13_ref_valid(codes, kind, strict, max_enc, max_dec)
+        end
+        expect actual to be expected
+        expect actual to be reference
+        expect alias_actual to be expected
+        expect alias_actual to be reference
+    end
+    // Explicit accept/reject truth tables. Rows are [text, strict_valid].
+    set b64_rows to [
+        ["", yes], ["Zg==", yes], ["Zg", no], ["Zg=", no], ["Zh", no], ["Zh==", no],
+        ["Zg===", no], ["=Zg=", no], ["+/8=", yes], ["-_8=", no], ["Zm9v", yes],
+        ["Zm9vYg==", yes], ["Zm9vYg", no], ["Zm9vYg=", no], ["A", no], ["AA", no],
+        ["AAA", no], ["AAA=", yes], ["AAAA", yes], ["AAAAA", no]
+    ]
+    for each row in b64_rows
+        set codes to bytes.from_text(row[0])
+        // Lenient accepts optional padding for Base64; strict requires it.
+        set lenient_expected to cbc_r13_ref_valid(codes, "b64", no, 1333336, 1000000)
+        cbc_r13_ct_check(row[0], "b64", no, lenient_expected, 1333336, 1000000)
+        cbc_r13_ct_check(row[0], "b64", yes, row[1], 1333336, 1000000)
+    end
+    set b64url_rows to [
+        ["", yes], ["Zg", yes], ["Zg==", no], ["AA", yes], ["AAA", yes], ["AAA=", no],
+        ["-_8", yes], ["-_8=", no], ["+/8", no], ["Zg=", no], ["Zg===", no], ["A", no],
+        ["Zh", no], ["-_8=", no], ["_w", yes], ["_w=", no]
+    ]
+    for each row in b64url_rows
+        set codes to bytes.from_text(row[0])
+        set lenient_expected to cbc_r13_ref_valid(codes, "b64url", no, 1333336, 1000000)
+        cbc_r13_ct_check(row[0], "b64url", no, lenient_expected, 1333336, 1000000)
+        cbc_r13_ct_check(row[0], "b64url", yes, row[1], 1333336, 1000000)
+    end
+    set b32_rows to [
+        ["MY======", yes], ["MY", no], ["MY=====", no], ["MY=======", no],
+        ["MZXW6===", yes], ["MZXW6", no], ["MZXW6YTBOI======", yes],
+        ["MZXW6YTBOI", no], ["my======", no], ["MY======" + "\n", no],
+        [" MY======", no], ["M1======", no], ["MZ======", no], ["A=======", no]
+    ]
+    for each row in b32_rows
+        set codes to bytes.from_text(row[0])
+        set lenient_expected to cbc_r13_ref_valid(codes, "b32", no, 1600000, 1000000)
+        cbc_r13_ct_check(row[0], "b32", no, lenient_expected, 1600000, 1000000)
+        cbc_r13_ct_check(row[0], "b32", yes, row[1], 1600000, 1000000)
+    end
+    set b32hex_rows to [
+        ["CO======", yes], ["CO", no], ["CPNMU===", yes], ["CPNMU", no],
+        ["CPNMUOJ1E8======", yes], ["co======", no], ["CW======", no],
+        ["CO=====", no], ["C", no], ["CO=======", no], ["CO======" + "\n", no],
+        [" CO======", no], ["W=======", no]
+    ]
+    for each row in b32hex_rows
+        set codes to bytes.from_text(row[0])
+        set lenient_expected to cbc_r13_ref_valid(codes, "b32hex", no, 1600000, 1000000)
+        cbc_r13_ct_check(row[0], "b32hex", no, lenient_expected, 1600000, 1000000)
+        cbc_r13_ct_check(row[0], "b32hex", yes, row[1], 1600000, 1000000)
+    end
+    set hex_rows to [
+        ["", yes], ["00", yes], ["0f", yes], ["0F", no], ["ff", yes], ["FF", no],
+        ["0000", yes], ["0", no], ["000", no], ["FG", no], ["0g", no], ["0x00", no],
+        ["00 11", no], ["00\n", no], ["00\r\n", no]
+    ]
+    for each row in hex_rows
+        set codes to bytes.from_text(row[0])
+        set lenient_expected to cbc_r13_ref_hex(codes, no, 2000000, 1000000)
+        cbc_r13_ct_check(row[0], "hex", no, lenient_expected, 2000000, 1000000)
+        cbc_r13_ct_check(row[0], "hex", yes, row[1], 2000000, 1000000)
+    end
+    // Deterministic fuzz against the independent reference oracle across
+    // alphabets, invalid operators, padding, newlines, and mixed case.
+    set fuzz_kinds to ["b64", "b64url", "b32", "b32hex", "hex"]
+    set fuzz_alphabets to ["AZaz09+/=-_2\n", "AZaz09_-+/=2\n", "AZaz27=-_018\n", "09AVavWZ=-_\n", "09afAFgGxZ\n"]
+    set kind_index to 0
+    while kind_index < length(fuzz_kinds)
+        set kind to fuzz_kinds[kind_index]
+        set alphabet to fuzz_alphabets[kind_index]
+        set state to 2463534242 + kind_index * 7919
+        set iteration to 0
+        while iteration < 180
+            set state to (state * 1103515245 + 12345) % 2147483648
+            set target_len to state % 15
+            set parts to []
+            set pos to 0
+            while pos < target_len
+                set state to (state * 1103515245 + 12345) % 2147483648
+                append("parts", text.slice(alphabet, state % length(alphabet), 1))
+                set pos to pos + 1
+            end
+            set piece to text.join(parts, "")
+            for each strict in [no, yes]
+                set codes to bytes.from_text(piece)
+                set reference to no
+                if kind is "hex" then
+                    set reference to cbc_r13_ref_hex(codes, strict, 2000000, 1000000)
+                else
+                    set reference to cbc_r13_ref_valid(codes, kind, strict, 2000000, 1000000)
+                end
+                set actual to no
+                if kind is "b64" then set actual to C.constant_time_is_valid_b64(codes, strict) end
+                if kind is "b64url" then set actual to C.constant_time_is_valid_b64url(codes, strict) end
+                if kind is "b32" then set actual to C.constant_time_is_valid_b32(codes, strict) end
+                if kind is "b32hex" then set actual to C.constant_time_is_valid_b32hex(codes, strict) end
+                if kind is "hex" then set actual to C.constant_time_is_valid_hex(codes, strict) end
+                expect actual to be reference
+            end
+            set iteration to iteration + 1
+        end
+        set kind_index to kind_index + 1
+    end
+    // Independent capped truth checks with a tight policy and at-cap values.
+    set cap_policy to C.limit_context({max_encoded: 4, max_encode_bytes: 4, max_encoded_b64: 4, max_encoded_b32: 4, max_encoded_hex: 4, max_decoded: 4})
+    to cbc_r13_t_raises(action)
+        try
+            action()
+        catch error of Runtime failure
+            if contains(failure.message, "crypto_base_codec:") then
+                give back yes
+            end
+            give back no
+        end
+        give back no
+    end
+    expect C.constant_time_is_valid_hex(bytes.from_text("0000"), no, cap_policy) to be cbc_r13_ref_hex(bytes.from_text("0000"), no, 4, 4)
+    expect C.constant_time_is_valid_hex(bytes.from_text("0000"), no, cap_policy) to be yes
+    expect cbc_r13_t_raises(to
+        C.constant_time_is_valid_hex(bytes.from_text("00000"), no, cap_policy)
+    end) to be yes
+    expect C.constant_time_is_valid_b64(bytes.from_text("Zg=="), yes, cap_policy) to be cbc_r13_ref_valid(bytes.from_text("Zg=="), "b64", yes, 4, 4)
+    expect C.constant_time_is_valid_b64(bytes.from_text("Zg=="), yes, cap_policy) to be yes
+    expect cbc_r13_t_raises(to
+        C.constant_time_is_valid_b64(bytes.from_text("Zg==="), yes, cap_policy)
+    end) to be yes
+end

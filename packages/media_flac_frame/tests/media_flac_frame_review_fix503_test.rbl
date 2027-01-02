@@ -1,0 +1,221 @@
+// Review fix-503 tests: reachable key-label sanitizer coverage, single-read
+// CRC-16 option aliases, and strict text chunk seam checks.
+test "public sanitizer normalizes unsafe key labels directly"
+    import media_flac_frame to F
+    expect F.sanitize_key_label("plain_Key-1") to be "plain_Key-1"
+    expect F.sanitize_key_label("a\"b" + "\u005c" + "c[]'d") to be "a?b?c???d"
+    expect F.sanitize_key_label("bad\u0000\u001b\u007f\u202e\u2066\u2028\u2029\u200b\ufeff\u00ad\u2800[]'\"key") to be "bad???????????????key"
+    expect F.sanitize_key_label("\u00a0\u3000") to be "??"
+    expect F.sanitize_key_label(42) to be "<non-text-key>"
+    expect F.sanitize_key_label(nothing) to be "<non-text-key>"
+    expect F.sanitize_key_label([1, 2]) to be "<non-text-key>"
+
+    set long_piece to "k"
+    while length(long_piece) < 2000
+        set long_piece to long_piece + long_piece
+    end
+    set long_key to text.slice(long_piece, 0, 100)
+    set long_label to F.sanitize_key_label(long_key)
+    expect length(bytes.from_text(long_label)) <= 64 to be yes
+    expect text.ends_with(long_label, "...(truncated)") to be yes
+
+    set oversized_key to text.slice(long_piece, 0, 1025)
+    expect F.sanitize_key_label(oversized_key) to be "?"
+end
+test "hostile record keys stay generic while direct sanitizer remains reachable"
+    import media_flac_frame to F
+    set frame to [255, 248, 201, 24, 0, 194, 1, 2, 3, 4, 42, 29]
+    set hostile_key to "bad\u0000\u001b\u202e\u2028[]'\"key"
+    set record to collections.namedtuple([hostile_key], [1])
+    set options_result to F.try_parse_frame_header(frame, record)
+    expect options_result.ok to be no
+    expect options_result.error_code to be "bad_options"
+    expect options_result.message to be "record keys could not be read"
+    expect text.contains(options_result.message, hostile_key) to be no
+    set block_result to F.try_frame_sample_count(record)
+    expect block_result.ok to be no
+    expect block_result.error_code to be "bad_block_size_record"
+    expect block_result.message to be "'keys' record keys could not be read"
+    expect text.contains(block_result.message, hostile_key) to be no
+    set sanitized to F.sanitize_key_label(hostile_key)
+    expect sanitized to be "bad????????key"
+    expect text.contains(sanitized, "\u0000") to be no
+    expect text.contains(sanitized, "\u001b") to be no
+    expect text.contains(sanitized, "\u202e") to be no
+    expect text.contains(sanitized, "\u2028") to be no
+end
+test "all CRC-16 option aliases work consistently in one record"
+    import media_flac_frame to F
+    set frame to [255, 248, 201, 24, 0, 194, 1, 2, 3, 4, 42, 29]
+    set corrupt to [255, 248, 201, 24, 0, 194, 1, 2, 3, 4, 42, 28]
+    for each alias in ["verify_crc16", "verify_frame_crc16", "verify_frame"]
+        set names_yes to [alias, "frame_size"]
+        set rec_yes to collections.namedtuple(names_yes, [yes, 12])
+        set result_yes to F.try_parse_frame_header(frame, rec_yes)
+        expect result_yes.ok to be yes
+        expect result_yes.crc16_verified to be yes
+        expect result_yes.crc16_ok to be yes
+        set names_no to [alias, "frame_size"]
+        set rec_no to collections.namedtuple(names_no, [no, 12])
+        set result_no to F.try_parse_frame_header(frame, rec_no)
+        expect result_no.ok to be no
+        expect result_no.error_code to be "unverified_crc16"
+        expect result_no.crc16_verified to be no
+        expect result_no.crc16_ok to be nothing
+        expect result_no.structural_valid to be yes
+        expect result_no.integrity_valid to be no
+        expect result_no.valid to be no
+        expect result_no.frame_size to be 12
+        set corrupt_rec to collections.namedtuple(names_no, [no, 12])
+        set corrupt_result to F.try_parse_frame_header(corrupt, corrupt_rec)
+        expect corrupt_result.ok to be no
+        expect corrupt_result.error_code to be "unverified_crc16"
+        set unverified_raised to no
+        try
+            F.parse_frame_header(frame, rec_no)
+        catch error
+            set unverified_raised to yes
+        end
+        expect unverified_raised to be yes
+        set missing_size to collections.namedtuple([alias], [yes])
+        expect F.try_parse_frame_header(frame, missing_size).error_code to be "missing_frame_size"
+    end
+    set pair to collections.namedtuple(["verify_crc16", "verify_frame"], [yes, yes])
+    expect F.try_parse_frame_header(frame, pair).error_code to be "bad_options"
+    set pair2 to collections.namedtuple(["verify_frame_crc16", "verify_frame"], [yes, no])
+    expect F.try_parse_frame_header(frame, pair2).error_code to be "bad_options"
+    set bad_value to collections.namedtuple(["verify_frame_crc16", "frame_size"], [nothing, 12])
+    expect F.try_parse_frame_header(frame, bad_value).error_code to be "bad_options"
+    set bad_type to collections.namedtuple(["verify_frame_crc16", "frame_size"], [1, 12])
+    expect F.try_parse_frame_header(frame, bad_type).error_code to be "bad_options"
+end
+test "runtime instrumentation proves option and block records are read once"
+    import media_flac_frame to F
+    set frame to [255, 248, 201, 24, 0, 194, 1, 2, 3, 4, 42, 29]
+
+    // The probe reads each allowlisted candidate field once (8 option keys,
+    // 10 block-size keys); every later decision must come from the snapshot,
+    // so a completed call cannot perform any extra raw record reads.
+    F.reset_record_field_read_count()
+    set mixed_opts to collections.namedtuple(["frame_size", "verify_frame", "offset", "verify_crc8"], [12, yes, 0, yes])
+    set mixed_result to F.try_parse_frame_header(frame, mixed_opts)
+    expect mixed_result.ok to be yes
+    expect mixed_result.frame_size to be 12
+    expect mixed_result.crc16_ok to be yes
+    expect F.record_field_read_count() to be 8
+
+    F.reset_record_field_read_count()
+    set object_opts to collections.namedtuple(["verify_crc16", "frame_size", "offset"], [yes, 12, 0])
+    set object_result to F.try_parse_frame_header(frame, object_opts)
+    expect object_result.ok to be yes
+    expect object_result.crc16_ok to be yes
+    expect F.record_field_read_count() to be 8
+
+    // Conflicting aliases and unknown keys are classified from the same
+    // single-read snapshot without re-reading the caller record.
+    F.reset_record_field_read_count()
+    set pair to collections.namedtuple(["verify_crc16", "verify_frame"], [yes, yes])
+    expect F.try_parse_frame_header(frame, pair).error_code to be "bad_options"
+    expect F.record_field_read_count() to be 8
+    F.reset_record_field_read_count()
+    set unknown to collections.namedtuple(["frame_size", "hidden"], [12, 1])
+    expect F.try_parse_frame_header(frame, unknown).error_code to be "bad_options"
+    expect F.record_field_read_count() to be 8
+
+    F.reset_record_field_read_count()
+    set block_opts to collections.namedtuple(["raw", "code"], [255, 6])
+    set block_result to F.try_frame_sample_count(block_opts)
+    expect block_result.ok to be yes
+    expect block_result.value to be 256
+    expect F.record_field_read_count() to be 10
+
+    F.reset_record_field_read_count()
+    set ambiguous_block to collections.namedtuple(["raw", "code", "block_size"], [255, 6, 4096])
+    expect F.try_frame_sample_count(ambiguous_block).error_code to be "ambiguous_block_size_record"
+    expect F.record_field_read_count() to be 10
+end
+test "byte list fallback canonicalizes in one guarded pass"
+    import media_flac_frame to F
+    // Whole-valued floats and negative zero are canonicalized before use.
+    expect F.try_crc8([0.0, 255.0, -0.0]).ok to be yes
+    expect F.try_crc8([0.0, 255.0, -0.0]).value to be F.crc8([0, 255, 0])
+    expect F.try_crc16([0.0, 255.0, -0.0]).value to be F.crc16([0, 255, 0])
+    // Invalid entries force the interpreted fallback and must surface the
+    // exact offending index through the structured bad_type contract, even
+    // when native hex encoding rejects the mixed list first.
+    set bad_cases to [[[0, 256], 1], [[0, -1], 1], [[0, 1.5], 1], [[0, "x"], 1], [[0, nothing], 1], [[0, [1]], 1], [[yes], 0]]
+    for each bad_case in bad_cases
+        set result to F.try_crc8(bad_case[0])
+        expect result.ok to be no
+        expect result.error_code to be "bad_type"
+        expect result.code to be "bad_type"
+        expect text.contains(result.reason, "byte at index " + to_text(bad_case[1])) to be yes
+        set result16 to F.try_crc16(bad_case[0])
+        expect result16.ok to be no
+        expect result16.error_code to be "bad_type"
+        expect text.contains(result16.reason, "byte at index " + to_text(bad_case[1])) to be yes
+    end
+end
+test "strict text scan handles multibyte characters across 4096-char chunk seams"
+    import media_flac_frame to F
+    set base to "x"
+    while length(base) < 8192
+        set base to base + base
+    end
+    set prefix to text.slice(base, 0, 4095)
+    set text_value to prefix + "😀é中" + text.slice(base, 0, 4100) + "z"
+    set byte_value to bytes.from_text(text_value)
+    expect length(text_value) > 8192 to be yes
+    expect length(byte_value) to be length(text_value) + 6
+    expect F.crc8(text_value) to be F.crc8(byte_value)
+    expect F.crc16(text_value) to be F.crc16(byte_value)
+    // Byte-offset windows before, across, and after the 4099-byte char-chunk
+    // seam must extract exactly the same bytes as the reference byte list.
+    for each window in [[4090, 16], [4095, 8], [4097, 9], [4098, 10], [4099, 7], [4101, 6], [4103, 12]]
+        expect F.crc8(text_value, window[0], window[1]) to be F.crc8(byte_value, window[0], window[1])
+        expect F.crc16(text_value, window[0], window[1]) to be F.crc16(byte_value, window[0], window[1])
+    end
+    // Exact decoded-field extraction for multibyte characters adjacent to the
+    // seam matches the byte-list path byte for byte.
+    for each decode_case in [[4095, "😀"], [4099, "é"], [4101, "中"]]
+        set text_decoded to F.decode_utf8_number_at(text_value, decode_case[0])
+        set bytes_decoded to F.decode_utf8_number_at(byte_value, decode_case[0])
+        expect text_decoded.ok to be yes
+        expect text_decoded.value to be bytes_decoded.value
+        expect text_decoded.next to be bytes_decoded.next
+        expect text_decoded.size to be bytes_decoded.size
+        expect text_decoded.start to be bytes_decoded.start
+        expect text_decoded.end_offset to be bytes_decoded.end_offset
+        expect F.decode_utf8_number_at(decode_case[1], 0).value to be text_decoded.value
+    end
+    set parsed_text to F.try_parse_frame_header(text_value, {offset: 0, frame_size: 12, verify_crc8: no, verify_crc16: no})
+    expect parsed_text.error_code to be "bad_sync"
+    set parsed_bytes to F.try_parse_frame_header(byte_value, {offset: 0, frame_size: 12, verify_crc8: no, verify_crc16: no})
+    expect parsed_bytes.error_code to be "bad_sync"
+    // Exact header/frame extraction for a frame whose body places multibyte
+    // UTF-8 characters immediately around the same 4096-char seam.
+    set header to [255, 248, 201, 24, 0, 194]
+    set body_text to prefix + "😀é中" + text.slice(base, 0, 4100) + "z"
+    set body_bytes to bytes.from_text(body_text)
+    set frame_bytes to header
+    for each body_byte in body_bytes
+        set frame_bytes to push(frame_bytes, body_byte)
+    end
+    set frame_crc to F.crc16(frame_bytes, 0, length(frame_bytes))
+    set frame_bytes to push(frame_bytes, math.floor(frame_crc / 256) % 256)
+    set frame_bytes to push(frame_bytes, frame_crc % 256)
+    set exact_frame to F.try_parse_frame_header(frame_bytes, {frame_size: length(frame_bytes)})
+    expect exact_frame.ok to be yes
+    expect exact_frame.header to be header
+    expect exact_frame.header_size to be 6
+    expect exact_frame.frame_size to be length(frame_bytes)
+    expect exact_frame.frame_end to be length(frame_bytes)
+    expect exact_frame.offset to be 0
+    expect exact_frame.next to be 6
+    expect exact_frame.crc8_ok to be yes
+    expect exact_frame.crc16_ok to be yes
+    expect exact_frame.stored_crc16 to be frame_crc
+    expect exact_frame.computed_crc16 to be frame_crc
+    expect exact_frame.fixed_blocking to be yes
+    expect exact_frame.staging_marker to be nothing
+end

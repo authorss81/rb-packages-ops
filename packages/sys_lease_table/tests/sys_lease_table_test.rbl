@@ -1,0 +1,258 @@
+// Comprehensive test suite for sys_lease_table
+
+test "Acquire grants monotonic fencing tokens and blocks contending owners"
+    import sys_lease_table as lt
+    set t to lt.create_table(10000, 60000)
+    set r1 to lt.acquire(t, "shard-0", "node-a", 1000, 5000)
+    expect r1.ok to be yes
+    expect r1.lease.fencing_token to be 1
+    expect r1.lease.expires_at to be 6000
+    set t to r1.table
+
+    set r2 to lt.acquire(t, "shard-0", "node-b", 2000, 5000)
+    expect r2.ok to be no
+    set t to r2.table
+    expect lt.get_stats(t, "shard-0").contentions to be 1
+end
+
+test "Idempotent re-acquire by same owner refreshes TTL without bumping token"
+    import sys_lease_table as lt
+    set t to lt.create_table(10000, 60000)
+    set r1 to lt.acquire(t, "job-1", "worker-1", 100, 1000)
+    set t to r1.table
+    set r2 to lt.acquire(t, "job-1", "worker-1", 500, 2000)
+    expect r2.ok to be yes
+    expect r2.lease.fencing_token to be 1
+    expect r2.lease.expires_at to be 2500
+    expect r2.lease.renew_count to be 1
+end
+
+test "Heartbeat renew extends TTL and rejects wrong owner or wrong token"
+    import sys_lease_table as lt
+    set t to lt.create_table(5000, 20000)
+    set r1 to lt.acquire(t, "db-primary", "n1", 0, 5000)
+    set t to r1.table
+
+    set bad_own to lt.renew(t, "db-primary", "n2", 1, 1000, 5000)
+    expect bad_own.ok to be no
+
+    set bad_tok to lt.renew(t, "db-primary", "n1", 99, 1000, 5000)
+    expect bad_tok.ok to be no
+
+    set ok_ren to lt.renew(t, "db-primary", "n1", 1, 3000, 5000)
+    expect ok_ren.ok to be yes
+    expect ok_ren.lease.expires_at to be 8000
+end
+
+test "TTL clamping enforces max_ttl_ms"
+    import sys_lease_table as lt
+    set t to lt.create_table(1000, 5000)
+    set r to lt.acquire(t, "res", "o1", 100, 999999)
+    expect r.ok to be yes
+    expect r.lease.ttl_ms to be 5000
+    expect r.lease.expires_at to be 5100
+end
+
+test "Expired lease can be re-acquired by another owner with higher fencing token"
+    import sys_lease_table as lt
+    set t to lt.create_table(1000, 10000)
+    set r1 to lt.acquire(t, "k1", "a", 0, 1000)
+    set t to r1.table
+    expect r1.lease.fencing_token to be 1
+
+    set r2 to lt.acquire(t, "k1", "b", 1000, 1000)
+    expect r2.ok to be yes
+    expect r2.lease.fencing_token to be 2
+    expect r2.lease.owner_id to be "b"
+    set t to r2.table
+    expect lt.verify_fencing(t, "k1", 1, 1200).ok to be no
+    expect lt.verify_fencing(t, "k1", 2, 1200).ok to be yes
+end
+
+test "sweep_expired evicts stale leases and keeps active ones"
+    import sys_lease_table as lt
+    set t to lt.create_table(1000, 10000)
+    set t to lt.acquire(t, "a", "o1", 0, 1000).table
+    set t to lt.acquire(t, "b", "o2", 0, 5000).table
+    set t to lt.acquire(t, "c", "o3", 0, 2000).table
+
+    set sw to lt.sweep_expired(t, 2500)
+    expect sw.evicted_count to be 2
+    set t to sw.table
+    expect length(t.leases) to be 1
+    expect t.leases[0].resource_id to be "b"
+end
+
+test "transfer_owner hands off lease and issues new fencing token"
+    import sys_lease_table as lt
+    set t to lt.create_table(5000, 20000)
+    set t to lt.acquire(t, "leader", "n1", 100, 5000).table
+    set tr to lt.transfer_owner(t, "leader", "n1", "n2", 1000)
+    expect tr.ok to be yes
+    expect tr.lease.owner_id to be "n2"
+    expect tr.lease.fencing_token to be 2
+    set t to tr.table
+    expect lt.verify_fencing(t, "leader", 1, 1100).ok to be no
+    expect lt.verify_fencing(t, "leader", 2, 1100).ok to be yes
+end
+
+test "release frees resource and rejects mismatched owner or token"
+    import sys_lease_table as lt
+    set t to lt.create_table(5000, 20000)
+    set t to lt.acquire(t, "r1", "o1", 0, 5000).table
+    expect lt.release(t, "r1", "o2", 1, 100).ok to be no
+    expect lt.release(t, "r1", "o1", 99, 100).ok to be no
+    set rel to lt.release(t, "r1", "o1", 1, 100)
+    expect rel.ok to be yes
+    set t to rel.table
+    expect lt.get_lease(t, "r1", 100) to be nothing
+end
+
+test "leases_for_owner filters by owner and active TTL"
+    import sys_lease_table as lt
+    set t to lt.create_table(5000, 20000)
+    set t to lt.acquire(t, "r1", "alice", 0, 1000).table
+    set t to lt.acquire(t, "r2", "alice", 0, 5000).table
+    set t to lt.acquire(t, "r3", "bob", 0, 5000).table
+
+    set alice_leases to lt.leases_for_owner(t, "alice", 2000)
+    expect length(alice_leases) to be 1
+    expect alice_leases[0].resource_id to be "r2"
+end
+
+test "summary reports active leases, expired pending sweep, and events"
+    import sys_lease_table as lt
+    set t to lt.create_table(5000, 20000)
+    set t to lt.acquire(t, "r1", "o1", 0, 1000).table
+    set t to lt.acquire(t, "r2", "o2", 0, 5000).table
+    set s to lt.summary(t, 2000)
+    expect s.active_leases to be 1
+    expect s.expired_pending_sweep to be 1
+    expect s.next_token to be 3
+end
+
+test "acquire rejects missing resource_id or owner_id"
+    import sys_lease_table as lt
+    set t to lt.create_table(5000, 20000)
+    expect lt.acquire(t, nothing, "o1", 0, 1000).ok to be no
+    expect lt.acquire(t, "r1", nothing, 0, 1000).ok to be no
+end
+
+test "verify_fencing fails after lease expiry"
+    import sys_lease_table as lt
+    set t to lt.create_table(1000, 10000)
+    set t to lt.acquire(t, "r1", "o1", 0, 1000).table
+    expect lt.verify_fencing(t, "r1", 1, 999).ok to be yes
+    expect lt.verify_fencing(t, "r1", 1, 1000).ok to be no
+end
+
+test "acquire_batch is atomic and rolls back on partial contention"
+    import sys_lease_table as lt
+    set t to lt.create_table(5000, 20000)
+    set t to lt.acquire(t, "b", "other", 0, 5000).table
+
+    set b1 to lt.acquire_batch(t, ["a", "b", "c"], "me", 100, 5000)
+    expect b1.ok to be no
+    // Resource "a" must NOT have been acquired
+    expect lt.get_lease(b1.table, "a", 100) to be nothing
+
+    set b2 to lt.acquire_batch(b1.table, ["a", "c"], "me", 100, 5000)
+    expect b2.ok to be yes
+    expect length(b2.leases) to be 2
+    set rel to lt.release_batch(b2.table, ["a", "c"], "me", 200)
+    expect rel.released_count to be 2
+end
+
+test "Fair FIFO waitlist enqueues, pops, and cancels waiters"
+    import sys_lease_table as lt
+    set wl to lt.create_waitlist()
+    set r1 to lt.enqueue_waiter(wl, "lock-1", "w1", 10)
+    expect r1.ok to be yes
+    expect r1.position to be 0
+    set r2 to lt.enqueue_waiter(r1.waitlist, "lock-1", "w2", 20)
+    expect r2.position to be 1
+    // Duplicate waiter rejected
+    expect lt.enqueue_waiter(r2.waitlist, "lock-1", "w1", 30).ok to be no
+
+    set c to lt.cancel_waiter(r2.waitlist, "lock-1", "w1")
+    expect c.ok to be yes
+    set p to lt.pop_next_waiter(c.waitlist, "lock-1")
+    expect p.ok to be yes
+    expect p.owner_id to be "w2"
+end
+
+test "Shared and exclusive RW leases support multiple readers and single-owner upgrade"
+    import sys_lease_table as lt
+    set rw to lt.create_rw_table(5000)
+    set s1 to lt.acquire_shared(rw, "doc", "r1", 0, 5000)
+    expect s1.ok to be yes
+    set s2 to lt.acquire_shared(s1.rw_table, "doc", "r2", 10, 5000)
+    expect s2.ok to be yes
+    // Cannot acquire exclusive while two readers hold shared
+    expect lt.acquire_exclusive(s2.rw_table, "doc", "r1", 20, 5000).ok to be no
+
+    set rw2 to lt.release_rw(s2.rw_table, "doc", "r2", 30).rw_table
+    // Now r1 is sole holder and can upgrade to exclusive
+    set ex to lt.acquire_exclusive(rw2, "doc", "r1", 40, 5000)
+    expect ex.ok to be yes
+    expect lt.acquire_shared(ex.rw_table, "doc", "r3", 50, 5000).ok to be no
+end
+
+test "format_table renders readable active lease table"
+    import sys_lease_table as lt
+    import text
+    set t to lt.create_table(5000, 20000)
+    set t to lt.acquire(t, "shard-9", "node-x", 100, 5000).table
+    set out to lt.format_table(t, 1100)
+    expect text.index_of(out, "shard-9 | node-x | 1 | 4000") is not nothing to be yes
+end
+
+test "extend_lease, transfer_lease, force_revoke, expiring_soon, and owner_stats"
+    import sys_lease_table as lt
+    set t to lt.create_table(5000, 20000)
+    set a1 to lt.acquire(t, "r1", "alice", 100, 5000)
+    set t to a1.table
+    set t to lt.acquire(t, "r2", "alice", 100, 2000).table
+
+    set ext to lt.extend_lease(t, "r1", "alice", a1.lease.fencing_token, 1000, 3000)
+    expect ext.ok to be yes
+    expect ext.lease.expires_at to be 8100
+    set t to ext.table
+
+    set soon to lt.expiring_soon(t, 1500, 1000)
+    expect length(soon) to be 1
+    expect soon[0].resource_id to be "r2"
+
+    expect lt.count_active_leases(t, 1500) to be 2
+    set stats to lt.owner_stats(t, 1500)
+    expect length(stats) to be 1
+    expect stats[0].count to be 2
+    expect stats[0].min_ttl_ms to be 600
+
+    set tr to lt.transfer_lease(t, "r1", "alice", "bob", a1.lease.fencing_token, 1500)
+    expect tr.ok to be yes
+    expect tr.lease.owner_id to be "bob"
+    set t to tr.table
+
+    set rev to lt.force_revoke(t, "r2")
+    expect rev.ok to be yes
+    expect lt.count_active_leases(rev.table, 1500) to be 1
+end
+
+test "rw_status and waitlist_position / waitlist_length"
+    import sys_lease_table as lt
+    set rw to lt.create_rw_table(5000)
+    expect lt.rw_status(rw, "doc", 0).mode to be "unlocked"
+    set rw to lt.acquire_shared(rw, "doc", "r1", 0, 5000).rw_table
+    set st to lt.rw_status(rw, "doc", 100)
+    expect st.exists to be yes
+    expect st.mode to be "shared"
+    expect st.holder_count to be 1
+
+    set wl to lt.create_waitlist()
+    set wl to lt.enqueue_waiter(wl, "lock-a", "w1", 10).waitlist
+    set wl to lt.enqueue_waiter(wl, "lock-a", "w2", 20).waitlist
+    expect lt.waitlist_length(wl, "lock-a") to be 2
+    expect lt.waitlist_position(wl, "lock-a", "w2") to be 1
+    expect lt.waitlist_position(wl, "lock-a", "missing") to be -1
+end

@@ -1,0 +1,1011 @@
+// sys_metric_hdr - HDR-histogram-style latency recorder & Prometheus bucket exporter.
+import math
+import text
+import json
+
+module sys_metric_hdr
+    // --- Internal Helpers ---
+    to _copy_list(arr)
+        set _cl_out to []
+        if arr is nothing then
+            give back _cl_out
+        end
+        set _cl_i to 0
+        while _cl_i < length(arr)
+            append("_cl_out", arr[_cl_i])
+            set _cl_i to _cl_i + 1
+        end
+        give back _cl_out
+    end
+
+    to _pow10(n)
+        set _p10_res to 1
+        set _p10_i to 0
+        while _p10_i < n
+            set _p10_res to _p10_res * 10
+            set _p10_i to _p10_i + 1
+        end
+        give back _p10_res
+    end
+
+    to _pow2(n)
+        set _p2_res to 1
+        set _p2_i to 0
+        while _p2_i < n
+            set _p2_res to _p2_res * 2
+            set _p2_i to _p2_i + 1
+        end
+        give back _p2_res
+    end
+
+    to _next_pow2(val)
+        set _np_p to 1
+        while _np_p < val
+            set _np_p to _np_p * 2
+        end
+        give back _np_p
+    end
+
+    to _log2_floor(val)
+        if val <= 1 then
+            give back 0
+        end
+        set _lf_e to 0
+        set _lf_v to val
+        while _lf_v >= 2
+            set _lf_v to math.floor(_lf_v / 2)
+            set _lf_e to _lf_e + 1
+        end
+        give back _lf_e
+    end
+
+    // --- Bucket Geometry ---
+    // Each bucket entry in sparse sorted list: {idx: int, lo: num, hi: num, count: int}
+    // Using sparse sorted buckets avoids allocating thousands of zero-count slots
+    // while preserving exact HDR logarithmic-linear sub-bucket resolution!
+    to _sub_bucket_count(sig_digits)
+        set _sbc_sd to 2
+        if sig_digits is not nothing then
+            set _sbc_sd to math.floor(sig_digits)
+        end
+        if _sbc_sd < 1 then
+            set _sbc_sd to 1
+        end
+        if _sbc_sd > 3 then
+            set _sbc_sd to 3
+        end
+        // 2 * 10^sig_digits rounded up to power of 2:
+        // sig=1 -> 32, sig=2 -> 256, sig=3 -> 2048
+        give back _next_pow2(2 * _pow10(_sbc_sd))
+    end
+
+    to _bucket_for_value(h, val)
+        set _bfv_v to math.floor(val)
+        if _bfv_v < h.lowest_value then
+            set _bfv_v to h.lowest_value
+        end
+        if _bfv_v > h.highest_value then
+            set _bfv_v to h.highest_value
+        end
+        set _bfv_scaled to math.floor(_bfv_v / h.unit_scale)
+        set _bfv_half to math.floor(h.sub_bucket_count / 2)
+        if _bfv_scaled < h.sub_bucket_count then
+            set _bfv_lo to _bfv_scaled * h.unit_scale
+            give back {idx: _bfv_scaled, lo: _bfv_lo, hi: _bfv_lo + h.unit_scale - 1}
+        end
+        set _bfv_lg to _log2_floor(_bfv_scaled)
+        set _bfv_half_lg to _log2_floor(_bfv_half)
+        set _bfv_b_idx to _bfv_lg - _bfv_half_lg
+        set _bfv_shift to _bfv_b_idx
+        set _bfv_pow to _pow2(_bfv_shift)
+        set _bfv_sub to math.floor(_bfv_scaled / _bfv_pow)
+        set _bfv_global_idx to ((_bfv_b_idx + 1) * _bfv_half) + (_bfv_sub - _bfv_half)
+        set _bfv_lo2 to (_bfv_sub * _bfv_pow) * h.unit_scale
+        set _bfv_hi2 to (((_bfv_sub + 1) * _bfv_pow) * h.unit_scale) - 1
+        give back {idx: _bfv_global_idx, lo: _bfv_lo2, hi: _bfv_hi2}
+    end
+
+    to _insert_or_add_bucket(buckets, b_info, count)
+        set _iab_out to []
+        set _iab_inserted to no
+        set _iab_i to 0
+        while _iab_i < length(buckets)
+            set _iab_cur to buckets[_iab_i]
+            if _iab_cur.idx is b_info.idx then
+                append("_iab_out", {idx: _iab_cur.idx, lo: _iab_cur.lo, hi: _iab_cur.hi, count: _iab_cur.count + count})
+                set _iab_inserted to yes
+            else
+                if _iab_inserted is no then
+                    if b_info.idx < _iab_cur.idx then
+                        append("_iab_out", {idx: b_info.idx, lo: b_info.lo, hi: b_info.hi, count: count})
+                        set _iab_inserted to yes
+                    end
+                end
+                append("_iab_out", _iab_cur)
+            end
+            set _iab_i to _iab_i + 1
+        end
+        if _iab_inserted is no then
+            append("_iab_out", {idx: b_info.idx, lo: b_info.lo, hi: b_info.hi, count: count})
+        end
+        give back _iab_out
+    end
+
+    // --- Histogram Creation & Recording ---
+    to create_histogram(lowest_value, highest_value, sig_digits)
+        set _ch_lo to 1
+        if lowest_value is not nothing then
+            if lowest_value >= 1 then
+                set _ch_lo to math.floor(lowest_value)
+            end
+        end
+        set _ch_hi to 3600000
+        if highest_value is not nothing then
+            if highest_value > _ch_lo then
+                set _ch_hi to math.floor(highest_value)
+            end
+        end
+        set _ch_sd to 2
+        if sig_digits is not nothing then
+            set _ch_sd to math.floor(sig_digits)
+        end
+        if _ch_sd < 1 then
+            set _ch_sd to 1
+        end
+        if _ch_sd > 3 then
+            set _ch_sd to 3
+        end
+        set _ch_sbc to _sub_bucket_count(_ch_sd)
+        give back {
+            lowest_value: _ch_lo,
+            highest_value: _ch_hi,
+            sig_digits: _ch_sd,
+            sub_bucket_count: _ch_sbc,
+            unit_scale: _ch_lo,
+            buckets: [],
+            total_count: 0,
+            sum: 0.0,
+            sum_sq: 0.0,
+            min_val: nothing,
+            max_val: nothing,
+            clamped_count: 0
+        }
+    end
+
+    to record_n(h, val, count)
+        if val is nothing then
+            give back {ok: no, err: "value is nothing", histogram: h}
+        end
+        if count is nothing then
+            give back {ok: no, err: "count is nothing", histogram: h}
+        end
+        if count <= 0 then
+            give back {ok: no, err: "count must be positive", histogram: h}
+        end
+        if val < 0 then
+            give back {ok: no, err: "negative latency not allowed", histogram: h}
+        end
+        set _rn_clamped to h.clamped_count
+        set _rn_v to val
+        if _rn_v < h.lowest_value then
+            set _rn_v to h.lowest_value
+            set _rn_clamped to _rn_clamped + count
+        end
+        if _rn_v > h.highest_value then
+            set _rn_v to h.highest_value
+            set _rn_clamped to _rn_clamped + count
+        end
+
+        set _rn_binfo to _bucket_for_value(h, _rn_v)
+        set _rn_buckets to _insert_or_add_bucket(h.buckets, _rn_binfo, count)
+        set _rn_min to h.min_val
+        if _rn_min is nothing then
+            set _rn_min to _rn_v
+        else
+            if _rn_v < _rn_min then
+                set _rn_min to _rn_v
+            end
+        end
+        set _rn_max to h.max_val
+        if _rn_max is nothing then
+            set _rn_max to _rn_v
+        else
+            if _rn_v > _rn_max then
+                set _rn_max to _rn_v
+            end
+        end
+        set _rn_nh to {
+            lowest_value: h.lowest_value,
+            highest_value: h.highest_value,
+            sig_digits: h.sig_digits,
+            sub_bucket_count: h.sub_bucket_count,
+            unit_scale: h.unit_scale,
+            buckets: _rn_buckets,
+            total_count: h.total_count + count,
+            sum: h.sum + (_rn_v * count),
+            sum_sq: h.sum_sq + (_rn_v * _rn_v * count),
+            min_val: _rn_min,
+            max_val: _rn_max,
+            clamped_count: _rn_clamped
+        }
+        give back {ok: yes, err: "", histogram: _rn_nh}
+    end
+
+    to record(h, val)
+        give back record_n(h, val, 1)
+    end
+
+    // --- Quantile & Summary Statistics ---
+    to percentile(h, p)
+        if h.total_count is 0 then
+            give back 0
+        end
+        set _pc_p to p
+        if _pc_p <= 0.0 then
+            give back h.min_val
+        end
+        if _pc_p >= 100.0 then
+            give back h.max_val
+        end
+        set _pc_rank to math.ceil((_pc_p / 100.0) * h.total_count)
+        if _pc_rank < 1 then
+            set _pc_rank to 1
+        end
+        set _pc_seen to 0
+        set _pc_i to 0
+        while _pc_i < length(h.buckets)
+            set _pc_b to h.buckets[_pc_i]
+            set _pc_seen to _pc_seen + _pc_b.count
+            if _pc_seen >= _pc_rank then
+                set _pc_mid to (_pc_b.lo + _pc_b.hi) / 2.0
+                if _pc_mid > h.max_val then
+                    set _pc_mid to h.max_val
+                end
+                if _pc_mid < h.min_val then
+                    set _pc_mid to h.min_val
+                end
+                give back math.floor(_pc_mid)
+            end
+            set _pc_i to _pc_i + 1
+        end
+        give back h.max_val
+    end
+
+    to mean_value(h)
+        if h.total_count is 0 then
+            give back 0.0
+        end
+        give back h.sum / h.total_count
+    end
+
+    to stddev_value(h)
+        if h.total_count <= 1 then
+            give back 0.0
+        end
+        set _sd_mean to h.sum / h.total_count
+        set _sd_var to (h.sum_sq / h.total_count) - (_sd_mean * _sd_mean)
+        if _sd_var <= 0.0 then
+            give back 0.0
+        end
+        give back math.sqrt(_sd_var)
+    end
+
+    to stats(h)
+        give back {
+            count: h.total_count,
+            min: h.min_val,
+            max: h.max_val,
+            mean: mean_value(h),
+            stddev: stddev_value(h),
+            p50: percentile(h, 50.0),
+            p90: percentile(h, 90.0),
+            p95: percentile(h, 95.0),
+            p99: percentile(h, 99.0),
+            p999: percentile(h, 99.9),
+            clamped_count: h.clamped_count
+        }
+    end
+
+    // --- Merge, Reset, Snapshot/Restore ---
+    to merge(h1, h2)
+        if h1.lowest_value is not h2.lowest_value then
+            give back {ok: no, err: "incompatible lowest_value", histogram: h1}
+        end
+        if h1.highest_value is not h2.highest_value then
+            give back {ok: no, err: "incompatible highest_value", histogram: h1}
+        end
+        if h1.sig_digits is not h2.sig_digits then
+            give back {ok: no, err: "incompatible sig_digits", histogram: h1}
+        end
+        set _mg_buckets to _copy_list(h1.buckets)
+        set _mg_i to 0
+        while _mg_i < length(h2.buckets)
+            set _mg_b to h2.buckets[_mg_i]
+            set _mg_buckets to _insert_or_add_bucket(_mg_buckets, {idx: _mg_b.idx, lo: _mg_b.lo, hi: _mg_b.hi}, _mg_b.count)
+            set _mg_i to _mg_i + 1
+        end
+        set _mg_min to h1.min_val
+        if _mg_min is nothing then
+            set _mg_min to h2.min_val
+        else
+            if h2.min_val is not nothing then
+                if h2.min_val < _mg_min then
+                    set _mg_min to h2.min_val
+                end
+            end
+        end
+        set _mg_max to h1.max_val
+        if _mg_max is nothing then
+            set _mg_max to h2.max_val
+        else
+            if h2.max_val is not nothing then
+                if h2.max_val > _mg_max then
+                    set _mg_max to h2.max_val
+                end
+            end
+        end
+        set _mg_out to {
+            lowest_value: h1.lowest_value,
+            highest_value: h1.highest_value,
+            sig_digits: h1.sig_digits,
+            sub_bucket_count: h1.sub_bucket_count,
+            unit_scale: h1.unit_scale,
+            buckets: _mg_buckets,
+            total_count: h1.total_count + h2.total_count,
+            sum: h1.sum + h2.sum,
+            sum_sq: h1.sum_sq + h2.sum_sq,
+            min_val: _mg_min,
+            max_val: _mg_max,
+            clamped_count: h1.clamped_count + h2.clamped_count
+        }
+        give back {ok: yes, err: "", histogram: _mg_out}
+    end
+
+    to reset(h)
+        give back create_histogram(h.lowest_value, h.highest_value, h.sig_digits)
+    end
+
+    to snapshot(h)
+        give back json.stringify(h)
+    end
+
+    to restore(snap_text)
+        set _rs_obj to json.parse(snap_text)
+        if _rs_obj is nothing then
+            give back {ok: no, err: "invalid snapshot JSON", histogram: nothing}
+        end
+        give back {ok: yes, err: "", histogram: _rs_obj}
+    end
+
+    // --- Prometheus Exposition Exporter ---
+    to _format_labels(labels_kv, le_val)
+        set _fl_parts to []
+        if labels_kv is not nothing then
+            set _fl_i to 0
+            while _fl_i < length(labels_kv)
+                append("_fl_parts", to_text(labels_kv[_fl_i].k) + "=\"" + to_text(labels_kv[_fl_i].v) + "\"")
+                set _fl_i to _fl_i + 1
+            end
+        end
+        if le_val is not nothing then
+            append("_fl_parts", "le=\"" + to_text(le_val) + "\"")
+        end
+        if length(_fl_parts) is 0 then
+            give back ""
+        end
+        give back "{" + text.join(_fl_parts, ",") + "}"
+    end
+
+    to _count_le(h, bound)
+        set _clb_sum to 0
+        set _clb_i to 0
+        while _clb_i < length(h.buckets)
+            set _clb_b to h.buckets[_clb_i]
+            if _clb_b.hi <= bound then
+                set _clb_sum to _clb_sum + _clb_b.count
+            else
+                if _clb_b.lo <= bound then
+                    set _clb_sum to _clb_sum + _clb_b.count
+                end
+            end
+            set _clb_i to _clb_i + 1
+        end
+        give back _clb_sum
+    end
+
+    to export_prometheus(h, metric_name, help_text, labels_kv, bucket_bounds)
+        set _ep_name to to_text(metric_name)
+        set _ep_lines to []
+        if help_text is not nothing then
+            append("_ep_lines", "# HELP " + _ep_name + " " + to_text(help_text))
+        end
+        append("_ep_lines", "# TYPE " + _ep_name + " histogram")
+
+        set _ep_bounds to [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000]
+        if bucket_bounds is not nothing then
+            if length(bucket_bounds) > 0 then
+                set _ep_bounds to bucket_bounds
+            end
+        end
+
+        set _ep_i to 0
+        while _ep_i < length(_ep_bounds)
+            set _ep_le to _ep_bounds[_ep_i]
+            set _ep_cnt to _count_le(h, _ep_le)
+            set _ep_lbl to _format_labels(labels_kv, _ep_le)
+            append("_ep_lines", _ep_name + "_bucket" + _ep_lbl + " " + to_text(_ep_cnt))
+            set _ep_i to _ep_i + 1
+        end
+
+        append("_ep_lines", _ep_name + "_bucket" + _format_labels(labels_kv, "+Inf") + " " + to_text(h.total_count))
+        set _ep_base_lbl to _format_labels(labels_kv, nothing)
+        append("_ep_lines", _ep_name + "_sum" + _ep_base_lbl + " " + to_text(h.sum))
+        append("_ep_lines", _ep_name + "_count" + _ep_base_lbl + " " + to_text(h.total_count))
+        give back text.join(_ep_lines, "\n")
+    end
+
+    // --- Multi-Series Histogram Registry ---
+    to create_registry()
+        give back {series: []}
+    end
+
+    to _find_series_idx(series, name)
+        set _fsi_i to 0
+        while _fsi_i < length(series)
+            if series[_fsi_i].name is name then
+                give back _fsi_i
+            end
+            set _fsi_i to _fsi_i + 1
+        end
+        give back -1
+    end
+
+    to _replace_series(series, idx, entry)
+        set _rs_out to []
+        set _rs_i to 0
+        while _rs_i < length(series)
+            if _rs_i is idx then
+                append("_rs_out", entry)
+            else
+                append("_rs_out", series[_rs_i])
+            end
+            set _rs_i to _rs_i + 1
+        end
+        give back _rs_out
+    end
+
+    to register_metric(reg, metric_name, help_text, labels_kv, lowest_val, highest_val, sig_digits, buckets)
+        set _rm_name to to_text(metric_name)
+        set _rm_idx to _find_series_idx(reg.series, _rm_name)
+        set _rm_h to create_histogram(lowest_val, highest_val, sig_digits)
+        set _rm_entry to {
+            name: _rm_name,
+            help_text: help_text,
+            labels: labels_kv,
+            bucket_bounds: buckets,
+            histogram: _rm_h
+        }
+        set _rm_list to _copy_list(reg.series)
+        if _rm_idx >= 0 then
+            set _rm_list to _replace_series(_rm_list, _rm_idx, _rm_entry)
+        else
+            append("_rm_list", _rm_entry)
+        end
+        give back {series: _rm_list}
+    end
+
+    to record_metric(reg, metric_name, val)
+        set _rcm_name to to_text(metric_name)
+        set _rcm_idx to _find_series_idx(reg.series, _rcm_name)
+        if _rcm_idx < 0 then
+            give back {ok: no, err: "metric not registered", registry: reg}
+        end
+        set _rcm_ent to reg.series[_rcm_idx]
+        set _rcm_res to record(_rcm_ent.histogram, val)
+        if _rcm_res.ok is no then
+            give back {ok: no, err: _rcm_res.err, registry: reg}
+        end
+        set _rcm_upd to {
+            name: _rcm_ent.name,
+            help_text: _rcm_ent.help_text,
+            labels: _rcm_ent.labels,
+            bucket_bounds: _rcm_ent.bucket_bounds,
+            histogram: _rcm_res.histogram
+        }
+        give back {ok: yes, err: "", registry: {series: _replace_series(reg.series, _rcm_idx, _rcm_upd)}}
+    end
+
+    to get_metric(reg, metric_name)
+        set _gm_idx to _find_series_idx(reg.series, to_text(metric_name))
+        if _gm_idx < 0 then
+            give back nothing
+        end
+        give back reg.series[_gm_idx].histogram
+    end
+
+    to export_all_prometheus(reg)
+        set _eap_blocks to []
+        set _eap_i to 0
+        while _eap_i < length(reg.series)
+            set _eap_s to reg.series[_eap_i]
+            append("_eap_blocks", export_prometheus(_eap_s.histogram, _eap_s.name, _eap_s.help_text, _eap_s.labels, _eap_s.bucket_bounds))
+            set _eap_i to _eap_i + 1
+        end
+        give back text.join(_eap_blocks, "\n\n")
+    end
+
+    // --- Windowed / Rotating Latency Tracker ---
+    to create_windowed_hdr(window_ms, lowest_val, highest_val, sig_digits)
+        set _cwh_win to 60000
+        if window_ms is not nothing then
+            if window_ms > 0 then
+                set _cwh_win to window_ms
+            end
+        end
+        give back {
+            window_ms: _cwh_win,
+            current_start_ms: 0,
+            current: create_histogram(lowest_val, highest_val, sig_digits),
+            previous: nothing
+        }
+    end
+
+    to windowed_record(wh, now_ms, val)
+        set _wr_cur to wh.current
+        set _wr_prev to wh.previous
+        set _wr_start to wh.current_start_ms
+        if _wr_start is 0 then
+            set _wr_start to now_ms
+        end
+        if (now_ms - _wr_start) >= wh.window_ms then
+            set _wr_prev to _wr_cur
+            set _wr_cur to reset(_wr_cur)
+            set _wr_start to now_ms
+        end
+        set _wr_rec to record(_wr_cur, val)
+        if _wr_rec.ok is no then
+            give back {ok: no, err: _wr_rec.err, windowed: wh}
+        end
+        give back {ok: yes, err: "", windowed: {
+            window_ms: wh.window_ms,
+            current_start_ms: _wr_start,
+            current: _wr_rec.histogram,
+            previous: _wr_prev
+        }}
+    end
+
+    // --- SLO / SLA Evaluator & Anomaly Detection ---
+    to evaluate_slo(h, p95_budget, p99_budget, p999_budget)
+        set _es_st to stats(h)
+        set _es_breaches to []
+        if p95_budget is not nothing then
+            if _es_st.p95 > p95_budget then
+                append("_es_breaches", "p95 " + to_text(_es_st.p95) + " > " + to_text(p95_budget))
+            end
+        end
+        if p99_budget is not nothing then
+            if _es_st.p99 > p99_budget then
+                append("_es_breaches", "p99 " + to_text(_es_st.p99) + " > " + to_text(p99_budget))
+            end
+        end
+        if p999_budget is not nothing then
+            if _es_st.p999 > p999_budget then
+                append("_es_breaches", "p999 " + to_text(_es_st.p999) + " > " + to_text(p999_budget))
+            end
+        end
+        give back {
+            compliant: length(_es_breaches) is 0,
+            breaches: _es_breaches,
+            stats: _es_st
+        }
+    end
+
+    to detect_regression(baseline_h, current_h, max_ratio)
+        set _dr_rat to 1.5
+        if max_ratio is not nothing then
+            if max_ratio > 1.0 then
+                set _dr_rat to max_ratio
+            end
+        end
+        set _dr_b99 to percentile(baseline_h, 99.0)
+        set _dr_c99 to percentile(current_h, 99.0)
+        set _dr_regressed to no
+        if _dr_b99 > 0 then
+            if (_dr_c99 / _dr_b99) > _dr_rat then
+                set _dr_regressed to yes
+            end
+        end
+        give back {
+            regressed: _dr_regressed,
+            baseline_p99: _dr_b99,
+            current_p99: _dr_c99
+        }
+    end
+
+    // --- ASCII Percentile Table & Bucket Bar Chart ---
+    to format_percentile_table(h, title)
+        set _fpt_st to stats(h)
+        set _fpt_hdr to "HDR Latency Summary"
+        if title is not nothing then
+            set _fpt_hdr to to_text(title)
+        end
+        set _fpt_lines to [
+            _fpt_hdr + " (n=" + to_text(_fpt_st.count) + ")",
+            "  min  : " + to_text(_fpt_st.min),
+            "  mean : " + to_text(_fpt_st.mean),
+            "  p50  : " + to_text(_fpt_st.p50),
+            "  p90  : " + to_text(_fpt_st.p90),
+            "  p95  : " + to_text(_fpt_st.p95),
+            "  p99  : " + to_text(_fpt_st.p99),
+            "  p99.9: " + to_text(_fpt_st.p999),
+            "  max  : " + to_text(_fpt_st.max)
+        ]
+        give back text.join(_fpt_lines, "\n")
+    end
+
+    to format_bucket_bars(h, bar_width)
+        set _fbb_w to 20
+        if bar_width is not nothing then
+            if bar_width > 0 then
+                set _fbb_w to math.floor(bar_width)
+            end
+        end
+        if h.total_count is 0 then
+            give back "(empty)"
+        end
+        set _fbb_lines to []
+        set _fbb_i to 0
+        while _fbb_i < length(h.buckets)
+            set _fbb_b to h.buckets[_fbb_i]
+            set _fbb_len to math.floor((_fbb_b.count * _fbb_w) / h.total_count)
+            if _fbb_len < 1 then
+                set _fbb_len to 1
+            end
+            set _fbb_bar to ""
+            set _fbb_k to 0
+            while _fbb_k < _fbb_len
+                set _fbb_bar to _fbb_bar + "#"
+                set _fbb_k to _fbb_k + 1
+            end
+            append("_fbb_lines", "[" + to_text(_fbb_b.lo) + ".." + to_text(_fbb_b.hi) + "] " + _fbb_bar + " (" + to_text(_fbb_b.count) + ")")
+            set _fbb_i to _fbb_i + 1
+        end
+        give back text.join(_fbb_lines, "\n")
+    end
+
+    // --- Threshold Band Breakdown & Histogram Comparison ---
+    to band_breakdown(h, thresholds)
+        if thresholds is nothing then
+            give back []
+        end
+        set _bb_out to []
+        set _bb_prev to 0
+        set _bb_prev_cnt to 0
+        set _bb_i to 0
+        while _bb_i < length(thresholds)
+            set _bb_t to thresholds[_bb_i]
+            set _bb_cum to _count_le(h, _bb_t)
+            set _bb_band_cnt to _bb_cum - _bb_prev_cnt
+            if _bb_band_cnt < 0 then
+                set _bb_band_cnt to 0
+            end
+            set _bb_pct to 0.0
+            if h.total_count > 0 then
+                set _bb_pct to (_bb_band_cnt * 100.0) / h.total_count
+            end
+            append("_bb_out", {lo: _bb_prev, hi: _bb_t, count: _bb_band_cnt, percent: _bb_pct})
+            set _bb_prev to _bb_t
+            set _bb_prev_cnt to _bb_cum
+            set _bb_i to _bb_i + 1
+        end
+        set _bb_tail to h.total_count - _bb_prev_cnt
+        if _bb_tail < 0 then
+            set _bb_tail to 0
+        end
+        set _bb_tpct to 0.0
+        if h.total_count > 0 then
+            set _bb_tpct to (_bb_tail * 100.0) / h.total_count
+        end
+        append("_bb_out", {lo: _bb_prev, hi: nothing, count: _bb_tail, percent: _bb_tpct})
+        give back _bb_out
+    end
+
+    to compare_histograms(baseline_h, candidate_h)
+        set _ch_b to stats(baseline_h)
+        set _ch_c to stats(candidate_h)
+        give back {
+            baseline_count: _ch_b.count,
+            candidate_count: _ch_c.count,
+            delta_mean: _ch_c.mean - _ch_b.mean,
+            delta_p50: _ch_c.p50 - _ch_b.p50,
+            delta_p95: _ch_c.p95 - _ch_b.p95,
+            delta_p99: _ch_c.p99 - _ch_b.p99
+        }
+    end
+
+    to record_batch(h, values)
+        if values is nothing then
+            give back {ok: yes, recorded: 0, histogram: h}
+        end
+        set _rb_cur to h
+        set _rb_cnt to 0
+        set _rb_i to 0
+        while _rb_i < length(values)
+            set _rb_res to record(_rb_cur, values[_rb_i])
+            if _rb_res.ok is yes then
+                set _rb_cur to _rb_res.histogram
+                set _rb_cnt to _rb_cnt + 1
+            end
+            set _rb_i to _rb_i + 1
+        end
+        give back {ok: yes, recorded: _rb_cnt, histogram: _rb_cur}
+    end
+
+    to apdex_score(h, target_ms)
+        if h.total_count is 0 then
+            give back 1.0
+        end
+        set _ax_sat to _count_le(h, target_ms)
+        set _ax_tol_total to _count_le(h, target_ms * 4)
+        set _ax_tol to _ax_tol_total - _ax_sat
+        if _ax_tol < 0 then
+            set _ax_tol to 0
+        end
+        give back (_ax_sat + (_ax_tol * 0.5)) / h.total_count
+    end
+
+    to iqr_value(h)
+        if h.total_count is 0 then
+            give back 0
+        end
+        set _iqr_q1 to percentile(h, 25.0)
+        set _iqr_q3 to percentile(h, 75.0)
+        give back _iqr_q3 - _iqr_q1
+    end
+
+    to bucket_count(h)
+        give back length(h.buckets)
+    end
+
+    to is_empty(h)
+        give back h.total_count is 0
+    end
+
+    to format_compact_summary(h)
+        set _fcs_st to stats(h)
+        give back "n=" + to_text(_fcs_st.count) + " p50=" + to_text(_fcs_st.p50) + " p95=" + to_text(_fcs_st.p95) + " p99=" + to_text(_fcs_st.p99) + " max=" + to_text(_fcs_st.max)
+    end
+
+    to reset_histogram(h)
+        give back create_histogram(h.lowest_value, h.highest_value, h.sig_digits)
+    end
+
+    to count_above(h, threshold)
+        set _ca_le to _count_le(h, threshold)
+        set _ca_rem to h.total_count - _ca_le
+        if _ca_rem < 0 then
+            set _ca_rem to 0
+        end
+        give back _ca_rem
+    end
+
+    to fraction_within(h, lo_ms, hi_ms)
+        if h.total_count is 0 then
+            give back 0.0
+        end
+        if hi_ms < lo_ms then
+            give back 0.0
+        end
+        set _fw_hi to _count_le(h, hi_ms)
+        set _fw_below to 0
+        if lo_ms > 0 then
+            set _fw_below to _count_le(h, lo_ms - 1)
+        end
+        set _fw_in to _fw_hi - _fw_below
+        if _fw_in < 0 then
+            set _fw_in to 0
+        end
+        give back _fw_in / h.total_count
+    end
+
+    to trimmed_mean(h, low_pct, high_pct)
+        if h.total_count is 0 then
+            give back 0.0
+        end
+        set _tm_lo_v to percentile(h, low_pct)
+        set _tm_hi_v to percentile(h, high_pct)
+        set _tm_sum to 0.0
+        set _tm_cnt to 0
+        set _tm_i to 0
+        while _tm_i < length(h.buckets)
+            set _tm_b to h.buckets[_tm_i]
+            set _tm_mid to (_tm_b.lo + _tm_b.hi) / 2.0
+            if _tm_mid >= _tm_lo_v then
+                if _tm_mid <= _tm_hi_v then
+                    set _tm_sum to _tm_sum + (_tm_mid * _tm_b.count)
+                    set _tm_cnt to _tm_cnt + _tm_b.count
+                end
+            end
+            set _tm_i to _tm_i + 1
+        end
+        if _tm_cnt is 0 then
+            give back percentile(h, 50.0)
+        end
+        give back _tm_sum / _tm_cnt
+    end
+
+    to percentile_list(h, pcts)
+        set _pl_out to []
+        set _pl_i to 0
+        while _pl_i < length(pcts)
+            set _pl_p to pcts[_pl_i]
+            append("_pl_out", {percentile: _pl_p, value: percentile(h, _pl_p)})
+            set _pl_i to _pl_i + 1
+        end
+        give back _pl_out
+    end
+
+    to subtract_histogram(h_total, h_part)
+        if h_total.lowest_value is not h_part.lowest_value then
+            give back {ok: no, err: "incompatible lowest_value", histogram: h_total}
+        end
+        if h_total.highest_value is not h_part.highest_value then
+            give back {ok: no, err: "incompatible highest_value", histogram: h_total}
+        end
+        if h_total.sig_digits is not h_part.sig_digits then
+            give back {ok: no, err: "incompatible sig_digits", histogram: h_total}
+        end
+        set _sh_buckets to []
+        set _sh_total_cnt to 0
+        set _sh_total_sum to 0
+        set _sh_min to 0
+        set _sh_max to 0
+        set _sh_i to 0
+        while _sh_i < length(h_total.buckets)
+            set _sh_tb to h_total.buckets[_sh_i]
+            set _sh_sub to 0
+            set _sh_j to 0
+            while _sh_j < length(h_part.buckets)
+                if h_part.buckets[_sh_j].idx is _sh_tb.idx then
+                    set _sh_sub to h_part.buckets[_sh_j].count
+                end
+                set _sh_j to _sh_j + 1
+            end
+            set _sh_rem to _sh_tb.count - _sh_sub
+            if _sh_rem > 0 then
+                append("_sh_buckets", {idx: _sh_tb.idx, lo: _sh_tb.lo, hi: _sh_tb.hi, count: _sh_rem})
+                set _sh_mid to (_sh_tb.lo + _sh_tb.hi) / 2.0
+                if _sh_total_cnt is 0 then
+                    set _sh_min to _sh_tb.lo
+                end
+                set _sh_max to _sh_tb.hi
+                set _sh_total_cnt to _sh_total_cnt + _sh_rem
+                set _sh_total_sum to _sh_total_sum + (_sh_mid * _sh_rem)
+            end
+            set _sh_i to _sh_i + 1
+        end
+        give back {ok: yes, err: "", histogram: {
+            lowest_value: h_total.lowest_value,
+            highest_value: h_total.highest_value,
+            sig_digits: h_total.sig_digits,
+            total_count: _sh_total_cnt,
+            total_sum: _sh_total_sum,
+            min_value: _sh_min,
+            max_value: _sh_max,
+            buckets: _sh_buckets
+        }}
+    end
+
+    to merge_many(histograms)
+        if histograms is nothing then
+            give back {ok: no, err: "empty list", histogram: nothing}
+        end
+        if length(histograms) is 0 then
+            give back {ok: no, err: "empty list", histogram: nothing}
+        end
+        set _mm_acc to histograms[0]
+        set _mm_i to 1
+        while _mm_i < length(histograms)
+            set _mm_res to merge(_mm_acc, histograms[_mm_i])
+            if _mm_res.ok is no then
+                give back _mm_res
+            end
+            set _mm_acc to _mm_res.histogram
+            set _mm_i to _mm_i + 1
+        end
+        give back {ok: yes, err: "", histogram: _mm_acc}
+    end
+
+    to registry_list_names(reg)
+        set _rln_out to []
+        set _rln_i to 0
+        while _rln_i < length(reg.series)
+            append("_rln_out", reg.series[_rln_i].name)
+            set _rln_i to _rln_i + 1
+        end
+        give back _rln_out
+    end
+
+    to registry_remove_metric(reg, name)
+        set _rrm_name to to_text(name)
+        set _rrm_kept to []
+        set _rrm_removed to no
+        set _rrm_i to 0
+        while _rrm_i < length(reg.series)
+            if reg.series[_rrm_i].name is _rrm_name then
+                set _rrm_removed to yes
+            else
+                append("_rrm_kept", reg.series[_rrm_i])
+            end
+            set _rrm_i to _rrm_i + 1
+        end
+        give back {removed: _rrm_removed, registry: {series: _rrm_kept}}
+    end
+
+    to registry_summary_table(reg)
+        set _rst_lines to ["METRIC | COUNT | P50 | P95 | P99 | MAX"]
+        set _rst_i to 0
+        while _rst_i < length(reg.series)
+            set _rst_s to reg.series[_rst_i]
+            set _rst_st to stats(_rst_s.histogram)
+            append("_rst_lines", _rst_s.name + " | " + to_text(_rst_st.count) + " | " + to_text(_rst_st.p50) + " | " + to_text(_rst_st.p95) + " | " + to_text(_rst_st.p99) + " | " + to_text(_rst_st.max))
+            set _rst_i to _rst_i + 1
+        end
+        give back text.join(_rst_lines, "\n")
+    end
+
+    to windowed_stats(wh)
+        set _ws_prev to nothing
+        if wh.previous is not nothing then
+            set _ws_prev to stats(wh.previous)
+        end
+        give back {
+            current: stats(wh.current),
+            previous: _ws_prev
+        }
+    end
+
+    to histogram_range(h)
+        if h.total_count is 0 then
+            give back 0
+        end
+        give back h.max_value - h.min_value
+    end
+
+    to export_json_summary(h)
+        set _ejs_st to stats(h)
+        set _ejs_obj to {
+            count: _ejs_st.count,
+            min: _ejs_st.min,
+            max: _ejs_st.max,
+            mean: _ejs_st.mean,
+            p50: _ejs_st.p50,
+            p90: _ejs_st.p90,
+            p95: _ejs_st.p95,
+            p99: _ejs_st.p99
+        }
+        give back json.stringify(_ejs_obj)
+    end
+
+    to registry_record_batch(reg, name, values)
+        if values is nothing then
+            give back {ok: yes, recorded: 0, registry: reg}
+        end
+        set _rrb_cur to reg
+        set _rrb_cnt to 0
+        set _rrb_i to 0
+        while _rrb_i < length(values)
+            set _rrb_res to record_metric(_rrb_cur, name, values[_rrb_i])
+            if _rrb_res.ok is yes then
+                set _rrb_cur to _rrb_res.registry
+                set _rrb_cnt to _rrb_cnt + 1
+            end
+            set _rrb_i to _rrb_i + 1
+        end
+        give back {ok: yes, recorded: _rrb_cnt, registry: _rrb_cur}
+    end
+
+    to windowed_reset(wh)
+        give back create_windowed_hdr(wh.window_ms, wh.current.lowest_value, wh.current.highest_value, wh.current.sig_digits)
+    end
+end
