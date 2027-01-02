@@ -27,6 +27,14 @@ if grep -rnE "TODO|FIXME|unimplemented!|placeholder" "$PKG_DIR/src" >/dev/null 2
     exit 6
 fi
 
+# Reject flattened symlink files (mode 100644 text file holding 'src/modules' or '../modules')
+for _mf in "$PKG_DIR/modules" "$PKG_DIR/tests/modules"; do
+    if [ -f "$_mf" ] && [ ! -L "$_mf" ]; then
+        echo "[FAIL] '$_mf' is a regular file instead of a symlink/directory (flattened symlink bug)" >&2
+        exit 10
+    fi
+done
+
 if git -C "$REPO_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     NEW_RB=$( { git -C "$REPO_DIR" ls-files --others --exclude-standard -- "packages/$PKG/*.rb" "packages/$PKG/**/*.rb"; git -C "$REPO_DIR" diff --cached --name-only --diff-filter=A -- "packages/$PKG/*.rb" "packages/$PKG/**/*.rb"; } 2>/dev/null || true )
     if [ -n "$NEW_RB" ]; then
