@@ -1,0 +1,290 @@
+// Review slice 3 remediation tests.
+//
+// Covers host-level non-finite number rejection, direct unit coverage of the
+// internal limb/indicator defensive failure paths, list-input work budgeting
+// before byte conversion, unified combined-invalid error precedence, and
+// decrypt/open result copy consistency.
+
+test "package numeric boundaries reject malformed and out-of-range values with typed errors"
+    import crypto_chacha20_poly1305 to C
+    // Package-level boundary checks must return typed errors (never raise) for
+    // malformed, fractional, negative, and huge out-of-range numbers across
+    // hosts, independent of host-language non-finite expression behavior.
+    set bad_values to [-1, -0.5, 0.5, 1.5, 1e308, -1e308, 4294967296, "10", [10], nothing, {value: 10}, yes, no]
+    set index to 0
+    while index < length(bad_values)
+        set value to bad_values[index]
+        set length_result to C.chacha20_poly1305_check_length(value)
+        expect is_record(length_result) to be yes
+        expect length_result.ok to be no
+        expect length_result.error_code is not "" to be yes
+        set aead_plain_result to C.chacha20_poly1305_check_aead_length(value, 0)
+        expect is_record(aead_plain_result) to be yes
+        expect aead_plain_result.ok to be no
+        expect aead_plain_result.error_code is not "" to be yes
+        set aead_aad_result to C.chacha20_poly1305_check_aead_length(0, value)
+        expect is_record(aead_aad_result) to be yes
+        expect aead_aad_result.ok to be no
+        expect aead_aad_result.error_code is not "" to be yes
+        set index to index + 1
+    end
+    // If a host allows materializing non-finite values, the package boundary
+    // must still reject them with typed errors; if the host rejects at
+    // evaluation time, no host-specific message is asserted here.
+    set nonfinite_values to []
+    try
+        set nan_value to to_number("NaN")
+        if is_number(nan_value) then
+            set nonfinite_values to push(nonfinite_values, nan_value)
+        end
+    catch nan_problem
+        // Host refuses NaN materialization; package coverage below suffices.
+    end
+    try
+        set inf_value to to_number("Infinity")
+        if is_number(inf_value) then
+            set nonfinite_values to push(nonfinite_values, inf_value)
+        end
+    catch inf_problem
+        // Host refuses Infinity materialization.
+    end
+    try
+        set neg_inf_value to to_number("-Infinity")
+        if is_number(neg_inf_value) then
+            set nonfinite_values to push(nonfinite_values, neg_inf_value)
+        end
+    catch neg_inf_problem
+        // Host refuses negative Infinity materialization.
+    end
+    try
+        set overflow_value to 1e308 * 10.0
+        if is_number(overflow_value) then
+            set nonfinite_values to push(nonfinite_values, overflow_value)
+        end
+    catch overflow_problem
+        // Host refuses overflowing arithmetic.
+    end
+    set index to 0
+    while index < length(nonfinite_values)
+        set value to nonfinite_values[index]
+        set length_result to C.chacha20_poly1305_check_length(value)
+        expect is_record(length_result) to be yes
+        expect length_result.ok to be no
+        expect length_result.error_code is not "" to be yes
+        set aead_result to C.chacha20_poly1305_check_aead_length(value, 0)
+        expect is_record(aead_result) to be yes
+        expect aead_result.ok to be no
+        expect aead_result.error_code is not "" to be yes
+        set index to index + 1
+    end
+    // Finite boundary guards still accept valid in-range values afterward.
+    expect C.chacha20_poly1305_check_length(0).ok to be yes
+    expect C.chacha20_poly1305_check_length(4096).ok to be yes
+    expect C.chacha20_poly1305_check_aead_length(4096, 0).ok to be yes
+    expect C.chacha20_poly1305_check_aead_length(2048, 2048).ok to be yes
+    expect C.chacha20_poly1305_check_aead_length(0, 4096).ok to be yes
+end
+
+test "internal indicator and arithmetic helpers fail closed on invalid inputs"
+    import crypto_chacha20_poly1305 to C
+    // Branch-free negative indicator: 1 only for negative values, 0 otherwise.
+    expect C._cp_ct_negative(-0) to be 0
+    expect C._cp_ct_negative(0) to be 0
+    expect C._cp_ct_negative(1) to be 0
+    expect C._cp_ct_negative(8192) to be 0
+    expect C._cp_ct_negative(-1) to be 1
+    expect C._cp_ct_negative(-8192) to be 1
+    // Internal block/limb helpers reject malformed shape before indexing.
+    set block_cases to [
+        {data: "x", offset: 0, count: 0, one_at: 0, kind: "invalid_data"},
+        {data: [1, 2], offset: 0.5, count: 1, one_at: 2, kind: "invalid_input"},
+        {data: [1, 2], offset: 0, count: 1.5, one_at: 2, kind: "invalid_input"},
+        {data: [1, 2], offset: 0, count: 2, one_at: 1.5, kind: "invalid_input"},
+        {data: [1, 2], offset: -1, count: 1, one_at: 2, kind: "invalid_input"},
+        {data: [1, 2], offset: 0, count: 17, one_at: 16, kind: "invalid_input"},
+        {data: [1, 2], offset: 0, count: 2, one_at: 0, kind: "invalid_input"},
+        {data: [1, 2], offset: 0, count: 2, one_at: 17, kind: "invalid_input"},
+        {data: [1, 2], offset: 2, count: 1, one_at: 2, kind: "invalid_input"},
+        {data: [1, 256], offset: 0, count: 2, one_at: 2, kind: "invalid_data"}
+    ]
+    set index to 0
+    while index < length(block_cases)
+        set current to block_cases[index]
+        set block_result to C._cp_bn_from_block(current.data, current.offset, current.count, current.one_at)
+        expect is_record(block_result) to be yes
+        expect block_result.ok to be no
+        expect block_result.error_code to be current.kind
+        set index to index + 1
+    end
+    // one_at marks the byte immediately after the 1-byte data slice at index 1:
+    // byte 0 is 0x01 and the marker byte is 0x01, so limb 0 is 1 + 1*256 = 257.
+    set valid_block to C._cp_bn_from_block([1], 0, 1, 1)
+    expect length(valid_block) to be 11
+    expect valid_block[0] to be 257
+    expect valid_block[1] to be 0
+    set normalize_cases to [
+        {values: "x", width: 2, kind: "invalid_input"},
+        {values: [], width: -1, kind: "invalid_input"},
+        {values: [], width: 1.5, kind: "invalid_input"},
+        {values: [], width: "2", kind: "invalid_input"}
+    ]
+    set index to 0
+    while index < length(normalize_cases)
+        set current to normalize_cases[index]
+        set norm_result to C._cp_bn_normalize(current.values, current.width)
+        expect is_record(norm_result) to be yes
+        expect norm_result.ok to be no
+        expect norm_result.error_code to be current.kind
+        set index to index + 1
+    end
+    expect C._cp_bn_normalize([8192, 1], 3) to be [0, 2, 0]
+    set low_cases to [
+        {values: "x", count: 1, kind: "invalid_input"},
+        {values: [], count: 1.5, kind: "invalid_input"},
+        {values: [], count: -1, kind: "invalid_input"},
+        {values: [], count: 23, kind: "invalid_input"},
+        {values: [], count: "1", kind: "invalid_input"}
+    ]
+    set index to 0
+    while index < length(low_cases)
+        set current to low_cases[index]
+        set low_result to C._cp_bn_low_bytes(current.values, current.count)
+        expect is_record(low_result) to be yes
+        expect low_result.ok to be no
+        expect low_result.error_code to be current.kind
+        set index to index + 1
+    end
+    expect C._cp_bn_low_bytes([1], 2) to be [1, 0]
+    // Unnormalized limbs must be normalized before bit extraction:
+    // limb 8192 == 1 * 8192 encodes normalized digits [0, 1], i.e. value 8192
+    // whose low 16 little-endian bytes are [0, 32].
+    expect C._cp_bn_low_bytes([8192], 2) to be [0, 32]
+    expect C._cp_bn_low_bytes([8192], 4) to be [0, 32, 0, 0]
+    expect C._cp_bn_low_bytes([0, 1], 3) to be [0, 32, 0]
+    expect C._cp_bn_low_bytes([16383, 16383], 4) to be [255, 31, 0, 8]
+    expect C._cp_bn_low_bytes([32768], 4) to be [0, 128, 0, 0]
+    // Normalized and unnormalized representations agree.
+    expect C._cp_bn_low_bytes([8192], 8) to be C._cp_bn_low_bytes([0, 1], 8)
+end
+
+test "list inputs enforce work and framing budgets before byte conversion"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set over_work to []
+    set index to 0
+    while index < 4097
+        set over_work to push(over_work, 300)
+        set index to index + 1
+    end
+    // Invalid byte value 300 would be invalid_data after conversion, but the
+    // list work gate must reject with work_limit first.
+    set mac_over to C.poly1305_mac_result(key, over_work, C.chacha20_poly1305_non_production_acknowledgment())
+    expect mac_over.ok to be no
+    expect mac_over.error_code to be "work_limit"
+    expect mac_over.tag to be []
+    set xor_over to C.chacha20_xor_result(key, 0, nonce, over_work, C.chacha20_poly1305_non_production_acknowledgment())
+    expect xor_over.ok to be no
+    expect xor_over.error_code to be "work_limit"
+    expect xor_over.bytes to be []
+    // At the exact 4096-byte budget the work gate passes and byte validation
+    // still rejects the malformed value with invalid_data.
+    set at_budget to []
+    set index to 0
+    while index < 4096
+        set at_budget to push(at_budget, 300)
+        set index to index + 1
+    end
+    set mac_bad to C.poly1305_mac_result(key, at_budget, C.chacha20_poly1305_non_production_acknowledgment())
+    expect mac_bad.ok to be no
+    expect mac_bad.error_code to be "invalid_data"
+    set xor_bad to C.chacha20_xor_result(key, 0, nonce, at_budget, C.chacha20_poly1305_non_production_acknowledgment())
+    expect xor_bad.ok to be no
+    expect xor_bad.error_code to be "invalid_data"
+    // A valid 4096-byte list remains accepted by both paths.
+    set exact to []
+    set index to 0
+    while index < 4096
+        set exact to push(exact, index % 256)
+        set index to index + 1
+    end
+    expect C.chacha20_xor_result(key, 0, nonce, exact, C.chacha20_poly1305_non_production_acknowledgment()).ok to be yes
+    expect C.poly1305_mac_result(key, exact, C.chacha20_poly1305_non_production_acknowledgment()).ok to be yes
+end
+
+test "combined invalid inputs follow unified error precedence"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set zero_tag to [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    // Key beats nonce and every payload/tag/AAD error.
+    expect C.chacha20_poly1305_encrypt_result([1], "short", 5, 7, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_key"
+    expect C.chacha20_poly1305_decrypt_result([1], "short", 5, 7, 8, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_key"
+    expect C.chacha20_poly1305_open_result([1], "short", [0, 1, 2], 7, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_key"
+    // Nonce beats payload/tag/AAD errors once the key is valid.
+    expect C.chacha20_poly1305_encrypt_result(key, "short", 5, 7, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_nonce"
+    expect C.chacha20_poly1305_decrypt_result(key, "short", 5, 7, 8, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_nonce"
+    expect C.chacha20_poly1305_open_result(key, "short", [0, 1, 2], 7, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_nonce"
+    // Primary payload framing precedes AAD framing for encryption.
+    set enc_both_bad to C.chacha20_poly1305_encrypt_result(key, nonce, 5, 7, C.chacha20_poly1305_non_production_acknowledgment())
+    expect enc_both_bad.error_code to be "invalid_data"
+    expect contains(enc_both_bad.error, "plaintext") to be yes
+    // Decrypt order: ciphertext framing, tag framing, AAD framing, work.
+    set dec_cipher_bad to C.chacha20_poly1305_decrypt_result(key, nonce, 5, "bad", 7, C.chacha20_poly1305_non_production_acknowledgment())
+    expect dec_cipher_bad.error_code to be "invalid_data"
+    expect contains(dec_cipher_bad.error, "ciphertext") to be yes
+    set dec_tag_bad to C.chacha20_poly1305_decrypt_result(key, nonce, [], "bad", 7, C.chacha20_poly1305_non_production_acknowledgment())
+    expect dec_tag_bad.error_code to be "invalid_tag"
+    expect contains(dec_tag_bad.error, "authentication tag") to be yes
+    set dec_aad_bad to C.chacha20_poly1305_decrypt_result(key, nonce, [], zero_tag, 7, C.chacha20_poly1305_non_production_acknowledgment())
+    expect dec_aad_bad.error_code to be "invalid_data"
+    expect contains(dec_aad_bad.error, "additional authenticated data") to be yes
+    // Oversized valid-length ciphertext hits tag framing before work budget.
+    set big to []
+    set index to 0
+    while index < 4097
+        set big to push(big, index % 256)
+        set index to index + 1
+    end
+    expect C.chacha20_poly1305_decrypt_result(key, nonce, big, "bad", [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tag"
+    expect C.chacha20_poly1305_decrypt_result(key, nonce, big, zero_tag, [], C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "work_limit"
+    // Open order: key, nonce, sealed framing/short-sealed tag, AAD, work.
+    expect C.chacha20_poly1305_open_result(key, nonce, [0, 1, 2], 7, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_tag"
+    expect C.chacha20_poly1305_open_result(key, nonce, [0, 1, 300], "aad", C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_data"
+    expect C.chacha20_poly1305_open_result(key, nonce, 5, 7, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_data"
+    set sealed to C.chacha20_poly1305_seal_result(key, nonce, "ok", "aad", C.chacha20_poly1305_non_production_acknowledgment())
+    expect sealed.ok to be yes
+    expect C.chacha20_poly1305_open_result(key, nonce, sealed.sealed, 7, C.chacha20_poly1305_non_production_acknowledgment()).error_code to be "invalid_data"
+end
+
+test "decrypt and open result companions return consistent copied plaintext"
+    import crypto_chacha20_poly1305 to C
+    set key to hex.decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    set nonce to hex.decode("0102030405060708090a0b0c")
+    set plaintext to bytes.from_text("copy consistency café")
+    set encrypted to C.chacha20_poly1305_encrypt_result(key, nonce, plaintext, "aad", C.chacha20_poly1305_non_production_acknowledgment())
+    expect encrypted.ok to be yes
+    set decrypted to C.chacha20_poly1305_decrypt_result(key, nonce, encrypted.ciphertext, encrypted.tag, "aad", C.chacha20_poly1305_non_production_acknowledgment())
+    expect decrypted.ok to be yes
+    expect decrypted.error_code to be ""
+    expect decrypted.plaintext to be plaintext
+    expect decrypted.plaintext is not encrypted.ciphertext to be yes
+    set sealed to C.chacha20_poly1305_seal_result(key, nonce, plaintext, "aad", C.chacha20_poly1305_non_production_acknowledgment())
+    expect sealed.ok to be yes
+    set opened to C.chacha20_poly1305_open_result(key, nonce, sealed.sealed, "aad", C.chacha20_poly1305_non_production_acknowledgment())
+    expect opened.ok to be yes
+    expect opened.error_code to be ""
+    expect opened.plaintext to be plaintext
+    expect opened.plaintext to be decrypted.plaintext
+    expect C.chacha20_poly1305_decrypt(key, nonce, encrypted.ciphertext, encrypted.tag, "aad", C.chacha20_poly1305_non_production_acknowledgment()) to be plaintext
+    expect C.chacha20_poly1305_open(key, nonce, sealed.sealed, "aad", C.chacha20_poly1305_non_production_acknowledgment()) to be plaintext
+    // Failure paths still return empty copied output lists.
+    set failed_dec to C.chacha20_poly1305_decrypt_result(key, nonce, encrypted.ciphertext, encrypted.tag, "wrong", C.chacha20_poly1305_non_production_acknowledgment())
+    expect failed_dec.ok to be no
+    expect failed_dec.error_code to be "authentication_failed"
+    expect failed_dec.plaintext to be []
+    set failed_open to C.chacha20_poly1305_open_result(key, nonce, sealed.sealed, "wrong", C.chacha20_poly1305_non_production_acknowledgment())
+    expect failed_open.ok to be no
+    expect failed_open.error_code to be "authentication_failed"
+    expect failed_open.plaintext to be []
+end

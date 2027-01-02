@@ -1,0 +1,707 @@
+// ai_pca - pure Redblue principal component analysis.
+//
+// The implementation follows the scikit-learn PCA contract: centre the input,
+// eigendecompose the unbiased covariance matrix, sort components by descending
+// explained variance, normalise each component sign deterministically, and
+// expose explained-variance ratios plus a forward/inverse transform pair.
+//
+// A cyclic Jacobi eigenvalue solver is used for the symmetric covariance
+// matrix. It only uses orthogonal rotations, so the returned component rows
+// stay orthonormal and a full-rank transform followed by inverse_transform
+// reconstructs the original centred data to floating-point accuracy.
+//
+// There is no C, Rust, or FFI shim. All validation failures use Redblue's
+// normal assert/try/catch path. Zero-variance features simply contribute zero
+// eigenvalues; the explained-variance denominator is guarded against zero.
+//
+// Ported conventions:
+//   scikit-learn PCA (BSD-3-Clause) https://scikit-learn.org
+//   NumPy linalg / covariance (BSD-3-Clause) https://numpy.org
+module ai_pca
+    constant PCA_EPSILON to 1.0e-13
+    constant PCA_MAX_SWEEPS to 100
+    constant PCA_TINY to 1.0e-300
+
+    to _pca_fail(reason)
+        assert(no, "ai_pca: " + reason)
+        give back nothing
+    end
+
+    to _pca_is_finite(value)
+        if not is_number(value) then
+            give back no
+        end
+        if value is not value then
+            give back no
+        end
+        if value - value is not 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    to _pca_is_integer(value)
+        if not _pca_is_finite(value) then
+            give back no
+        end
+        if math.floor(value) is not value then
+            give back no
+        end
+        give back yes
+    end
+
+    to _pca_options(value)
+        if value is nothing then
+            give back {}
+        end
+        if not is_record(value) then
+            _pca_fail("options must be a record when provided")
+        end
+        give back value
+    end
+
+    to _pca_option(options, names, fallback)
+        if is_record(options) then
+            for each pca_o_name in names
+                if pca_o_name is in keys(options) then
+                    set pca_o_value to collections.field(options, pca_o_name)
+                    if pca_o_value is not nothing then
+                        give back pca_o_value
+                    end
+                end
+            end
+        end
+        give back fallback
+    end
+
+    to _pca_matrix(value, label)
+        if not is_list(value) then
+            _pca_fail(label + " must be a non-empty list of rows")
+        end
+        if length(value) is 0 then
+            _pca_fail(label + " must be a non-empty list of rows")
+        end
+        set pca_m_out to []
+        set pca_m_width to -1
+        set pca_m_row_index to 0
+        for each pca_m_row in value
+            if not is_list(pca_m_row) then
+                _pca_fail(label + " row " + to_text(pca_m_row_index) + " must be a list")
+            end
+            if length(pca_m_row) is 0 then
+                _pca_fail(label + " row " + to_text(pca_m_row_index) + " must not be empty")
+            end
+            if pca_m_width is -1 then
+                set pca_m_width to length(pca_m_row)
+            else if length(pca_m_row) is not pca_m_width then
+                _pca_fail("all rows in " + label + " must have the same number of columns")
+            end
+            set pca_m_copy to []
+            set pca_m_column_index to 0
+            for each pca_m_item in pca_m_row
+                if not _pca_is_finite(pca_m_item) then
+                    _pca_fail(label + " entry [" + to_text(pca_m_row_index) + "][" + to_text(pca_m_column_index) + "] must be a finite number (NaN and Infinity are rejected)")
+                end
+                set pca_m_copy to push(pca_m_copy, pca_m_item)
+                set pca_m_column_index to pca_m_column_index + 1
+            end
+            set pca_m_out to push(pca_m_out, pca_m_copy)
+            set pca_m_row_index to pca_m_row_index + 1
+        end
+        give back {rows: pca_m_out, n_samples: length(pca_m_out), n_features: pca_m_width}
+    end
+
+    to _pca_copy_matrix(matrix)
+        set pca_cm_out to []
+        for each pca_cm_row in matrix
+            set pca_cm_row_copy to []
+            for each pca_cm_value in pca_cm_row
+                set pca_cm_row_copy to push(pca_cm_row_copy, pca_cm_value)
+            end
+            set pca_cm_out to push(pca_cm_out, pca_cm_row_copy)
+        end
+        give back pca_cm_out
+    end
+
+    to _pca_identity(size)
+        set pca_id_out to []
+        set pca_id_row to 0
+        while pca_id_row < size
+            set pca_id_values to []
+            set pca_id_column to 0
+            while pca_id_column < size
+                if pca_id_row is pca_id_column then
+                    set pca_id_values to push(pca_id_values, 1)
+                else
+                    set pca_id_values to push(pca_id_values, 0)
+                end
+                set pca_id_column to pca_id_column + 1
+            end
+            set pca_id_out to push(pca_id_out, pca_id_values)
+            set pca_id_row to pca_id_row + 1
+        end
+        give back pca_id_out
+    end
+
+    to _pca_list_set(values, index, value)
+        set pca_ls_out to []
+        set pca_ls_position to 0
+        for each pca_ls_item in values
+            if pca_ls_position is index then
+                set pca_ls_out to push(pca_ls_out, value)
+            else
+                set pca_ls_out to push(pca_ls_out, pca_ls_item)
+            end
+            set pca_ls_position to pca_ls_position + 1
+        end
+        give back pca_ls_out
+    end
+
+    to _pca_min(first, second)
+        if first < second then
+            give back first
+        end
+        give back second
+    end
+
+    to _pca_mean(matrix, n_samples, n_features)
+        set pca_me_out to []
+        set pca_me_column to 0
+        while pca_me_column < n_features
+            set pca_me_sum to 0
+            set pca_me_row to 0
+            while pca_me_row < n_samples
+                set pca_me_sum to pca_me_sum + matrix[pca_me_row][pca_me_column]
+                if not _pca_is_finite(pca_me_sum) then
+                    _pca_fail("column mean exceeds the finite numeric range")
+                end
+                set pca_me_row to pca_me_row + 1
+            end
+            set pca_me_out to push(pca_me_out, pca_me_sum / n_samples)
+            set pca_me_column to pca_me_column + 1
+        end
+        give back pca_me_out
+    end
+
+    to _pca_centered(matrix, mean, n_samples, n_features)
+        set pca_ce_out to []
+        set pca_ce_row to 0
+        while pca_ce_row < n_samples
+            set pca_ce_values to []
+            set pca_ce_column to 0
+            while pca_ce_column < n_features
+                set pca_ce_values to push(pca_ce_values, matrix[pca_ce_row][pca_ce_column] - mean[pca_ce_column])
+                set pca_ce_column to pca_ce_column + 1
+            end
+            set pca_ce_out to push(pca_ce_out, pca_ce_values)
+            set pca_ce_row to pca_ce_row + 1
+        end
+        give back pca_ce_out
+    end
+
+    to _pca_covariance(centered, n_samples, n_features)
+        set pca_co_out to []
+        set pca_co_row to 0
+        while pca_co_row < n_features
+            set pca_co_values to []
+            set pca_co_column to 0
+            while pca_co_column < n_features
+                set pca_co_sum to 0
+                set pca_co_sample to 0
+                while pca_co_sample < n_samples
+                    set pca_co_sum to pca_co_sum + centered[pca_co_sample][pca_co_row] * centered[pca_co_sample][pca_co_column]
+                    if not _pca_is_finite(pca_co_sum) then
+                        _pca_fail("covariance exceeds the finite numeric range")
+                    end
+                    set pca_co_sample to pca_co_sample + 1
+                end
+                if n_samples > 1 then
+                    set pca_co_sum to pca_co_sum / (n_samples - 1)
+                else
+                    set pca_co_sum to 0
+                end
+                set pca_co_values to push(pca_co_values, pca_co_sum)
+                set pca_co_column to pca_co_column + 1
+            end
+            set pca_co_out to push(pca_co_out, pca_co_values)
+            set pca_co_row to pca_co_row + 1
+        end
+        give back pca_co_out
+    end
+
+    to _pca_rotation(matrix, row_index, column_index, cosine, sine)
+        set pca_rt_size to length(matrix)
+        set pca_rt_row_i to matrix[row_index]
+        set pca_rt_row_j to matrix[column_index]
+        set pca_rt_b_i to []
+        set pca_rt_b_j to []
+        set pca_rt_position to 0
+        while pca_rt_position < pca_rt_size
+            if pca_rt_position is row_index then
+                set pca_rt_b_i to push(pca_rt_b_i, cosine * pca_rt_row_i[row_index] - sine * pca_rt_row_i[column_index])
+                set pca_rt_b_j to push(pca_rt_b_j, cosine * pca_rt_row_j[row_index] - sine * pca_rt_row_j[column_index])
+            else if pca_rt_position is column_index then
+                set pca_rt_b_i to push(pca_rt_b_i, sine * pca_rt_row_i[row_index] + cosine * pca_rt_row_i[column_index])
+                set pca_rt_b_j to push(pca_rt_b_j, sine * pca_rt_row_j[row_index] + cosine * pca_rt_row_j[column_index])
+            else
+                set pca_rt_b_i to push(pca_rt_b_i, pca_rt_row_i[pca_rt_position])
+                set pca_rt_b_j to push(pca_rt_b_j, pca_rt_row_j[pca_rt_position])
+            end
+            set pca_rt_position to pca_rt_position + 1
+        end
+        set pca_rt_out to []
+        set pca_rt_row to 0
+        while pca_rt_row < pca_rt_size
+            set pca_rt_values to []
+            if pca_rt_row is row_index then
+                set pca_rt_position to 0
+                while pca_rt_position < pca_rt_size
+                    set pca_rt_values to push(pca_rt_values, cosine * pca_rt_b_i[pca_rt_position] - sine * pca_rt_b_j[pca_rt_position])
+                    set pca_rt_position to pca_rt_position + 1
+                end
+            else if pca_rt_row is column_index then
+                set pca_rt_position to 0
+                while pca_rt_position < pca_rt_size
+                    set pca_rt_values to push(pca_rt_values, sine * pca_rt_b_i[pca_rt_position] + cosine * pca_rt_b_j[pca_rt_position])
+                    set pca_rt_position to pca_rt_position + 1
+                end
+            else
+                set pca_rt_source to matrix[pca_rt_row]
+                set pca_rt_position to 0
+                while pca_rt_position < pca_rt_size
+                    if pca_rt_position is row_index then
+                        set pca_rt_values to push(pca_rt_values, cosine * pca_rt_source[row_index] - sine * pca_rt_source[column_index])
+                    else if pca_rt_position is column_index then
+                        set pca_rt_values to push(pca_rt_values, sine * pca_rt_source[row_index] + cosine * pca_rt_source[column_index])
+                    else
+                        set pca_rt_values to push(pca_rt_values, pca_rt_source[pca_rt_position])
+                    end
+                    set pca_rt_position to pca_rt_position + 1
+                end
+            end
+            set pca_rt_out to push(pca_rt_out, pca_rt_values)
+            set pca_rt_row to pca_rt_row + 1
+        end
+        give back pca_rt_out
+    end
+
+    to _pca_rotate_vectors(vectors, row_index, column_index, cosine, sine)
+        set pca_rv_out to []
+        for each pca_rv_row in vectors
+            set pca_rv_copy to []
+            set pca_rv_position to 0
+            for each pca_rv_value in pca_rv_row
+                if pca_rv_position is row_index then
+                    set pca_rv_copy to push(pca_rv_copy, cosine * pca_rv_value - sine * pca_rv_row[column_index])
+                else if pca_rv_position is column_index then
+                    set pca_rv_copy to push(pca_rv_copy, sine * pca_rv_row[row_index] + cosine * pca_rv_value)
+                else
+                    set pca_rv_copy to push(pca_rv_copy, pca_rv_value)
+                end
+                set pca_rv_position to pca_rv_position + 1
+            end
+            set pca_rv_out to push(pca_rv_out, pca_rv_copy)
+        end
+        give back pca_rv_out
+    end
+
+    to _pca_eigenpairs(matrix, vectors)
+        set pca_ep_size to length(matrix)
+        set pca_ep_pairs to []
+        set pca_ep_index to 0
+        while pca_ep_index < pca_ep_size
+            set pca_ep_values to []
+            set pca_ep_row to 0
+            while pca_ep_row < pca_ep_size
+                set pca_ep_values to push(pca_ep_values, vectors[pca_ep_row][pca_ep_index])
+                set pca_ep_row to pca_ep_row + 1
+            end
+            set pca_ep_pairs to push(pca_ep_pairs, {value: matrix[pca_ep_index][pca_ep_index], vector: pca_ep_values})
+            set pca_ep_index to pca_ep_index + 1
+        end
+        set pca_ep_sorted to []
+        for each pca_ep_pair in pca_ep_pairs
+            set pca_ep_next to []
+            set pca_ep_inserted to no
+            for each pca_ep_existing in pca_ep_sorted
+                if pca_ep_inserted is no and pca_ep_pair.value > pca_ep_existing.value then
+                    set pca_ep_next to push(pca_ep_next, pca_ep_pair)
+                    set pca_ep_inserted to yes
+                end
+                set pca_ep_next to push(pca_ep_next, pca_ep_existing)
+            end
+            if pca_ep_inserted is no then
+                set pca_ep_next to push(pca_ep_next, pca_ep_pair)
+            end
+            set pca_ep_sorted to pca_ep_next
+        end
+        give back pca_ep_sorted
+    end
+
+    to _pca_jacobi(input)
+        set pca_j_size to length(input)
+        set pca_j_matrix to _pca_copy_matrix(input)
+        set pca_j_vectors to _pca_identity(pca_j_size)
+        set pca_j_sweeps to 0
+        set pca_j_done to no
+        while pca_j_sweeps < PCA_MAX_SWEEPS and pca_j_done is no
+            set pca_j_scale to 0
+            set pca_j_row to 0
+            while pca_j_row < pca_j_size
+                set pca_j_diagonal to math.abs(pca_j_matrix[pca_j_row][pca_j_row])
+                if pca_j_diagonal > pca_j_scale then
+                    set pca_j_scale to pca_j_diagonal
+                end
+                set pca_j_row to pca_j_row + 1
+            end
+            set pca_j_row to 0
+            while pca_j_row < pca_j_size
+                set pca_j_column to pca_j_row + 1
+                while pca_j_column < pca_j_size
+                    set pca_j_off to math.abs(pca_j_matrix[pca_j_row][pca_j_column])
+                    if pca_j_off > pca_j_scale then
+                        set pca_j_scale to pca_j_off
+                    end
+                    set pca_j_column to pca_j_column + 1
+                end
+                set pca_j_row to pca_j_row + 1
+            end
+            if pca_j_scale > 0 then
+                set pca_j_tolerance to PCA_EPSILON * pca_j_scale
+            else
+                set pca_j_tolerance to 0
+            end
+            set pca_j_rotated to no
+            set pca_j_row to 0
+            while pca_j_row < pca_j_size
+                set pca_j_column to pca_j_row + 1
+                while pca_j_column < pca_j_size
+                    set pca_j_off to pca_j_matrix[pca_j_row][pca_j_column]
+                    if math.abs(pca_j_off) > pca_j_tolerance then
+                        set pca_j_rotated to yes
+                        set pca_j_difference to pca_j_matrix[pca_j_column][pca_j_column] - pca_j_matrix[pca_j_row][pca_j_row]
+                        set pca_j_tangent to 0.5 * pca_j_difference / pca_j_off
+                        set pca_j_t to 0
+                        if math.abs(pca_j_tangent) > 1.0e150 then
+                            set pca_j_t to 0.5 / pca_j_tangent
+                        else if pca_j_tangent >= 0 then
+                            set pca_j_t to 1 / (pca_j_tangent + math.sqrt(1 + pca_j_tangent * pca_j_tangent))
+                        else
+                            set pca_j_t to 0 - 1 / (0 - pca_j_tangent + math.sqrt(1 + pca_j_tangent * pca_j_tangent))
+                        end
+                        set pca_j_cosine to 1 / math.sqrt(1 + pca_j_t * pca_j_t)
+                        set pca_j_sine to pca_j_t * pca_j_cosine
+                        set pca_j_matrix to _pca_rotation(pca_j_matrix, pca_j_row, pca_j_column, pca_j_cosine, pca_j_sine)
+                        set pca_j_vectors to _pca_rotate_vectors(pca_j_vectors, pca_j_row, pca_j_column, pca_j_cosine, pca_j_sine)
+                    end
+                    set pca_j_column to pca_j_column + 1
+                end
+                set pca_j_row to pca_j_row + 1
+            end
+            if pca_j_rotated is no then
+                set pca_j_done to yes
+            end
+            set pca_j_sweeps to pca_j_sweeps + 1
+        end
+        give back _pca_eigenpairs(pca_j_matrix, pca_j_vectors)
+    end
+
+    to _pca_sign(vector)
+        set pca_sg_best to 0
+        set pca_sg_best_absolute to 0 - 1
+        for each pca_sg_value in vector
+            set pca_sg_absolute to math.abs(pca_sg_value)
+            if pca_sg_absolute > pca_sg_best_absolute then
+                set pca_sg_best_absolute to pca_sg_absolute
+                set pca_sg_best to pca_sg_value
+            end
+        end
+        if pca_sg_best < 0 then
+            set pca_sg_out to []
+            for each pca_sg_value in vector
+                set pca_sg_out to push(pca_sg_out, 0 - pca_sg_value)
+            end
+            give back pca_sg_out
+        end
+        give back vector
+    end
+
+    to _pca_components_limit(n_components, n_samples, n_features)
+        set pca_cl_limit to n_samples
+        if n_features < pca_cl_limit then
+            set pca_cl_limit to n_features
+        end
+        if n_components is nothing then
+            give back pca_cl_limit
+        end
+        if not _pca_is_integer(n_components) then
+            _pca_fail("InvalidConfigError: n_components must be a whole number")
+        end
+        if n_components < 1 then
+            _pca_fail("InvalidConfigError: n_components must be at least 1")
+        end
+        if n_components > pca_cl_limit then
+            _pca_fail("InvalidConfigError: n_components must be <= min(n_samples, n_features) = " + to_text(pca_cl_limit))
+        end
+        give back n_components
+    end
+
+    to pca_fit(data, n_components, options)
+        set pca_f_info to _pca_matrix(data, "data")
+        set pca_f_options to _pca_options(options)
+        if is_record(n_components) and options is nothing then
+            set pca_f_options to n_components
+            set n_components to nothing
+        end
+        if is_record(n_components) then
+            _pca_fail("InvalidConfigError: n_components must not be a record when options are also supplied")
+        end
+        if n_components is nothing then
+            set n_components to _pca_option(pca_f_options, ["n_components", "components_count", "k"], nothing)
+        end
+        set pca_f_count to _pca_components_limit(n_components, pca_f_info.n_samples, pca_f_info.n_features)
+        set pca_f_mean to _pca_mean(pca_f_info.rows, pca_f_info.n_samples, pca_f_info.n_features)
+        set pca_f_centered to _pca_centered(pca_f_info.rows, pca_f_mean, pca_f_info.n_samples, pca_f_info.n_features)
+        set pca_f_covariance to _pca_covariance(pca_f_centered, pca_f_info.n_samples, pca_f_info.n_features)
+        set pca_f_pairs to _pca_jacobi(pca_f_covariance)
+
+        set pca_f_maximum to 0
+        for each pca_f_pair in pca_f_pairs
+            if pca_f_pair.value > pca_f_maximum then
+                set pca_f_maximum to pca_f_pair.value
+            end
+        end
+        set pca_f_threshold to pca_f_maximum * 0.000000000001
+        set pca_f_total to 0
+        set pca_f_rank to 0
+        for each pca_f_pair in pca_f_pairs
+            set pca_f_value to pca_f_pair.value
+            if pca_f_value < 0 then
+                set pca_f_value to 0
+            end
+            if pca_f_maximum > 0 and pca_f_value <= pca_f_threshold then
+                set pca_f_value to 0
+            end
+            if pca_f_value > 0 then
+                set pca_f_total to pca_f_total + pca_f_value
+                set pca_f_rank to pca_f_rank + 1
+            end
+        end
+
+        set pca_f_components to []
+        set pca_f_explained to []
+        set pca_f_ratios to []
+        set pca_f_singular to []
+        set pca_f_index to 0
+        while pca_f_index < pca_f_count
+            set pca_f_pair to pca_f_pairs[pca_f_index]
+            set pca_f_value to pca_f_pair.value
+            if pca_f_value < 0 then
+                set pca_f_value to 0
+            end
+            if pca_f_maximum > 0 and pca_f_value <= pca_f_threshold then
+                set pca_f_value to 0
+            end
+            set pca_f_components to push(pca_f_components, _pca_sign(pca_f_pair.vector))
+            set pca_f_explained to push(pca_f_explained, pca_f_value)
+            if pca_f_total > 0 then
+                set pca_f_ratios to push(pca_f_ratios, pca_f_value / pca_f_total)
+            else
+                set pca_f_ratios to push(pca_f_ratios, 0)
+            end
+            if pca_f_info.n_samples > 1 then
+                set pca_f_singular to push(pca_f_singular, math.sqrt(pca_f_value * (pca_f_info.n_samples - 1)))
+            else
+                set pca_f_singular to push(pca_f_singular, math.sqrt(pca_f_value))
+            end
+            set pca_f_index to pca_f_index + 1
+        end
+
+        give back {
+            n_components: pca_f_count,
+            n_components_: pca_f_count,
+            n_samples: pca_f_info.n_samples,
+            n_samples_: pca_f_info.n_samples,
+            n_features: pca_f_info.n_features,
+            n_features_: pca_f_info.n_features,
+            mean: pca_f_mean,
+            mean_: pca_f_mean,
+            components: pca_f_components,
+            components_: pca_f_components,
+            explained_variance: pca_f_explained,
+            explained_variance_: pca_f_explained,
+            explained_variance_ratio: pca_f_ratios,
+            explained_variance_ratio_: pca_f_ratios,
+            singular_values: pca_f_singular,
+            singular_values_: pca_f_singular,
+            total_variance: pca_f_total,
+            rank: pca_f_rank,
+            rank_: pca_f_rank
+        }
+    end
+
+    to _pca_is_model(value)
+        if not is_record(value) then
+            give back no
+        end
+        set pca_im_keys to keys(value)
+        if "components" is in pca_im_keys then
+            give back yes
+        end
+        if "components_" is in pca_im_keys then
+            give back yes
+        end
+        give back no
+    end
+
+    to _pca_model_components(model)
+        if not is_record(model) then
+            _pca_fail("model must be a fitted PCA record")
+        end
+        if "components" is in keys(model) then
+            give back model.components
+        end
+        if "components_" is in keys(model) then
+            give back model.components_
+        end
+        _pca_fail("model must be a fitted PCA record")
+        give back nothing
+    end
+
+    to _pca_model_mean(model)
+        if "mean" is in keys(model) then
+            give back model.mean
+        end
+        if "mean_" is in keys(model) then
+            give back model.mean_
+        end
+        _pca_fail("model is missing the mean vector")
+        give back nothing
+    end
+
+    to _pca_model_feature_count(model)
+        if "n_features" is in keys(model) then
+            give back model.n_features
+        end
+        if "n_features_" is in keys(model) then
+            give back model.n_features_
+        end
+        give back length(_pca_model_mean(model))
+    end
+
+    to _pca_model_component_count(model)
+        if "n_components" is in keys(model) then
+            give back model.n_components
+        end
+        if "n_components_" is in keys(model) then
+            give back model.n_components_
+        end
+        give back length(_pca_model_components(model))
+    end
+
+    to _pca_apply_transform(model, data)
+        set pca_at_info to _pca_matrix(data, "data")
+        set pca_at_components to _pca_model_components(model)
+        set pca_at_mean to _pca_model_mean(model)
+        set pca_at_features to _pca_model_feature_count(model)
+        if pca_at_info.n_features is not pca_at_features then
+            _pca_fail("data has " + to_text(pca_at_info.n_features) + " features but the model expects " + to_text(pca_at_features))
+        end
+        set pca_at_out to []
+        set pca_at_row to 0
+        while pca_at_row < pca_at_info.n_samples
+            set pca_at_values to []
+            for each pca_at_component in pca_at_components
+                set pca_at_sum to 0
+                set pca_at_column to 0
+                while pca_at_column < pca_at_features
+                    set pca_at_sum to pca_at_sum + (pca_at_info.rows[pca_at_row][pca_at_column] - pca_at_mean[pca_at_column]) * pca_at_component[pca_at_column]
+                    set pca_at_column to pca_at_column + 1
+                end
+                set pca_at_values to push(pca_at_values, pca_at_sum)
+            end
+            set pca_at_out to push(pca_at_out, pca_at_values)
+            set pca_at_row to pca_at_row + 1
+        end
+        give back pca_at_out
+    end
+
+    to pca_transform(first, second)
+        if _pca_is_model(first) then
+            give back _pca_apply_transform(first, second)
+        end
+        if _pca_is_model(second) then
+            give back _pca_apply_transform(second, first)
+        end
+        _pca_fail("pca_transform requires a fitted PCA model and a data matrix")
+        give back nothing
+    end
+
+    to _pca_apply_inverse(model, scores)
+        set pca_ai_info to _pca_matrix(scores, "scores")
+        set pca_ai_components to _pca_model_components(model)
+        set pca_ai_mean to _pca_model_mean(model)
+        set pca_ai_features to _pca_model_feature_count(model)
+        set pca_ai_count to _pca_model_component_count(model)
+        if length(pca_ai_components) is not pca_ai_count then
+            set pca_ai_count to length(pca_ai_components)
+        end
+        if pca_ai_info.n_features is not pca_ai_count then
+            _pca_fail("scores have " + to_text(pca_ai_info.n_features) + " components but the model expects " + to_text(pca_ai_count))
+        end
+        set pca_ai_out to []
+        set pca_ai_row to 0
+        while pca_ai_row < pca_ai_info.n_samples
+            set pca_ai_values to []
+            set pca_ai_column to 0
+            while pca_ai_column < pca_ai_features
+                set pca_ai_sum to pca_ai_mean[pca_ai_column]
+                set pca_ai_component_index to 0
+                while pca_ai_component_index < pca_ai_count
+                    set pca_ai_sum to pca_ai_sum + pca_ai_info.rows[pca_ai_row][pca_ai_component_index] * pca_ai_components[pca_ai_component_index][pca_ai_column]
+                    set pca_ai_component_index to pca_ai_component_index + 1
+                end
+                set pca_ai_values to push(pca_ai_values, pca_ai_sum)
+                set pca_ai_column to pca_ai_column + 1
+            end
+            set pca_ai_out to push(pca_ai_out, pca_ai_values)
+            set pca_ai_row to pca_ai_row + 1
+        end
+        give back pca_ai_out
+    end
+
+    to pca_inverse_transform(first, second)
+        if _pca_is_model(first) then
+            give back _pca_apply_inverse(first, second)
+        end
+        if _pca_is_model(second) then
+            give back _pca_apply_inverse(second, first)
+        end
+        _pca_fail("pca_inverse_transform requires a fitted PCA model and a score matrix")
+        give back nothing
+    end
+
+    to _pca_model_field(model, names, label)
+        if not is_record(model) then
+            _pca_fail(label + " requires a fitted PCA model")
+        end
+        set pca_mf_keys to keys(model)
+        for each pca_mf_name in names
+            if pca_mf_name is in pca_mf_keys then
+                give back collections.field(model, pca_mf_name)
+            end
+        end
+        _pca_fail("model is missing " + label)
+        give back nothing
+    end
+
+    to pca_explained_variance_ratio(model)
+        give back _pca_model_field(model, ["explained_variance_ratio", "explained_variance_ratio_"], "explained_variance_ratio")
+    end
+
+    to pca_components(model)
+        give back _pca_model_field(model, ["components", "components_"], "components")
+    end
+
+    export all
+end

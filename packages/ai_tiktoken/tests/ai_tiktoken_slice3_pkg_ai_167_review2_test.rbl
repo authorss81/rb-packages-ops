@@ -1,0 +1,141 @@
+// Second-round review hardening for pkg-ai-167:
+// 1. Anchor-terminated grouped quantifiers must fail closed on long input.
+// 2. Chunked sentinel scanning must preserve consecutive sentinels at chunk
+//    boundaries, including all-sentinel chunks.
+// 3. The non-ASCII character-kind cache/probe work must be bounded before the
+//    piece-symbol budget is reached.
+
+test "grouped and ungrouped quantified anchors fail closed on long input"
+    import ai_tiktoken to T
+    set parts to []
+    set i to 0
+    while i < 1000
+        append("parts", "a")
+        set i to i + 1
+    end
+    set body to join(parts, "") + "b"
+    set bad_patterns to [
+        "(a+)$",
+        "(a+)\\b",
+        "(a+)\\B",
+        "(a+)\\z",
+        "(a+)\\Z",
+        "(?:a+)$",
+        "(a*)$",
+        "(a{1,})$",
+        "a+\\b",
+        "(a+)+$"
+    ]
+    for each bad in bad_patterns
+        set split_rejected to no
+        try
+            T.split_pattern(body, bad, {mode: "match"})
+        catch problem
+            set split_rejected to yes
+        end
+        expect split_rejected to be yes
+        set encode_rejected to no
+        try
+            T.encode_bpe(body, {a: 97, b: 98}, [], {pattern: bad})
+        catch problem
+            set encode_rejected to yes
+        end
+        expect encode_rejected to be yes
+        set count_rejected to no
+        try
+            T.count_tokens(body, {a: 97, b: 98}, [], {pattern: bad})
+        catch problem
+            set count_rejected to yes
+        end
+        expect count_rejected to be yes
+    end
+    // Short inputs still use end-anchored grouped patterns normally.
+    expect T.split_pattern("aa", "(a+)$", {mode: "match"}) to be ["aa"]
+    expect T.encode_bpe("aa", {a: 97, b: 98}, [], {pattern: "(a+)$"}) to be [97, 97]
+end
+
+test "marked chunk parts preserve consecutive and all-sentinel runs"
+    import ai_tiktoken to T
+    expect T._tk_marked_chunk_parts("", "S") to be [""]
+    expect T._tk_marked_chunk_parts("S", "S") to be ["", ""]
+    expect T._tk_marked_chunk_parts("SS", "S") to be ["", "", ""]
+    expect T._tk_marked_chunk_parts("SSS", "S") to be ["", "", "", ""]
+    expect T._tk_marked_chunk_parts("SaS", "S") to be ["", "a", ""]
+    expect T._tk_marked_chunk_parts("aSS", "S") to be ["a", "", ""]
+    expect T._tk_marked_chunk_parts("SSa", "S") to be ["", "", "a"]
+    expect T._tk_marked_chunk_parts("aSSb", "S") to be ["a", "", "b"]
+    expect T._tk_marked_chunk_parts("abc", "S") to be ["abc"]
+end
+
+test "adjacent non-empty matches survive chunk boundaries"
+    import ai_tiktoken to T
+    set parts to []
+    set i to 0
+    while i < 22000
+        append("parts", "a")
+        set i to i + 1
+    end
+    set body to join(parts, "")
+    expect length(body) to be 22000
+    set tokens to T.split_pattern(body, "a", {mode: "match"})
+    expect length(tokens) to be 22000
+    expect tokens[0] to be "a"
+    expect tokens[10922] to be "a"
+    expect tokens[10923] to be "a"
+    expect tokens[21999] to be "a"
+    expect join(tokens, "") to be body
+end
+
+test "all-sentinel zero-width marked stream keeps parity across chunks"
+    import ai_tiktoken to T
+    set parts to []
+    set i to 0
+    while i < 2000
+        append("parts", "a")
+        set i to i + 1
+    end
+    set body to join(parts, "")
+    set pieces to T.split_pattern(body, "x?", {mode: "split"})
+    expect length(pieces) to be 2000
+    expect pieces[0] to be "a"
+    expect pieces[1999] to be "a"
+    expect join(pieces, "") to be body
+    expect T.split_pattern(body, "x?", {mode: "match"}) to be []
+end
+
+test "distinct supplementary-plane input is accepted up to the budget and rejected beyond it"
+    import ai_tiktoken to T
+    to tk_supp_ch(code)
+        give back bytes.text([240 + floor(code / 262144), 128 + floor(code / 4096) % 64, 128 + floor(code / 64) % 64, 128 + code % 64])
+    end
+    // A moderate number of distinct non-ASCII characters still tokenizes.
+    set small_parts to []
+    set code to 65536
+    while code < 66036
+        append("small_parts", tk_supp_ch(code))
+        set code to code + 1
+    end
+    set small_text to join(small_parts, "")
+    set small_ids to T.encode_bpe(small_text)
+    expect T.decode_bpe(small_ids) to be small_text
+    expect T.count_tokens(small_ids) to be length(small_ids)
+    // Exceeding the distinct-character cache/work budget fails early instead
+    // of probing regexes and growing the cache without bound.
+    set big_parts to []
+    set count to 0
+    while count < 9000
+        append("big_parts", tk_supp_ch(65536 + count))
+        set count to count + 1
+    end
+    set big_text to join(big_parts, "")
+    set message to ""
+    try
+        T.encode_bpe(big_text)
+    catch error of Runtime failure
+        set message to failure.message
+    end
+    expect contains(message, "distinct non-ASCII character budget") to be yes
+    // Repeated calls do not leak or reuse cache state across invocations.
+    set small_ids2 to T.encode_bpe(small_text)
+    expect small_ids2 to be small_ids
+end
